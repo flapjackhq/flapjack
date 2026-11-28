@@ -6,7 +6,10 @@ use flapjack_http::idempotency::{IdempotencyCache, IdempotencyRecord};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use support::{http_request_with_headers, wait_for_task_published_at, RunningServer, TempDir};
+use support::{
+    http_request_with_headers, http_request_with_read_timeout, wait_for_task_published_at,
+    RunningServer, TempDir,
+};
 
 #[test]
 fn restart_replays_cached_response_and_preserves_single_execution_state() {
@@ -14,29 +17,44 @@ fn restart_replays_cached_response_and_preserves_single_execution_state() {
     let index_name = "idempotency_restart_idx";
     let object_id = "restart-proof-object";
     let idempotency_key = "same-key-across-restart";
+    // These writes wait for durable completion before responding. Use this
+    // test's completion budget rather than the generic four-second HTTP budget;
+    // keep one request per effect, including when a CI runner is busy.
+    let completion_timeout = Duration::from_secs(20);
+    let write_path = format!("/1/indexes/{index_name}/batch");
 
     let mut server = RunningServer::spawn_no_auth_auto_port_with_persistent_idempotency(
         tmp.path(),
         Duration::from_secs(180),
     );
 
-    let seed_task_id = server.add_documents_batch(
-        index_name,
-        json!({
-            "requests": [
-                {
-                    "action": "addObject",
-                    "body": {
-                        "objectID": object_id,
-                        "counter": 0,
-                        "title": "seed"
-                    }
+    let seed_payload = json!({
+        "requests": [
+            {
+                "action": "addObject",
+                "body": {
+                    "objectID": object_id,
+                    "counter": 0,
+                    "title": "seed"
                 }
-            ]
-        }),
-    );
-    let seed_task =
-        server.wait_for_task_published(index_name, seed_task_id, Duration::from_secs(20));
+            }
+        ]
+    });
+    let seed = http_request_with_read_timeout(
+        server.bind_addr(),
+        "POST",
+        &write_path,
+        &[],
+        Some(&seed_payload.to_string()),
+        completion_timeout,
+    )
+    .expect("seed write should complete durably");
+    assert_eq!(seed.status, 200, "seed write failed: {}", seed.body);
+    let seed_body: Value = serde_json::from_str(&seed.body).expect("seed response must be JSON");
+    let seed_task_id = seed_body["taskID"]
+        .as_i64()
+        .expect("seed taskID must be numeric");
+    let seed_task = server.wait_for_task_published(index_name, seed_task_id, completion_timeout);
     assert_eq!(seed_task["status"], json!("published"));
 
     let increment_payload = json!({
@@ -54,13 +72,13 @@ fn restart_replays_cached_response_and_preserves_single_execution_state() {
         ]
     });
 
-    let write_path = format!("/1/indexes/{index_name}/batch");
-    let first = http_request_with_headers(
+    let first = http_request_with_read_timeout(
         server.bind_addr(),
         "POST",
         &write_path,
         &[("x-flapjack-idempotency-key", idempotency_key)],
         Some(&increment_payload.to_string()),
+        completion_timeout,
     )
     .expect("initial idempotent request should succeed");
     assert!(
@@ -80,7 +98,7 @@ fn restart_replays_cached_response_and_preserves_single_execution_state() {
         server.bind_addr(),
         index_name,
         first_task_id,
-        Duration::from_secs(20),
+        completion_timeout,
     );
 
     server.kill_and_restart_no_auth_auto_port_with_persistent_idempotency(
@@ -88,12 +106,13 @@ fn restart_replays_cached_response_and_preserves_single_execution_state() {
         Duration::from_secs(180),
     );
 
-    let replay = http_request_with_headers(
+    let replay = http_request_with_read_timeout(
         server.bind_addr(),
         "POST",
         &write_path,
         &[("x-flapjack-idempotency-key", idempotency_key)],
         Some(&increment_payload.to_string()),
+        completion_timeout,
     )
     .expect("replay request should succeed");
 

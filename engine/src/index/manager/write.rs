@@ -190,6 +190,20 @@ impl super::IndexManager {
         FlapjackError::Tantivy(message.to_string())
     }
 
+    fn validate_completed_write(task: &TaskInfo) -> Result<()> {
+        if task.rejected_count > 0 || !task.rejected_documents.is_empty() {
+            let message = task
+                .rejected_documents
+                .first()
+                .map(|failure| failure.message.clone())
+                .unwrap_or_else(|| {
+                    "One or more documents were rejected during indexing".to_string()
+                });
+            return Err(FlapjackError::InvalidDocument(message));
+        }
+        Ok(())
+    }
+
     /// Publish runtime state for a loaded tenant unless publication is fenced.
     ///
     /// Loading is not a write, so a fenced search still receives its opened index.
@@ -592,7 +606,10 @@ impl super::IndexManager {
                             MAX_TASKS_PER_TENANT,
                         );
                     }
-                    return Ok(());
+                    // A committed batch may contain rejected records. Waiting
+                    // for it must not turn those rejected writes into HTTP200,
+                    // including when settings changed after request preflight.
+                    return Self::validate_completed_write(&status);
                 }
                 TaskStatus::Failed(e) => {
                     if let Some(tenant_id) = Self::tenant_id_from_task_key(task_id) {
@@ -641,13 +658,13 @@ impl super::IndexManager {
             return Err(FlapjackError::WriteAckTimeout);
         }
 
-        match self.get_task(&task.id).map(|current| current.status) {
-            Ok(TaskStatus::Succeeded) => return Ok(()),
-            Ok(TaskStatus::Failed(message)) => {
-                return Err(Self::error_from_terminal_task_failure(&message))
+        let current = self.get_task(&task.id)?;
+        match &current.status {
+            TaskStatus::Succeeded => return Self::validate_completed_write(&current),
+            TaskStatus::Failed(message) => {
+                return Err(Self::error_from_terminal_task_failure(message))
             }
-            Ok(TaskStatus::Enqueued | TaskStatus::Processing) => {}
-            Err(error) => return Err(error),
+            TaskStatus::Enqueued | TaskStatus::Processing => {}
         }
 
         let cleanup_result = self.compensate_stopped_uncommitted_task(tenant_id, &task.id);
@@ -919,3 +936,28 @@ fn parse_writer_contention_failure(message: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 #[path = "write_mutation_fence_tests.rs"]
 mod mutation_fence;
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn completed_write_rejections_after_timeout_are_not_acknowledged_as_success() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = IndexManager::new(temp_dir.path());
+        let mut task = TaskInfo::new("task_rejected_timeout_1".into(), 43, 1);
+        task.status = TaskStatus::Succeeded;
+        task.rejected_count = 1;
+        task.rejected_documents.push(crate::types::DocFailure {
+            doc_id: "record".into(),
+            error: "dimension_mismatch".into(),
+            message: "embedder 'test': expected 3 dimensions, got 2".into(),
+        });
+        manager.insert_task_for_test(task.clone());
+        let error = manager
+            .resolve_durable_write_timeout(&task)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, FlapjackError::InvalidDocument(_)));
+    }
+}

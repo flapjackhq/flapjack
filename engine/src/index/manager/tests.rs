@@ -2432,6 +2432,29 @@ async fn wait_for_write_durable_keeps_returned_taskid_resolvable_after_overflow_
     assert!(matches!(by_numeric.status, TaskStatus::Succeeded));
 }
 
+#[tokio::test]
+async fn completed_write_rejections_are_not_acknowledged_as_success() {
+    let temp_dir = TempDir::new().unwrap();
+    let manager = IndexManager::new(temp_dir.path());
+    let mut task = TaskInfo::new("task_rejected_write_1".into(), 42, 1);
+    task.status = TaskStatus::Succeeded;
+    task.rejected_count = 1;
+    task.rejected_documents.push(crate::types::DocFailure {
+        doc_id: "record".into(),
+        error: "dimension_mismatch".into(),
+        message: "embedder 'test': expected 3 dimensions, got 2".into(),
+    });
+    manager.insert_task_for_test(task.clone());
+
+    for task_id in [task.id, task.numeric_id.to_string()] {
+        let error = manager.wait_for_write_durable(&task_id).await.unwrap_err();
+        let FlapjackError::InvalidDocument(message) = error else {
+            panic!("expected rejected-document error");
+        };
+        assert_eq!(message, "embedder 'test': expected 3 dimensions, got 2");
+    }
+}
+
 /// TODO: Document wait_for_write_durable_reclaims_terminal_overflow_without_new_write.
 #[tokio::test]
 async fn wait_for_write_durable_reclaims_terminal_overflow_without_new_write() {

@@ -264,6 +264,751 @@ use axum::Router;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod batch_request_order {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
+
+    fn scenario(case: &str) -> (Option<Value>, Vec<Value>, Option<Value>) {
+        let op = |action: &str, body: Value| json!({"action":action,"body":body});
+        match case {
+            "a" => (
+                None,
+                vec![
+                    op("addObject", json!({"x":1})),
+                    op("deleteObject", json!({})),
+                ],
+                None,
+            ),
+            "b" => (
+                Some(json!({"old":1})),
+                vec![
+                    op("deleteObject", json!({})),
+                    op("addObject", json!({"fresh":1})),
+                ],
+                Some(json!({"fresh":1})),
+            ),
+            "c" => (
+                None,
+                vec![
+                    op("addObject", json!({"v":1})),
+                    op("addObject", json!({"v":2})),
+                ],
+                Some(json!({"v":2})),
+            ),
+            "d" => (
+                None,
+                vec![
+                    op("addObject", json!({"x":1})),
+                    op("partialUpdateObject", json!({"y":2})),
+                ],
+                Some(json!({"x":1,"y":2})),
+            ),
+            "e" => (
+                None,
+                vec![
+                    op("partialUpdateObject", json!({"a":1})),
+                    op("partialUpdateObject", json!({"b":2})),
+                ],
+                Some(json!({"a":1,"b":2})),
+            ),
+            "f" => (
+                Some(json!({"count":10})),
+                vec![
+                    op(
+                        "partialUpdateObject",
+                        json!({"count":{"_operation":"Increment","value":2}}),
+                    ),
+                    op(
+                        "partialUpdateObject",
+                        json!({"count":{"_operation":"Increment","value":3}}),
+                    ),
+                ],
+                Some(json!({"count":15})),
+            ),
+            "g" => (
+                None,
+                vec![
+                    op("updateObject", json!({"full":1})),
+                    op("partialUpdateObject", json!({"y":2})),
+                ],
+                Some(json!({"full":1,"y":2})),
+            ),
+            "h" => (
+                None,
+                vec![
+                    op("partialUpdateObject", json!({"y":2})),
+                    op("updateObject", json!({"full":1})),
+                ],
+                Some(json!({"full":1})),
+            ),
+            "i" => (
+                None,
+                vec![
+                    op("addObject", json!({"x":1})),
+                    op("partialUpdateObjectNoCreate", json!({"y":2})),
+                ],
+                Some(json!({"x":1,"y":2})),
+            ),
+            "j" => (
+                Some(json!({"old":1})),
+                vec![
+                    op("deleteObject", json!({})),
+                    op("partialUpdateObject", json!({"y":2})),
+                ],
+                Some(json!({"y":2})),
+            ),
+            "k" => (
+                None,
+                vec![
+                    op("addObject", json!({"same":"body"})),
+                    op("addObject", json!({"same":"body"})),
+                ],
+                Some(json!({"same":"body"})),
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    fn app(state: Arc<AppState>) -> Router {
+        crate::router::app_id_layer(
+            Router::new()
+                .route(
+                    "/1/indexes/:indexName/batch",
+                    axum::routing::post(super::add_documents),
+                )
+                .route("/1/indexes/:indexName/:objectID", get(super::get_object))
+                .route(
+                    "/1/indexes/:indexName",
+                    get(crate::handlers::search::search_get),
+                )
+                .with_state(state),
+        )
+    }
+
+    async fn post(app: &Router, path: &str, body: Value) -> Value {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        crate::test_helpers::body_json(response).await
+    }
+
+    async fn read(app: &Router, path: &str) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        (
+            response.status(),
+            crate::test_helpers::body_json(response).await,
+        )
+    }
+
+    fn usage(state: &AppState) -> (u64, u64) {
+        state
+            .usage_counters
+            .get("ordered")
+            .map(|entry| {
+                (
+                    entry.documents_indexed_total.load(Ordering::Relaxed),
+                    entry.documents_deleted_total.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    async fn run(case: &str, multi: bool) {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let app = app(state.clone());
+        let (seed, mut operations, expected) = scenario(case);
+        if let Some(mut seed) = seed {
+            seed["objectID"] = json!("A");
+            post(
+                &app,
+                "/1/indexes/ordered/batch",
+                json!({"requests":[{"action":"addObject","body":seed}]}),
+            )
+            .await;
+        }
+        let before = usage(&state);
+        let delete_count = operations
+            .iter()
+            .filter(|op| op["action"] == "deleteObject")
+            .count() as u64;
+        for operation in &mut operations {
+            if case != "k" {
+                operation["body"]["objectID"] = json!("A");
+            }
+            if multi {
+                operation["indexName"] = json!("ordered");
+            }
+        }
+        if multi {
+            operations.insert(1, json!({"indexName":"other","action":"addObject","body":{"objectID":"B","sentinel":true}}));
+        }
+        let path = if multi {
+            "/1/indexes/*/batch"
+        } else {
+            "/1/indexes/ordered/batch"
+        };
+        let response = post(&app, path, json!({"requests":operations})).await;
+        let (_, search) = read(&app, "/1/indexes/ordered?hitsPerPage=10").await;
+        let (status, mut document) = read(&app, "/1/indexes/ordered/A").await;
+        if let Some(object) = document.as_object_mut() {
+            object.remove("objectID");
+        }
+        let after = usage(&state);
+        eprintln!(
+            "BATCH_ORDER_RESULT {}",
+            json!({"case":case,"multi":multi,"count":search["nbHits"],"hits":search["hits"],"status":status.as_u16(),"document":document,"objectIDs":response["objectIDs"],"indexed":after.0-before.0,"deleted":after.1-before.1})
+        );
+        let ids = response["objectIDs"].as_array().unwrap();
+        if case == "k" {
+            assert_eq!(search["nbHits"], 2);
+            assert_ne!(
+                ids[0], ids[1],
+                "anonymous records need distinct IDs within the request"
+            );
+            // Retrying the same envelope must retain Flapjack's stable IDs.
+            let replay = post(&app, path, json!({"requests":operations})).await;
+            assert_eq!(replay["objectIDs"], response["objectIDs"]);
+            let (_, stored) = read(&app, "/1/indexes/ordered?hitsPerPage=10").await;
+            assert_eq!(stored["nbHits"], 2);
+        } else {
+            assert_eq!(
+                search["nbHits"],
+                if expected.is_some() { 1 } else { 0 },
+                "one final effect per objectID"
+            );
+            match expected {
+                Some(expected) => {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(document, expected);
+                }
+                None => assert_eq!(status, StatusCode::NOT_FOUND),
+            }
+            assert_eq!(
+                response["objectIDs"],
+                if multi {
+                    json!(["A", "A", "B"])
+                } else {
+                    json!(["A", "A"])
+                }
+            );
+        }
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1),
+            (2 - delete_count, delete_count),
+            "usage counts input operations, not folded writes"
+        );
+        if multi {
+            assert_eq!(ids[2], "B");
+            assert!(response["taskID"].get("ordered").is_some());
+            assert!(response["taskID"].get("other").is_some());
+            let (status, other) = read(&app, "/1/indexes/other/B").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(other["sentinel"], true);
+        }
+    }
+
+    macro_rules! case_tests {
+        ($($single:ident, $multi:ident, $case:literal;)*) => {$ (
+            #[tokio::test] async fn $single() { run($case, false).await; }
+            #[tokio::test] async fn $multi() { run($case, true).await; }
+        )*};
+    }
+    case_tests! {
+        a_add_delete, a_add_delete_multi, "a";
+        b_delete_add, b_delete_add_multi, "b";
+        c_repeated_save, c_repeated_save_multi, "c";
+        d_add_partial, d_add_partial_multi, "d";
+        e_two_partials, e_two_partials_multi, "e";
+        f_two_increments, f_two_increments_multi, "f";
+        g_update_partial, g_update_partial_multi, "g";
+        h_partial_update, h_partial_update_multi, "h";
+        i_add_no_create, i_add_no_create_multi, "i";
+        j_delete_partial, j_delete_partial_multi, "j";
+        k_anonymous_records, k_anonymous_records_multi, "k";
+    }
+
+    #[tokio::test]
+    async fn missing_no_create_still_counts_the_client_operation() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let app = app(state.clone());
+        let response = post(&app, "/1/indexes/ordered/batch", json!({"requests":[{"action":"partialUpdateObjectNoCreate","body":{"objectID":"A","x":1}}]})).await;
+        assert_eq!(response["objectIDs"], json!(["A"]));
+        assert_eq!(usage(&state), (1, 0));
+        assert_eq!(state.manager.tenant_doc_count("ordered"), Some(0));
+    }
+}
+
+mod preflight_write_validation {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const SIZE_HELP: &str = "https://www.algolia.com/doc/guides/sending-and-managing-data/prepare-your-data/in-depth/index-and-records-size-and-usage-limitations/#record-size-limits";
+
+    async fn request(
+        app: Router,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> axum::response::Response<Body> {
+        app.layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn assert_size_error(
+        response: axum::response::Response<Body>,
+        prefix: &str,
+        size: usize,
+    ) {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            crate::test_helpers::body_json(response).await,
+            json!({
+                "message": format!("{prefix} is too big size={size}/100000 bytes. Please have a look at {SIZE_HELP}"),
+                "status": 400,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_put_rejects_before_deleting_original() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        state.manager.create_tenant("size").unwrap();
+        let original =
+            Document::from_json(&json!({"objectID":"oversized", "title":"keep me"})).unwrap();
+        state
+            .manager
+            .add_documents_sync("size", vec![original.clone()])
+            .await
+            .unwrap();
+        let original = state
+            .manager
+            .get_document("size", "oversized")
+            .unwrap()
+            .unwrap()
+            .to_json();
+        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "PUT",
+            "/1/indexes/size/oversized",
+            json!({"text":"x".repeat(120000)}),
+        )
+        .await;
+        assert_size_error(response, "Record", 120011).await;
+        assert_eq!(
+            state
+                .manager
+                .get_document("size", "oversized")
+                .unwrap()
+                .unwrap()
+                .to_json(),
+            original
+        );
+        assert_eq!(
+            state.manager.tenant_tasks_snapshot_for_test("size").len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_put_never_acknowledges_core_size_rejection() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "PUT",
+            "/1/indexes/size/oversized",
+            json!({"text":"x".repeat(4 * 1024 * 1024)}),
+        )
+        .await;
+        assert_size_error(response, "Record", 4 * 1024 * 1024 + 11).await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("size")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_partial_create_rejects_before_task_admission() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "POST",
+            "/1/indexes/size/missing/partial",
+            json!({"text":"x".repeat(120000)}),
+        )
+        .await;
+        assert_size_error(response, "Record", 120011).await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("size")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_auto_id_uses_algolia_size_error() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "POST",
+            "/1/indexes/size",
+            json!({"objectID":"oversized", "text":"x".repeat(120000)}),
+        )
+        .await;
+        assert_size_error(response, "Record", 120034).await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("size")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_algolia_record_limit_is_decimal_100kb() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "POST",
+            "/1/indexes/size",
+            json!({"text":"x".repeat(99990)}),
+        )
+        .await;
+        assert_size_error(response, "Record", 100001).await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("size")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_batch_partial_rejects_core_limit_before_delete() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        state.manager.create_tenant("size").unwrap();
+        // A legacy/imported record can exceed the HTTP limit and remain valid
+        // for the core. A small patch must not turn it into a silent rejection.
+        let original = Document::from_json(
+            &json!({"objectID":"seed", "title":"x".repeat(3 * 1024 * 1024 - 1000)}),
+        )
+        .unwrap();
+        state
+            .manager
+            .add_documents_sync("size", vec![original])
+            .await
+            .unwrap();
+        let original = state.manager.get_document("size", "seed").unwrap().unwrap();
+        let patch = json!({"objectID":"seed", "extension":"y".repeat(2000)});
+        let merged = merge_partial_update(
+            Some(original.clone()),
+            "seed",
+            patch.as_object().unwrap(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let size = serde_json::to_vec(&merged.to_json()).unwrap().len();
+        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
+        for (path, body, position) in [
+            (
+                "/1/indexes/size/batch",
+                json!({"requests":[{"action":"partialUpdateObject","body":patch.clone()}]}),
+                0,
+            ),
+            (
+                "/1/indexes/*/batch",
+                json!({"requests":[
+                    {"indexName":"other","action":"addObject","body":{"objectID":"valid","title":"valid"}},
+                    {"indexName":"size","action":"partialUpdateObject","body":patch}
+                ]}),
+                1,
+            ),
+        ] {
+            let response = request(make_write_guard_app(state.clone()), "POST", path, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                crate::test_helpers::body_json(response).await,
+                json!({
+                    "message":format!("Record at the position {position} objectID=seed is too big size={size}/3145728 bytes. Please have a look at {SIZE_HELP}"),
+                    "status":400
+                })
+            );
+        }
+        assert_eq!(
+            state
+                .manager
+                .get_document("size", "seed")
+                .unwrap()
+                .unwrap()
+                .to_json(),
+            original.to_json()
+        );
+        assert_eq!(
+            state.manager.tenant_tasks_snapshot_for_test("size").len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_batch_add_uses_algolia_size_error() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(make_write_guard_app(state.clone()), "POST", "/1/indexes/size/batch", json!({"requests":[{"action":"addObject","body":{"objectID":"oversized","text":"x".repeat(120000)}}]})).await;
+        assert_size_error(
+            response,
+            "Record at the position 0 objectID=oversized",
+            120034,
+        )
+        .await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("size")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_batch_add_without_id_uses_algolia_size_error() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "POST",
+            "/1/indexes/size/batch",
+            json!({"requests":[{"action":"addObject","body":{"text":"x".repeat(120000)}}]}),
+        )
+        .await;
+        assert_size_error(response, "Record at the position 0", 120011).await;
+    }
+
+    #[tokio::test]
+    async fn preflight_partial_checks_merged_record_before_delete() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        state.manager.create_tenant("size").unwrap();
+        let original =
+            Document::from_json(&json!({"objectID":"seed", "title":"x".repeat(90000)})).unwrap();
+        state
+            .manager
+            .add_documents_sync("size", vec![original])
+            .await
+            .unwrap();
+        let original = state
+            .manager
+            .get_document("size", "seed")
+            .unwrap()
+            .unwrap()
+            .to_json();
+        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
+        let response = request(
+            make_write_guard_app(state.clone()),
+            "POST",
+            "/1/indexes/size/seed/partial",
+            json!({"extension":"y".repeat(20000)}),
+        )
+        .await;
+        // Stuart's Nov27 decision: use actual minified JSON bytes, rather than
+        // Algolia's opaque internal post-merge size estimate (110028).
+        assert_size_error(response, "Record", 110027).await;
+        assert_eq!(
+            state
+                .manager
+                .get_document("size", "seed")
+                .unwrap()
+                .unwrap()
+                .to_json(),
+            original
+        );
+        assert_eq!(
+            state.manager.tenant_tasks_snapshot_for_test("size").len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_multi_index_validates_before_first_group() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(make_write_guard_app(state.clone()), "POST", "/1/indexes/*/batch", json!({"requests":[
+            {"indexName":"first", "action":"addObject", "body":{"objectID":"not-written","title":"valid"}},
+            {"indexName":"second", "action":"addObject", "body":{"objectID":"oversized","text":"x".repeat(120000)}}
+        ]})).await;
+        assert_size_error(
+            response,
+            "Record at the position 1 objectID=oversized",
+            120034,
+        )
+        .await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("first")
+            .is_empty());
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("second")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_batch_partial_uses_algolia_size_error() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        let response = request(make_write_guard_app(state.clone()), "POST", "/1/indexes/size/batch", json!({"requests":[{"action":"partialUpdateObject","body":{"objectID":"seed","text":"x".repeat(120000)}}]})).await;
+        assert_size_error(response, "Record at the position 0 objectID=seed", 120029).await;
+        assert!(state
+            .manager
+            .tenant_tasks_snapshot_for_test("size")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_batch_rejects_late_invalid_record_before_clear() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        state.manager.create_tenant("size").unwrap();
+        let original =
+            Document::from_json(&json!({"objectID":"keep", "title":"baseline"})).unwrap();
+        state
+            .manager
+            .add_documents_sync("size", vec![original])
+            .await
+            .unwrap();
+        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
+        let response = request(make_write_guard_app(state.clone()), "POST", "/1/indexes/size/batch", json!({"requests":[{"action":"clear"},{"action":"addObject","body":{"objectID":"oversized","text":"x".repeat(120000)}}]})).await;
+        assert_size_error(
+            response,
+            "Record at the position 1 objectID=oversized",
+            120034,
+        )
+        .await;
+        assert!(state
+            .manager
+            .get_document("size", "keep")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state.manager.tenant_tasks_snapshot_for_test("size").len(),
+            before
+        );
+    }
+
+    #[cfg(feature = "vector-search")]
+    async fn vector_rejection(method: &str, path: &str, body: Value, message: &str) {
+        let tmp = TempDir::new().unwrap();
+        let state = make_write_guard_state(&tmp);
+        state.manager.create_tenant("size").unwrap();
+        flapjack::index::settings::IndexSettings {
+            embedders: Some(std::collections::HashMap::from([(
+                "test".into(),
+                json!({"source":"userProvided","dimensions":3}),
+            )])),
+            ..Default::default()
+        }
+        .save(tmp.path().join("size/settings.json"))
+        .unwrap();
+        state.manager.invalidate_settings_cache("size");
+        state
+            .manager
+            .add_documents_sync(
+                "size",
+                vec![Document::from_json(&json!({"objectID":"seed", "title":"keep"})).unwrap()],
+            )
+            .await
+            .unwrap();
+        let original = state
+            .manager
+            .get_document("size", "seed")
+            .unwrap()
+            .unwrap()
+            .to_json();
+        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
+        let response = request(make_write_guard_app(state.clone()), method, path, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            crate::test_helpers::body_json(response).await,
+            json!({"message":message,"status":400})
+        );
+        assert_eq!(
+            state
+                .manager
+                .get_document("size", "seed")
+                .unwrap()
+                .unwrap()
+                .to_json(),
+            original
+        );
+        assert_eq!(
+            state.manager.tenant_tasks_snapshot_for_test("size").len(),
+            before
+        );
+    }
+
+    #[cfg(feature = "vector-search")]
+    #[tokio::test]
+    async fn preflight_put_malformed_vectors_preserves_original() {
+        vector_rejection("PUT", "/1/indexes/size/seed", json!({"_vectors":"invalid"}),
+            "embedding error: _vectors must be a JSON object mapping embedder names to vectors, got string").await;
+    }
+
+    #[cfg(feature = "vector-search")]
+    #[tokio::test]
+    async fn preflight_partial_vector_dimensions_preserves_original() {
+        vector_rejection(
+            "POST",
+            "/1/indexes/size/seed/partial",
+            json!({"_vectors":{"test":[0.1,0.2]}}),
+            "embedder 'test': expected 3 dimensions, got 2",
+        )
+        .await;
+    }
+
+    #[cfg(feature = "vector-search")]
+    #[tokio::test]
+    async fn preflight_batch_vector_elements_rejected_before_admission() {
+        vector_rejection("POST", "/1/indexes/size/batch", json!({"requests":[{"action":"addObject","body":{"objectID":"seed","_vectors":{"test":[0.1,"bad",0.2]}}}]}),
+            "embedder 'test': embedding error: _vectors array element [1] is not a number").await;
+    }
+
+    #[cfg(feature = "vector-search")]
+    #[tokio::test]
+    async fn preflight_legacy_single_vector_dimensions_preserves_original() {
+        vector_rejection(
+            "POST",
+            "/1/indexes/size/batch",
+            json!({"objectID":"seed","_vectors":{"test":[0.1,0.2]}}),
+            "embedder 'test': expected 3 dimensions, got 2",
+        )
+        .await;
+    }
+}
+
 /// Build a minimal `AppState` backed by a temporary directory for use in pause-guard and size-limit tests.
 fn make_write_guard_state(tmp: &TempDir) -> Arc<AppState> {
     let mut state = crate::test_helpers::TestStateBuilder::new(tmp).build();
@@ -618,7 +1363,7 @@ fn record_size_at_limit_ok() {
     assert!(check_record_size(&map).is_ok());
 }
 
-/// Verify that a record one byte over `max_record_bytes()` is rejected with `DocumentTooLarge`.
+/// Verify the HTTP size check emits an Algolia-compatible request error.
 #[test]
 fn record_size_one_byte_over_limit_rejected() {
     let mut empty_map = serde_json::Map::new();
@@ -631,12 +1376,11 @@ fn record_size_one_byte_over_limit_rejected() {
     let mut map = serde_json::Map::new();
     map.insert("k".to_string(), serde_json::Value::String(value));
     let err = check_record_size(&map).unwrap_err();
-    match err {
-        FlapjackError::DocumentTooLarge { size, max } => {
-            assert!(size > max);
-        }
-        other => panic!("expected DocumentTooLarge, got {:?}", other),
-    }
+    assert!(matches!(err, FlapjackError::InvalidQuery(_)));
+    assert!(err.api_message().starts_with(&format!(
+        "Record is too big size={}/{limit} bytes.",
+        limit + 1
+    )));
 }
 
 // ── Per-record size limit: HTTP integration tests ──────────────────
@@ -720,7 +1464,7 @@ async fn request_size_batch_count_at_default_is_accepted() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-/// Verify that the batch endpoint returns 413 when any individual record exceeds `max_record_bytes()`.
+/// Oversized batch records use Algolia's HTTP400 and positional error body.
 #[tokio::test]
 async fn request_size_batch_rejects_oversized_record() {
     assert!(
@@ -745,13 +1489,13 @@ async fn request_size_batch_rejects_oversized_record() {
 
     let resp = post_ingest_json(app, "/1/indexes/test/batch", body).await;
 
-    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let json = crate::test_helpers::body_json(resp).await;
     assert_eq!(
         json,
         serde_json::json!({
-            "message": format!("Document size {record_size} exceeds max 102400 bytes"),
-            "status": 413
+            "message": format!("Record at the position 0 objectID=big1 is too big size={record_size}/100000 bytes. Please have a look at https://www.algolia.com/doc/guides/sending-and-managing-data/prepare-your-data/in-depth/index-and-records-size-and-usage-limitations/#record-size-limits"),
+            "status": 400
         })
     );
 }
@@ -775,7 +1519,7 @@ async fn request_size_batch_delete_bypasses_size_check() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-/// Verify that the auto-ID endpoint returns 413 when the record exceeds `max_record_bytes()`.
+/// The auto-ID endpoint returns Algolia's HTTP400 for an oversized record.
 #[tokio::test]
 async fn request_size_auto_id_rejects_oversized_record() {
     assert!(
@@ -794,13 +1538,13 @@ async fn request_size_auto_id_rejects_oversized_record() {
 
     let resp = post_ingest_json(app, "/1/indexes/test", body).await;
 
-    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let json = crate::test_helpers::body_json(resp).await;
     assert_eq!(
         json,
         serde_json::json!({
-            "message": format!("Document size {record_size} exceeds max 102400 bytes"),
-            "status": 413
+            "message": format!("Record is too big size={record_size}/100000 bytes. Please have a look at https://www.algolia.com/doc/guides/sending-and-managing-data/prepare-your-data/in-depth/index-and-records-size-and-usage-limitations/#record-size-limits"),
+            "status": 400
         })
     );
 }

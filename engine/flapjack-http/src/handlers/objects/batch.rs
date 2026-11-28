@@ -1,5 +1,5 @@
 //! Stub summary for batch.rs.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -9,8 +9,9 @@ use super::super::indices::clear_index_impl;
 use super::super::replicas::sync_add_documents_to_standard_replicas;
 use super::super::AppState;
 use super::{
-    check_record_size, delete_documents_durable_task_aware, merge_partial_update,
-    sync_delete_documents_to_standard_replicas_task_aware, AddDocumentsError,
+    check_record_size_at, delete_documents_durable_task_aware, merge_partial_update,
+    sync_delete_documents_to_standard_replicas_task_aware, validate_prepared_document,
+    AddDocumentsError,
 };
 use crate::dto::{AddDocumentsRequest, AddDocumentsResponse, BatchOperation};
 use crate::pause_registry::check_not_paused;
@@ -19,8 +20,8 @@ use flapjack::types::Document;
 
 #[derive(Default)]
 struct PendingBatchOperations {
-    documents: Vec<Document>,
-    deletes: Vec<String>,
+    documents: HashMap<String, Document>,
+    deletes: HashSet<String>,
     explicit_delete_count: u64,
     operation_count: u64,
 }
@@ -34,20 +35,18 @@ struct DrainedBatchOperations {
 
 impl PendingBatchOperations {
     fn is_empty(&self) -> bool {
-        self.documents.is_empty() && self.deletes.is_empty()
+        self.operation_count == 0
     }
 
     fn push_document(&mut self, document: Document) {
-        self.documents.push(document);
+        self.deletes.remove(&document.id);
+        self.documents.insert(document.id.clone(), document);
     }
 
     fn push_explicit_delete(&mut self, object_id: String) {
-        self.deletes.push(object_id);
+        self.documents.remove(&object_id);
+        self.deletes.insert(object_id);
         self.explicit_delete_count += 1;
-    }
-
-    fn push_replacement_delete(&mut self, object_id: String) {
-        self.deletes.push(object_id);
     }
 
     fn record_operation(&mut self) {
@@ -56,8 +55,8 @@ impl PendingBatchOperations {
 
     fn drain(&mut self) -> DrainedBatchOperations {
         let drained = DrainedBatchOperations {
-            documents: std::mem::take(&mut self.documents),
-            deletes: std::mem::take(&mut self.deletes),
+            documents: std::mem::take(&mut self.documents).into_values().collect(),
+            deletes: std::mem::take(&mut self.deletes).into_iter().collect(),
             explicit_delete_count: self.explicit_delete_count,
             operation_count: self.operation_count,
         };
@@ -70,6 +69,7 @@ impl PendingBatchOperations {
 #[derive(Default)]
 struct BatchExecutionState {
     object_ids: Vec<String>,
+    anonymous_occurrences: HashMap<String, usize>,
     pending: PendingBatchOperations,
     last_task_id: Option<i64>,
 }
@@ -98,20 +98,26 @@ impl BatchExecutionState {
         index_name: &str,
         body: HashMap<String, serde_json::Value>,
         create_if_not_exists: bool,
+        position: usize,
     ) -> Result<(), FlapjackError> {
         let object_id = required_object_id(&body, "partialUpdateObject")?.to_string();
         self.push_object_id(object_id.clone());
         self.pending.record_operation();
 
-        let existing = state.manager.get_document(index_name, &object_id)?;
-        if existing.is_some() {
-            self.pending.push_replacement_delete(object_id.clone());
-        }
+        // A prior operation in this request owns the current view of this ID.
+        let existing = if let Some(document) = self.pending.documents.get(&object_id) {
+            Some(document.clone())
+        } else if self.pending.deletes.contains(&object_id) {
+            None
+        } else {
+            state.manager.get_document(index_name, &object_id)?
+        };
 
         let body_map: serde_json::Map<String, serde_json::Value> = body.into_iter().collect();
         if let Some(doc) =
             merge_partial_update(existing, &object_id, &body_map, create_if_not_exists)?
         {
+            validate_prepared_document(state, index_name, &doc, Some(position))?;
             self.pending.push_document(doc);
         }
 
@@ -120,34 +126,52 @@ impl BatchExecutionState {
 
     fn queue_update(
         &mut self,
+        state: &Arc<AppState>,
+        index_name: &str,
         mut body: HashMap<String, serde_json::Value>,
+        position: usize,
     ) -> Result<(), FlapjackError> {
         let object_id = required_object_id(&body, "updateObject")?.to_string();
         self.push_object_id(object_id.clone());
         self.pending.record_operation();
         body.remove("objectID");
         body.remove("id");
-        self.pending
-            .push_document(document_from_body(body, object_id)?);
+        let document = document_from_body(body, object_id)?;
+        validate_prepared_document(state, index_name, &document, Some(position))?;
+        self.pending.push_document(document);
         Ok(())
     }
 
     /// TODO: Document BatchExecutionState.queue_add.
     fn queue_add(
         &mut self,
+        state: &Arc<AppState>,
+        index_name: &str,
         mut body: HashMap<String, serde_json::Value>,
+        position: usize,
     ) -> Result<(), FlapjackError> {
         let explicit_id = body
             .remove("objectID")
             .or_else(|| body.remove("id"))
             .and_then(|value| value.as_str().map(String::from));
-        // Auto-ID path mirrors `add_record_auto_id`: derive a stable content
-        // hash so client retries upsert rather than duplicate (ADR 0005).
-        let object_id = explicit_id.unwrap_or_else(|| super::auto_id_from_body(body.iter()));
+        let object_id = explicit_id.unwrap_or_else(|| {
+            let base = super::auto_id_from_body(body.iter());
+            let occurrence = self.anonymous_occurrences.entry(base.clone()).or_default();
+            // Keep retries deterministic while retaining distinct anonymous
+            // records with identical bodies inside the same envelope.
+            let id = if *occurrence == 0 {
+                base
+            } else {
+                format!("{base}_{occurrence}")
+            };
+            *occurrence += 1;
+            id
+        });
         self.push_object_id(object_id.clone());
         self.pending.record_operation();
-        self.pending
-            .push_document(document_from_body(body, object_id)?);
+        let document = document_from_body(body, object_id)?;
+        validate_prepared_document(state, index_name, &document, Some(position))?;
+        self.pending.push_document(document);
         Ok(())
     }
 
@@ -168,6 +192,7 @@ impl BatchExecutionState {
         state: &Arc<AppState>,
         index_name: &str,
         operation: BatchOperation,
+        position: usize,
     ) -> Result<(), AddDocumentsError> {
         let BatchOperation {
             action,
@@ -177,8 +202,6 @@ impl BatchExecutionState {
         } = operation;
         let body = operation_body(&action, body)?;
 
-        validate_operation_body_size(&action, &body)?;
-
         match action.as_str() {
             "deleteObject" | "delete" => self.queue_delete(&action, body).map_err(Into::into),
             "partialUpdateObject" => self
@@ -187,13 +210,18 @@ impl BatchExecutionState {
                     index_name,
                     body,
                     create_if_not_exists.unwrap_or(true),
+                    position,
                 )
                 .map_err(Into::into),
             "partialUpdateObjectNoCreate" => self
-                .queue_partial_update(state, index_name, body, false)
+                .queue_partial_update(state, index_name, body, false, position)
                 .map_err(Into::into),
-            "updateObject" => self.queue_update(body).map_err(Into::into),
-            "addObject" => self.queue_add(body).map_err(Into::into),
+            "updateObject" => self
+                .queue_update(state, index_name, body, position)
+                .map_err(Into::into),
+            "addObject" => self
+                .queue_add(state, index_name, body, position)
+                .map_err(Into::into),
             "clear" => self.clear(state, index_name).await,
             _ => Err(Into::into(FlapjackError::InvalidQuery(format!(
                 "Unsupported batch action: {}",
@@ -275,14 +303,25 @@ fn operation_body(
     }
 }
 
-fn validate_operation_body_size(
-    action: &str,
-    body: &HashMap<String, serde_json::Value>,
+fn validate_operation_body_sizes(
+    operations: &[(usize, BatchOperation)],
 ) -> Result<(), FlapjackError> {
-    if matches!(action, "deleteObject" | "delete" | "clear") {
-        return Ok(());
+    for (position, operation) in operations {
+        if matches!(
+            operation.action.as_str(),
+            "deleteObject" | "delete" | "clear"
+        ) {
+            continue;
+        }
+        if let Some(body) = &operation.body {
+            let object_id = body
+                .get("objectID")
+                .or_else(|| body.get("id"))
+                .and_then(|value| value.as_str());
+            check_record_size_at(body, Some(*position), object_id)?;
+        }
     }
-    check_record_size(body)
+    Ok(())
 }
 
 fn required_object_id<'a>(
@@ -335,7 +374,11 @@ async fn flush_pending_batch_operations(
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
 
-    let task_id = if documents.is_empty() && !deletes.is_empty() {
+    // Final saves and deletes have disjoint IDs, so grouped admission preserves
+    // each ID's folded effect. Counts still describe the original operations.
+    let task_id = if documents.is_empty() && deletes.is_empty() {
+        state.manager.make_noop_task(index_name)?.numeric_id
+    } else if documents.is_empty() && !deletes.is_empty() {
         let delete_task =
             delete_documents_durable_task_aware(state, index_name, deletes.clone()).await?;
         sync_delete_documents_to_standard_replicas_task_aware(
@@ -353,7 +396,7 @@ async fn flush_pending_batch_operations(
             .map_err(AddDocumentsError::from)?
             .numeric_id
     } else if !deletes.is_empty() {
-        // Batch has explicit deletes (e.g. partialUpdateObject) — delete first, then add.
+        // Commit final deletes and upsert the final document for each saved ID.
         let delete_task =
             delete_documents_durable_task_aware(state, index_name, deletes.clone()).await?;
         sync_delete_documents_to_standard_replicas_task_aware(
@@ -419,13 +462,25 @@ pub(super) async fn add_documents_batch_impl(
     index_name: String,
     req: AddDocumentsRequest,
 ) -> Result<Json<AddDocumentsResponse>, AddDocumentsError> {
+    let operations = batch_operations_from_request(req)
+        .into_iter()
+        .enumerate()
+        .collect();
+    execute_batch_operations(state, index_name, operations).await
+}
+
+async fn execute_batch_operations(
+    state: Arc<AppState>,
+    index_name: String,
+    operations: Vec<(usize, BatchOperation)>,
+) -> Result<Json<AddDocumentsResponse>, AddDocumentsError> {
     use super::super::replicas::reject_writes_to_virtual_replica;
 
     reject_writes_to_virtual_replica(&state, &index_name)?;
-    state.manager.create_tenant(&index_name)?;
 
-    let operations = batch_operations_from_request(req);
     validate_batch_size(operations.len())?;
+    validate_operation_body_sizes(&operations)?;
+    state.manager.create_tenant(&index_name)?;
     // Keep production logs proportional to HTTP requests, not record count.
     // The previous event lived inside `apply_operation` and produced one line
     // per object (2,148,002 lines in the July 25 reference specimen).
@@ -436,9 +491,9 @@ pub(super) async fn add_documents_batch_impl(
     );
 
     let mut execution = BatchExecutionState::default();
-    for operation in operations {
+    for (position, operation) in operations {
         execution
-            .apply_operation(&state, &index_name, operation)
+            .apply_operation(&state, &index_name, operation, position)
             .await?;
     }
     execution.flush_pending(&state, &index_name).await?;
@@ -446,28 +501,23 @@ pub(super) async fn add_documents_batch_impl(
     Ok(Json(execution.into_response(&state, &index_name)?))
 }
 
-/// Route a multi-index batch request by grouping operations by `indexName`, delegating each group to `add_documents_batch_impl`, and returning a combined response with per-index task IDs.
+/// Group a multi-index batch while retaining original positions for validation errors.
 pub(super) async fn add_documents_multi_index_impl(
     State(state): State<Arc<AppState>>,
     req: AddDocumentsRequest,
 ) -> Result<Json<AddDocumentsResponse>, AddDocumentsError> {
-    let operations = match req {
-        AddDocumentsRequest::Batch { requests } => requests,
-        AddDocumentsRequest::Legacy { documents: docs } => docs
-            .into_iter()
-            .map(|body| BatchOperation {
-                action: "addObject".to_string(),
-                index_name: None,
-                body: Some(body),
-                create_if_not_exists: None,
-            })
-            .collect(),
-    };
+    let operations = batch_operations_from_request(req)
+        .into_iter()
+        .enumerate()
+        .collect::<Vec<_>>();
+    // Validate the original request before grouping can commit any prefix;
+    // error positions refer to the caller's original operation order.
+    validate_operation_body_sizes(&operations)?;
 
-    let mut grouped_operations: HashMap<String, Vec<BatchOperation>> = HashMap::new();
+    let mut grouped_operations: HashMap<String, Vec<(usize, BatchOperation)>> = HashMap::new();
     let mut index_order: Vec<String> = Vec::new();
 
-    for mut operation in operations {
+    for (position, mut operation) in operations {
         let target_index = operation
             .index_name
             .clone()
@@ -483,7 +533,7 @@ pub(super) async fn add_documents_multi_index_impl(
         grouped_operations
             .get_mut(&target_index)
             .expect("group must exist")
-            .push(operation);
+            .push((position, operation));
     }
 
     let mut all_object_ids: Vec<String> = Vec::new();
@@ -491,12 +541,8 @@ pub(super) async fn add_documents_multi_index_impl(
 
     for target_index in index_order {
         let requests = grouped_operations.remove(&target_index).unwrap_or_default();
-        let response = add_documents_batch_impl(
-            State(state.clone()),
-            target_index.clone(),
-            AddDocumentsRequest::Batch { requests },
-        )
-        .await?;
+        let response =
+            execute_batch_operations(state.clone(), target_index.clone(), requests).await?;
 
         match response.0 {
             AddDocumentsResponse::Algolia {
@@ -696,17 +742,19 @@ mod tests {
     #[test]
     fn pending_batch_operations_drain_resets_counts() {
         let mut pending = PendingBatchOperations::default();
+        pending.push_document(document("delete-me"));
+        pending.record_operation();
         pending.push_explicit_delete("delete-me".to_string());
-        pending.push_replacement_delete("replace-me".to_string());
+        pending.record_operation();
         pending.push_document(document("keep-me"));
         pending.record_operation();
 
         let drained = pending.drain();
 
-        assert_eq!(drained.deletes, vec!["delete-me", "replace-me"]);
+        assert_eq!(drained.deletes, vec!["delete-me"]);
         assert_eq!(drained.documents.len(), 1);
         assert_eq!(drained.explicit_delete_count, 1);
-        assert_eq!(drained.operation_count, 1);
+        assert_eq!(drained.operation_count, 3);
         assert!(pending.is_empty());
     }
 

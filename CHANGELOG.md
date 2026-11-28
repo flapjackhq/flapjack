@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.22] - 2026-11-28
+
+### Fixed
+
+- Reject invalid document writes before returning a task, with HTTP 400 for record-size and native vector validation errors. The default record limit is 100,000 JSON bytes; batch partial updates retain their allowed growth up to the internal 3 MiB limit.
+- Apply batch operations in request order, folding repeated object IDs and merging partial updates onto earlier operations in the same request. Repeated anonymous records within one batch receive distinct IDs.
+
+### Changed
+
+- Declare and test populated same-directory upgrades from v1.0.19, v1.0.20, and v1.0.21 on both Linux architectures. Existing records are preserved without a storage-format migration; historical duplicate IDs are not automatically repaired on startup.
+
 ## [1.0.21] - 2026-11-26
 
 ### Fixed
