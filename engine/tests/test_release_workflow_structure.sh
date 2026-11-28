@@ -1025,10 +1025,10 @@ if python3 - "$ENGINE_COMPATIBILITY" <<'PYTEST'
 import json, sys
 source = json.load(open(sys.argv[1]))
 for target in ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"):
-    assert [e["releaseTag"] for e in source["targets"][target]] == ["v1.0.18", "v1.0.19", "v1.0.20"]
+    assert [e["releaseTag"] for e in source["targets"][target]] == ["v1.0.19", "v1.0.20", "v1.0.21"]
 PYTEST
-then pass "v21 baseline admits all three prior published versions on both Linux targets"
-else fail "v21 baseline admits all three prior published versions on both Linux targets"
+then pass "v22 baseline admits all three prior published versions on both Linux targets"
+else fail "v22 baseline admits all three prior published versions on both Linux targets"
 fi
 assert_job_needs "build" "release_predecessors" "all release packages wait for automatic predecessor selection"
 assert_job_contains "release_predecessors" 'package/release_predecessors\.py' "release workflow resolves prior published releases by default"

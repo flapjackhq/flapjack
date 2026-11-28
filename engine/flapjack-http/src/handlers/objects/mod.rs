@@ -29,23 +29,117 @@ use flapjack::types::field_value_to_json_value;
 
 /// Maximum serialized JSON size for a single record, in bytes.
 ///
-/// Defaults to 100 KB. Configurable at startup via `FLAPJACK_MAX_RECORD_BYTES`.
-/// Algolia's documented limit is 10 KB; 100 KB is more permissive while still
-/// preventing individual documents from consuming unreasonable memory.
+/// Defaults to Algolia's 100,000-byte record ceiling. Smaller plan-specific
+/// limits remain configurable via `FLAPJACK_MAX_RECORD_BYTES`.
 pub(super) fn max_record_bytes() -> usize {
     std::env::var("FLAPJACK_MAX_RECORD_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(102_400)
+        .unwrap_or(100_000)
 }
 
 pub(super) fn check_record_size<T: serde::Serialize>(doc: &T) -> Result<(), FlapjackError> {
-    let size = serde_json::to_vec(doc).map(|v| v.len()).unwrap_or(0);
+    check_record_size_at(doc, None, None)
+}
+
+fn record_size_error(
+    size: usize,
+    max: usize,
+    position: Option<usize>,
+    object_id: Option<&str>,
+) -> FlapjackError {
+    let record = match position {
+        Some(position) => match object_id {
+            Some(id) => format!("Record at the position {position} objectID={id}"),
+            None => format!("Record at the position {position}"),
+        },
+        None => "Record".to_string(),
+    };
+    FlapjackError::InvalidQuery(format!("{record} is too big size={size}/{max} bytes. Please have a look at https://www.algolia.com/doc/guides/sending-and-managing-data/prepare-your-data/in-depth/index-and-records-size-and-usage-limitations/#record-size-limits"))
+}
+
+pub(super) fn check_record_size_at<T: serde::Serialize>(
+    doc: &T,
+    position: Option<usize>,
+    object_id: Option<&str>,
+) -> Result<(), FlapjackError> {
+    let size = serde_json::to_vec(doc)?.len();
     let limit = max_record_bytes();
     if size > limit {
-        return Err(FlapjackError::DocumentTooLarge { size, max: limit });
+        return Err(record_size_error(size, limit, position, object_id));
     }
     Ok(())
+}
+
+/// Reject the same document-size failure the worker would otherwise record as
+/// a rejected document inside a successful task. Use the loaded core budget,
+/// including for legacy records grown through batch partial updates.
+fn validate_prepared_document(
+    state: &AppState,
+    index_name: &str,
+    document: &Document,
+    position: Option<usize>,
+) -> Result<(), FlapjackError> {
+    let index = state.manager.get_or_load(index_name)?;
+    let value = document.to_json();
+    let size = serde_json::to_vec(&value)?.len();
+    match index.memory_budget().validate_document_size(size) {
+        Err(FlapjackError::DocumentTooLarge { size, max }) => {
+            return Err(record_size_error(size, max, position, Some(&document.id)));
+        }
+        result => result?,
+    }
+    #[cfg(feature = "vector-search")]
+    validate_document_vectors(state, index_name, &value)?;
+    Ok(())
+}
+
+#[cfg(feature = "vector-search")]
+fn validate_document_vectors(
+    state: &AppState,
+    index_name: &str,
+    value: &serde_json::Value,
+) -> Result<(), FlapjackError> {
+    use flapjack::vector::{config::EmbedderConfig, vectors_field::extract_vectors};
+
+    let Some(vectors) =
+        extract_vectors(value).map_err(|error| FlapjackError::InvalidQuery(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    let settings = state.manager.get_settings(index_name);
+    for (name, vector) in vectors {
+        let config = settings
+            .as_ref()
+            .and_then(|settings| settings.embedders.as_ref())
+            .and_then(|configs| configs.get(&name))
+            .and_then(|value| serde_json::from_value::<EmbedderConfig>(value.clone()).ok());
+        // Match the worker: only configured embedders interpret vector entries.
+        let Some(config) = config else {
+            continue;
+        };
+        let vector = vector
+            .map_err(|error| FlapjackError::InvalidQuery(format!("embedder '{name}': {error}")))?;
+        if let Some(expected) = config.dimensions {
+            if vector.len() != expected {
+                return Err(FlapjackError::InvalidQuery(format!(
+                    "embedder '{name}': expected {expected} dimensions, got {}",
+                    vector.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_merged_record_size(document: &Document) -> Result<(), FlapjackError> {
+    let mut record = document.to_json();
+    let body = record.as_object_mut().expect("document JSON is an object");
+    // The URL identifies a single partial-update record; count its content,
+    // not the internal/filter copies of that identifier.
+    body.remove("_id");
+    body.remove("objectID");
+    check_record_size(body)
 }
 
 /// Derive a deterministic 32-character hex object ID from a document body.
@@ -275,8 +369,8 @@ pub(super) fn merge_partial_update(
     request_body(content = serde_json::Value, description = "Batch operations or single document"),
     responses(
         (status = 200, description = "Documents added successfully", body = BatchWriteResponse),
-        (status = 400, description = "Invalid request"),
-        (status = 413, description = "Batch or record exceeds configured size limits")
+        (status = 400, description = "Invalid request, record size or vectors"),
+        (status = 413, description = "Batch exceeds configured operation limit")
     ),
     security(
         ("api_key" = [])
@@ -483,6 +577,9 @@ async fn run_add_documents(
         .and_then(|v| v.as_str().map(String::from))
         .ok_or_else(|| FlapjackError::InvalidQuery("Missing objectID or id field".to_string()))?;
 
+    #[cfg(feature = "vector-search")]
+    validate_document_vectors(state, index_name, &req)?;
+
     let fields = doc_map
         .into_iter()
         .filter_map(|(key, value)| {
@@ -509,6 +606,7 @@ async fn run_add_documents(
         id: id.clone(),
         fields,
     };
+    validate_prepared_document(state, index_name, &document, None)?;
     // Enqueue, then wait for the durable commit while still holding the task so a
     // commit failure can report the taskID (PL-13). QueueFull surfaces as a 429 with
     // no task id, matching the pre-enqueue backpressure contract.
@@ -691,6 +789,7 @@ pub async fn put_object(
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     state.manager.create_tenant(&index_name)?;
+    check_record_size(&body)?;
 
     body.remove("objectID");
     body.remove("id");
@@ -705,6 +804,7 @@ pub async fn put_object(
     }
 
     let document = Document::from_json(&serde_json::Value::Object(json_obj))?;
+    validate_prepared_document(&state, &index_name, &document, None)?;
 
     let pre_seq = state
         .manager
@@ -937,7 +1037,7 @@ pub async fn delete_by_query(
     request_body(content = serde_json::Value, description = "Object data (objectID is auto-generated)"),
     responses(
         (status = 201, description = "Object created successfully", body = SaveObjectResponse),
-        (status = 413, description = "Record exceeds configured size limit")
+        (status = 400, description = "Record size or vectors are invalid")
     ),
     security(
         ("api_key" = [])
@@ -998,6 +1098,7 @@ pub async fn add_record_auto_id(
     }
 
     let document = Document::from_json(&serde_json::Value::Object(json_obj))?;
+    validate_prepared_document(&state, &index_name, &document, None)?;
     let pre_seq = state
         .manager
         .get_oplog(&index_name)
@@ -1058,7 +1159,8 @@ pub async fn add_record_auto_id(
     ),
     request_body(content = serde_json::Value, description = "Fields to update"),
     responses(
-        (status = 200, description = "Object partially updated", body = PartialUpdateObjectResponse)
+        (status = 200, description = "Object partially updated", body = PartialUpdateObjectResponse),
+        (status = 400, description = "Merged record size or vectors are invalid")
     ),
     security(
         ("api_key" = [])
@@ -1080,6 +1182,11 @@ pub async fn partial_update_object(
         return Err(FlapjackError::ObjectNotFound);
     }
     let had_existing = existing.is_some();
+    let document = merge_partial_update(existing, &object_id, &body, create_if_not_exists)?;
+    if let Some(document) = &document {
+        check_merged_record_size(document)?;
+        validate_prepared_document(&state, &index_name, document, None)?;
+    }
 
     let pre_seq = state
         .manager
@@ -1111,7 +1218,7 @@ pub async fn partial_update_object(
         }
     }
 
-    if let Some(doc) = merge_partial_update(existing, &object_id, &body, create_if_not_exists)? {
+    if let Some(doc) = document {
         state
             .manager
             .add_documents_durable(&index_name, vec![doc.clone()])
