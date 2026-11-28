@@ -7,11 +7,11 @@ const CLUSTER_STATUS_RESPONSE_SCHEMA: &str = "#/components/schemas/ClusterStatus
 const CLUSTER_STATUS_STANDALONE_SCHEMA: &str =
     "#/components/schemas/ClusterStatusStandaloneResponse";
 const CLUSTER_STATUS_HA_SCHEMA: &str = "#/components/schemas/ClusterStatusHaResponse";
-const BATCH_SIZE_LIMIT_DESCRIPTION: &str = "Batch or record exceeds configured size limits";
-const RECORD_SIZE_LIMIT_DESCRIPTION: &str = "Record exceeds configured size limit";
+const BATCH_SIZE_LIMIT_DESCRIPTION: &str = "Batch exceeds configured operation limit";
+const RECORD_SIZE_LIMIT_DESCRIPTION: &str = "Record size or vectors are invalid";
 
 #[test]
-fn request_size_413_responses_are_documented() {
+fn request_size_responses_are_documented() {
     let doc = openapi_json();
     let expectations = [
         (
@@ -21,7 +21,7 @@ fn request_size_413_responses_are_documented() {
         ),
         (
             "/1/indexes/{indexName}",
-            "413",
+            "400",
             RECORD_SIZE_LIMIT_DESCRIPTION,
         ),
     ];

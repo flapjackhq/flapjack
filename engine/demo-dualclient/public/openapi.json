@@ -837,8 +837,8 @@
               }
             }
           },
-          "413": {
-            "description": "Record exceeds configured size limit"
+          "400": {
+            "description": "Record size or vectors are invalid"
           }
         },
         "security": [
@@ -925,10 +925,10 @@
             }
           },
           "400": {
-            "description": "Invalid request"
+            "description": "Invalid request, record size or vectors"
           },
           "413": {
-            "description": "Batch or record exceeds configured size limits"
+            "description": "Batch exceeds configured operation limit"
           }
         },
         "security": [
@@ -2589,6 +2589,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Merged record size or vectors are invalid"
           }
         },
         "security": [

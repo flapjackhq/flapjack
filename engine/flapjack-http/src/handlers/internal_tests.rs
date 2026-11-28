@@ -2070,9 +2070,15 @@ async fn replication_ack_slice_rejects_terminal_task_document_rejections() {
         .await
         .expect_err("a durable task with rejected documents must not be acknowledged");
 
-    assert!(error.contains("rejected 1 document"), "{error}");
+    // Peer writes bypass client preflight; the shared durable wait now returns
+    // the worker's rejection before the replication-specific summary check.
+    assert!(
+        error.contains("add_documents failed: Invalid document: embedding error: _vectors must be a JSON object"),
+        "{error}"
+    );
     let tasks = manager.tenant_tasks_snapshot_for_test("t1");
     assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, flapjack::types::TaskStatus::Succeeded);
     assert_eq!(tasks[0].rejected_count, 1);
     assert!(manager
         .get_document("t1", "invalid-vector")
@@ -2112,7 +2118,16 @@ async fn replication_ack_rejected_second_document_keeps_first_durable_but_never_
         .await
         .expect_err("a terminal partial rejection must not acknowledge the batch");
 
-    assert!(first_error.contains("rejected 1 document"), "{first_error}");
+    assert!(
+        first_error.contains("add_documents failed: Invalid document: Document size")
+            && first_error.contains("exceeds max 1048576 bytes"),
+        "{first_error}"
+    );
+    let tasks = manager.tenant_tasks_snapshot_for_test(tenant_id);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, flapjack::types::TaskStatus::Succeeded);
+    assert_eq!(tasks[0].indexed_documents, 1);
+    assert_eq!(tasks[0].rejected_count, 1);
     assert_eq!(manager.tenant_doc_count(tenant_id), Some(1));
     assert_eq!(
         manager.get_object_version(tenant_id, "valid-doc").unwrap(),
@@ -2131,7 +2146,11 @@ async fn replication_ack_rejected_second_document_keeps_first_durable_but_never_
         .await
         .expect_err("whole-batch retry must still refuse its rejected suffix");
 
-    assert!(retry_error.contains("rejected 1 document"), "{retry_error}");
+    assert!(
+        retry_error.contains("add_documents failed: Invalid document: Document size")
+            && retry_error.contains("exceeds max 1048576 bytes"),
+        "{retry_error}"
+    );
     assert_eq!(manager.tenant_doc_count(tenant_id), Some(1));
     assert_eq!(
         manager.get_oplog(tenant_id).unwrap().current_seq(),
@@ -2334,9 +2353,14 @@ async fn replication_ack_settings_faceting_rebuild_rejection_is_not_acknowledged
         .await
         .expect_err("a rejected faceting rebuild task must prevent settings acknowledgement");
 
-    assert!(error.contains("rejected 1 document"), "{error}");
+    assert!(
+        error.contains("settings faceting rebuild failed: Invalid document: Document size")
+            && error.contains("exceeds max 1048576 bytes"),
+        "{error}"
+    );
     let tasks = state.manager.tenant_tasks_snapshot_for_test(tenant_id);
     assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, flapjack::types::TaskStatus::Succeeded);
     assert_eq!(tasks[0].rejected_count, 1);
 }
 
