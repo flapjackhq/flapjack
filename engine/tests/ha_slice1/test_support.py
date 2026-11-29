@@ -1,0 +1,415 @@
+"""Offline harness checks. All SDK responses are stubbed; network is forbidden."""
+import io
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+from datetime import datetime, timezone
+from xml.etree import ElementTree as ET
+
+from large import document
+from memory import PeakMemory
+from run import binary_info, parse_args
+from stores import CredentialFile, S3Store, safe_prefix
+
+
+class HarnessTests(unittest.TestCase):
+    def test_configuration_snapshot_key_file_is_documented_as_refused(self):
+        document=(Path(__file__).resolve().parents[2]/'docs2/3_IMPLEMENTATION/HA_S3_LOG_SLICE1.md').read_text()
+        configuration=document.split('## Configuration',1)[1].split('\n## ',1)[0]
+        paragraphs=[p for p in configuration.split('\n\n')
+                    if 'snapshot key-file' in p or 'FLAPJACK_SNAPSHOT_KEY_FILE' in p]
+        self.assertTrue(paragraphs,'configuration must state the snapshot-key constraint')
+        for paragraph in paragraphs:
+            self.assertIn('refus',paragraph.lower(),paragraph)
+
+    def setUp(self):
+        # Offline tests must neither depend on nor print the operator's actual
+        # credentials/profile configuration, including in assertion failures.
+        sandbox = tempfile.TemporaryDirectory(prefix="ha-offline-home-")
+        self.addCleanup(sandbox.cleanup)
+        env = {"AWS_EC2_METADATA_DISABLED": "true", "HOME": sandbox.name, "PATH": os.defpath}
+        if os.environ.get("HA_TEST_BINARY"):
+            env["HA_TEST_BINARY"] = os.environ["HA_TEST_BINARY"]
+        guard = patch.dict(os.environ, env, clear=True)
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def test_review_loaded_latency_keeps_503_separate_from_success_samples(self):
+        from large import loaded_write_latency
+        observations = []
+        with patch("large.request", side_effect=[(503, b"paused", {})]+[(200, b"{}", {})]*120) as send, patch("large.time.sleep"):
+            result = loaded_write_latency("http://local", 1024, observations)
+        self.assertEqual(send.call_count, 121)
+        self.assertEqual(result["samples"], 100)
+        self.assertEqual(result["refused_requests"], 1)
+        self.assertEqual(len(observations), 121)
+        self.assertEqual(observations[0]["status"], 503)
+
+    def test_review_large_ingest_retries_identical_503_and_records_refusal(self):
+        from large import confirmed_batch
+        body = {"requests": [{"action": "addObject", "body": document(1, 1024)}]}
+        refusals = []
+        with patch("large.request", side_effect=[(503, b"Index is temporarily unavailable", {}), (200, b"{}", {})]) as send, patch("large.time.sleep"):
+            confirmed_batch("http://local", body, refusals)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+        self.assertEqual(refusals[0]["status"], 503)
+
+    def test_revision_large_mode_can_disable_snapshot_probe_writes(self):
+        import large
+        class StopAfterFirstWrite(Exception): pass
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);output=root/'out'
+            store=Mock();store.case.return_value=('local','case');store.env.return_value={};store.region='us-east-1'
+            def engine(binary,folder,env,startup_timeout):
+                log=Path(str(folder)+'.log').open('wb')
+                return SimpleNamespace(base='http://local',process=Mock(),log=log,close=log.close)
+            snapshot=json.dumps({'size_bytes':1,'write_quiesce_ms':1}).encode()
+            with patch('large.Engine',side_effect=engine), patch('large.PeakMemory') as peak, patch('large.loaded_write_latency',return_value={}), patch('large.confirmed_batch',side_effect=[None,StopAfterFirstWrite()]), patch('large.request',side_effect=[(200,snapshot,{}),(200,b'{}',{})]), patch('large.threading.Thread') as thread:
+                peak.return_value.__enter__.return_value.result.return_value={}
+                thread.return_value.is_alive.return_value=False
+                with self.assertRaises(StopAfterFirstWrite):
+                    large.run_large(Path('unused'),store,output,1,1024,'sampled',root/'work',tail_writes=1,small_records=True,probe_writes=False)
+                thread.return_value.start.assert_not_called()
+                record=json.loads((output/'first-write-after-snapshot.json').read_text())
+                self.assertFalse(record['snapshot_probes_enabled'])
+                ingest=json.loads((output/'ingest-measurements.json').read_text())
+                self.assertEqual(ingest['refusal_counts'],{'ambiguous_ack':0,'index_paused':0,'other_503':0})
+
+    def test_revision_container_uses_hard_limit_no_swap_and_kernel_counters(self):
+        from container_engine import ContainerEngine
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            ContainerEngine.output=root
+            ContainerEngine.network='local-test-network'
+            self.addCleanup(ContainerEngine.live.clear)
+            def response(args,**kwargs):
+                if args[1]=='port':return '127.0.0.1:7700\n'
+                return '123456\nlow 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n1572864000\n0\n'
+            with patch('container_engine.subprocess.run') as run, patch('container_engine.subprocess.check_output',side_effect=response), patch('container_engine.request',return_value=(200,b'{}',{})):
+                engine=ContainerEngine(Path('unused'),root/'data',{})
+                engine.status.write_text('0')
+                values=engine.capture_memory('ingest')
+                engine.close()
+                arguments=run.call_args_list[0].args[0]
+                self.assertIn('--memory=1500m',arguments)
+                self.assertIn('--memory-swap=1500m',arguments)
+                self.assertEqual(values['peak_memory_bytes'],123456)
+                self.assertEqual(values['memory_events']['oom_kill'],0)
+                self.assertEqual(values['memory_swap_max'],0)
+                self.assertTrue(values['exact_kernel_high_water'])
+
+    def test_revision_ingest_counts_ambiguous_and_paused_separately(self):
+        from large import confirmed_batch
+        refusals=[]
+        with patch("large.request", side_effect=[
+            (503,b'{"message":"HA write confirmation deadline expired"}',{'x-flapjack-write-ambiguous':'true'}),
+            (503,b'{"message":"Index is temporarily unavailable"}',{}),(200,b'{}',{})]), patch("large.time.sleep"):
+            confirmed_batch('http://local',{},refusals)
+        self.assertEqual([row['kind'] for row in refusals],['ambiguous_ack','index_paused'])
+
+    def test_review_small_record_mode_and_disk_work_directory(self):
+        args = parse_args(['--small-records'])
+        self.assertTrue(args.large)
+        self.assertEqual(args.document_bytes, 1024)
+        self.assertEqual(args.documents * args.document_bytes, 1024 ** 3)
+        self.assertEqual(args.tail_writes, 5000)
+        self.assertIsNotNone(parse_args([]).work_dir)
+
+    def test_default_large_payload_is_one_gib_and_generator_is_exact(self):
+        args = parse_args([])
+        self.assertEqual(args.store, "seaweedfs")
+        self.assertEqual(args.documents * args.document_bytes, 1024 ** 3)
+        for size in [128, 1024, 65536]:
+            self.assertEqual(len(json.dumps(document(7, size)).encode()), size)
+            self.assertEqual(document(7, size), document(7, size))
+            self.assertNotEqual(document(7, size)["payload"], document(8, size)["payload"])
+
+    def test_engine_does_not_inherit_deployment_peers_or_data_configuration(self):
+        from step1_probe import Engine
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"FLAPJACK_BOOTSTRAP_PEER": "https://example.invalid", "FLAPJACK_DATA_DIR": "/not-test-data",
+                                     "FLAPJACK_SNAPSHOT_KEY_FILE": "/not-a-test-key", "FLAPJACK_LOG_FORMAT": "json"}), \
+             patch("step1_probe.subprocess.Popen") as spawn, \
+             patch("step1_probe.request", return_value=(200, b"", {})):
+            spawn.return_value.poll.return_value = None
+            engine = Engine(Path("unused"), Path(tmp) / "data", {"FLAPJACK_HA_S3_LOG": "1"})
+            try:
+                child_env = spawn.call_args.kwargs["env"]
+                self.assertNotIn("FLAPJACK_BOOTSTRAP_PEER", child_env)
+                self.assertNotIn("FLAPJACK_DATA_DIR", child_env)
+                self.assertNotIn("FLAPJACK_SNAPSHOT_KEY_FILE", child_env)
+                self.assertEqual(child_env["FLAPJACK_LOG_FORMAT"], "text")
+            finally:
+                engine.close()
+
+    def test_kernel_counter_captures_high_water_not_end_rss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            process = Path(tmp) / "42"
+            process.mkdir()
+            (process / "clear_refs").touch()
+            (process / "status").write_text("VmRSS: 10 kB\nVmHWM: 10 kB\n")
+            with PeakMemory(42, "kernel", Path(tmp)) as peak:
+                self.assertEqual((process / "clear_refs").read_text(), "5\n")
+                (process / "status").write_text("VmRSS: 12 kB\nVmHWM: 200 kB\n")
+            self.assertEqual(peak.result()["peak_rss_bytes"], 200 * 1024)
+            self.assertTrue(peak.result()["exact_kernel_high_water"])
+
+    def test_sampled_fallback_is_labelled_and_keeps_maximum(self):
+        values = iter([10, 200, 20, 20, 20, 20, 20])
+        with PeakMemory(42, "sampled", sampler=lambda: next(values, 20)) as peak:
+            time.sleep(.03)
+        self.assertEqual(peak.result()["peak_rss_bytes"], 200)
+        self.assertFalse(peak.result()["exact_kernel_high_water"])
+
+    def test_credential_file_is_private_atomic_refresh_and_unlinked(self):
+        frozen = SimpleNamespace(access_key="local-test", secret_key="local-secret", token="local-token")
+        credentials = SimpleNamespace(get_frozen_credentials=lambda: frozen)
+        bridge = CredentialFile(credentials, interval=3600)
+        path = bridge.path
+        try:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertIn("aws_session_token=local-token", path.read_text())
+            frozen.token = "refreshed-local-token"
+            bridge.refresh()
+            self.assertIn("aws_session_token=refreshed-local-token", path.read_text())
+            env = bridge.env()
+            self.assertIsNone(env["AWS_ACCESS_KEY_ID"])
+            self.assertEqual(env["AWS_SHARED_CREDENTIALS_FILE"], str(path))
+        finally:
+            bridge.close()
+        self.assertFalse(path.exists())
+
+    def test_real_mode_uses_sdk_chain_without_a_local_endpoint(self):
+        fake_credentials = Mock()
+        fake_credentials.get_frozen_credentials.return_value = SimpleNamespace(access_key="local-test", secret_key="local-secret", token="local-token")
+        session = Mock()
+        session.get_credentials.return_value = fake_credentials
+        with patch.dict(os.environ, {"HA_TEST_S3_BUCKET": "test-bucket", "HA_TEST_S3_REGION": "us-east-1", "HA_TEST_S3_PREFIX": "ha/runs"}, clear=True), \
+             patch("botocore.session.get_session", return_value=session), \
+             patch("socket.socket.connect", side_effect=AssertionError("network forbidden")):
+            store = S3Store("unit-run")
+            try:
+                session.get_credentials.assert_called_once_with()
+                kwargs = session.create_client.call_args.kwargs
+                self.assertEqual(kwargs["region_name"], "us-east-1")
+                self.assertNotIn("aws_access_key_id", kwargs)
+                self.assertNotIn("endpoint_url", kwargs)
+                self.assertTrue(kwargs["config"].ignore_configured_endpoint_urls)
+                self.assertEqual(store.case("case"), ("test-bucket", "ha/runs/unit-run/case"))
+                self.assertIsNone(store.env()["FLAPJACK_S3_ENDPOINT"])
+                session.create_client.return_value.create_bucket.assert_not_called()
+            finally:
+                store.close()
+
+    def test_sdk_adapter_preserves_condition_and_rejects_prefix_escape(self):
+        import botocore.session
+        from botocore.response import StreamingBody
+        from botocore.stub import Stubber
+        client = botocore.session.get_session().create_client("s3", region_name="us-east-1",
+            aws_access_key_id="local-test", aws_secret_access_key="local-secret", endpoint_url="http://127.0.0.1:9")
+        store = S3Store.__new__(S3Store)
+        store.client, store.bucket, store.run_prefix = client, "test-bucket", "ha/run"
+        args = {"Bucket": "test-bucket", "Key": "ha/run/case/log/id/1"}
+        try:
+            with Stubber(client) as stub, patch("socket.socket.connect", side_effect=AssertionError("network forbidden")):
+                stub.add_client_error("put_object", "PreconditionFailed", http_status_code=412,
+                    expected_params={**args, "Body": b"same-bytes", "IfNoneMatch": "*"})
+                stub.add_response("get_object", {"Body": StreamingBody(io.BytesIO(b"same-bytes"), 10), "ResponseMetadata": {"HTTPStatusCode": 200}}, args)
+                stub.add_client_error("get_object", "NoSuchKey", http_status_code=404, expected_params=args)
+                self.assertEqual(store.request("/test-bucket/ha/run/case/log/id/1", "PUT", b"same-bytes", {"If-None-Match": "*"})[0], 412)
+                self.assertEqual(store.request("/test-bucket/ha/run/case/log/id/1")[1], b"same-bytes")
+                self.assertEqual(store.request("/test-bucket/ha/run/case/log/id/1")[0], 404)
+                with self.assertRaises(ValueError):
+                    store.request("/test-bucket/unrelated/customer-data")
+                stub.assert_no_pending_responses()
+        finally:
+            client.close()
+
+    def test_presigned_put_offline_reproduction_preserves_condition(self):
+        # Literal reproduction of the real-S3 proxy failure. No provider chain,
+        # credentials or SDK network call is needed to exercise this adapter.
+        store = S3Store.__new__(S3Store)
+        store.bucket, store.run_prefix, store.client = "test-bucket", "ha/run", Mock()
+        store.client.put_object.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        with patch("socket.socket.connect", side_effect=AssertionError("network forbidden")):
+            status, _, _ = store.request(
+                "/test-bucket/ha/run/snapshot.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256",
+                "PUT", b"fixture", {"If-None-Match": "*", "Content-Type": "application/gzip"})
+        self.assertEqual(status, 200)
+        store.client.put_object.assert_called_once_with(Bucket="test-bucket", Key="ha/run/snapshot.tar.gz",
+            Body=b"fixture", IfNoneMatch="*", ContentType="application/gzip")
+
+    def test_sdk_presigned_put_resigns_and_preserves_bytes_headers_and_412(self):
+        import botocore.session
+        from botocore.config import Config
+        from botocore.stub import Stubber
+        client = botocore.session.get_session().create_client("s3", region_name="us-east-1",
+            aws_access_key_id="local-test", aws_secret_access_key="local-secret", aws_session_token="local-token",
+            endpoint_url="http://127.0.0.1:9", config=Config(signature_version="s3v4", s3={"addressing_style":"path"}))
+        self.addCleanup(client.close)
+        store = S3Store.__new__(S3Store)
+        store.client, store.bucket, store.run_prefix = client, "test-bucket", "ha/run"
+        params = {"Bucket":"test-bucket", "Key":"ha/run/snapshot.tar.gz", "IfNoneMatch":"*",
+                  "ContentType":"application/gzip", "ServerSideEncryption":"AES256"}
+        with Stubber(client) as stub, patch("socket.socket.connect", side_effect=AssertionError("network forbidden")):
+            url = client.generate_presigned_url("put_object", Params=params, ExpiresIn=1800, HttpMethod="PUT")
+            self.assertIn("X-Amz-Security-Token=", url)
+            stub.add_response("put_object", {"ResponseMetadata":{"HTTPStatusCode":200}}, {**params,"Body":b"same-bytes"})
+            stub.add_client_error("put_object", "PreconditionFailed", http_status_code=412, expected_params={**params,"Body":b"same-bytes"})
+            headers = {"If-None-Match":"*", "Content-Type":"application/gzip", "x-amz-server-side-encryption":"AES256"}
+            self.assertEqual(store.request(url,"PUT",b"same-bytes",headers)[0],200)
+            self.assertEqual(store.request(url,"PUT",b"same-bytes",headers)[0],412)
+            stub.assert_no_pending_responses()
+
+    def test_sdk_object_queries_cannot_change_operation_or_escape_scope(self):
+        store = S3Store.__new__(S3Store)
+        store.bucket, store.run_prefix, store.client = "test-bucket", "ha/run", Mock()
+        cases = [("PUT", "/test-bucket/ha/run/snapshot.tar.gz"+query) for query in [
+            "?uploadId=other", "?partNumber=1", "?versionId=old", "?acl=",
+            "?X-Amz-Algorithm=AWS4-HMAC-SHA256&tagging=",
+            "?X-Amz-Date=one&X-Amz-Date=two", "?X-Amz-Security-Token=",
+            "?X-Amz-Algorithm=other", "?X-Amz-Algorithm"]]
+        cases += [("GET", "/test-bucket/ha/run/snapshot.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+                  ("PUT", "/other-bucket/ha/run/snapshot.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+                  ("PUT", "/test-bucket/ha/run-other/snapshot.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256")]
+        with patch("socket.socket.connect", side_effect=AssertionError("network forbidden")):
+            for method,path in cases:
+                with self.subTest(method=method,path=path), self.assertRaises(ValueError):
+                    store.request(path,method,b"fixture",{"If-None-Match":"*"})
+        self.assertEqual(store.client.mock_calls, [])
+
+    @unittest.skipUnless(os.environ.get("HA_TEST_BINARY"), "set HA_TEST_BINARY for native snapshot SDK-proxy coverage")
+    def test_native_presigned_snapshot_delay_and_restore_through_offline_sdk_proxy(self):
+        from botocore.exceptions import ClientError
+        from botocore.response import StreamingBody
+        from http_proof import Proxy
+        from step1_probe import Engine, api
+        import threading
+        objects, lock = {}, threading.Lock()
+        def failure(code,status):
+            return ClientError({"Error":{"Code":code},"ResponseMetadata":{"HTTPStatusCode":status}},"fixture")
+        def put(**args):
+            self.assertEqual(args['Bucket'],'test-bucket')
+            self.assertEqual(args['IfNoneMatch'],'*')
+            with lock:
+                if args['Key'] in objects:raise failure('PreconditionFailed',412)
+                objects[args['Key']]=args['Body']
+            return {'ResponseMetadata':{'HTTPStatusCode':200}}
+        def get(**args):
+            with lock:value=objects.get(args['Key'])
+            if value is None:raise failure('NoSuchKey',404)
+            return {'Body':StreamingBody(io.BytesIO(value),len(value)),'ResponseMetadata':{'HTTPStatusCode':200}}
+        def listing(**args):
+            with lock:keys=[key for key in objects if key.startswith(args['Prefix'])]
+            return {'IsTruncated':False,'Contents':[{'Key':key,'Size':len(objects[key]),'LastModified':datetime(2026,11,27,tzinfo=timezone.utc),'ETag':'"fixture"'} for key in keys]}
+        store=S3Store.__new__(S3Store)
+        store.bucket,store.region,store.run_prefix='test-bucket','us-east-1','ha/run'
+        store.client=Mock(put_object=Mock(side_effect=put),get_object=Mock(side_effect=get),list_objects_v2=Mock(side_effect=listing))
+        proxy=Proxy(store);self.addCleanup(proxy.close)
+        work=Path('target/ha-offline-work').resolve();work.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch('botocore.httpsession.URLLib3Session.send',side_effect=AssertionError('SDK network forbidden')):
+            root=Path(tmp);proxy.data_root=root/'data'
+            env={**store.env(proxy),'FLAPJACK_S3_BUCKET':store.bucket,'FLAPJACK_S3_REGION':store.region,
+                 'FLAPJACK_HA_S3_LOG':'1','FLAPJACK_HA_S3_PREFIX':'ha/run/case',
+                 'FLAPJACK_HA_INDEX_IDENTITIES':'{"docs":"unique-docs"}',
+                 'FLAPJACK_SNAPSHOT_INTERVAL':'0','FLAPJACK_REQUEST_TIMEOUT_SECS':'1'}
+            engine=Engine(Path(os.environ['HA_TEST_BINARY']).resolve(),root/'data',env)
+            try:
+                api(engine.base,'/1/indexes/docs/batch','POST',{'requests':[{'action':'addObject','body':{'objectID':'one','marker':'saved'}}]})
+                proxy.mode='snapshot_delay'
+                started=time.monotonic()
+                snapshot=api(engine.base,'/1/indexes/docs/snapshot','POST',{})
+                self.assertGreater(time.monotonic()-started,1.1)
+                self.assertGreater(snapshot['write_quiesce_ms'],0)
+                uploads=[c.kwargs for c in store.client.put_object.call_args_list if c.kwargs['Key'].endswith('.tar.gz')]
+                self.assertEqual(len(uploads),1)
+                self.assertEqual(uploads[0]['IfNoneMatch'],'*')
+                self.assertEqual(uploads[0]['ContentType'],'application/gzip')
+                engine.process.kill();engine.process.wait()
+            finally:engine.close()
+            proxy.mode='normal';proxy.data_root=root/'fresh'
+            restored=Engine(Path(os.environ['HA_TEST_BINARY']).resolve(),root/'fresh',env)
+            try:self.assertEqual(api(restored.base,'/1/indexes/docs/one')['marker'],'saved')
+            finally:restored.close()
+
+    def test_release_guard_and_safe_prefix(self):
+        with patch("subprocess.check_output", return_value=json.dumps({"profile": "debug", "features": ["fault-injection"]})):
+            with self.assertRaises(ValueError):
+                binary_info(Path("unused"), require_release=True)
+        for prefix in ["/escape", "escape/", "a/../escape", "a//b", "a?b"]:
+            with self.assertRaises(ValueError):
+                safe_prefix(prefix)
+
+    def test_sdk_list_translation_is_scoped_paginated_and_xml_compatible(self):
+        import botocore.session
+        from botocore.stub import Stubber
+        client = botocore.session.get_session().create_client("s3", region_name="us-east-1",
+            aws_access_key_id="local-test", aws_secret_access_key="local-secret", endpoint_url="http://127.0.0.1:9")
+        store = S3Store.__new__(S3Store)
+        store.client, store.bucket, store.run_prefix = client, "test-bucket", "ha/run"
+        prefix = "ha/run/case/snapshots/id/"
+        try:
+            with Stubber(client) as stub, patch("socket.socket.connect", side_effect=AssertionError("network forbidden")):
+                stub.add_response("list_objects_v2", {"IsTruncated": True, "NextContinuationToken": "page-2",
+                    "Contents": [{"Key": prefix + "snapshot.tar.gz.json", "Size": 100, "LastModified": datetime(2026, 11, 27, tzinfo=timezone.utc)}]},
+                    {"Bucket": "test-bucket", "Prefix": prefix})
+                stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": []},
+                    {"Bucket": "test-bucket", "Prefix": prefix, "ContinuationToken": "page-2"})
+                status, xml, _ = store.request("/test-bucket/?list-type=2&prefix=" + prefix)
+                self.assertEqual(status, 200)
+                root = ET.fromstring(xml)
+                self.assertEqual(root.find("{*}NextContinuationToken").text, "page-2")
+                self.assertEqual(root.find("{*}Contents/{*}Key").text, prefix + "snapshot.tar.gz.json")
+                _, xml, _ = store.request("/test-bucket/?list-type=2&prefix=" + prefix + "&continuation-token=page-2")
+                self.assertEqual(ET.fromstring(xml).find("{*}IsTruncated").text, "false")
+                with self.assertRaises(ValueError):
+                    store.request("/test-bucket/?list-type=2&prefix=other-customer/")
+                stub.assert_no_pending_responses()
+        finally:
+            client.close()
+
+    @unittest.skipUnless(os.environ.get("HA_TEST_BINARY"), "set HA_TEST_BINARY for native SDK-proxy startup coverage")
+    def test_sdk_list_xml_is_accepted_by_native_engine_startup(self):
+        import botocore.session
+        from botocore.stub import Stubber
+        from http_proof import Proxy
+        from step1_probe import Engine
+        client = botocore.session.get_session().create_client("s3", region_name="us-east-1",
+            aws_access_key_id="local-test", aws_secret_access_key="local-secret", endpoint_url="http://127.0.0.1:9")
+        store = S3Store.__new__(S3Store)
+        store.client, store.bucket, store.region, store.run_prefix = client, "test-bucket", "us-east-1", "ha/run"
+        proxy, engine = None, None
+        try:
+            work = Path("target/ha-offline-work").resolve()
+            work.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=work) as tmp, Stubber(client) as stub:
+                stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": []},
+                    {"Bucket": "test-bucket", "Prefix": "ha/run/case/snapshots/unique-docs/"})
+                stub.add_client_error("get_object", "NoSuchKey", http_status_code=404,
+                    expected_params={"Bucket": "test-bucket", "Key": "ha/run/case/log/unique-docs/00000000000000000001"})
+                proxy = Proxy(store)
+                proxy.data_root = Path(tmp) / "data"
+                engine = Engine(Path(os.environ["HA_TEST_BINARY"]).resolve(), proxy.data_root,
+                    {**store.env(proxy), "FLAPJACK_S3_BUCKET": store.bucket, "FLAPJACK_S3_REGION": store.region,
+                     "FLAPJACK_HA_S3_LOG": "1", "FLAPJACK_HA_S3_PREFIX": "ha/run/case",
+                     "FLAPJACK_HA_INDEX_IDENTITIES": '{"docs":"unique-docs"}', "FLAPJACK_SNAPSHOT_INTERVAL": "0"})
+                stub.assert_no_pending_responses()
+                engine.close()
+                engine = None
+        finally:
+            if engine:
+                engine.close()
+            if proxy:
+                proxy.close()
+            client.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

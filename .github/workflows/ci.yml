@@ -139,9 +139,24 @@ jobs:
         working-directory: engine
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        shell: bash
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
           components: rustfmt
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
       - run: cargo fmt --all --check
 
   clippy:
@@ -154,11 +169,27 @@ jobs:
         working-directory: engine
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        shell: bash
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
           components: clippy
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine
       - name: Create dashboard dist stub (for RustEmbed)
         run: mkdir -p dashboard/dist && echo '<html></html>' > dashboard/dist/index.html
@@ -185,15 +216,33 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_LTO: "off"
       RUSTFLAGS: -C debuginfo=0
     defaults:
       run:
         working-directory: engine
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        shell: bash
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine
           cache-on-failure: true
       - name: Create dashboard dist stub (for RustEmbed)
@@ -231,9 +280,26 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        shell: bash
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine
           prefix-key: v0-rust-ubuntu-24.04
       - name: Create dashboard dist stub (for RustEmbed)
@@ -305,8 +371,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/console/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/console/package-lock.json') }}
       - name: Install console dependencies
         working-directory: engine/console
         run: npm ci
@@ -346,8 +423,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/dashboard/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/dashboard/package-lock.json') }}
       - name: Install dependencies
         working-directory: engine/dashboard
         run: npm install
@@ -365,8 +453,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/dashboard/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/dashboard/package-lock.json') }}
       - name: Install dependencies
         working-directory: engine/dashboard
         run: npm install
@@ -419,8 +518,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/dashboard/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/dashboard/package-lock.json') }}
       - name: Install dependencies
         working-directory: engine/dashboard
         run: npm install
@@ -480,8 +590,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/dashboard/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/dashboard/package-lock.json') }}
       - name: Install dependencies
         working-directory: engine/dashboard
         run: npm install
@@ -547,8 +668,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/dashboard/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/dashboard/package-lock.json') }}
       - name: Install dependencies
         working-directory: engine/dashboard
         run: npm install
@@ -608,8 +740,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: ${{ github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: engine/sdk_test/package-lock.json
+      - name: Locate npm cache
+        if: github.ref != 'refs/heads/main'
+        id: npm-cache-path
+        working-directory: .
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm cache without saving
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || 'arm64' }}-npm-${{ hashFiles('engine/sdk_test/package-lock.json') }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'

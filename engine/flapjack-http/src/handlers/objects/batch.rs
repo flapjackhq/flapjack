@@ -378,6 +378,20 @@ async fn flush_pending_batch_operations(
     // each ID's folded effect. Counts still describe the original operations.
     let task_id = if documents.is_empty() && deletes.is_empty() {
         state.manager.make_noop_task(index_name)?.numeric_id
+    } else if state.manager.ha_log().is_some() && !documents.is_empty() && !deletes.is_empty() {
+        // One admission owns all final document changes. Confirmation can time
+        // out, but cannot prevent the remainder from reaching the queue.
+        let task =
+            state
+                .manager
+                .apply_document_changes(index_name, deletes.clone(), documents.clone())?;
+        state
+            .manager
+            .wait_for_write_durable(&task.id)
+            .await
+            .map_err(|source| AddDocumentsError::durable_commit_failed(task.numeric_id, source))?;
+        trigger_replication(state, index_name, pre_seq, true);
+        task.numeric_id
     } else if documents.is_empty() && !deletes.is_empty() {
         let delete_task =
             delete_documents_durable_task_aware(state, index_name, deletes.clone()).await?;
@@ -480,6 +494,20 @@ async fn execute_batch_operations(
 
     validate_batch_size(operations.len())?;
     validate_operation_body_sizes(&operations)?;
+    if state.manager.ha_log().is_some()
+        && operations.iter().any(|(_, op)| {
+            !matches!(
+                op.action.as_str(),
+                "addObject" | "updateObject" | "deleteObject"
+            )
+        })
+    {
+        return Err(FlapjackError::InvalidDocument(
+            "HA slice 1 batch supports addObject, updateObject and deleteObject only".into(),
+        )
+        .into());
+    }
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant(&index_name)?;
     // Keep production logs proportional to HTTP requests, not record count.
     // The previous event lived inside `apply_operation` and produced one line

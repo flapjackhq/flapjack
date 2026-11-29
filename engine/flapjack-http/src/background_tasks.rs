@@ -429,6 +429,10 @@ async fn backup_tenant_to_s3(
     tenant: &str,
     data_path: &std::path::Path,
 ) {
+    if manager.ha_log().is_some() {
+        backup_ha_tenant_to_s3(manager, tenant).await;
+        return;
+    }
     let bytes = match export_tenant_snapshot(manager, tenant, data_path).await {
         Some(b) => b,
         None => return,
@@ -439,6 +443,12 @@ async fn backup_tenant_to_s3(
             tracing::info!("[BACKUP] {} -> {} ({} bytes)", tenant, key, bytes.len());
         }
         Err(e) => tracing::error!("[BACKUP] upload {} failed: {}", tenant, e),
+    }
+}
+
+async fn backup_ha_tenant_to_s3(manager: &Arc<flapjack::IndexManager>, tenant: &str) {
+    if let Err(error) = crate::ha_log::snapshot_to_s3(manager, tenant).await {
+        tracing::error!(tenant, %error, "HA scheduled snapshot failed");
     }
 }
 

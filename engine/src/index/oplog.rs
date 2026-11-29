@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -279,6 +279,12 @@ pub struct OpLog {
     current_seq: AtomicU64,
     segment_max_bytes: AtomicU64,
     segment: Mutex<ActiveSegment>,
+    // Segment IDs are not sequence numbers. This small in-memory index is
+    // rebuilt on open/retraction and maintained while holding the segment lock.
+    segment_maxima: Mutex<BTreeMap<u32, u64>>,
+    bounded_position: Mutex<Option<(u64, u32, u64)>>,
+    #[cfg(test)]
+    read_segments: AtomicU64,
     finalization_gate: std::sync::Arc<Semaphore>,
     recovery_required: std::sync::atomic::AtomicBool,
 }
@@ -815,7 +821,7 @@ impl OpLog {
             }
             Err(error) => return Err(error.into()),
         }
-        let (max_seq, max_segment_id) = Self::scan_existing(dir)?;
+        let (max_seq, max_segment_id, _) = Self::scan_existing(dir)?;
         if max_seq > intent.prior_seq || max_segment_id > intent.segment_id {
             return Err(crate::error::FlapjackError::Io(
                 "taskless append recovery left an inconsistent oplog suffix".into(),
@@ -870,9 +876,17 @@ impl OpLog {
         }
 
         let (_, recovery_sequence_floor) = Self::recover_unmatched_taskless_append(dir)?;
+        #[cfg(feature = "s3-snapshots")]
+        if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
+            && dir
+                .parent()
+                .is_some_and(|tenant| tenant.join(crate::index::ha_log::STATE_FILE).is_file())
+        {
+            repair_unterminated_active_segment(dir)?;
+        }
         let retention_sequence_floor = read_retention_floor(dir)?;
 
-        let (scanned_max_seq, max_seg_id) = Self::scan_existing(dir)?;
+        let (scanned_max_seq, max_seg_id, bounds) = Self::scan_existing(dir)?;
         // Retention may durably remove every committed segment. Its sidecar is
         // the affirmative proof that distinguishes that state from a watermark
         // advanced beyond bytes that were never written.
@@ -914,6 +928,10 @@ impl OpLog {
                 id: next_seg_id,
                 recovery_failure: None,
             }),
+            #[cfg(test)]
+            read_segments: AtomicU64::new(0),
+            segment_maxima: Mutex::new(bounds),
+            bounded_position: Mutex::new(None),
             finalization_gate: std::sync::Arc::new(Semaphore::new(1)),
             recovery_required: std::sync::atomic::AtomicBool::new(recovery_required),
         })
@@ -977,8 +995,12 @@ impl OpLog {
     ///
     /// # Returns
     ///
-    /// A tuple of `(max_seq, max_seg_id)`. Returns `(0, 0)` when no segments exist.
-    fn scan_existing(dir: &Path) -> crate::error::Result<(u64, u32)> {
+    /// The high-water sequence, maximum segment ID, and segment sequence bounds,
+    /// gathered in the same pass. Empty logs return zero high-water marks.
+    fn scan_existing(dir: &Path) -> crate::error::Result<(u64, u32, BTreeMap<u32, u64>)> {
+        #[cfg(test)]
+        BOUND_SCANS.with(|count| count.set(count.get() + 1));
+        let mut bounds = BTreeMap::new();
         let mut max_seq: u64 = 0;
         let mut max_seg_id: u32 = 0;
 
@@ -997,19 +1019,27 @@ impl OpLog {
                     }
                 }
             }
+            let id = segment_id_from_path(&entry.path()).unwrap();
+            let mut segment_max = 0;
             let f = File::open(entry.path())?;
             let reader = BufReader::new(f);
             for line in reader.lines() {
                 let line = line?;
                 if let Ok(entry) = serde_json::from_str::<OpLogEntry>(&line) {
+                    #[cfg(test)]
+                    {
+                        *SCAN_ROWS.entry(dir.to_path_buf()).or_insert(0) += 1;
+                    }
+                    segment_max = segment_max.max(entry.seq);
                     if entry.seq > max_seq {
                         max_seq = entry.seq;
                     }
                 }
             }
+            bounds.insert(id, segment_max);
         }
 
-        Ok((max_seq, max_seg_id))
+        Ok((max_seq, max_seg_id, bounds))
     }
 
     pub fn current_seq(&self) -> u64 {
@@ -1138,6 +1168,7 @@ impl OpLog {
             Ok(result) => result,
             Err(error) => return self.finish_failed_append(&mut seg, recovery, error),
         };
+        self.segment_maxima.lock().unwrap().insert(seg.id, last_seq);
         self.current_seq.store(last_seq, Ordering::SeqCst);
 
         if seg.size >= self.segment_max_bytes.load(Ordering::Relaxed) {
@@ -1405,18 +1436,23 @@ impl OpLog {
         &self,
         committed_seq: u64,
     ) -> crate::error::Result<BTreeSet<String>> {
-        Ok(self
-            .read_since(0)?
-            .into_iter()
-            .filter(|entry| entry.seq <= committed_seq)
-            .filter_map(|entry| {
-                entry
-                    .payload
-                    .get(OPLOG_TASK_ID_FIELD)
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string)
-            })
-            .collect())
+        let mut segment = self.segment.lock().unwrap();
+        segment.writer.flush()?;
+        let mut ids = BTreeSet::new();
+        for entry in sorted_segment_entries(&self.dir)? {
+            #[cfg(test)]
+            self.read_segments.fetch_add(1, Ordering::Relaxed);
+            for line in BufReader::new(File::open(entry.path())?).lines() {
+                if let Ok(entry) = serde_json::from_str::<OpLogEntry>(&line?) {
+                    if entry.seq <= committed_seq {
+                        if let Some(id) = payload_task_id(&entry.payload) {
+                            ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// Physically retract every durable entry with `seq >= from_seq`, removing
@@ -1478,7 +1514,7 @@ impl OpLog {
         &self,
         segment: &mut ActiveSegment,
     ) -> crate::error::Result<()> {
-        let (max_seq, max_segment_id) = Self::scan_existing(&self.dir)?;
+        let (max_seq, max_segment_id, bounds) = Self::scan_existing(&self.dir)?;
         let active_segment_id = max_segment_id.max(1);
         let active_segment_path = self
             .dir
@@ -1504,6 +1540,8 @@ impl OpLog {
             recovery_failure: None,
         };
         self.current_seq.store(max_seq, Ordering::SeqCst);
+        *self.segment_maxima.lock().unwrap() = bounds;
+        *self.bounded_position.lock().unwrap() = None;
         Ok(())
     }
 
@@ -1534,6 +1572,117 @@ impl OpLog {
     pub(crate) fn set_segment_max_bytes_for_test(&self, segment_max_bytes: u64) {
         self.segment_max_bytes
             .store(segment_max_bytes, Ordering::Relaxed);
+    }
+
+    /// HA-only bounded committed suffix. Older segments are skipped by their
+    /// actual maximum sequence, not their filename. The cursor also remembers
+    /// a byte offset for successive reads of the active segment. At most one
+    /// oversized row is admitted; no backlog-sized allocation is made.
+    #[cfg(any(feature = "s3-snapshots", test))]
+    pub(crate) fn read_committed_bounded(
+        &self,
+        since: u64,
+        max_bytes: usize,
+    ) -> crate::error::Result<Vec<OpLogEntry>> {
+        self.read_bounded(since, max_bytes, true)
+    }
+
+    /// Recovery holds the oplog recovery permit and reads only its uncommitted
+    /// suffix, with the same size/segment bounds as the uploader.
+    pub(crate) fn read_recovery_bounded(
+        &self,
+        since: u64,
+        max_bytes: usize,
+    ) -> crate::error::Result<Vec<OpLogEntry>> {
+        self.read_bounded(since, max_bytes, false)
+    }
+
+    fn read_bounded(
+        &self,
+        since: u64,
+        max_bytes: usize,
+        committed_only: bool,
+    ) -> crate::error::Result<Vec<OpLogEntry>> {
+        let mut segment = self.segment.lock().unwrap();
+        segment.writer.flush()?;
+        let committed = if committed_only {
+            self.committed_seq()?.unwrap_or(0).min(self.current_seq())
+        } else {
+            self.current_seq()
+        };
+        if committed < since {
+            return Err(crate::error::FlapjackError::Io(
+                "HA committed prefix moved backwards".into(),
+            ));
+        }
+        if committed == since {
+            return Ok(Vec::new());
+        }
+        let bounds = self.segment_maxima.lock().unwrap();
+        let cached = *self.bounded_position.lock().unwrap();
+        let mut result = Vec::new();
+        let mut size = 2; // JSON array brackets, plus commas below.
+        let mut through = since;
+        for entry in sorted_segment_entries(&self.dir)? {
+            let id = segment_id_from_path(&entry.path()).unwrap();
+            if bounds.get(&id).is_some_and(|maximum| *maximum <= since) {
+                continue;
+            }
+            #[cfg(test)]
+            self.read_segments.fetch_add(1, Ordering::Relaxed);
+            let mut file = File::open(entry.path())?;
+            if let Some((seq, cached_id, offset)) = cached {
+                if seq == since && cached_id == id {
+                    file.seek(SeekFrom::Start(offset))?;
+                }
+            }
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let row: OpLogEntry = serde_json::from_str(&line)?;
+                if row.seq <= since {
+                    continue;
+                }
+                if row.seq > committed {
+                    break;
+                }
+                if through.checked_add(1) != Some(row.seq) {
+                    return Err(crate::error::FlapjackError::Io(
+                        "HA oplog sequence gap".into(),
+                    ));
+                }
+                let row_size = serde_json::to_vec(&row)?.len() + usize::from(!result.is_empty());
+                if !result.is_empty() && size + row_size > max_bytes {
+                    return Ok(result);
+                }
+                size += row_size;
+                through = row.seq;
+                *self.bounded_position.lock().unwrap() =
+                    Some((through, id, reader.stream_position()?));
+                result.push(row);
+                if size >= max_bytes || through == committed {
+                    return Ok(result);
+                }
+            }
+        }
+        if through != committed {
+            return Err(crate::error::FlapjackError::Io(
+                "HA committed rows missing".into(),
+            ));
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_read_segments(&self) -> u64 {
+        self.read_segments.swap(0, Ordering::Relaxed)
     }
 
     /// Read all entries with a sequence number strictly greater than `since_seq`.
@@ -1601,6 +1750,8 @@ impl OpLog {
     ) -> crate::error::Result<Vec<OpLogEntry>> {
         let mut results = Vec::new();
         for entry in sorted_segment_entries(&self.dir)? {
+            #[cfg(test)]
+            self.read_segments.fetch_add(1, Ordering::Relaxed);
             let reader = BufReader::new(File::open(entry.path())?);
             for line in reader.lines() {
                 let line = line?;
@@ -1699,6 +1850,17 @@ pub(crate) fn payload_task_id(payload: &serde_json::Value) -> Option<&str> {
 mod oplog_retraction;
 use oplog_retraction::*;
 
+#[cfg(test)]
+static SCAN_ROWS: once_cell::sync::Lazy<dashmap::DashMap<PathBuf, u64>> =
+    once_cell::sync::Lazy::new(dashmap::DashMap::new);
+#[cfg(test)]
+pub(crate) fn take_scan_rows_for_test(path: &Path) -> u64 {
+    SCAN_ROWS.remove(path).map(|(_, count)| count).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! { static BOUND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn sorted_segment_entries(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
     let mut entries: Vec<_> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
@@ -1706,7 +1868,7 @@ fn sorted_segment_entries(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>>
             entry
                 .file_name()
                 .to_str()
-                .map(|name| name.starts_with("segment_") && name.ends_with(".jsonl"))
+                .map(|_| segment_id_from_path(&entry.path()).is_some())
                 .unwrap_or(false)
         })
         .collect();
@@ -1725,6 +1887,52 @@ fn segment_id_from_path(path: &Path) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn revision_bounded_recovery_keeps_uncommitted_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        let log = super::OpLog::open(&root.path().join("oplog"), "docs", "writer").unwrap();
+        log.append_batch(&[
+            ("delete".into(), serde_json::json!({"objectID":"one"})),
+            ("delete".into(), serde_json::json!({"objectID":"two"})),
+        ])
+        .unwrap();
+        super::write_committed_seq(root.path(), 1).unwrap();
+        assert!(log.read_committed_bounded(1, 1024).unwrap().is_empty());
+        let suffix = log.read_recovery_bounded(1, 1024).unwrap();
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].seq, 2);
+    }
+
+    #[test]
+    fn revision_oplog_open_does_not_parse_history_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let log = super::OpLog::open(root.path(), "docs", "writer").unwrap();
+        let rows: Vec<_> = (0..250)
+            .map(|n| {
+                (
+                    "delete".into(),
+                    serde_json::json!({"objectID":n.to_string()}),
+                )
+            })
+            .collect();
+        log.append_batch(&rows).unwrap();
+        log.rotate_segment_for_test().unwrap();
+        log.append_batch(&rows).unwrap();
+        drop(log);
+        super::take_scan_rows_for_test(root.path());
+        super::BOUND_SCANS.with(|count| count.set(0));
+        let _log = super::OpLog::open(root.path(), "docs", "writer").unwrap();
+        assert_eq!(super::BOUND_SCANS.with(|count| count.get()), 1);
+        assert_eq!(super::take_scan_rows_for_test(root.path()), 500);
+    }
+
+    #[test]
+    fn revision_oplog_ignores_non_numeric_segment() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("segment_stray.jsonl"), b"stray").unwrap();
+        let log = super::OpLog::open(root.path(), "docs", "writer").unwrap();
+        assert_eq!(log.current_seq(), 0);
+    }
     include!("oplog_tests.rs");
 }
 

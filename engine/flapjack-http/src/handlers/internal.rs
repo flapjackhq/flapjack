@@ -1504,6 +1504,11 @@ pub async fn internal_snapshot(
             HandlerError::from(error)
         })?;
 
+    state
+        .manager
+        .checkpoint_ha_snapshot(&tenant_id)
+        .await
+        .map_err(HandlerError::from)?;
     let through_seq = if release_transfer.is_some() {
         state
             .manager

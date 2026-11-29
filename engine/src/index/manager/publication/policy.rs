@@ -44,7 +44,19 @@ macro_rules! artifact_policy {
     };
 }
 
-static ARTIFACT_POLICIES: [ArtifactPolicy; 13] = [
+static ARTIFACT_POLICIES: [ArtifactPolicy; 14] = [
+    artifact_policy!(
+        "ha_log_checkpoint",
+        "engine/src/index/ha_log.rs",
+        ArtifactDisposition::Preserve,
+        "ha-log-state.json and ha-snapshot.json",
+        "HA journal and snapshot coordinates are captured under the tenant checkpoint boundary.",
+        "tenant HA sidecars",
+        "backup tenant directory",
+        "target tenant directory",
+        "restore tenant directory backup",
+        "settle the recorded slot before uploading any further batch"
+    ),
     artifact_policy!(
         "tenant_tantivy",
         "engine/src/index/mod.rs",

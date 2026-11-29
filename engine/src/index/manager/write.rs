@@ -297,6 +297,72 @@ impl super::IndexManager {
         self.add_documents_inner(tenant_id, docs, true, false)
     }
 
+    /// HA recovery is a sequential log, not peer conflict resolution. Distinct
+    /// IDs commute within an operation; repeating an ID starts the next one so
+    /// the queue cannot move its delete ahead of an earlier staged add.
+    #[cfg(feature = "s3-snapshots")]
+    pub async fn replay_ha_entries(
+        &self,
+        tenant: &str,
+        entries: &[crate::index::oplog::OpLogEntry],
+    ) -> Result<()> {
+        let index = self.get_or_load(tenant)?;
+        let mut start = 0;
+        while start < entries.len() {
+            let mut seen = std::collections::HashSet::new();
+            let mut actions = Vec::new();
+            let mut end = start;
+            for entry in &entries[start..] {
+                let origin = ReplicatedWriteOrigin::new(entry.timestamp_ms, entry.node_id.clone())
+                    .with_origin_seq(entry.seq);
+                let action = match entry.op_type.as_str() {
+                    "upsert" => {
+                        let body = entry.payload.get("body").ok_or_else(|| {
+                            FlapjackError::InvalidDocument("HA upsert has no body".into())
+                        })?;
+                        let doc = Document::from_json(body)?;
+                        if !seen.insert(doc.id.clone()) {
+                            break;
+                        }
+                        WriteAction::UpsertWithOrigin { doc, origin }
+                    }
+                    "delete" => {
+                        let object_id = entry
+                            .payload
+                            .get("objectID")
+                            .and_then(|id| id.as_str())
+                            .ok_or_else(|| {
+                                FlapjackError::InvalidDocument("HA delete has no ID".into())
+                            })?
+                            .to_owned();
+                        if !seen.insert(object_id.clone()) {
+                            break;
+                        }
+                        WriteAction::DeleteWithOrigin { object_id, origin }
+                    }
+                    _ => {
+                        return Err(FlapjackError::InvalidDocument(
+                            "unsupported HA log entry".into(),
+                        ))
+                    }
+                };
+                actions.push(action);
+                end += 1;
+            }
+            let task =
+                self.admit_write_actions(tenant, &index, actions, WriteAdmissionMode::Durable)?;
+            self.wait_for_write_durable(&task.id).await?;
+            let task = self.get_task(&task.id)?;
+            if task.status != TaskStatus::Succeeded || task.rejected_count != 0 {
+                return Err(FlapjackError::InvalidDocument(
+                    "HA replay rejected a row".into(),
+                ));
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     /// Queue replicated documents whose legacy admission format has no origin tuple.
     ///
     /// New replication writes use `add_documents_for_replication_with_origins`;
@@ -345,6 +411,23 @@ impl super::IndexManager {
         } else {
             docs.into_iter().map(WriteAction::Add).collect()
         };
+        self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Live)
+    }
+
+    /// Admit a request's delete-before-add document work as one queue operation.
+    /// This reuses ordinary admission/finalization; callers wait only afterwards.
+    pub fn apply_document_changes(
+        &self,
+        tenant_id: &str,
+        deletes: Vec<String>,
+        docs: Vec<Document>,
+    ) -> Result<TaskInfo> {
+        let index = self.get_or_load(tenant_id)?;
+        let actions = deletes
+            .into_iter()
+            .map(WriteAction::Delete)
+            .chain(docs.into_iter().map(WriteAction::Upsert))
+            .collect();
         self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Live)
     }
 
@@ -439,6 +522,10 @@ impl super::IndexManager {
         actions: Vec<WriteAction>,
         admission_mode: WriteAdmissionMode,
     ) -> Result<TaskInfo> {
+        #[cfg(feature = "s3-snapshots")]
+        if let Some(log) = self.ha_log.get() {
+            log.admit(tenant_id)?;
+        }
         let target = publication::PublicationTarget::new(tenant_id)?;
         let observed_epoch = publication::capture_publication_epoch(&self.base_path, &target)
             .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
@@ -725,6 +812,17 @@ impl super::IndexManager {
     /// 503 only after its replay routes are removed; persistent cleanup failure is
     /// acknowledged for recovery. Active writes retain the retryable timeout.
     pub async fn wait_for_write_durable(&self, task_id: &str) -> Result<()> {
+        #[cfg(feature = "s3-snapshots")]
+        if let Some(log) = self.ha_log.get() {
+            // Do not use resolve_durable_write_timeout's admission-only success.
+            // Timeout cancels this waiter, never the queue or the uploader.
+            return tokio::time::timeout_at(log.write_deadline(), async {
+                self.await_task_terminal(task_id, None).await?;
+                log.confirm_task(self, task_id).await
+            })
+            .await
+            .map_err(|_| FlapjackError::WriteAckTimeout)?;
+        }
         self.await_task_terminal(task_id, Some(Self::durable_write_timeout()))
             .await
     }

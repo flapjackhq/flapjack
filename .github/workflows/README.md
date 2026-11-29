@@ -118,6 +118,13 @@ export ALGOLIA_ADMIN_KEY="your-admin-key"
 ./engine/s/test --all --sdk-algolia
 ```
 
+Rust setup reads `engine/rust-toolchain.toml`. On fresh GitHub-hosted runners,
+cache preparation keeps only that active pinned toolchain in the normal Rustup
+directory. The cache action hashes all installed toolchains, so unrelated bundled
+stable/nightly versions cannot change its key. The helper refuses operator or
+persistent self-hosted environments. Main writes dependency caches; other CI refs
+restore only.
+
 ## Workflow Design
 
 The workflows use a tiered approach:

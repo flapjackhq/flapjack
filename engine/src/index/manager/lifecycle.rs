@@ -258,6 +258,19 @@ impl super::IndexManager {
 
         let path = self.base_path.join(tenant_id);
         if path.exists() {
+            #[cfg(feature = "s3-snapshots")]
+            if self.ha_log.get().is_some() {
+                // Snapshot quiesce clears the runtime. Concurrent HA writes
+                // must reopen through the same load owner as reads; publishing
+                // independent readers can detach the cached reader from the
+                // queue's writer and leave acknowledged writes invisible.
+                self.get_or_load(tenant_id)?;
+                if let Some(collector) = self.analytics_collector.get() {
+                    collector.activate_index(tenant_id);
+                }
+                return Ok(());
+            }
+
             let index_languages = Self::read_index_languages(&path);
             let indexed_separators = Self::read_indexed_separators(&path);
             let keep_diacritics_on_characters = Self::read_keep_diacritics_on_characters(&path);

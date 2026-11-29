@@ -500,6 +500,8 @@ impl axum::response::IntoResponse for AddDocumentsError {
         match self {
             AddDocumentsError::Rejected(err) => err.into_response(),
             AddDocumentsError::DurableCommitFailed { task_id, source } => {
+                let ambiguous = matches!(source, FlapjackError::WriteAckTimeout)
+                    && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1");
                 let status = source.status_code();
                 let mut response = (
                     status,
@@ -522,6 +524,11 @@ impl axum::response::IntoResponse for AddDocumentsError {
                     response
                         .headers_mut()
                         .insert("Retry-After", "1".parse().unwrap());
+                }
+                if ambiguous {
+                    response
+                        .headers_mut()
+                        .insert("x-flapjack-write-ambiguous", "true".parse().unwrap());
                 }
                 response
             }
@@ -606,6 +613,7 @@ async fn run_add_documents(
         id: id.clone(),
         fields,
     };
+    crate::ha_log::admit_document_index(&state.manager, index_name)?;
     validate_prepared_document(state, index_name, &document, None)?;
     // Enqueue, then wait for the durable commit while still holding the task so a
     // commit failure can report the taskID (PL-13). QueueFull surfaces as a 429 with
@@ -634,6 +642,7 @@ pub(super) async fn delete_documents_durable_task_aware(
     index_name: &str,
     object_ids: Vec<String>,
 ) -> Result<TaskInfo, AddDocumentsError> {
+    crate::ha_log::admit_document_index(&state.manager, index_name)?;
     let task = state.manager.delete_documents(index_name, object_ids)?;
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
@@ -788,6 +797,7 @@ pub async fn put_object(
 ) -> Result<axum::response::Response, FlapjackError> {
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant(&index_name)?;
     check_record_size(&body)?;
 
@@ -811,27 +821,45 @@ pub async fn put_object(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
-    let delete_ids = vec![object_id.clone()];
-    let delete_task =
-        match delete_documents_durable_task_aware(&state, &index_name, delete_ids.clone()).await {
+    if state.manager.ha_log().is_some() {
+        // Upsert replaces the document itself. An explicit delete would expose
+        // an absent value if a log-object cut separated it from this upsert.
+        let task = state
+            .manager
+            .add_documents(&index_name, vec![document.clone()])?;
+        if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
+            return Ok(
+                AddDocumentsError::durable_commit_failed(task.numeric_id, source).into_response(),
+            );
+        }
+    } else {
+        let delete_ids = vec![object_id.clone()];
+        let delete_task = match delete_documents_durable_task_aware(
+            &state,
+            &index_name,
+            delete_ids.clone(),
+        )
+        .await
+        {
             Ok(task) => task,
             Err(err) => return Ok(err.into_response()),
         };
-    if let Err(err) = sync_delete_documents_to_standard_replicas_task_aware(
-        &state,
-        &index_name,
-        &delete_ids,
-        delete_task.numeric_id,
-    )
-    .await
-    {
-        return Ok(err.into_response());
+        if let Err(err) = sync_delete_documents_to_standard_replicas_task_aware(
+            &state,
+            &index_name,
+            &delete_ids,
+            delete_task.numeric_id,
+        )
+        .await
+        {
+            return Ok(err.into_response());
+        }
+        state
+            .manager
+            .add_documents_durable(&index_name, vec![document.clone()])
+            .await?;
+        sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
     }
-    state
-        .manager
-        .add_documents_durable(&index_name, vec![document.clone()])
-        .await?;
-    sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
     batch::trigger_replication(&state, &index_name, pre_seq, false);
 
     // Increment usage counter: 1 document indexed (put = upsert)
@@ -1077,6 +1105,7 @@ pub async fn add_record_auto_id(
 
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant(&index_name)?;
     check_record_size(&body)?;
 

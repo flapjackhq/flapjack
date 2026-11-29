@@ -127,47 +127,59 @@ impl IndexManager {
         let oplog = self.get_or_create_oplog_result(tenant_id)?;
         let mut recovery_permit = oplog.acquire_recovery()?;
 
-        let ops = oplog.read_since(committed_seq)?;
-        if ops.is_empty() {
-            recovery_permit.mark_recovered()?;
-            return Ok(());
-        }
-        Self::validate_recovery_sequence(tenant_id, committed_seq, &ops)?;
-
-        tracing::info!(
-            "[RECOVERY {}] replaying {} ops from seq {} (committed_seq={})",
-            tenant_id,
-            ops.len(),
-            ops[0].seq,
-            committed_seq
-        );
-
-        self.replay_config_ops(tenant_id, tenant_path, &ops)?;
-        let settings = self.load_settings_after_config(tenant_id, tenant_path)?;
-        let document_ops: Vec<OpLogEntry> = ops
-            .iter()
-            .filter(|entry| Self::is_document_recovery_op(entry.op_type.as_str()))
-            .cloned()
-            .collect();
-        let seq_window = RecoverySeqWindow {
-            committed_seq,
-            final_seq: ops.last().map(|op| op.seq).unwrap_or(committed_seq),
-        };
-        if document_ops.is_empty() {
-            self.finish_config_only_recovery(tenant_id, tenant_path, seq_window)?;
-            recovery_permit.mark_recovered()?;
-            return Ok(());
-        }
-        self.recover_document_ops(
-            RecoveryDocumentContext {
+        #[cfg(feature = "s3-snapshots")]
+        let bounded = self.ha_log.get().is_some();
+        #[cfg(not(feature = "s3-snapshots"))]
+        let bounded = false;
+        let mut through = committed_seq;
+        loop {
+            let ops = if bounded {
+                oplog.read_recovery_bounded(through, 8 * 1024 * 1024)?
+            } else {
+                oplog.read_since(through)?
+            };
+            if ops.is_empty() {
+                break;
+            }
+            Self::validate_recovery_sequence(tenant_id, through, &ops)?;
+            tracing::info!(
+                "[RECOVERY {}] replaying {} ops from seq {} (committed_seq={})",
                 tenant_id,
-                index,
-                tenant_path,
-                seq_window,
-                settings: settings.as_ref(),
-            },
-            &document_ops,
-        )?;
+                ops.len(),
+                ops[0].seq,
+                through
+            );
+            self.replay_config_ops(tenant_id, tenant_path, &ops)?;
+            let settings = self.load_settings_after_config(tenant_id, tenant_path)?;
+            let document_ops: Vec<OpLogEntry> = ops
+                .iter()
+                .filter(|entry| Self::is_document_recovery_op(entry.op_type.as_str()))
+                .cloned()
+                .collect();
+            let final_seq = ops.last().unwrap().seq;
+            let seq_window = RecoverySeqWindow {
+                committed_seq: through,
+                final_seq,
+            };
+            if document_ops.is_empty() {
+                self.finish_config_only_recovery(tenant_id, tenant_path, seq_window)?;
+            } else {
+                self.recover_document_ops(
+                    RecoveryDocumentContext {
+                        tenant_id,
+                        index,
+                        tenant_path,
+                        seq_window,
+                        settings: settings.as_ref(),
+                    },
+                    &document_ops,
+                )?;
+            }
+            through = final_seq;
+            if !bounded {
+                break;
+            }
+        }
         recovery_permit.mark_recovered()?;
 
         Ok(())
