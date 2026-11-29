@@ -280,7 +280,13 @@ jobs:
     name: Rust tests (all)
     needs: check-repo
     if: needs.check-repo.outputs.is-public-repo == 'true' && needs.check-repo.outputs.rust-needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [vector, remaining]
     uses: ./.github/workflows/rust-tests.yml
+    with:
+      lane: ${{ matrix.lane }}
 
   # ============================================================================
   # BUILD SERVER (shared by client contract tests)
@@ -878,8 +884,13 @@ jobs:
   rust-validation:
     name: Sharded Rust validation
     if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [vector, remaining]
     uses: ./.github/workflows/rust-tests.yml
     with:
+      lane: ${{ matrix.lane }}
       source-ref: ${{ inputs.source-ref }}
 
   validation-status:

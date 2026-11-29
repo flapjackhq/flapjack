@@ -6,8 +6,8 @@ This directory contains GitHub Actions workflows that are synced to the public `
 
 1. **Development (`flapjackhq/flapjack_dev`)**: Actions checks PRs and `main`.
    **Private candidate gate** is the single required check and runs again for
-   native merge-queue groups (`strict=false`). Broad Rust tests run on PRs and
-   `main`, outside the queue. The canonical local runner remains:
+   native merge-queue groups (`strict=false`). Broad Rust tests run on PRs;
+   `main` pushes build their archives to seed caches, outside the queue. The canonical local runner remains:
    ```bash
    ./engine/s/test --ci
    ```
@@ -44,8 +44,8 @@ receive only a read-only token. Foreign repositories run neither gate.
 
 ### private-ci.yml / rust-tests.yml / ci-red.yml
 
-The private gate runs contract checks, Rustfmt and the bounded core suite.
-Its 40-minute job separates the 30-minute cold-compilation cap from the existing
+The private gate requires the contract/Rustfmt/core job and Clippy to succeed.
+Clippy uses the public workflow's exact commands. The core job's 40-minute budget separates the 30-minute cold-compilation cap from the existing
 300-second core execution cap; each fast job retains its own dependency cache.
 The core build uses `exec python3 tests/extract_candidate_binary.py --build` to own
 and stop its compiler process group before returning or publishing the JSON handoff.
@@ -56,8 +56,14 @@ provenance-only diffs run Rust tests. Private maintainers can also dispatch
 the workflow checks out that revision, runs the full sharded suite and reports
 **Sharded Rust tests** on that commit. The complete Rust
 suite builds nextest archives once per feature lane, then runs four hash shards
-with `--no-fail-fast`. Nightly uses the same archive runner for the default
+with `--no-fail-fast`. Each lane owns its archive-to-shard dependency, so its
+shards can start while the other lane is still building. Private archives begin
+after path routing, alongside the candidate and Clippy jobs. Main pushes skip
+only shard execution; their builds continue to populate main's caches. Nightly uses the same archive runner for the default
 workspace. Integration-test server binaries travel inside the archive.
+The vector fixture keeps workspace crates unoptimized, matching its original dev
+build, while using the test profile's optimized third-party dependencies. The
+following test compilation reuses those dependencies without combining features.
 Archive construction has a 60-minute limit within a 75-minute job so runner setup
 and artifact upload do not consume the compile budget.
 
