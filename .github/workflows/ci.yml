@@ -891,6 +891,7 @@ jobs:
     uses: ./.github/workflows/rust-tests.yml
     with:
       lane: ${{ matrix.lane }}
+      archive-runner: ${{ matrix.lane == 'vector' && 'flapjack-archive-8' || 'ubuntu-latest' }}
       source-ref: ${{ inputs.source-ref }}
 
   validation-status:
