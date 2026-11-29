@@ -164,3 +164,13 @@ The workflows use a tiered approach:
 
 The public **Public candidate gate** remains the release check for the mirror;
 private PR checks and merging belong to the private development repository.
+
+The vector archive uploads `vector-cargo-timings` with Cargo HTML reports for
+both its server fixture and test archive compilation. Timestamped reports are
+retained for 30 days to inspect which crates and test binaries dominate the build.
+Archive logs include the CPU model, core/thread counts and available disk.
+
+Until the versioned vector dependency cache is populated, a non-exact hit also
+tries the previous main cache with saving disabled. Cargo checks compiler,
+profile and feature fingerprints before reuse. Exact versioned hits skip the
+fallback; only main can write the new cache.
