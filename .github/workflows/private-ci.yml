@@ -15,13 +15,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Private candidate gate
+  paths:
+    name: Private CI routing
+    if: github.repository == 'gridl-dev/flapjack_dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust-needed: ${{ steps.paths.outputs.rust-needed }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust test routing
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: python3 .github/scripts/ci_paths.py
+
+  candidate:
+    name: Private candidate tests
+    needs: paths
     if: github.repository == 'gridl-dev/flapjack_dev'
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    outputs:
-      rust-needed: ${{ steps.paths.outputs.rust-needed }}
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
@@ -53,12 +71,6 @@ jobs:
       - name: Rosetta release packaging contract
         run: bash engine/tests/build_identity_package_contract.sh --rosetta-only
 
-      - name: Rust test routing
-        id: paths
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: python3 .github/scripts/ci_paths.py
       - name: Read pinned Rust toolchain
         id: rust-toolchain
         working-directory: .
@@ -81,29 +93,104 @@ jobs:
         working-directory: engine
         run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        if: steps.paths.outputs.rust-needed == 'true'
+        if: needs.paths.outputs.rust-needed == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine
+          shared-key: check
           cache-on-failure: true
       - name: Create dashboard dist stub (for RustEmbed)
-        if: steps.paths.outputs.rust-needed == 'true'
+        if: needs.paths.outputs.rust-needed == 'true'
         working-directory: engine
         run: mkdir -p dashboard/dist/assets && echo '<html></html>' > dashboard/dist/index.html
       - name: Build candidate core test binary
-        if: steps.paths.outputs.rust-needed == 'true'
+        if: needs.paths.outputs.rust-needed == 'true'
         id: candidate-build
         timeout-minutes: 30
         working-directory: engine
         run: >-
           exec python3 tests/extract_candidate_binary.py --build candidate_build.json "$GITHUB_OUTPUT"
       - name: Candidate core tests
-        if: steps.paths.outputs.rust-needed == 'true'
+        if: needs.paths.outputs.rust-needed == 'true'
         timeout-minutes: 6
         working-directory: engine
         run: timeout --kill-after=60s 300s "${{ steps.candidate-build.outputs.executable }}"
 
+  clippy:
+    name: Clippy
+    timeout-minutes: 40
+    needs: paths
+    if: needs.paths.outputs.rust-needed == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        shell: bash
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+          components: clippy
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: engine
+      - name: Create dashboard dist stub (for RustEmbed)
+        run: mkdir -p dashboard/dist && echo '<html></html>' > dashboard/dist/index.html
+      - name: Clippy (with vector-search)
+        run: >
+          cargo clippy
+          -p flapjack -p flapjack-http -p flapjack-server
+          --all-targets --features vector-search
+          -- -D warnings
+          -W clippy::cognitive_complexity
+      - name: Clippy (remaining crates)
+        run: >
+          cargo clippy
+          -p flapjack-ssl -p flapjack-replication
+          --all-targets
+          -- -D warnings
+          -W clippy::cognitive_complexity
+
+
+  check:
+    name: Private candidate gate
+    if: always() && github.repository == 'gridl-dev/flapjack_dev'
+    needs: [paths, candidate, clippy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Require every candidate prerequisite
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RUST_NEEDED: ${{ needs.paths.outputs.rust-needed }}
+        run: python3 .github/scripts/private_gate.py
+
   rust-all:
-    needs: check
-    if: github.event_name != 'merge_group' && needs.check.outputs.rust-needed == 'true'
+    needs: paths
+    if: github.event_name != 'merge_group' && needs.paths.outputs.rust-needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [vector, remaining]
     uses: ./.github/workflows/rust-tests.yml
+    with:
+      lane: ${{ matrix.lane }}
+      run-tests: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}

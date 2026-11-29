@@ -582,8 +582,8 @@ assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Build candidate core 
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate test-tier inventory" "python3 tests/test_ci_test_tiers.py --verify" "10"
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s "${{ steps.candidate-build.outputs.executable }}"' "6"
 assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s "${{ steps.candidate-build.outputs.executable }}"' "6"
-assert_job_contains_pattern "$PRIVATE_WORKFLOW" "private-ci.yml" "check" '^    timeout-minutes:[[:space:]]*40$' "private candidate job allows setup and cleanup outside compilation and execution caps"
-assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Run the complete shard from the archive" 'cargo nextest run --config-file "$RUNNER_TEMP/nextest.toml" -P ci --no-fail-fast --archive-file tests.tar.zst --workspace-remap "$PWD" --extract-to "$PWD" --partition "hash:${SHARD}/4"' '${{ matrix.lane == '\''remaining'\'' && 10 || matrix.lane == '\''workspace'\'' && 45 || 20 }}'
+assert_job_contains_pattern "$PRIVATE_WORKFLOW" "private-ci.yml" "candidate" '^    timeout-minutes:[[:space:]]*40$' "private candidate job allows setup and cleanup outside compilation and execution caps"
+assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Run the complete shard from the archive" 'cargo nextest run --config-file "$RUNNER_TEMP/nextest.toml" -P ci --no-fail-fast --archive-file tests.tar.zst --workspace-remap "$PWD" --extract-to "$PWD" --partition "hash:${SHARD}/4"' '${{ !inputs.workspace && inputs.lane == '\''remaining'\'' && 10 || inputs.workspace && 45 || 20 }}'
 for caller in "$CI_WORKFLOW:rust-tests-all" "$NIGHTLY_WORKFLOW:rust-all-tests" "$PRIVATE_WORKFLOW:rust-all"; do
   workflow="${caller%:*}"
   job="${caller##*:}"
@@ -593,7 +593,7 @@ assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "build" '^  
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "build" '^        timeout-minutes:[[:space:]]*60$' "archive construction retains its bounded 60-minute cold-build budget"
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^    needs:[[:space:]]*build$' "shards wait for successful archive construction"
 for job in build test; do
-  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: rust-tests-\$\{\{ matrix\.lane \}\}$' "archive producer and consumer bind the same feature-lane artifact in '$job'"
+  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: rust-tests-\$\{\{ inputs\.workspace && '\''workspace'\'' \|\| inputs\.lane \}\}$' "archive producer and consumer bind the same feature-lane artifact in '$job'"
   assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]+sudo apt-get clean$' "'$job' preserves the original free-disk setup"
 done
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^[[:space:]]*tool:[[:space:]]*cargo-audit,cargo-deny[[:space:]]*$' "shards install cargo-audit and cargo-deny before security tests"

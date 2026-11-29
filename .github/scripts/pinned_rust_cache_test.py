@@ -1,5 +1,7 @@
 import subprocess
 import unittest
+import re
+from pathlib import Path
 
 from pinned_rust_cache import normalize_toolchains
 
@@ -31,6 +33,19 @@ class FakeRustup:
 
 
 class PinnedRustCache(unittest.TestCase):
+    def test_shared_cache_names_cannot_silently_ignore_recipe_keys(self):
+        workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
+        for workflow in workflows.glob('*.yml'):
+            for step in re.split(r'(?m)^      - ', workflow.read_text())[1:]:
+                if 'Swatinem/rust-cache@' not in step:
+                    continue
+                with self.subTest(workflow=workflow.name, step=step.splitlines()[0]):
+                    self.assertFalse(
+                        re.search(r'(?m)^          shared-key:', step)
+                        and re.search(r'(?m)^          key:', step),
+                        'rust-cache ignores key when shared-key is set; put the recipe in shared-key',
+                    )
+
     def test_only_the_active_pinned_toolchain_survives(self):
         fake = FakeRustup([ACTIVE, 'stable-x86_64-unknown-linux-gnu', 'nightly-2026-11-20-x86_64-unknown-linux-gnu', '1.94.0-x86_64-unknown-linux-gnu'])
         removed = normalize_toolchains(PIN, environment=HOSTED, invoke=fake)

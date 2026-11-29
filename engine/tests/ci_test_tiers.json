@@ -19,6 +19,8 @@
     ".github/workflows/nightly.yml#nightly-summary",
     ".github/workflows/union.yml#check-repo",
     ".github/workflows/private-ci.yml#rust-all",
+    ".github/workflows/private-ci.yml#paths",
+    ".github/workflows/private-ci.yml#check",
     ".github/workflows/ci-red.yml#record",
     ".github/workflows/candidate-lifecycle.yml#cancel",
     ".github/workflows/ci.yml#rust-validation",
@@ -193,7 +195,8 @@
       "required_fragments": ["docker/build-push-action@v6", "engine/Dockerfile"],
       "risks": ["release"]
     },
-    {"id": "private_candidate", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#check"], "required_fragments": ["name: Private candidate gate", "exec python3 tests/extract_candidate_binary.py --build candidate_build.json", "python3 engine/tests/test_extract_candidate_binary.py", "timeout --kill-after=60s 300s", "bash engine/tests/ci_test_timeout_cap_acceptance.sh"], "risks": ["core_search_index", "durability", "test_harness_integrity"]}
+    {"id": "private_source_quality", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#clippy"], "required_fragments": ["cargo clippy"], "risks": ["test_harness_integrity"]},
+    {"id": "private_candidate", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#candidate"], "required_fragments": ["name: Private candidate tests", "exec python3 tests/extract_candidate_binary.py --build candidate_build.json", "python3 engine/tests/test_extract_candidate_binary.py", "timeout --kill-after=60s 300s", "bash engine/tests/ci_test_timeout_cap_acceptance.sh"], "risks": ["core_search_index", "durability", "test_harness_integrity"]}
   ],
   "ignored_tests": [
     {"source": "engine/flapjack-replication/src/config_bootstrap_tests.rs", "name": "managed_fleet_ha_provisioning_fixture_verdict", "minimum_tier": "manual_evidence"},

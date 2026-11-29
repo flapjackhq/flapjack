@@ -188,6 +188,9 @@ def _job_needs(job):
     inline = re.search(r"^    needs:\s*\[([^]]*)\]\s*$", job, re.MULTILINE)
     if inline:
         return {item.strip() for item in inline.group(1).split(",") if item.strip()}
+    single = re.search(r"^    needs:\s*([A-Za-z0-9_-]+)\s*$", job, re.MULTILINE)
+    if single:
+        return {single.group(1)}
     needs = re.search(r"^    needs:\s*$", job, re.MULTILINE)
     if needs is None:
         return set()
@@ -507,6 +510,17 @@ def verify_local_runner(root=ROOT, runner_text=None, named_source_text=None):
         )
 
 
+def verify_rust_shard_routing(jobs, workflow):
+    if "      run-tests:\n        type: boolean\n        default: true\n" not in workflow:
+        raise ContractError("Rust shard execution must default to enabled")
+    private = jobs[".github/workflows/private-ci.yml#rust-all"]
+    if "run-tests: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}" not in private:
+        raise ContractError("only private main pushes may skip Rust shards")
+    for owner in (".github/workflows/ci.yml#rust-tests-all", ".github/workflows/ci.yml#rust-validation", ".github/workflows/nightly.yml#rust-all-tests"):
+        if "run-tests:" in jobs[owner]:
+            raise ContractError(f"{owner} must always execute the complete shards")
+
+
 def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=None):
     scan_live_tree = jobs is None and actual_ignored is None
     verify_local_runner(root)
@@ -527,6 +541,7 @@ def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=Non
         raise ContractError("every test class must have one unique id")
 
     jobs = workflow_job_blocks(root) if jobs is None else jobs
+    verify_rust_shard_routing(jobs, (Path(root) / ".github/workflows/rust-tests.yml").read_text())
     owned_jobs = set()
     risks = set()
     for entry in classes:
@@ -615,16 +630,71 @@ def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=Non
         "cargo nextest archive --config-file \"$RUNNER_TEMP/nextest.toml\" --locked -p flapjack -p flapjack-http --features vector-search -P ci",
         "cargo nextest archive --config-file \"$RUNNER_TEMP/nextest.toml\" --locked -p flapjack-server -p flapjack-ssl -p flapjack-replication -P ci",
         "cargo nextest archive --config-file \"$RUNNER_TEMP/nextest.toml\" --locked --workspace -P ci",
-        "fail-fast: false",
     ):
         if fragment not in archive:
             raise ContractError(f"Rust archive coverage is missing required fragment: {fragment}")
+    for owner in (".github/workflows/ci.yml#rust-tests-all", ".github/workflows/ci.yml#rust-validation", ".github/workflows/private-ci.yml#rust-all"):
+        for fragment in ("fail-fast: false", "lane: [vector, remaining]", "lane: ${{ matrix.lane }}"):
+            if fragment not in jobs[owner]:
+                raise ContractError(f"{owner} must preserve independent complete feature lanes: {fragment}")
+    if _job_needs(shards) != {"build"} or "        lane:" in archive or "        lane:" in shards:
+        raise ContractError("each lane's shards must depend only on its own archive")
+    clippy_commands = lambda block: [" ".join(run.split()) for run in re.findall(
+        r"^        run: >\n((?:          .*\n)+)", block, re.MULTILINE
+    ) if "cargo clippy" in run]
+    public_clippy = clippy_commands(jobs[".github/workflows/ci.yml#clippy"])
+    if len(public_clippy) != 2 or clippy_commands(jobs[".github/workflows/private-ci.yml#clippy"]) != public_clippy:
+        raise ContractError("private Clippy must match both public commands and all flags")
+    private_gate = jobs[".github/workflows/private-ci.yml#check"]
+    if (_job_needs(private_gate) != {"paths", "candidate", "clippy"}
+            or "name: Private candidate gate" not in private_gate
+            or "if: always()" not in private_gate
+            or "python3 .github/scripts/private_gate.py" not in private_gate):
+        raise ContractError("the protected private gate must require routing, candidate tests and Clippy")
     for fragment in ("--no-fail-fast", '--partition "hash:${SHARD}/4"', "shard: [1, 2, 3, 4]", "--workspace-remap", "--extract-to", "fail-fast: false"):
         if fragment not in shards:
             raise ContractError(f"Rust shard coverage is missing required fragment: {fragment}")
 
 
 class TestTierContract(unittest.TestCase):
+    def test_private_gate_cannot_drop_clippy(self):
+        jobs = workflow_job_blocks()
+        owner = ".github/workflows/private-ci.yml#check"
+        jobs[owner] = jobs[owner].replace("needs: [paths, candidate, clippy]", "needs: [paths, candidate]")
+        with self.assertRaisesRegex(ContractError, "protected private gate"):
+            verify(jobs=jobs)
+
+    def test_private_clippy_cannot_omit_a_public_flag(self):
+        jobs = workflow_job_blocks()
+        owner = ".github/workflows/private-ci.yml#clippy"
+        jobs[owner] = jobs[owner].replace("--all-targets", "", 1)
+        with self.assertRaisesRegex(ContractError, "private Clippy must match"):
+            verify(jobs=jobs)
+
+    def test_shards_cannot_wait_for_another_lanes_archive(self):
+        jobs = workflow_job_blocks()
+        owner = ".github/workflows/rust-tests.yml#test"
+        jobs[owner] = jobs[owner].replace("needs: build", "needs: [build, another-lane]")
+        with self.assertRaisesRegex(ContractError, "only on its own archive"):
+            verify(jobs=jobs)
+
+    def test_shard_execution_cannot_default_to_disabled(self):
+        jobs = workflow_job_blocks()
+        workflow = (ROOT / ".github/workflows/rust-tests.yml").read_text()
+        workflow = workflow.replace("run-tests:\n        type: boolean\n        default: true", "run-tests:\n        type: boolean\n        default: false")
+        with self.assertRaisesRegex(ContractError, "default to enabled"):
+            verify_rust_shard_routing(jobs, workflow)
+
+    def test_only_private_main_pushes_can_disable_shards(self):
+        for owner in (".github/workflows/private-ci.yml#rust-all", ".github/workflows/ci.yml#rust-tests-all", ".github/workflows/ci.yml#rust-validation", ".github/workflows/nightly.yml#rust-all-tests"):
+            jobs = workflow_job_blocks()
+            if owner.startswith(".github/workflows/private-ci"):
+                jobs[owner] = jobs[owner].replace("github.event_name != 'push' || github.ref != 'refs/heads/main'", "false")
+            else:
+                jobs[owner] += "      run-tests: false\n"
+            with self.subTest(owner=owner), self.assertRaises(ContractError):
+                verify_rust_shard_routing(jobs, (ROOT / ".github/workflows/rust-tests.yml").read_text())
+
     def test_backend_environment_contract_runs_in_both_runner_layouts(self):
         spec = importlib.util.spec_from_file_location(
             "backend_contract", ROOT / "engine/tests/test_dashboard_e2e_backend_contract.py"

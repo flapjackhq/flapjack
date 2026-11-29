@@ -6,6 +6,12 @@ on:
       source-ref:
         type: string
         default: ''
+      lane:
+        type: string
+        default: vector
+      run-tests:
+        type: boolean
+        default: true
       workspace:
         type: boolean
         default: false
@@ -15,19 +21,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  LANE: ${{ inputs.workspace && 'workspace' || inputs.lane }}
   CARGO_BUILD_JOBS: 2
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -C debuginfo=0
 
 jobs:
   build:
-    name: Archive (${{ matrix.lane }})
+    name: Archive (${{ inputs.workspace && 'workspace' || inputs.lane }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: ${{ fromJSON(inputs.workspace && '["workspace"]' || '["vector", "remaining"]') }}
     defaults:
       run:
         working-directory: engine
@@ -78,47 +81,50 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine
           cache-on-failure: true
-          # Vector changes dependency features; default lanes reuse the established cache.
-          shared-key: ${{ matrix.lane == 'vector' && 'rust-tests-vector' || 'archive-remaining-build' }}
+          # Recipe versions belong in shared-key: it overrides the key input.
+          # Fresh main entries contain the new test-profile dependency variants.
+          shared-key: ${{ inputs.lane == 'vector' && !inputs.workspace && 'rust-tests-vector-test-profile-v1' || 'archive-remaining-build-test-only-v1' }}
       - uses: taiki-e/install-action@a93b01ec36baa756f8701f3a0a8daa54a46d6339 # nextest
       - name: Build and archive tests once per feature lane
         timeout-minutes: 60
-        env:
-          LANE: ${{ matrix.lane }}
         run: |
           mkdir -p dashboard/dist/assets
           echo '<html></html>' > dashboard/dist/index.html
           case "$LANE" in
             vector)
-              cargo build --locked -p flapjack-server --features vector-search
+              # Preserve the unoptimized workspace fixture while sharing test dependencies.
+              cargo build --locked --profile test -p flapjack-server --features vector-search \
+                --config 'profile.test.package.flapjack.opt-level=0' \
+                --config 'profile.test.package.flapjack-http.opt-level=0' \
+                --config 'profile.test.package.flapjack-server.opt-level=0' \
+                --config 'profile.test.package.flapjack-replication.opt-level=0' \
+                --config 'profile.test.package.flapjack-ssl.opt-level=0'
               cargo nextest archive --config-file "$RUNNER_TEMP/nextest.toml" --locked -p flapjack -p flapjack-http --features vector-search -P ci --archive-file tests.tar.zst
               ;;
             remaining)
-              cargo build --locked -p flapjack-server
               cargo nextest archive --config-file "$RUNNER_TEMP/nextest.toml" --locked -p flapjack-server -p flapjack-ssl -p flapjack-replication -P ci --archive-file tests.tar.zst
               ;;
             workspace)
-              cargo build --locked -p flapjack-server
               cargo nextest archive --config-file "$RUNNER_TEMP/nextest.toml" --locked --workspace -P ci --archive-file tests.tar.zst
               ;;
             *) exit 1 ;;
           esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rust-tests-${{ matrix.lane }}
+          name: rust-tests-${{ inputs.workspace && 'workspace' || inputs.lane }}
           path: engine/tests.tar.zst
           if-no-files-found: error
           retention-days: 1
 
   test:
-    name: Tests (${{ matrix.lane }}, ${{ matrix.shard }}/4)
+    name: Tests (${{ inputs.workspace && 'workspace' || inputs.lane }}, ${{ matrix.shard }}/4)
     needs: build
+    if: inputs.run-tests
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.workspace && 60 || 35 }}
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(inputs.workspace && '["workspace"]' || '["vector", "remaining"]') }}
         shard: [1, 2, 3, 4]
     defaults:
       run:
@@ -153,7 +159,7 @@ jobs:
           fallback: none
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: rust-tests-${{ matrix.lane }}
+          name: rust-tests-${{ inputs.workspace && 'workspace' || inputs.lane }}
           path: engine
       - name: Restore dashboard runtime fixture
         # Debug rust-embed reads assets at runtime; public checkouts omit dist.
@@ -162,7 +168,7 @@ jobs:
           mkdir -p dashboard/dist/assets
           echo '<html></html>' > dashboard/dist/index.html
       - name: Run the complete shard from the archive
-        timeout-minutes: ${{ matrix.lane == 'remaining' && 10 || matrix.lane == 'workspace' && 45 || 20 }}
+        timeout-minutes: ${{ !inputs.workspace && inputs.lane == 'remaining' && 10 || inputs.workspace && 45 || 20 }}
         env:
           SHARD: ${{ matrix.shard }}
         run: >-
