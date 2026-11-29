@@ -743,3 +743,89 @@ PY
   [ ! -e "$output_dir/flapjack-x86_64-unknown-linux-musl.manifest.json" ] \
     || die "CLI/embedded mismatch must not produce a manifest"
 }
+
+assert_rosetta_manifest_contract() {
+  local root="$TMP_ROOT/rosetta" mode status
+  mkdir -p "$root/tools"
+  python3 - "$root" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+build = {
+    "schemaVersion": 1, "version": "1.0.22-fixture",
+    "revision": "0" * 40, "revisionKnown": True, "dirty": False,
+    "dirtyKnown": True, "workspaceDigest": "a" * 64, "profile": "release",
+    "target": "x86_64-apple-darwin", "features": ["vector-search"],
+    "capabilities": {"vectorSearch": True, "vectorSearchLocal": False},
+}
+record = json.dumps(build, sort_keys=True, separators=(",", ":"))
+(root / "binary").write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    ": <<'BUILD_RECORD'\nFLAPJACK_BUILD_INFO_JSON_BEGIN\n" + record +
+    "\nFLAPJACK_BUILD_INFO_JSON_END\nBUILD_RECORD\n"
+    'test "$*" = "build-info --json"\n'
+    'printf "executed\\n" >"$EXECUTED"\n'
+    "if [ \"${MODE:-}\" = mismatch ]; then\n"
+    "  printf '%s\\n' '" + record.replace("1.0.22-fixture", "wrong") + "'\n"
+    "else\n  printf '%s\\n' '" + record + "'\nfi\n"
+)
+(root / "tools/rustc").write_text(
+    '#!/usr/bin/env bash\nprintf "host: %s\\n" "$HOST_TRIPLE"\n'
+)
+(root / "tools/arch").write_text(
+    '#!/usr/bin/env bash\nset -euo pipefail\n'
+    'printf "%s\\n" "$*" >"$TRANSLATED"\n'
+    'test "$1" = -x86_64\nshift\n'
+    'test "${MODE:-}" != unavailable || exit 86\nexec "$@"\n'
+)
+for relative in ("binary", "tools/rustc", "tools/arch"):
+    (root / relative).chmod(0o755)
+PY
+  for mode in native translated mismatch unavailable foreign; do
+    mkdir -p "$root/$mode"
+    rm -f "$root/execution.log" "$root/translation.log"
+    local host=aarch64-apple-darwin
+    [ "$mode" != native ] || host=x86_64-apple-darwin
+    [ "$mode" != foreign ] || host=x86_64-unknown-linux-gnu
+    status=0
+    PATH="$root/tools:$PATH" HOST_TRIPLE="$host" MODE="$mode" \
+      EXECUTED="$root/execution.log" TRANSLATED="$root/translation.log" \
+      "$PACKAGE_HELPER" x86_64-apple-darwin "$root/binary" "$root/$mode" \
+      >"$root/$mode/stdout" 2>"$root/$mode/stderr" || status=$?
+    case "$mode" in
+      native)
+        [ "$status" -eq 0 ] && [ -f "$root/execution.log" ] && [ ! -f "$root/translation.log" ] \
+          || die "native Intel macOS packaging must execute without Rosetta"
+        ;;
+      translated)
+        [ "$status" -eq 0 ] && [ -f "$root/execution.log" ] \
+          || die "Apple Silicon must execute the Intel artifact under Rosetta"
+        case "$(cat "$root/translation.log")" in
+          "-x86_64 "*/staging/flapjack" build-info --json") ;;
+          *) die "Rosetta must execute the packaged binary's exact build-info command" ;;
+        esac
+        ;;
+      mismatch|unavailable)
+        [ "$status" -ne 0 ] && [ -f "$root/translation.log" ] \
+          || die "Rosetta $mode must refuse packaging without an embedded-only fallback"
+        [ ! -e "$root/$mode/flapjack-x86_64-apple-darwin.manifest.json" ] \
+          || die "Rosetta $mode must not produce a manifest"
+        if [ "$mode" = mismatch ]; then
+          grep -Fq 'executed build-info JSON does not match embedded build-info JSON' "$root/$mode/stderr" \
+            || die "Rosetta must retain the native embedded/executed identity assertion"
+        fi
+        ;;
+      foreign)
+        [ "$status" -eq 0 ] && [ ! -f "$root/execution.log" ] && [ ! -f "$root/translation.log" ] \
+          || die "Linux must not attempt to execute a macOS artifact"
+        ;;
+    esac
+  done
+  for artifact in tar.gz tar.gz.sha256 manifest.json; do
+    cmp "$root/native/flapjack-x86_64-apple-darwin.$artifact" \
+      "$root/translated/flapjack-x86_64-apple-darwin.$artifact" \
+      || die "Rosetta changed the existing $artifact packaging contract"
+  done
+}

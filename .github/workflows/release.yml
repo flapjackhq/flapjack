@@ -147,7 +147,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
@@ -193,6 +193,16 @@ jobs:
         with:
           tool: cross
 
+      - name: Enable Intel macOS execution under Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(rustc -vV | sed -n 's/^host: //p')" = aarch64-apple-darwin
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          test "$(arch -x86_64 /usr/sbin/sysctl -in sysctl.proc_translated)" = 1
+
       - name: Build and package exact public release artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -208,6 +218,10 @@ jobs:
             "$source_tree" \
             "$RUNNER_TEMP/release-predecessors/engine_compatibility.json" \
             .
+
+      - name: Verify Intel macOS artifact architecture
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: test "$(lipo -archs target/x86_64-apple-darwin/release/flapjack)" = x86_64
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -478,7 +492,7 @@ jobs:
 
   docker_prepare:
     name: Docker tag source
-    needs: release
+    needs: [validate_release_version, ghcr_publish_preflight, release_ci_status_preflight]
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.tags.outputs.image }}
@@ -668,6 +682,7 @@ jobs:
   docker_promote_stable:
     name: Promote verified manifest to stable tags
     needs:
+      - release
       - docker_prepare
       - docker_manifest_verify
     # docker_manifest_verify guards itself with `always()` so it can run when the
@@ -676,10 +691,10 @@ jobs:
     # implicit success() gate, silently skipping stable-tag promotion. That bug
     # bit run 26349967086: the multi-arch candidate was built and verified, but
     # :version/:latest were never published because this job was skipped. Mirror
-    # the explicit guard: promote whenever verification actually succeeded.
+    # the explicit guard after both release and verification actually succeeded.
     # (always() breaks the skip propagation; the result check keeps us from
-    # promoting an unverified manifest.)
-    if: ${{ always() && needs.docker_manifest_verify.result == 'success' }}
+    # promoting an unverified manifest or a failed release.)
+    if: ${{ always() && needs.release.result == 'success' && needs.docker_manifest_verify.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

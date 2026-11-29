@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Refuse an irreversible release unless ordinary push CI for the exact target
-# SHA is terminal success, or the resolved failed run is explicitly and safely
-# acknowledged.
+# Refuse an irreversible release unless push CI for the exact target SHA or an
+# identical trusted candidate tree is terminal success, or the exact resolved
+# failed run is explicitly and safely acknowledged.
 #
 # Usage:
 #   package/release_ci_status_preflight \
@@ -26,7 +26,7 @@ usage() {
 Usage:
   package/release_ci_status_preflight <repository> <target-sha> <ci-workflow-file> <acknowledged-run-id>
 
-Requires the exact target SHA's ordinary push CI run to be terminal success.
+Requires terminal push CI success for the exact SHA or an identical public candidate tree.
 Pass an empty string for <acknowledged-run-id> unless acknowledging the exact
 resolved push run after a verified terminal failure.
 EOF
@@ -93,6 +93,18 @@ acknowledged_run_id="$4"
 [ -z "$acknowledged_run_id" ] || [[ "$acknowledged_run_id" =~ ^[0-9]+$ ]] || \
   fail_with 1 "acknowledged run id must be decimal digits"
 
+try_candidate_success() {
+  local proof
+  # An explicit failure acknowledgement retains its original exact-run checks.
+  [ -z "$acknowledged_run_id" ] || return 1
+  if proof="$(python3 "$(dirname "${BASH_SOURCE[0]}")/release_candidate_ci.py" \
+    "$repository" "$target_sha" "$workflow_file")"; then
+    printf 'release_ci_status_preflight: %s\n' "$proof"
+    return 0
+  fi
+  return 1
+}
+
 # `--event push` is load-bearing: workflow_dispatch and other events can run the
 # same workflow at the same SHA, but they are not the ordinary integration run
 # whose terminal result authorizes a release.
@@ -111,6 +123,7 @@ if ! run_fields="$(parse_run_fields "$runs_json" "list")"; then
 fi
 
 if [ "$run_fields" = "MISSING" ]; then
+  if try_candidate_success; then exit 0; fi
   fail_with 3 "CI status is not success: no push CI run found for ${workflow_file} at ${target_sha} in ${repository}"
 fi
 
@@ -173,4 +186,5 @@ if [ -n "$acknowledged_run_id" ]; then
 fi
 
 # Refusal remains the default for every unhandled or unexpected state.
+if try_candidate_success; then exit 0; fi
 fail_with 3 "CI status is not success: ${resolved_run_state}"

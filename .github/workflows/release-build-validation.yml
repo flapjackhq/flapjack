@@ -1,0 +1,107 @@
+name: Release build validation
+
+# Read-only build measurements using the production packaging path. No release.
+on:
+  workflow_dispatch:
+    inputs:
+      source-ref:
+        description: 'Exact commit SHA at the dispatched ref'
+        type: string
+        required: true
+      release-target:
+        description: 'Release target to build without publishing'
+        type: choice
+        required: true
+        options:
+          - x86_64-apple-darwin
+          - x86_64-pc-windows-msvc
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Validate release build (${{ inputs.release-target }})
+    if: github.repository == 'flapjackhq/flapjack' && github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.release-target == 'x86_64-pc-windows-msvc' && 'windows-latest' || 'macos-latest' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Verify the exact validation source
+        env:
+          SOURCE_SHA: ${{ inputs.source-ref }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        shell: bash
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      # Match the currently resolved production release actions for cache parity.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+          targets: ${{ inputs.release-target }}
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: release-${{ inputs.release-target }}
+          workspaces: engine
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+      - name: Enable Intel macOS execution under Rosetta
+        if: inputs.release-target == 'x86_64-apple-darwin'
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(rustc -vV | sed -n 's/^host: //p')" = aarch64-apple-darwin
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          test "$(arch -x86_64 /usr/sbin/sysctl -in sysctl.proc_translated)" = 1
+      - name: Build and package without publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source-ref }}
+          TARGET: ${{ inputs.release-target }}
+        run: |
+          version="$(tr -d '\r' <Cargo.toml | sed -nE 's/^version = "([^"]+)"$/\1/p' | head -1)"
+          python3 package/release_predecessors.py --version "$version" --output "$RUNNER_TEMP/release-predecessors/engine_compatibility.json"
+          package/build_release_artifact --published-predecessors public-all "$TARGET" "$SOURCE_SHA" "$(git rev-parse 'HEAD^{tree}')" "$RUNNER_TEMP/release-predecessors/engine_compatibility.json" .
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            test "$(lipo -archs "target/$TARGET/release/flapjack")" = x86_64
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validation-${{ inputs.release-target }}
+          path: |
+            engine/flapjack-${{ inputs.release-target }}.tar.gz
+            engine/flapjack-${{ inputs.release-target }}.tar.gz.sha256
+            engine/flapjack-${{ inputs.release-target }}.zip
+            engine/flapjack-${{ inputs.release-target }}.zip.sha256
+            engine/flapjack-${{ inputs.release-target }}.manifest.json
+            engine/flapjack-${{ inputs.release-target }}.build.json
+          if-no-files-found: error
+          retention-days: 3
+

@@ -20,18 +20,22 @@ WORKFLOWS = (
     ".github/workflows/ci.yml",
     ".github/workflows/private-ci.yml",
     ".github/workflows/ci-red.yml",
+    ".github/workflows/candidate-lifecycle.yml",
     ".github/workflows/rust-tests.yml",
     ".github/workflows/docker.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/union.yml",
     ".github/workflows/test-installer.yml",
     ".github/workflows/release.yml",
+    ".github/workflows/release-build-validation.yml",
 )
 TOPOLOGY_AUTHORITIES = (
     ".github/workflows/ci.yml",
+    ".github/workflows/candidate-lifecycle.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/union.yml",
     ".github/workflows/release.yml",
+    ".github/workflows/release-build-validation.yml",
     ".github/workflows/README.md",
     "engine/docs2/3_IMPLEMENTATION/DEPLOYMENT.md",
 )
@@ -273,6 +277,25 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
     if not re.search(r"^permissions:\s*\n  contents:\s*read\s*$", ci, re.MULTILINE):
         raise ContractError("public CI must default to contents: read")
 
+    concurrency = _top_level_block(ci, "concurrency")
+    candidate_push = "github.event_name == 'push' && startsWith(github.ref, 'refs/heads/public-candidate/')"
+    if ("group: ci-${{ " + candidate_push + " && github.ref || github.run_id }}" not in concurrency
+            or "cancel-in-progress: ${{ " + candidate_push + " }}" not in concurrency):
+        raise ContractError("only superseded candidate pushes may cancel another CI run")
+    lifecycle = texts[".github/workflows/candidate-lifecycle.yml"]
+    if _workflow_events(lifecycle) != {"pull_request_target"}:
+        raise ContractError("candidate cancellation must use trusted base-branch lifecycle events")
+    for fragment in (
+        "types: [opened, ready_for_review, closed]",
+        "ref: ${{ github.event.repository.default_branch }}",
+        "persist-credentials: false",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+        "actions: write",
+        "pull-requests: read",
+        "PR_ACTION: ${{ github.event.action }}",
+    ):
+        if fragment not in lifecycle:
+            raise ContractError(f"trusted candidate cancellation is missing: {fragment}")
     jobs = _jobs_from_workflow(ci)
     ci_check = jobs.get("check-repo", "")
     if (
@@ -285,7 +308,23 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
     gate = jobs.get("public-candidate-gate")
     if gate is None:
         raise ContractError("public CI is missing the public-candidate-gate job")
-    expected_dependencies = set(jobs) - {"public-candidate-gate", "rust-validation", "validation-status"}
+    measurement_workflow = texts[".github/workflows/release-build-validation.yml"]
+    if _workflow_events(measurement_workflow) != {"workflow_dispatch"}:
+        raise ContractError("release build measurement must remain manual validation only")
+    measurement_jobs = _jobs_from_workflow(measurement_workflow)
+    measurement = measurement_jobs.get("build", "")
+    if set(measurement_jobs) != {"build"} or not re.search(
+        r"^    if: github.repository == 'flapjackhq/flapjack' && github.event_name == 'workflow_dispatch'\s*$",
+        measurement, re.MULTILINE,
+    ):
+        raise ContractError("release build measurement must remain public manual validation only")
+    if (not re.search(r"^permissions:\s*\n  contents:\s*read\s*$", measurement_workflow, re.MULTILINE)
+            or "      contents: read" not in measurement
+            or re.search(r"\bwrite\b|secrets\.|action-gh-release|docker/|gh release create|name: (?:Public|Private) candidate gate", measurement_workflow)):
+        raise ContractError("release build measurement must have no publishing authority or protected check")
+    expected_dependencies = set(jobs) - {
+        "public-candidate-gate", "rust-validation", "validation-status",
+    }
     actual_dependencies = _job_needs(gate)
     if actual_dependencies != expected_dependencies:
         raise ContractError(
@@ -688,6 +727,56 @@ class TestTierContract(unittest.TestCase):
         )
         with self.assertRaisesRegex(ContractError, "repository identity"):
             verify_public_candidate_topology(texts=texts)
+
+    def test_release_measurement_cannot_gain_an_automatic_trigger(self):
+        texts = self.topology_mutation(
+            ".github/workflows/release-build-validation.yml", "on:\n", "on:\n  push:\n",
+        )
+        with self.assertRaisesRegex(ContractError, "manual validation only"):
+            verify_public_candidate_topology(texts=texts)
+
+    def test_release_measurement_cannot_gain_publishing_authority(self):
+        for mutation in ("      contents: write", "      packages: write", "      credential: ${{ secrets.GHCR_TOKEN }}", "    name: Public candidate gate"):
+            with self.subTest(mutation=mutation):
+                texts = self.topology_mutation(
+                    ".github/workflows/release-build-validation.yml", "      contents: read", mutation,
+                )
+                with self.assertRaisesRegex(ContractError, "no publishing authority or protected check"):
+                    verify_public_candidate_topology(texts=texts)
+
+    def test_manual_validation_cannot_supersede_candidate_push_ci(self):
+        texts = self.topology_mutation(
+            ".github/workflows/ci.yml",
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/heads/public-candidate/')",
+            "startsWith(github.ref, 'refs/heads/public-candidate/')",
+        )
+        with self.assertRaisesRegex(ContractError, "only superseded candidate pushes"):
+            verify_public_candidate_topology(texts=texts)
+
+    def test_main_ci_runs_cannot_cancel_each_other(self):
+        texts = self.topology_mutation(
+            ".github/workflows/ci.yml", "&& github.ref || github.run_id", "&& github.ref || github.ref",
+        )
+        with self.assertRaisesRegex(ContractError, "only superseded candidate pushes"):
+            verify_public_candidate_topology(texts=texts)
+
+    def test_cancellation_cannot_execute_candidate_branch_code(self):
+        texts = self.topology_mutation(
+            ".github/workflows/candidate-lifecycle.yml",
+            "ref: ${{ github.event.repository.default_branch }}",
+            "ref: ${{ github.event.pull_request.head.sha }}",
+        )
+        with self.assertRaisesRegex(ContractError, "trusted candidate cancellation"):
+            verify_public_candidate_topology(texts=texts)
+
+    def test_cancellation_cannot_lose_supersession_or_closed_events(self):
+        for events in ("[opened, ready_for_review]", "[closed]"):
+            texts = self.topology_mutation(
+                ".github/workflows/candidate-lifecycle.yml",
+                "types: [opened, ready_for_review, closed]", f"types: {events}",
+            )
+            with self.assertRaisesRegex(ContractError, "trusted candidate cancellation"):
+                verify_public_candidate_topology(texts=texts)
 
     def test_aggregate_gate_cannot_drop_a_required_job(self):
         texts = self.topology_mutation(

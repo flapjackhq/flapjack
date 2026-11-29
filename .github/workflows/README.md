@@ -27,6 +27,10 @@ Runs the same complete job graph on public `main` and trusted
 every expected job succeeds, so branch protection needs only one durable check
 name.
 
+Newer pushes supersede older CI on the same candidate branch. Closing a trusted
+candidate PR also cancels its unfinished CI through `candidate-lifecycle.yml`,
+which reads base-branch code and checks the PR's live state before cancellation.
+
 **Tests included:**
 - Rust engine (rustfmt, clippy, fast tests)
 - Rust engine (all tests)
@@ -84,6 +88,18 @@ The publisher opens or reuses a candidate PR. It never merges, tags, releases,
 or deploys. Merge the reviewed public PR only after **Public candidate gate** is
 green.
 
+Intel macOS releases cross-compile on Apple Silicon and execute their build-info
+attestation under Rosetta before packaging. The Intel artifact names, manifest
+format and checksum sidecars remain unchanged.
+
+For build measurements without publishing, dispatch `release-build-validation.yml` on public `main`
+with `source-ref` set to that exact commit and `release-target` set to
+`x86_64-apple-darwin` or `x86_64-pc-windows-msvc`. This job has read-only
+repository permissions, calls the same release build/package helper and uploads temporary validation artifacts.
+It uses the release dependency cache, so a subsequent successful measurement can
+show warm-cache behavior. This separate workflow emits no protected candidate
+check and does not change the private sharded validation dispatch.
+
 The release workflow resolves the previous three stable published releases for
 each Linux target before packaging. Exact manifest and executable digests are
 selected automatically, independently verified by the build helper, and shared
@@ -93,6 +109,13 @@ the candidate must preserve reads/search behavior on the same directory and
 support the declared rollback after a new write. A failed populated edge blocks
 publication. The checked-in compatibility map is a local packaging baseline;
 public releases use the automatically resolved source, so it cannot go stale.
+
+The CI-status preflight also accepts a successful `ci.yml` push from a trusted
+candidate with exactly the same Git tree as the release target. It examines the
+100 most recent successful pushes; ordinary exact-SHA success and explicit
+failed-run acknowledgement retain their existing checks. Docker candidate builds
+start after version, CI and credential preflights. Stable image tags still wait
+for the successful release and its full compatibility gates.
 
 ## Required GitHub Secrets
 

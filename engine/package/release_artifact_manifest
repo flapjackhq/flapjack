@@ -686,10 +686,20 @@ host_triple() {
   rustc -vV | awk '/^host: / { print $2 }'
 }
 
+RUN_WITH_ROSETTA=0
+
 is_host_executable_target() {
   local host host_arch target_arch
   host="$(host_triple)"
   [ "$TARGET_TRIPLE" = "$host" ] && return 0
+
+  # Intel macOS artifacts remain executable on Apple Silicon through Rosetta.
+  # Treat this exact pair as mandatory runtime attestation: translation failure
+  # must fail packaging, rather than falling back to embedded metadata alone.
+  if [ "$host" = aarch64-apple-darwin ] && [ "$TARGET_TRIPLE" = x86_64-apple-darwin ]; then
+    RUN_WITH_ROSETTA=1
+    return 0
+  fi
 
   host_arch="${host%%-*}"
   target_arch="${TARGET_TRIPLE%%-*}"
@@ -850,7 +860,11 @@ write_build_json() {
   validate_embedded_build_json "$embedded_json"
   if is_host_executable_target; then
     [ -x "$binary_path" ] || die "native binary path is not executable: $binary_path"
-    "$binary_path" build-info --json >"$executed_json"
+    if [ "$RUN_WITH_ROSETTA" -eq 1 ]; then
+      arch -x86_64 "$binary_path" build-info --json >"$executed_json"
+    else
+      "$binary_path" build-info --json >"$executed_json"
+    fi
     if ! cmp -s "$embedded_json" "$executed_json"; then
       die "executed build-info JSON does not match embedded build-info JSON"
     fi
@@ -859,7 +873,8 @@ write_build_json() {
 }
 
 # The QEMU action in .github/workflows/release.yml belongs to Docker image
-# fallback; REL-11 release packaging must not host-execute foreign artifacts.
+# fallback. Packaging executes only targets supported by the host, including
+# Intel macOS through Rosetta; other foreign targets use embedded metadata.
 write_build_json "$STAGING_DIR/$PACKAGED_BINARY_NAME" "$BUILD_JSON"
 
 case "$ARCHIVE_NAME" in
