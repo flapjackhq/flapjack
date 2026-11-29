@@ -522,7 +522,8 @@ assert_job_contains_pattern() {
     return
   fi
 
-  if grep -v '^__' "$job_block_file" | grep -Eq "$pattern"; then
+  # Consume the full block: grep -q can SIGPIPE the producer under pipefail.
+  if grep -v '^__' "$job_block_file" | grep -E "$pattern" > /dev/null; then
     pass "$description"
   else
     fail "$description"
@@ -572,7 +573,41 @@ assert_named_step_order_in_job() {
   rm -f "$job_block_file" "$sanitized_job_block"
 }
 
+# A quiet grep can close a successful pipe before its producer drains a large job.
+assert_large_job_pattern_fixture() {
+  local fixture_file
+  fixture_file="$(mktemp)"
+  awk 'BEGIN {
+    print "jobs:"
+    print "  target-job:"
+    print "    timeout-minutes: 60"
+    for (i = 0; i < 20000; i++)
+      print "    # padding to exceed pipe capacity and expose early consumer exit reliably"
+  }' > "$fixture_file"
+
+  if (
+    TESTS_FAILED=0
+    assert_job_contains_pattern "$fixture_file" "fixture.yml" "target-job" '^    timeout-minutes: 60$' "large matching job" > /dev/null
+    [ "$TESTS_FAILED" -eq 0 ]
+  ); then
+    pass "large job fixture accepts a present budget without a broken pipe"
+  else
+    fail "large job fixture accepts a present budget without a broken pipe"
+  fi
+  if (
+    TESTS_FAILED=0
+    assert_job_contains_pattern "$fixture_file" "fixture.yml" "target-job" '^    timeout-minutes: 61$' "large mismatching job" > /dev/null
+    [ "$TESTS_FAILED" -eq 1 ]
+  ); then
+    pass "large job fixture still rejects an absent budget"
+  else
+    fail "large job fixture still rejects an absent budget"
+  fi
+  rm -f "$fixture_file"
+}
+
 section "Rust test timeout acceptance contract"
+assert_large_job_pattern_fixture
 assert_duplicate_step_name_regression_fixture
 assert_duplicate_step_fixture_guards_wrong_failure_mode
 assert_duplicate_step_fixture_ignores_helper_prose_changes
@@ -594,7 +629,13 @@ assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "build" '^  
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^    needs:[[:space:]]*build$' "shards wait for successful archive construction"
 for job in build test; do
   assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: rust-tests-\$\{\{ inputs\.workspace && '\''workspace'\'' \|\| inputs\.lane \}\}$' "archive producer and consumer bind the same feature-lane artifact in '$job'"
-  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]+sudo apt-get clean$' "'$job' preserves the original free-disk setup"
+  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]+sudo apt-get clean$' "'$job' retains its conditional free-disk command"
+done
+assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^        if: inputs.workspace \|\| inputs.lane == .vector.$' "vector and workspace shards retain required free-disk setup"
+for caller in "$PRIVATE_WORKFLOW:rust-all" "$CI_WORKFLOW:rust-validation"; do
+  workflow="${caller%:*}"
+  job="${caller##*:}"
+  assert_job_contains_pattern "$workflow" "$(basename "$workflow")" "$job" '^      archive-runner: \$\{\{ matrix\.lane == .vector. && .flapjack-archive-8. \|\| .ubuntu-latest. \}\}$' "$(basename "$workflow") '$job' gives only the qualified vector lane the larger runner"
 done
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^[[:space:]]*tool:[[:space:]]*cargo-audit,cargo-deny[[:space:]]*$' "shards install cargo-audit and cargo-deny before security tests"
 assert_named_step_order_in_job "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" "Install audit tools used by security tests" "Run the complete shard from the archive"

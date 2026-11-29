@@ -193,4 +193,5 @@ jobs:
     uses: ./.github/workflows/rust-tests.yml
     with:
       lane: ${{ matrix.lane }}
+      archive-runner: ${{ matrix.lane == 'vector' && 'flapjack-archive-8' || 'ubuntu-latest' }}
       run-tests: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}

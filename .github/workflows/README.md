@@ -164,3 +164,29 @@ The workflows use a tiered approach:
 
 The public **Public candidate gate** remains the release check for the mirror;
 private PR checks and merging belong to the private development repository.
+
+The vector archive uploads `vector-cargo-timings` with Cargo HTML reports for
+both its server fixture and test archive compilation. Timestamped reports are
+retained for 30 days to inspect which crates and test binaries dominate the build.
+Archive logs include the CPU model, core/thread counts and available disk.
+
+Remaining shards omit disk cleanup after passing cold and warm hosted trials.
+Vector and workspace shards retain cleanup because the vector trial exhausted
+standard-runner disk without it. Already-compressed nextest archives use artifact
+transport compression level 0.
+
+Only private vector archives use the `flapjack-archive-8` hosted runner;
+keep its Ubuntu image aligned with the standard Ubuntu runner so their binaries
+and dependency caches stay compatible. Feature archives use the host's available
+CPUs, while workspace archives retain two build jobs. Test shards stay on standard
+runners. Larger archive hosts have enough measured free space to omit cleanup.
+
+Remaining archives stay on standard runners: the latest 8-core warm build took
+1m58s versus the fastest standard control's 3m40s, a 46.4% improvement that missed
+the 50% retention threshold. The earlier exactly-50% sample remains trial evidence.
+
+The configured pool has 8 vCPUs, 32 GB RAM, 300 GB disk and a limit of two
+concurrent archive jobs. Concurrent PR queue latency was not measured in the
+bounded trial. Retain a lane on this pool only when its cold and warm build steps
+are at least 50% shorter than the standard runner; recheck after compiler or
+profile changes. Candidate tests and Clippy continue to use standard runners.
