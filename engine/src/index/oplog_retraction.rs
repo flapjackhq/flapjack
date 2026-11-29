@@ -22,6 +22,57 @@ struct SegmentRetraction {
     removed: u64,
 }
 
+/// Recover only the active segment's unterminated crash tail. Complete lines,
+/// including malformed ones, retain the normal fail-closed HA reader checks.
+#[cfg(feature = "s3-snapshots")]
+pub(super) fn repair_unterminated_active_segment(dir: &Path) -> crate::error::Result<()> {
+    let Some(entry) = sorted_segment_entries(dir)?.pop() else {
+        return Ok(());
+    };
+    let path = entry.path();
+    let mut file = File::open(&path)?;
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let start = unterminated_line_start(&mut file, length)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    if serde_json::from_slice::<OpLogEntry>(&tail).is_ok() {
+        // A crash can occur after the JSON but before its delimiter. Preserve
+        // that complete row and prevent the next append concatenating onto it.
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    } else {
+        truncate_segment_file(&path, start)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "s3-snapshots")]
+fn unterminated_line_start(file: &mut File, mut end: u64) -> std::io::Result<u64> {
+    let mut buffer = [0; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let count = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer[..count])?;
+        if let Some(position) = buffer[..count].iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + position as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
 pub(super) fn retract_suffix_segments(
     dir: &Path,
     from_seq: u64,

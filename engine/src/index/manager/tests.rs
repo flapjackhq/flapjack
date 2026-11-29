@@ -8774,3 +8774,179 @@ async fn recall_grouped_attributes_tie_before_custom_ranking() {
         );
     }
 }
+
+#[cfg(feature = "s3-snapshots")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn review_ha_reopen_after_quiesce_uses_single_load_owner() {
+    let server = wiremock::MockServer::start().await;
+    let _env = [
+        ("FLAPJACK_HA_S3_LOG", "1"),
+        ("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"docs":"reader-owner"}"#),
+        ("FLAPJACK_S3_BUCKET", "local-test"),
+        ("FLAPJACK_S3_REGION", "us-east-1"),
+        ("FLAPJACK_HA_S3_PREFIX", ""),
+    ]
+    .into_iter()
+    .map(|(key, value)| TestEnvVarGuard::set(key, value))
+    .collect::<Vec<_>>();
+    let _endpoint = TestEnvVarGuard::set("FLAPJACK_S3_ENDPOINT", &server.uri());
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = IndexManager::new(tmp.path());
+    manager.create_tenant("docs").unwrap();
+    manager
+        .enable_ha_log(
+            crate::index::ha_log::HaLogConfig::from_env()
+                .unwrap()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(manager.quiesce_tenant(&"docs".to_owned()).await.unwrap());
+    assert!(!manager.loaded.contains_key("docs"));
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    manager
+        .tenant_load_locks
+        .insert("docs".into(), lock.clone());
+    let guard = lock.lock().unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let worker_manager = manager.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _runtime = runtime.enter();
+        send.send(worker_manager.create_tenant("docs")).unwrap();
+    });
+    let bypassed_owner = receive.recv_timeout(Duration::from_millis(100)).is_ok();
+    drop(guard);
+    worker.join().unwrap();
+    if !bypassed_owner {
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    }
+    manager.graceful_shutdown().await;
+    assert!(
+        !bypassed_owner,
+        "HA create reopened and published a reader outside the canonical load lock"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn revision_queue_recreation_keeps_payload_memory_bounded() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    let oplog = manager.get_or_create_oplog_result("docs").unwrap();
+    // Keep 256 MiB of payload history on disk, with a small task-ID set.
+    for batch in 0..64 {
+        let rows:Vec<_>=(0..64).map(|number|("delete".to_string(),serde_json::json!({"objectID":format!("{batch}-{number}"),"_flapjack_task_id":format!("task-{batch}"),"padding":"x".repeat(65536)}))).collect();
+        oplog.append_batch(&rows).unwrap();
+    }
+    crate::index::oplog::write_committed_seq(&root.path().join("docs"), 4096).unwrap();
+    manager.drain_all_write_queues().await.unwrap();
+    // Calibrate the meter against the broken materializing implementation.
+    let (history, materialized_peak) = crate::test_memory::measure(|| oplog.read_since(0).unwrap());
+    assert!(
+        materialized_peak > 200 * 1024 * 1024,
+        "negative control failed: {materialized_peak}"
+    );
+    drop(history);
+    for flag in ["0", "1"] {
+        let _flag = TestEnvVarGuard::set("FLAPJACK_HA_S3_LOG", flag);
+        let (queue, peak) = crate::test_memory::measure(|| {
+            manager.get_or_create_write_queue("docs", &index).unwrap()
+        });
+        assert!(
+            peak < 64 * 1024 * 1024,
+            "queue retained history: {peak} bytes; flag={flag}"
+        );
+        eprintln!("history materialization peak={materialized_peak}; queue recreation peak={peak}; flag={flag}");
+        drop(queue);
+        manager.drain_all_write_queues().await.unwrap();
+    }
+}
+
+#[cfg(feature = "s3-snapshots")]
+#[tokio::test]
+#[serial_test::serial]
+async fn revision_ha_reopen_skips_committed_history() {
+    revision_ha_reopen_case(false).await;
+}
+
+#[cfg(feature = "s3-snapshots")]
+#[tokio::test]
+#[serial_test::serial]
+async fn revision_ha_reopen_replays_only_uncommitted_suffix() {
+    revision_ha_reopen_case(true).await;
+}
+
+#[cfg(feature = "s3-snapshots")]
+async fn revision_ha_reopen_case(tail: bool) {
+    let _flag = TestEnvVarGuard::set("FLAPJACK_HA_S3_LOG", "1");
+    let _bucket = TestEnvVarGuard::set("FLAPJACK_S3_BUCKET", "local-test");
+    let _region = TestEnvVarGuard::set("FLAPJACK_S3_REGION", "us-east-1");
+    let _endpoint = TestEnvVarGuard::set("FLAPJACK_S3_ENDPOINT", "http://127.0.0.1:1");
+    let _identities =
+        TestEnvVarGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"other":"identity"}"#);
+    let root = tempfile::tempdir().unwrap();
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    manager.create_tenant("other").unwrap();
+    let oplog = manager.get_or_create_oplog_result("docs").unwrap();
+    for segment in 0..4 {
+        let rows: Vec<_> = (0..1000)
+            .map(|number| {
+                (
+                    "delete".to_string(),
+                    serde_json::json!({"objectID":format!("{segment}-{number}")}),
+                )
+            })
+            .collect();
+        oplog.append_batch(&rows).unwrap();
+        oplog.rotate_segment_for_test().unwrap();
+    }
+    if tail {
+        oplog.append_batch(&[("upsert".into(),serde_json::json!({"objectID":"tail","body":{"_id":"tail","value":"recovered"},"_flapjack_origin_seq":4001}))]).unwrap();
+    }
+    crate::index::oplog::write_committed_seq(&root.path().join("docs"), 4000).unwrap();
+    manager
+        .enable_ha_log(
+            crate::index::ha_log::HaLogConfig::from_env()
+                .unwrap()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let guard = manager.quiesce_tenant(&"docs".to_string()).await.unwrap();
+    drop(guard);
+    let path = root.path().join("docs/oplog");
+    crate::index::oplog::take_scan_rows_for_test(&path);
+    manager.create_tenant("docs").unwrap();
+    let scanned = crate::index::oplog::take_scan_rows_for_test(&path);
+    let reopened = manager.get_existing_oplog("docs").unwrap().unwrap();
+    let parsed = reopened.take_read_segments();
+    eprintln!("reopen scan_existing rows={scanned}; bounded recovery segments={parsed}");
+    assert_eq!(
+        scanned,
+        if tail { 4001 } else { 4000 },
+        "count the open scan itself"
+    );
+    manager.graceful_shutdown().await;
+    if tail {
+        assert!(parsed <= 1, "reopen parsed committed history: {parsed}");
+        assert_eq!(
+            manager
+                .get_document("docs", "tail")
+                .unwrap()
+                .unwrap()
+                .fields
+                .get("value"),
+            Some(&crate::types::FieldValue::Text("recovered".into()))
+        );
+    } else {
+        assert_eq!(parsed, 0, "reopen parsed committed history");
+    }
+}

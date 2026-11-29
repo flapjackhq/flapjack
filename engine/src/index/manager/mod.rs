@@ -135,6 +135,8 @@ pub fn validate_index_name(name: &str) -> Result<()> {
 /// ```
 pub struct IndexManager {
     pub base_path: PathBuf,
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) ha_log: OnceLock<Arc<crate::index::ha_log::HaLog>>,
     node_id: String,
     pub(crate) loaded: DashMap<TenantId, Arc<Index>>,
     tenant_load_locks: DashMap<TenantId, Arc<std::sync::Mutex<()>>>,
@@ -234,6 +236,8 @@ impl IndexManager {
             let task_retention = Arc::new(TaskRetention::new());
             IndexManager {
                 base_path: base_path.as_ref().to_path_buf(),
+                #[cfg(feature = "s3-snapshots")]
+                ha_log: OnceLock::new(),
                 node_id: node_id.into(),
                 loaded: DashMap::new(),
                 tenant_load_locks: DashMap::new(),

@@ -329,6 +329,10 @@ pub struct TaskInfo {
     pub(crate) explicit_delete_term_count: usize,
     #[serde(skip)]
     pub(crate) document_write_delete_term_count: usize,
+    // Populated only by successful durable finalization, for this task's own
+    // rows. A high uploader watermark cannot fabricate task-specific evidence.
+    #[serde(skip)]
+    pub(crate) committed_oplog_seqs: Option<std::sync::Arc<[u64]>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -360,6 +364,7 @@ impl TaskInfo {
             created_at: std::time::SystemTime::now(),
             explicit_delete_term_count: 0,
             document_write_delete_term_count: 0,
+            committed_oplog_seqs: None,
         }
     }
 }

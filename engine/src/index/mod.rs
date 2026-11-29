@@ -1,6 +1,8 @@
 //! Stub summary for mod.rs.
 pub mod document;
 pub mod facet_translation;
+#[cfg(feature = "s3-snapshots")]
+pub mod ha_log;
 pub mod index_metadata;
 pub mod manager;
 pub mod memory;

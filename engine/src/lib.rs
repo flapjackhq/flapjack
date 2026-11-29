@@ -119,3 +119,6 @@ mod integ_tests;
 pub fn init_from_env() {
     std::env::var("FLAPJACK_MAX_BUFFER_MB").ok();
 }
+
+#[cfg(test)]
+mod test_memory;

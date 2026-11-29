@@ -1078,12 +1078,20 @@ pub(crate) fn create_write_queue(
     }
     let committed_seq =
         crate::index::oplog::read_committed_seq(ctx.base_path.join(&ctx.tenant_id).as_path());
-    let applied_task_ids = ctx
-        .oplog
-        .as_ref()
-        .map(|oplog| oplog.committed_task_ids(committed_seq))
-        .transpose()?
-        .unwrap_or_default();
+    // The queue has not been published to admission yet. If its durable
+    // admission directory is empty, HA has no tasks to reconcile against old
+    // rows. Keep ordinary callers' scan/reconciliation behavior unchanged.
+    let empty_ha_admission = std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
+        && ctx.admission_store.load_records()?.is_empty();
+    let applied_task_ids = if empty_ha_admission {
+        Default::default()
+    } else {
+        ctx.oplog
+            .as_ref()
+            .map(|oplog| oplog.committed_task_ids(committed_seq))
+            .transpose()?
+            .unwrap_or_default()
+    };
     let replay_records = reconcile_records(ctx.admission_store.as_ref(), &applied_task_ids)?;
     for record in &replay_records {
         let task = record.task_info();

@@ -17,8 +17,9 @@ WORKDIR /app
 ARG FLAPJACK_BUILD_REVISION
 ENV FLAPJACK_BUILD_REVISION=${FLAPJACK_BUILD_REVISION}
 
+# The toolchain file selects the pinned compiler instead of the bundled default.
 # Copy manifests
-COPY engine/Cargo.toml engine/Cargo.lock ./
+COPY engine/Cargo.toml engine/Cargo.lock engine/rust-toolchain.toml ./
 COPY engine/build.rs ./build.rs
 
 # Copy workspace crates

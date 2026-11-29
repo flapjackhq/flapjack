@@ -920,6 +920,13 @@ impl IntoResponse for FlapjackError {
         };
 
         let mut response = (status, Json(error_response)).into_response();
+        if matches!(self, FlapjackError::WriteAckTimeout)
+            && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
+        {
+            response
+                .headers_mut()
+                .insert("x-flapjack-write-ambiguous", "true".parse().unwrap());
+        }
         if let Some(retry_after) = self.retry_after() {
             let retry_after = retry_after
                 .as_secs()

@@ -207,6 +207,9 @@ pub async fn export_snapshot(
         Ok(quiesce) => quiesce,
         Err(error) => return internal_error("Export quiesce failed", error),
     };
+    if let Err(error) = state.manager.checkpoint_ha_snapshot(&index_name).await {
+        return internal_error("HA checkpoint failed", error);
+    }
 
     // Synchronous gzip+tar I/O is moved off the tokio worker pool so it
     // cannot starve sibling async tasks (health checks, task polling) on
@@ -300,6 +303,7 @@ pub async fn import_snapshot(
     ),
     responses(
         (status = 200, description = "Snapshot uploaded to S3", body = serde_json::Value),
+        (status = 400, description = "HA snapshot exceeds the single-PUT limit or uses an unsupported configuration"),
         (status = 503, description = "S3 not configured"),
         (status = 404, description = "Index not found"),
         (status = 500, description = "Snapshot upload or retention failed")
@@ -312,6 +316,15 @@ pub async fn snapshot_to_s3(
     State(state): State<Arc<AppState>>,
     ValidatedIndexName(index_name): ValidatedIndexName,
 ) -> Response {
+    if state.manager.ha_log().is_some() {
+        return match crate::ha_log::snapshot_to_s3(&state.manager, &index_name).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error @ flapjack::error::FlapjackError::InvalidDocument(_)) => {
+                error.into_response()
+            }
+            Err(error) => internal_error("HA snapshot failed", error),
+        };
+    }
     let s3_config = match s3_config_or_error(
         "S3 not configured. Set FLAPJACK_S3_BUCKET and FLAPJACK_S3_REGION.",
     ) {

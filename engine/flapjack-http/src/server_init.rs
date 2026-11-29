@@ -448,6 +448,27 @@ async fn initialize_s3(
     manager: &Arc<IndexManager>,
     mutation_fence: &pause_registry::GlobalMutationFence,
 ) -> Result<(Option<flapjack::index::s3::S3Config>, Option<u64>), std::io::Error> {
+    if let Some(config) =
+        flapjack::index::ha_log::HaLogConfig::from_env().map_err(std::io::Error::other)?
+    {
+        flapjack::index::snapshot::cleanup_ha_work_files(data_dir)
+            .map_err(std::io::Error::other)?;
+        crate::ha_log::reject_replica_configuration(manager).map_err(std::io::Error::other)?;
+        crate::ha_log::restore_empty_indexes(manager, &config)
+            .await
+            .map_err(std::io::Error::other)?;
+        crate::ha_log::reject_replica_configuration(manager).map_err(std::io::Error::other)?;
+        let s3 = config.s3.clone();
+        manager
+            .enable_ha_log(config)
+            .await
+            .map_err(std::io::Error::other)?;
+        let interval = std::env::var("FLAPJACK_SNAPSHOT_INTERVAL")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| *s > 0);
+        return Ok((Some(s3), interval));
+    }
     if let Some(config) = flapjack::index::s3::S3Config::from_env() {
         if mutation_fence.status().await.is_none() {
             let _mutation_permit = mutation_fence.admit_mutation().await.map_err(|_| {

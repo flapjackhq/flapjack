@@ -50,7 +50,7 @@ impl S3Config {
         })
     }
 
-    fn region(&self) -> Result<Region> {
+    pub(crate) fn region(&self) -> Result<Region> {
         match &self.endpoint {
             Some(ep) => Ok(Region::Custom {
                 region: self.region.clone(),
@@ -112,6 +112,17 @@ fn optional_kms_key_id_from_env() -> Result<Option<String>> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(s3_error("Invalid FLAPJACK_S3_SSE_KMS_KEY_ID", error)),
     }
+}
+
+/// Share the existing bucket encryption policy with HA log and snapshot-note
+/// uploads, including buckets that require an explicit SSE header.
+pub(crate) fn upload_encryption_headers() -> Result<Vec<(&'static str, String)>> {
+    let sse = SnapshotServerSideEncryption::from_env()?;
+    let mut headers = vec![(SSE_HEADER, sse.algorithm().to_string())];
+    if let Some(key) = sse.kms_key_id() {
+        headers.push((SSE_KMS_KEY_ID_HEADER, key.to_string()));
+    }
+    Ok(headers)
 }
 
 pub async fn upload_snapshot(config: &S3Config, index_name: &str, data: &[u8]) -> Result<String> {

@@ -1,0 +1,2 @@
+botocore==1.42.97
+psutil==7.2.2

@@ -17,6 +17,7 @@ vector-search-local = ["vector-search", "flapjack/vector-search-local"]
 fault-injection = ["flapjack/fault-injection"]
 
 [dependencies]
+tempfile = "3"
 flapjack = { path = "..", default-features = false, features = ["axum-support", "s3-snapshots", "openapi", "analytics", "decompound"] }
 flapjack-replication = { path = "../flapjack-replication" }
 flapjack-ssl = { path = "../flapjack-ssl" }

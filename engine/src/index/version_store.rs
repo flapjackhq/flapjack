@@ -621,6 +621,22 @@ mod tests {
     use crate::index::oplog::OpLogReceipt;
     use tempfile::TempDir;
 
+    #[test]
+    fn revision_version_store_publication_uses_full_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let store = VersionStore::open(root.path()).unwrap();
+        let synchronous: i64 = store
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        let journal: String = store
+            .connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2);
+        assert_eq!(journal, "delete");
+    }
+
     fn assert_record(store: &VersionStore, expected: &VersionRecord) {
         assert_eq!(
             store.get("object-1").unwrap().as_ref(),

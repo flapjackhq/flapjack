@@ -507,6 +507,11 @@ fn truncate_committed_oplog(
     oplog: &crate::index::oplog::OpLog,
     committed_seq: u64,
 ) -> crate::error::Result<()> {
+    // Slice 1 has no cleanup protocol. Never retire an unuploaded committed row
+    // (or the exact task evidence an HTTP waiter still needs).
+    if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1") {
+        return Ok(());
+    }
     let retention = oplog_retention();
     if committed_seq >= retention {
         let before_seq = committed_seq.saturating_sub(retention).saturating_add(1);
@@ -565,7 +570,15 @@ pub(super) fn mark_task_succeeded(
     prepared: &PreparedWriteOperation,
 ) {
     let (total_rejected, rejected_documents) = prepared.finalized_rejections();
+    let sequences = (std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")).then(|| {
+        prepared
+            .oplog_receipts
+            .iter()
+            .map(|receipt| receipt.seq)
+            .collect::<std::sync::Arc<[u64]>>()
+    });
     tasks.alter(&prepared.task_id, |_, mut task| {
+        task.committed_oplog_seqs = sequences.clone();
         task.status = TaskStatus::Succeeded;
         task.indexed_documents = prepared.indexed_document_count();
         task.rejected_documents = rejected_documents.clone();
@@ -573,6 +586,7 @@ pub(super) fn mark_task_succeeded(
         task
     });
     tasks.alter(&prepared.numeric_id, |_, mut task| {
+        task.committed_oplog_seqs = sequences.clone();
         task.status = TaskStatus::Succeeded;
         task.indexed_documents = prepared.indexed_document_count();
         task.rejected_documents = rejected_documents.clone();

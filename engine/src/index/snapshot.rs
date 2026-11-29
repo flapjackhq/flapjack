@@ -295,12 +295,143 @@ pub fn import_from_bytes_with_key(
     Ok(())
 }
 
+/// Reject the unsupported whole-message envelope before HA startup does I/O.
+pub fn validate_ha_encryption_config() -> Result<()> {
+    if std::env::var_os(SNAPSHOT_KEY_FILE_ENV).is_some() {
+        return Err(FlapjackError::InvalidDocument("HA streaming does not support the FJSNAPE1 whole-message encrypted envelope; a chunk-authenticated format is required".into()));
+    }
+    Ok(())
+}
+
+/// Called once at startup, before restore or upload workers can own these names.
+/// Only tempfile's exact HA prefixes plus its six-character random suffix match.
+/// Never traverse a symlink or remove arbitrary similarly named user files.
+pub fn cleanup_ha_work_files(volume: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(volume)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let owned = [
+            ".tmp-ha-export-tree-",
+            ".tmp-ha-export-",
+            ".tmp-ha-download-",
+            ".tmp-ha-restore-",
+        ]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+        });
+        if !owned {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    File::open(volume)?.sync_all()?;
+    Ok(())
+}
+
+/// HA-only disk-backed snapshot. The existing whole-message AEAD format cannot
+/// use this bounded-memory API; never silently export plaintext with a key set.
+pub fn export_ha_to_file(index_path: &Path) -> Result<tempfile::NamedTempFile> {
+    validate_ha_encryption_config()?;
+    let volume = index_path
+        .parent()
+        .ok_or_else(|| FlapjackError::Io("index has no data volume".into()))?;
+    let staged = tempfile::Builder::new()
+        .prefix(".tmp-ha-export-tree-")
+        .tempdir_in(volume)?;
+    copy_dir_recursive(index_path, staged.path())?;
+    let mut output = tempfile::Builder::new()
+        .prefix(".tmp-ha-export-")
+        .tempfile_in(volume)?;
+    let encoder = GzEncoder::new(
+        std::io::BufWriter::new(output.as_file_mut()),
+        Compression::fast(),
+    );
+    let mut archive = Builder::new(encoder);
+    archive.append_dir_all(".", staged.path())?;
+    let mut writer = archive.into_inner()?.finish()?;
+    std::io::Write::flush(&mut writer)?;
+    drop(writer);
+    output.as_file().sync_all()?;
+    let mut archive = Archive::new(GzDecoder::new(std::io::BufReader::new(File::open(
+        output.path(),
+    )?)));
+    validate_archive_entries(&mut archive)?;
+    Ok(output)
+}
+
+/// Validate the entire file before extracting, preserving the traversal/link
+/// guard without buffering the compressed archive or its plaintext in memory.
+pub fn import_ha_from_file(source: &Path, destination: &Path) -> Result<()> {
+    let mut file = File::open(source)?;
+    let mut magic = [0; 8];
+    let read = file.read(&mut magic)?;
+    if read == magic.len() && &magic == SNAPSHOT_ENCRYPTION_MAGIC {
+        return Err(FlapjackError::InvalidDocument("HA streaming cannot read the FJSNAPE1 whole-message encrypted envelope; a chunk-authenticated format is required".into()));
+    }
+    let mut archive = Archive::new(GzDecoder::new(std::io::BufReader::new(File::open(source)?)));
+    validate_archive_entries(&mut archive)?;
+    std::fs::create_dir_all(destination)?;
+    Archive::new(GzDecoder::new(std::io::BufReader::new(File::open(source)?)))
+        .unpack(destination)?;
+    sync_ha_tree(destination)?;
+    Ok(())
+}
+
+/// Sync the staged generation before publication, including the version DB and
+/// directory entries. The caller must already have stopped its writers.
+pub fn sync_ha_tree(path: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_ha_tree(&entry.path())?;
+        } else {
+            File::open(entry.path())?.sync_all()?;
+        }
+    }
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::version_store::{VersionRecord, VersionStore};
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn revision_file_snapshot_roundtrip_uses_data_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("index");
+        fs::create_dir(&index).unwrap();
+        fs::write(index.join("control"), b"file snapshot").unwrap();
+        let file = export_ha_to_file(&index).unwrap();
+        assert_eq!(file.path().parent(), Some(root.path()));
+        let restored = root.path().join("restored");
+        import_ha_from_file(file.path(), &restored).unwrap();
+        assert_eq!(
+            fs::read(restored.join("control")).unwrap(),
+            b"file snapshot"
+        );
+    }
+
+    #[test]
+    fn revision_file_snapshot_rejects_encrypted_envelope() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("encrypted");
+        fs::write(&archive, b"FJSNAPE1encrypted").unwrap();
+        let error = import_ha_from_file(&archive, &root.path().join("out")).unwrap_err();
+        assert!(error.to_string().contains("FJSNAPE1"));
+        assert!(!root.path().join("out").exists());
+    }
 
     const LEGACY_WRITER_TEMP_NAMES: [&str; 8] = [
         ".stopwords.tmp",

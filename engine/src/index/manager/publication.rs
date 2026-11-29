@@ -2922,6 +2922,9 @@ fn is_known_tenant_file(relative_path: &Path) -> bool {
         || relative_path == Path::new(super::config::RULES_FILE)
         || relative_path == Path::new(super::config::SYNONYMS_FILE)
         || relative_path == Path::new(crate::index::oplog::COMMITTED_SEQ_FILE)
+        // Checkpoint-bound experimental HA evidence travels with the index.
+        || relative_path == Path::new("ha-log-state.json")
+        || relative_path == Path::new("ha-snapshot.json")
         || relative_path
             == Path::new(
                 crate::index::write_queue::backpressure::WRITE_BACKPRESSURE_PAUSE_FILE_NAME,

@@ -128,6 +128,9 @@ fn enabled_core_features_excludes_umbrella_and_reports_concrete_features() {
         "openapi",
         "s3-snapshots",
     ];
+    if cfg!(feature = "fault-injection") {
+        expected.push("fault-injection");
+    }
     if cfg!(feature = "memory-stats") {
         expected.push("memory-stats");
     }
@@ -158,10 +161,19 @@ fn enabled_core_features_from_env_preserves_canonical_order() {
             "CARGO_FEATURE_VECTOR_SEARCH"
                 | "CARGO_FEATURE_ANALYTICS"
                 | "CARGO_FEATURE_AXUM_SUPPORT"
+                | "CARGO_FEATURE_FAULT_INJECTION"
         )
     });
 
-    assert_eq!(features, vec!["analytics", "axum-support", "vector-search"]);
+    assert_eq!(
+        features,
+        vec![
+            "analytics",
+            "axum-support",
+            "fault-injection",
+            "vector-search"
+        ]
+    );
 }
 
 #[test]

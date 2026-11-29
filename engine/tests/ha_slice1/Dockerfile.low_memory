@@ -1,0 +1,6 @@
+# Local Linux acceptance tools. The source and named cargo cache are mounted.
+FROM rust:1.95.0-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake clang libclang-dev pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work/engine

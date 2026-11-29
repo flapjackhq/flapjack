@@ -198,7 +198,10 @@ fn build_router_with_resource_bounds(
     };
 
     apply_middleware(
-        app,
+        app.layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::ha_log::scope_guard,
+        )),
         state,
         trusted_proxy_matcher,
         authentication,
@@ -1102,6 +1105,10 @@ fn apply_middleware(
 ) -> Router {
     let max_body_mb: usize =
         max_body_mb_from_value(std::env::var("FLAPJACK_MAX_BODY_MB").ok().as_deref());
+    let ha_snapshot_timeout = state
+        .manager
+        .ha_log()
+        .map(|log| log.config.snapshot_timeout);
     let security_header_policy = SecurityHeaderPolicy::from_env();
     let mutation_fence = state.global_mutation_fence.clone();
 
@@ -1173,9 +1180,24 @@ fn apply_middleware(
         .layer(GlobalConcurrencyLimitLayer::new(
             resource_bounds.max_concurrent_requests,
         ))
-        .layer(middleware::from_fn(move |request, next| {
-            enforce_request_timeout(request, next, resource_bounds.request_timeout)
-        }))
+        .layer(middleware::from_fn(
+            move |request: Request<axum::body::Body>, next: middleware::Next| {
+                let timeout = if request.method() == Method::POST
+                    && request.uri().path().starts_with("/1/indexes/")
+                    && request.uri().path().ends_with("/snapshot")
+                {
+                    // Export, checkpoint, blob and note each retain a bounded
+                    // snapshot budget; the generic five-minute HTTP deadline must
+                    // not truncate a valid long snapshot transfer.
+                    ha_snapshot_timeout
+                        .map(|timeout| timeout.saturating_mul(4))
+                        .unwrap_or(resource_bounds.request_timeout)
+                } else {
+                    resource_bounds.request_timeout
+                };
+                enforce_request_timeout(request, next, timeout)
+            },
+        ))
         .layer(middleware::from_fn(ensure_json_errors))
         .layer(build_profile_cors_layer(&config.cors_mode, api_profile))
         // CORS short-circuits valid preflights, so this profile gate must wrap

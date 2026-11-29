@@ -11,6 +11,7 @@ mod dashboard_build;
 pub mod dto;
 pub mod filter_parser;
 pub mod geoip;
+pub(crate) mod ha_log;
 pub mod handlers;
 pub mod idempotency;
 pub mod latency_middleware;
