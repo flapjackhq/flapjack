@@ -40,6 +40,12 @@ class PinnedRustCache(unittest.TestCase):
                 if 'Swatinem/rust-cache@' not in step:
                     continue
                 with self.subTest(workflow=workflow.name, step=step.splitlines()[0]):
+                    policy = re.search(r'(?m)^          save-if: (.+)$', step)
+                    allowed = {"false", "${{ github.ref == 'refs/heads/main' }}"}
+                    if workflow.name == 'release.yml':
+                        allowed.add("${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}")
+                    self.assertIsNotNone(policy, 'Rust dependency caches require an explicit writer policy')
+                    self.assertIn(policy.group(1), allowed, 'PR and candidate refs must remain restore-only')
                     self.assertFalse(
                         re.search(r'(?m)^          shared-key:', step)
                         and re.search(r'(?m)^          key:', step),
