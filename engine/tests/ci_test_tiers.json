@@ -20,6 +20,7 @@
     ".github/workflows/union.yml#check-repo",
     ".github/workflows/private-ci.yml#rust-all",
     ".github/workflows/ci-red.yml#record",
+    ".github/workflows/candidate-lifecycle.yml#cancel",
     ".github/workflows/ci.yml#rust-validation",
     ".github/workflows/ci.yml#validation-status"
   ],
@@ -41,7 +42,9 @@
       "required_fragments": [
         "python3 engine/tests/test_ci_test_tiers.py --verify",
         "python3 engine/tests/test_extract_candidate_binary.py",
-        "bash engine/tests/ci_test_timeout_cap_acceptance.sh"
+        "bash engine/tests/ci_test_timeout_cap_acceptance.sh",
+        "python3 engine/tests/test_release_candidate_ci.py",
+        "python3 engine/tests/test_release_pipeline_scheduling.py"
       ],
       "risks": ["test_harness_integrity"]
     },
@@ -154,6 +157,13 @@
       "owner_jobs": [".github/workflows/union.yml#rust-in-process-union"],
       "required_fragments": ["cargo test --workspace --no-fail-fast"],
       "risks": ["union"]
+    },
+    {
+      "id": "release_build_measurement",
+      "minimum_tier": "manual_evidence",
+      "owner_jobs": [".github/workflows/release-build-validation.yml#build"],
+      "required_fragments": ["package/build_release_artifact --published-predecessors public-all", "contents: read", "actions/upload-artifact@"],
+      "risks": ["release"]
     },
     {
       "id": "release_pipeline",

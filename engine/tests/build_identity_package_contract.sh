@@ -898,6 +898,11 @@ require_tools
 TMP_ROOT="$(mktemp -d)"
 
 case "${1:-}" in
+  --rosetta-only)
+    assert_rosetta_manifest_contract
+    log "Rosetta preserves native packaging and refuses failed or mismatched execution"
+    exit 0
+    ;;
   --foreign-target-only)
     assert_foreign_target_manifest_contract "$PACKAGE_HELPER" "foreign_target"
     assert_compatibility_contract_rejects_ambiguous_claims

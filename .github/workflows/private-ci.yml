@@ -44,6 +44,15 @@ jobs:
         run: python3 engine/tests/test_dashboard_e2e_backend_contract.py
       - name: Published predecessor selection contracts
         run: python3 engine/tests/test_release_predecessors.py
+      - name: Candidate-tree CI preflight contract
+        run: python3 engine/tests/test_release_candidate_ci.py
+
+      - name: Docker release scheduling contract
+        run: python3 engine/tests/test_release_pipeline_scheduling.py
+
+      - name: Rosetta release packaging contract
+        run: bash engine/tests/build_identity_package_contract.sh --rosetta-only
+
       - name: Rust test routing
         id: paths
         env:

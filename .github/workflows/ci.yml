@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       source-ref:
-        description: 'Exact private commit to validate with the full sharded Rust suite'
+        description: 'Exact private commit SHA selected for sharded validation'
         type: string
         required: true
   push:
@@ -18,6 +18,10 @@ on:
 # never by pull_request code from an untrusted fork.
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/public-candidate/') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/public-candidate/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -81,6 +85,9 @@ jobs:
       - name: Published predecessor selection contracts
         run: python3 engine/tests/test_release_predecessors.py
 
+      - name: Rosetta release packaging contract
+        run: bash engine/tests/build_identity_package_contract.sh --rosetta-only
+
       - name: GHCR publish preflight contract
         run: bash engine/tests/test_ghcr_publish_preflight.sh
 
@@ -103,6 +110,12 @@ jobs:
       # editing it) and only the copy without the token was reached second; staging run
       # 31213083385 is the specimen. test_dashboard_e2e_backend_contract.py now fails a
       # duplicated step name so an addition-instead-of-edit cannot land silently again.
+      - name: Docker release scheduling contract
+        run: python3 engine/tests/test_release_pipeline_scheduling.py
+
+      - name: Candidate-tree CI preflight contract
+        run: python3 engine/tests/test_release_candidate_ci.py
+
       - name: Release CI-status preflight contract
         run: GH_TOKEN="${{ github.token }}" bash engine/tests/test_release_ci_status_preflight.sh
 
