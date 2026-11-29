@@ -594,8 +594,9 @@ assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "build" '^  
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^    needs:[[:space:]]*build$' "shards wait for successful archive construction"
 for job in build test; do
   assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: rust-tests-\$\{\{ inputs\.workspace && '\''workspace'\'' \|\| inputs\.lane \}\}$' "archive producer and consumer bind the same feature-lane artifact in '$job'"
-  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]+sudo apt-get clean$' "'$job' preserves the original free-disk setup"
+  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]+sudo apt-get clean$' "'$job' retains its conditional free-disk command"
 done
+assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^        if: inputs.workspace \|\| inputs.lane == .vector.$' "vector and workspace shards retain required free-disk setup"
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^[[:space:]]*tool:[[:space:]]*cargo-audit,cargo-deny[[:space:]]*$' "shards install cargo-audit and cargo-deny before security tests"
 assert_named_step_order_in_job "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" "Install audit tools used by security tests" "Run the complete shard from the archive"
 
