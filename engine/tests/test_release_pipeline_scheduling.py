@@ -1,4 +1,5 @@
 """Exercise release publication decisions against the actual workflow graph."""
+import fnmatch
 import importlib.util
 from pathlib import Path
 import re
@@ -20,6 +21,27 @@ class DockerScheduling(unittest.TestCase):
         self.assertEqual(parser._job_needs(self.jobs["docker_prepare"]), {
             "validate_release_version", "ghcr_publish_preflight", "release_ci_status_preflight",
         })
+
+    def test_release_download_selects_engine_packages_without_build_records(self):
+        targets = re.findall(r"^          - target: (\S+)$", self.jobs["build"], re.MULTILINE)
+        self.assertEqual(len(targets), 5)
+        packages = {"flapjack-" + target for target in targets}
+        inventory = packages | {
+            "release-predecessors",
+            "flapjackhq~flapjack~V4EHK0.dockerbuild",
+            "flapjackhq~flapjack~O5MKEX.dockerbuild",
+        }
+        steps = re.findall(
+            r"^      - uses: actions/download-artifact@[^\n]+\n(.*?)(?=^      - |\Z)",
+            self.jobs["release"], re.MULTILINE | re.DOTALL,
+        )
+        self.assertEqual(len(steps), 1)
+        pattern = re.search(r"^          pattern: (.+)$", steps[0], re.MULTILINE)
+        selected = inventory
+        if pattern:
+            glob = pattern[1].strip("\"'")
+            selected = {name for name in inventory if fnmatch.fnmatchcase(name, glob)}
+        self.assertEqual(selected, packages)
 
     def test_stable_tags_require_release_even_when_candidate_images_are_ready(self):
         job = self.jobs["docker_promote_stable"]

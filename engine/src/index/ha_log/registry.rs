@@ -29,6 +29,23 @@ impl IndexRegistration {
             ));
         }
         validate_prefix(&self.prefix)?;
+        if self.bucket.is_empty()
+            || !self
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || self.region.is_empty()
+            || !self
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(invalid(
+                "bucket and region must be nonempty safe components",
+            ));
+        }
+        validate_prefix(&self.bucket)
+            .map_err(|_| invalid("bucket must be a safe path component"))?;
         Ok(())
     }
 
@@ -79,6 +96,33 @@ impl Registry {
 }
 
 impl HaLogConfig {
+    /// Share transport only when the destination is unchanged. Credentials are
+    /// still loaded per request, and traffic counters remain engine-wide.
+    pub(super) fn for_registration(&self, registration: &IndexRegistration) -> Self {
+        let mut config = self.clone();
+        if !registration.matches_engine(self) {
+            config.pool = Arc::new(std::sync::OnceLock::new());
+        }
+        config.s3.bucket_name = registration.bucket.clone();
+        config.s3.region = registration.region.clone();
+        config.prefix = registration.prefix.clone();
+        config.identities = BTreeMap::from([(
+            registration.tenant_id.clone(),
+            registration.identity.clone(),
+        )]);
+        config.startup_registry = None;
+        config
+    }
+
+    /// Startup restore uses the same destination derivation as live membership.
+    pub fn startup_index_config(&self, tenant: &str) -> Result<Self> {
+        self.startup_registry
+            .as_ref()
+            .and_then(|registry| registry.indexes.get(tenant))
+            .map(|stored| self.for_registration(&stored.configuration))
+            .ok_or_else(|| invalid("startup registration was not prepared"))
+    }
+
     /// Called before startup restore. Explicit local removals suppress stale
     /// bootstrap entries until a new POST; new bootstrap names still work.
     pub fn prepare_registrations(&mut self, base: &Path) -> Result<()> {
@@ -129,13 +173,12 @@ impl HaLogConfig {
             let config = &stored.configuration;
             config.validate()?;
             if config.tenant_id != *tenant
-                || !config.matches_engine(self)
                 || uuid::Uuid::parse_str(&stored.generation).is_err()
                 || !identities.insert(config.identity.clone())
                 || registry.suppressed_bootstrap.contains(tenant)
             {
                 return Err(invalid(
-                    "persisted registration identity or storage mismatch",
+                    "invalid persisted registration identity or generation",
                 ));
             }
         }
@@ -246,11 +289,6 @@ impl HaLog {
         request: IndexRegistration,
     ) -> Result<RegistrationOutcome> {
         request.validate()?;
-        if !request.matches_engine(&self.config) {
-            return Ok(RegistrationOutcome::Conflict(
-                "storage must match this engine until per-index storage is enabled",
-            ));
-        }
         let _serial = self.registration_gate.lock().await;
         if let Some(context) = self.index_context(&request.tenant_id) {
             if context.stopped() {
