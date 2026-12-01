@@ -469,8 +469,9 @@ async fn initialize_s3(
         let interval = std::env::var("FLAPJACK_SNAPSHOT_INTERVAL")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .filter(|s| *s > 0);
-        return Ok((Some(s3), interval));
+            .filter(|s| *s > 0)
+            .unwrap_or(60);
+        return Ok((Some(s3), Some(interval)));
     }
     if let Some(config) = flapjack::index::s3::S3Config::from_env() {
         if mutation_fence.status().await.is_none() {
@@ -668,6 +669,41 @@ mod tests {
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    #[serial_test::serial]
+    async fn slice3_runtime_snapshot_duty_keeps_scheduler_available_without_boot_interval() {
+        use crate::test_helpers::{EnvVarRestoreGuard, ENV_MUTEX};
+        let _env = ENV_MUTEX.lock().unwrap();
+        let _ha = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_LOG", "1");
+        let _bucket = EnvVarRestoreGuard::set("FLAPJACK_S3_BUCKET", "local-scheduler-test");
+        let _region = EnvVarRestoreGuard::set("FLAPJACK_S3_REGION", "us-east-1");
+        let _endpoint = EnvVarRestoreGuard::set("FLAPJACK_S3_ENDPOINT", "http://127.0.0.1:9");
+        let _identities = EnvVarRestoreGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", "{}");
+        for (configured, expected) in [(None, 60), (Some("0"), 60), (Some("7"), 7)] {
+            let _interval = match configured {
+                Some(value) => EnvVarRestoreGuard::set("FLAPJACK_SNAPSHOT_INTERVAL", value),
+                None => EnvVarRestoreGuard::remove("FLAPJACK_SNAPSHOT_INTERVAL"),
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let manager = flapjack::IndexManager::new(tmp.path());
+            let fence = crate::pause_registry::GlobalMutationFence::open(tmp.path()).unwrap();
+            // No registered indexes: no network calls are needed to boot an
+            // engine that must accept future runtime snapshot duty changes.
+            let (storage, interval) = super::initialize_s3(tmp.path(), &manager, &fence)
+                .await
+                .unwrap();
+            assert!(storage.is_some());
+            assert!(manager.ha_log().is_some());
+            assert_eq!(
+                interval,
+                Some(expected),
+                "configured interval {configured:?}"
+            );
+            manager.graceful_shutdown().await;
+        }
+    }
 
     #[derive(Clone)]
     struct TestWriter(Arc<Mutex<Vec<u8>>>);

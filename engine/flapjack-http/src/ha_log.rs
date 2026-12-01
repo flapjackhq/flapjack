@@ -131,9 +131,10 @@ pub(crate) async fn restore_empty_indexes(
     manager: &Arc<IndexManager>,
     config: &HaLogConfig,
 ) -> Result<()> {
-    flapjack::index::ha_log::quarantine_marked_indexes(&manager.base_path, config)?;
     for (tenant, identity) in &config.identities {
-        restore_one_index(manager, config, tenant, identity, None).await?;
+        let index_config = config.startup_index_config(tenant)?;
+        flapjack::index::ha_log::quarantine_marked_indexes(&manager.base_path, &index_config)?;
+        restore_one_index(manager, &index_config, tenant, identity, None).await?;
     }
     Ok(())
 }
@@ -397,9 +398,23 @@ pub(crate) async fn snapshot_to_s3(
     let context = log.index_context(tenant).ok_or_else(|| {
         FlapjackError::Forbidden("HA snapshots are not configured for this index".into())
     })?;
+    snapshot_context_to_s3(manager, &context).await
+}
+
+/// Keep the admitted generation and namespace through export and upload. A
+/// scheduled export must never re-resolve its name into a replacement index.
+pub(crate) async fn snapshot_context_to_s3(
+    manager: &Arc<IndexManager>,
+    context: &HaIndexContext,
+) -> Result<serde_json::Value> {
+    let log = manager
+        .ha_log()
+        .ok_or_else(|| invalid("HA log is disabled"))?;
+    let registration = context.registration();
+    let tenant = registration.tenant_id.as_str();
     let config = context.config();
     let quiesce_started = std::time::Instant::now();
-    let (mut note, guard) = log.snapshot_boundary_context(manager, &context).await?;
+    let (mut note, guard) = log.snapshot_boundary_context(manager, context).await?;
     let export_started = std::time::Instant::now();
     let path = manager.base_path.join(tenant);
     let archive = tokio::task::spawn_blocking(move || {
@@ -442,7 +457,7 @@ pub(crate) async fn snapshot_to_s3(
     config
         .create(&format!("{key}.json"), &serde_json::to_vec(&note)?)
         .await?;
-    log.snapshot_published_context(manager, &context, note.clone())
+    log.snapshot_published_context(manager, context, note.clone())
         .await?;
     // Only sealed local segments are trimmed; S3 objects are never deleted here.
     Ok(

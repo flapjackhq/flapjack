@@ -420,6 +420,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: flapjack-*
           merge-multiple: true
 
       - name: Create tag

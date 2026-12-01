@@ -21,12 +21,7 @@ impl IndexUpload {
         registration: IndexRegistration,
         generation: uuid::Uuid,
     ) -> Self {
-        let mut config = base.clone();
-        config.startup_registry = None;
-        config.identities = BTreeMap::from([(
-            registration.tenant_id.clone(),
-            registration.identity.clone(),
-        )]);
+        let config = base.for_registration(&registration);
         Self {
             journal: Mutex::new(Journal::fresh(&registration.identity, &config.prefix)),
             config,

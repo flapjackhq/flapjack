@@ -1506,6 +1506,38 @@ pub(crate) mod tests {
             .any(|(key, _)| key == "uploads"));
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice3_registration_uses_own_storage_and_transport_pool() {
+        let _credentials = Credentials::local();
+        let mut base = config("http://127.0.0.1:9");
+        base.prefix = "global".into();
+        base.bucket().unwrap();
+        let registration = IndexRegistration {
+            tenant_id: "docs".into(),
+            identity: "unique-docs".into(),
+            bucket: "other-bucket".into(),
+            region: "eu-west-1".into(),
+            prefix: "another/prefix".into(),
+            snapshots: false,
+        };
+        let upload = IndexUpload::new(&base, registration.clone(), uuid::Uuid::new_v4());
+        assert_eq!(upload.config.s3.bucket_name, registration.bucket);
+        assert_eq!(upload.config.s3.region, registration.region);
+        assert_eq!(upload.config.prefix, registration.prefix);
+        assert_eq!(upload.config.s3.endpoint, base.s3.endpoint);
+        assert!(!Arc::ptr_eq(&upload.config.pool, &base.pool));
+        assert!(Arc::ptr_eq(&upload.config.traffic, &base.traffic));
+        assert_eq!(
+            upload
+                .config
+                .scoped_key("log/unique-docs/00000000000000000001"),
+            "another/prefix/log/unique-docs/00000000000000000001"
+        );
+        assert_eq!(base.s3.bucket_name, "test");
+        assert_eq!(base.prefix, "global");
+    }
+
     pub(super) fn config(endpoint: &str) -> HaLogConfig {
         HaLogConfig {
             prefix: String::new(),

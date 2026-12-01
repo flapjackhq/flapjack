@@ -155,9 +155,25 @@ With HA enabled, private admin `POST /internal/ha/indexes` accepts `tenant_id`,
 `identity`, `bucket`, `region`, `prefix` and `snapshots` and returns 202 after
 persisting local membership. Restore and following start in the background;
 status remains `restoring` until activation completes. Repeating the same body
-succeeds; only `snapshots` is mutable. Other changes return 409. Until per-index
-storage is enabled, the storage tuple must match this engine's global settings.
-Snapshot duty still follows startup configuration in this revision.
+succeeds; only `snapshots` is mutable. Other changes return 409. Each registration
+uses its own bucket, region and prefix for restore, following, promotion and
+snapshot work. Empty or unsafe bucket/region components are refused before
+membership is persisted. Changing storage requires removing and registering the
+index again. Startup restores from the persisted tuple, including when a local
+tree has been lost. A different destination gets its own transport pool; request
+credential refresh, transfer deadlines and engine-wide traffic counters remain
+shared policy.
+
+The existing global S3 settings are still required to start HA and provide
+defaults for bootstrap identities. They do not override persisted registrations.
+`snapshots` controls scheduled duty per index. With HA on, a positive
+`FLAPJACK_SNAPSHOT_INTERVAL` sets the cadence; absent or zero uses 60 seconds, so
+an initially empty engine can receive snapshot duty later without a restart.
+Bootstrap identities derive their initial flag from a positive interval; the
+stored flag owns duty thereafter. An export admitted while true may finish
+after disable, using its captured registration generation and namespace. Disable
+prevents new scheduled admissions. Manual checkpoint calls remain available
+when the flag is false. With HA off, interval and backup behavior are unchanged.
 
 `DELETE /internal/ha/indexes` accepts `tenant_id` and `identity`, probes the next
 slot, and returns 409 if this engine remains the writer. A follower or superseded
@@ -239,9 +255,11 @@ Status reports role, intent, applied slot/source, age, held state and **engine-w
 S3 request/payload-byte counters (not HTTP/TLS overhead). GET/LIST counters count
 attempts, including error responses; body counters measure attempted request
 payloads and received response payloads. Snapshot notes carry the highest intent.
-Set `FLAPJACK_SNAPSHOT_INTERVAL` only on the snapshot-producing engine, normally
-the follower; both roles observe and verify notes before trimming sealed local
-segments. Follower write refusal is separate from snapshot quiescence.
+Set `snapshots: true` on the snapshot-producing copy, normally a follower, and
+false on the other copies. The interval sets cadence rather than selecting
+indexes. Both roles observe and verify notes in each index's namespace before
+trimming sealed local segments. Follower write refusal is separate from snapshot
+quiescence.
 
 If a running follower falls below a snapshot floor, it holds and persists an
 external rebuild mark. Restart moves its tree to a sibling quarantine directory

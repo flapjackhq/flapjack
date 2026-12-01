@@ -1,5 +1,6 @@
 """Private HA membership changes on a running engine."""
 import json
+import shutil
 import hashlib
 import time
 import threading
@@ -391,3 +392,112 @@ class RegistrationCases:
             metadata.rmdir(); saved.rename(metadata)
         self.assertEqual(self.register(engine, body)[0], 202)
         self.wait_registered(engine, 'other')
+
+    def test_one_follower_uses_two_persisted_bucket_namespaces_after_restart(self):
+        if self.store.real_s3:
+            self.skipTest('two buckets are local-store only')
+        alternate, prefix = self.store.case(self._testMethodName + '-alternate-' + self.identities['docs'])
+        first = self.engine('first', extra_env={'FLAPJACK_HA_INDEX_IDENTITIES': json.dumps({'docs': self.identities['docs']})})
+        second = self.engine('second', extra_env={'FLAPJACK_S3_BUCKET': alternate, 'FLAPJACK_S3_REGION': 'eu-west-1', 'FLAPJACK_HA_S3_PREFIX': prefix,
+            'FLAPJACK_HA_INDEX_IDENTITIES': json.dumps({'second': self.identities['second']})})
+        self.assertEqual(self.batch(first, [{'objectID': 'one', 'marker': 'first-bucket'}])[0], 200)
+        self.assertEqual(self.batch(second, [{'objectID': 'two', 'marker': 'second-bucket'}], 'second')[0], 200)
+        api(first.base, '/1/indexes/docs/snapshot', 'POST', {})
+        api(second.base, '/1/indexes/second/snapshot', 'POST', {})
+        empty = {'FLAPJACK_HA_INDEX_IDENTITIES': None}
+        follower = self.engine(promote=False, extra_env=empty)
+        bodies = [self.registration_body(), {**self.registration_body('second'), 'bucket': alternate, 'region': 'eu-west-1', 'prefix': prefix}]
+        for body in bodies:
+            code, raw, _ = self.register(follower, body)
+            self.assertEqual(code, 202, raw)
+            self.wait_registered(follower, body['tenant_id'])
+        self.assertEqual(api(follower.base, '/1/indexes/docs/one')['marker'], 'first-bucket')
+        self.assertEqual(api(follower.base, '/1/indexes/second/two')['marker'], 'second-bucket')
+        self.assertEqual(self.batch(first, [{'objectID': 'tail', 'marker': 'first-tail'}])[0], 200)
+        self.assertEqual(self.batch(second, [{'objectID': 'tail', 'marker': 'second-tail'}], 'second')[0], 200)
+        # Keep the registry, lose both trees: startup must restore snapshots and
+        # replay from each stored tuple rather than from the engine defaults.
+        follower.close()
+        for tenant in ('docs', 'second'):
+            shutil.rmtree(self.root/'data'/tenant)
+        follower = self.engine(promote=False, extra_env=empty)
+        states = {tenant: self.wait_registered(follower, tenant) for tenant in ('docs', 'second')}
+        for tenant, object_id, marker in [('docs', 'one', 'first-bucket'), ('second', 'two', 'second-bucket'),
+                                          ('docs', 'tail', 'first-tail'), ('second', 'tail', 'second-tail')]:
+            code, raw, _ = request(follower.base+'/1/indexes/'+tenant+'/'+object_id)
+            if code != 200 or json.loads(raw).get('marker') != marker:
+                self.stop_for_safety('accepted write lost', {'tenant': tenant, 'objectID': object_id, 'status': code})
+        self.measurements['two_buckets'] = {'applied_slots': {tenant: s['last_applied_slot'] for tenant, s in states.items()},
+            'distinct_buckets': 2, 'restored_documents_verified': 4}
+
+    def test_snapshot_duty_moves_between_running_engines(self):
+        a_proxy, b_proxy = self.proxy(), self.proxy()
+        settings = {'FLAPJACK_SNAPSHOT_INTERVAL': '1'}
+        writer = self.engine('writer', proxy=a_proxy, extra_env=settings)
+        follower = self.engine('follower', proxy=b_proxy, promote=False, extra_env=settings)
+        self.assertEqual(self.batch(writer, [{'objectID': 'kept', 'marker': 'accepted'}])[0], 200)
+        self.wait_document(follower, 'kept', {'marker': 'accepted'})
+        # Explicit flags override the bootstrapped duty from the interval.
+        for engine in (writer, follower):
+            for tenant in self.identities:
+                self.assertEqual(self.register(engine, self.registration_body(tenant, snapshots=False))[0], 202)
+        def uploads(proxy):
+            return sum(r['method']=='PUT' and r['path'].split('?',1)[0].endswith('.tar.gz') for r in proxy.snapshot_requests)
+        time.sleep(2)  # allow already-started exports to finish
+        quiet = [uploads(a_proxy), uploads(b_proxy)]
+        time.sleep(2)
+        self.assertEqual([uploads(a_proxy), uploads(b_proxy)], quiet)
+        self.assertEqual(self.register(writer, self.registration_body(snapshots=True))[0], 202)
+        deadline = time.monotonic()+15
+        while uploads(a_proxy)==quiet[0]:
+            self.assertLess(time.monotonic(), deadline, 'writer snapshot duty never started')
+            time.sleep(.05)
+        self.assertEqual(uploads(b_proxy), quiet[1])
+        self.assertEqual(self.register(writer, self.registration_body(snapshots=False))[0], 202)
+        time.sleep(2)
+        stopped = uploads(a_proxy)
+        self.assertEqual(self.register(follower, self.registration_body(snapshots=True))[0], 202)
+        deadline = time.monotonic()+15
+        searches = 0
+        while uploads(b_proxy)==quiet[1]:
+            self.assertEqual(request(writer.base+'/1/indexes/second/query', 'POST', {'query': ''})[0], 200)
+            searches += 1
+            self.assertLess(time.monotonic(), deadline, 'follower snapshot duty never started')
+            time.sleep(.05)
+        time.sleep(2)
+        self.assertEqual(uploads(a_proxy), stopped)
+        self.assertEqual(api(follower.base, '/1/indexes/docs/kept')['marker'], 'accepted')
+        self.measurements['snapshot_duty'] = {'writer_uploads': stopped-quiet[0],
+            'follower_uploads': uploads(b_proxy)-quiet[1], 'failed_other_index_searches': 0, 'other_index_searches': searches}
+
+    def test_runtime_snapshot_flag_works_with_zero_legacy_interval(self):
+        proxy = self.proxy()
+        engine = self.engine(proxy=proxy, promote=False, extra_env={
+            'FLAPJACK_HA_INDEX_IDENTITIES': None, 'FLAPJACK_SNAPSHOT_INTERVAL': '0'})
+        started = time.monotonic()
+        self.assertEqual(self.register(engine, self.registration_body(snapshots=True))[0], 202)
+        self.wait_registered(engine)
+        api(engine.base, '/internal/ha/promote', 'POST', {'tenant_id': 'docs', 'promotion_number': 1})
+        self.assertEqual(self.batch(engine, [{'objectID': 'scheduled', 'marker': 'accepted'}])[0], 200)
+        deadline = time.monotonic()+75
+        note_prefix = self.prefix+'/snapshots/'+self.identities['docs']+'/'
+        while not any(key.startswith(note_prefix) and key.endswith('.tar.gz.json')
+                      for key in self.registration_object_keys()):
+            self.assertLess(time.monotonic(), deadline, 'runtime duty had no scheduler with legacy interval zero')
+            time.sleep(.2)
+        self.assert_acknowledged_documents(engine, {'scheduled': {'marker': 'accepted'}})
+        self.measurements['zero_interval_runtime_snapshot'] = {
+            'register_to_published_note_seconds': time.monotonic()-started,
+            'configured_legacy_interval': 0, 'snapshot_notes_published': 1, 'missing_accepted': 0}
+
+    def test_registration_rejects_unsafe_storage_before_persisting(self):
+        engine = self.engine(promote=False, extra_env={'FLAPJACK_HA_INDEX_IDENTITIES': None})
+        body = self.registration_body('new', self.identities['docs']+'-new')
+        for field, value in [('bucket', ''), ('bucket', '../escape'), ('region', ''), ('region', 'bad/region'), ('bucket', '.'), ('bucket', '..')]:
+            with self.subTest(field=field, value=value):
+                code, raw, _ = self.register(engine, {**body, field: value})
+                self.assertEqual(code, 400, raw)
+                self.assertEqual(request(engine.base+'/internal/ha/status?tenant_id=new')[0], 404)
+                self.assertFalse((self.root/'data'/'new').exists())
+                registry = json.loads((self.root/'data'/'.ha-indexes.json').read_text())
+                self.assertNotIn('new', registry['indexes'])
