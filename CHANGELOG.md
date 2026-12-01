@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.23] - 2026-11-30
+
+### Fixed
+
+- Sort numeric attributes using the complete column, including mixed integers and floats, and honor secondary and later sort clauses.
+- Apply custom ranking across all matching records before pagination, and honor ascending and descending replica ranking modifiers in their configured position. Missing ranking values sort last.
+- Shut down and restart indexes with virtual replicas without treating virtual aliases as missing physical indexes.
+
+### Changed
+
+- Speed up eligible exact custom-ranking and replica-sort queries with column-backed top-K selection and cached static ordering. The retained static ranking cache has a 128 MiB budget per loaded physical index; construction scratch space and in-flight searches can use additional memory. Preparation runs on the first eligible query, including after restart, rather than at startup.
+- Include experimental S3-log HA, snapshots, follower roles, fencing and runtime index registration. HA remains disabled unless `FLAPJACK_HA_S3_LOG=1`; authenticated status and promotion requests return 404 while disabled. Existing explicitly configured S3 snapshot backups remain independent of this flag.
+- Update CI caching, runner scheduling, release preflights and macOS artifact attestation. Release manifests select the previous three published versions, with populated upgrade and rollback checks required before publication.
+
 ## [1.0.22] - 2026-11-28
 
 ### Fixed

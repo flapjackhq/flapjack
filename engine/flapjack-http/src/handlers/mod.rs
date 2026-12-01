@@ -28,6 +28,7 @@ pub mod dictionaries;
 pub mod dto_algolia;
 pub mod experiments;
 pub mod facets;
+pub mod ha_control;
 pub mod health;
 mod index_resource_store;
 pub mod indices;

@@ -1,8 +1,12 @@
 //! Stub summary for criteria.rs.
 use super::super::*;
-use crate::index::settings::{classify_ranking_criterion_token, RankingCriterionToken};
+use super::CustomRankingSpec;
+use crate::index::settings::{
+    classify_ranking_criterion_token, parse_custom_ranking_token, CustomRankingDirection,
+    RankingCriterionToken,
+};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum RankingCriterion {
     Typo,
     Geo,
@@ -11,9 +15,11 @@ pub(super) enum RankingCriterion {
     Proximity,
     Attribute,
     Exact,
+    Custom,
+    Field(CustomRankingSpec),
 }
 
-const DEFAULT_RANKING_CRITERIA: [RankingCriterion; 7] = [
+const DEFAULT_RANKING_CRITERIA: [RankingCriterion; 8] = [
     RankingCriterion::Typo,
     RankingCriterion::Geo,
     RankingCriterion::Words,
@@ -21,17 +27,29 @@ const DEFAULT_RANKING_CRITERIA: [RankingCriterion; 7] = [
     RankingCriterion::Proximity,
     RankingCriterion::Attribute,
     RankingCriterion::Exact,
+    RankingCriterion::Custom,
 ];
 
 /// Parse ranking criteria from index settings into the internal enum representation.
 /// Falls back to the default order (typo, geo, words, filters, proximity, attribute,
-/// exact) when settings are absent or empty.
+/// exact, custom) when settings are absent or empty.
 pub(super) fn parse_ranking_criteria(settings: Option<&IndexSettings>) -> Vec<RankingCriterion> {
     let criteria: Vec<_> = settings
         .and_then(|index_settings| index_settings.ranking.as_ref())
         .into_iter()
         .flatten()
-        .filter_map(|criterion| classify_ranking_criterion_token(criterion).map(ranking_criterion))
+        .filter_map(|criterion| {
+            if criterion == "custom" {
+                Some(RankingCriterion::Custom)
+            } else if let Some(parsed) = parse_custom_ranking_token(criterion) {
+                Some(RankingCriterion::Field(CustomRankingSpec {
+                    field: parsed.attribute,
+                    asc: parsed.direction == CustomRankingDirection::Asc,
+                }))
+            } else {
+                classify_ranking_criterion_token(criterion).map(ranking_criterion)
+            }
+        })
         .collect();
 
     let mut criteria = if criteria.is_empty() {
@@ -463,9 +481,17 @@ pub(in crate::index::manager) fn compute_exact_vs_prefix_bucket(
 ) -> u8 {
     let is_single_word = query_terms.len() == 1;
 
-    // "none" mode: exact tier disabled for single-word queries.
-    if is_single_word && exact_on_single_word_query == "none" {
-        return 0;
+    if is_single_word {
+        let (exact, fallback) = single_word_exact_state(
+            query_terms,
+            tokens_by_path,
+            searchable_paths,
+            prefix_eligible,
+            term_alternatives,
+            exact_on_single_word_query,
+            disable_exact_on_attributes,
+        );
+        return u8::from(!exact && fallback);
     }
 
     let (eligible, disabled) = partition_tokens_by_exact_eligibility(
@@ -506,6 +532,36 @@ pub(in crate::index::manager) fn compute_exact_vs_prefix_bucket(
         }
     }
     0 // all prefix-eligible terms have exact matches (or no prefix-eligible terms)
+}
+
+/// Single-word exactness combines over attributes with OR for each state.
+/// Shared by stored-document ranking and dictionary-backed fast fields.
+pub(super) fn single_word_exact_state(
+    query_terms: &[String],
+    tokens_by_path: &[(usize, Vec<String>)],
+    searchable_paths: &[String],
+    prefix_eligible: &[bool],
+    term_alternatives: &[Vec<String>],
+    exact_mode: &str,
+    disabled_paths: &[String],
+) -> (bool, bool) {
+    if exact_mode == "none" || !prefix_eligible.first().copied().unwrap_or(false) {
+        return (true, false);
+    }
+    let (eligible, disabled) =
+        partition_tokens_by_exact_eligibility(tokens_by_path, searchable_paths, disabled_paths);
+    let term = &query_terms[0];
+    let alternatives = term_alternatives
+        .first()
+        .filter(|a| !a.is_empty())
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(term));
+    let (single, multi) = normalize_alternatives(term, alternatives);
+    (
+        has_exact_match(&eligible, &single, &multi, exact_mode == "attribute"),
+        any_fallback_match(&eligible, &single, &multi)
+            || any_fallback_match(&disabled, &single, &multi),
+    )
 }
 
 /// Returns the lowest `searchable_paths` index where any query term matches any

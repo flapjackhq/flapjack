@@ -1976,7 +1976,10 @@
             }
           },
           "400": {
-            "description": "HA snapshot exceeds the single-PUT limit or uses an unsupported configuration"
+            "description": "Unsupported snapshot configuration"
+          },
+          "403": {
+            "description": "HA snapshot is not configured for this index"
           },
           "404": {
             "description": "Index not found"

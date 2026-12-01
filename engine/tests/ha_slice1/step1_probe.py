@@ -14,12 +14,20 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
+
+
+# Disposable admin fixture, scoped to engine loopback origins only.
+_TEST_ADMIN_KEY = "ha-protocol-test-only-admin-key-0000000000000000"
+_ENGINE_HEADERS = {}
 
 
 def request(url, method="GET", body=None, headers=None, timeout=60):
     if isinstance(body, (dict, list)):
         body = json.dumps(body).encode()
-    hdr = {"Content-Type": "application/json", **(headers or {})}
+    parsed=urllib.parse.urlsplit(url)
+    origin=urllib.parse.urlunsplit((parsed.scheme,parsed.netloc,"","",""))
+    hdr = {"Content-Type": "application/json", **_ENGINE_HEADERS.get(origin,{}), **(headers or {})}
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data=body, method=method, headers=hdr), timeout=timeout) as r:
             return r.status, r.read(), dict(r.headers)
@@ -33,6 +41,24 @@ def api(base, path, method="GET", body=None):
     return json.loads(data)
 
 
+def register_engine_auth(base, enabled=True):
+    headers={"X-Algolia-Application-Id":"flapjack","X-Algolia-API-Key":_TEST_ADMIN_KEY} if enabled else {}
+    _ENGINE_HEADERS[base]=headers
+    return headers
+
+
+def release_engine_auth(base, headers):
+    if _ENGINE_HEADERS.get(base) is headers:_ENGINE_HEADERS.pop(base,None)
+
+
+def ensure_writer(engine, tenant="docs"):
+    state=api(engine.base,"/internal/ha/status?tenant_id="+tenant)
+    if state['role']=='follower':
+        number=state.get('promotion_intent') or (state['promotion_number']+1)
+        return api(engine.base,"/internal/ha/promote","POST",{'tenant_id':tenant,'promotion_number':number})
+    return state
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -40,7 +66,7 @@ def free_port():
 
 
 class Engine:
-    def __init__(self, binary, folder, env, startup_timeout=60):
+    def __init__(self, binary, folder, env, startup_timeout=60, auth=True):
         self.base = f"http://127.0.0.1:{free_port()}"
         log_path = Path(str(folder) + ".log")
         number = 1
@@ -57,8 +83,10 @@ class Engine:
                 child_env[name] = os.environ[name]
         child_env.update(env)
         child_env.setdefault("FLAPJACK_LOG_FORMAT", "text")
+        self._auth_headers=register_engine_auth(self.base,auth)
+        if auth:child_env["FLAPJACK_ADMIN_KEY"]=_TEST_ADMIN_KEY
         child_env = {name: value for name, value in child_env.items() if value is not None}
-        self.process = subprocess.Popen([str(binary), "--no-auth", "--bind-addr", self.base.removeprefix("http://"), "--data-dir", str(folder)], env=child_env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.process = subprocess.Popen([str(binary), *([] if auth else ["--no-auth"]), "--bind-addr", self.base.removeprefix("http://"), "--data-dir", str(folder)], env=child_env, stdout=self.log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + startup_timeout
             while time.monotonic() < deadline:
@@ -84,6 +112,7 @@ class Engine:
                 self.process.kill()
                 self.process.wait()
         self.log.close()
+        release_engine_auth(self.base,self._auth_headers)
 
 
 def run(binary, store):

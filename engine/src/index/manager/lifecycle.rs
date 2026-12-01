@@ -1407,7 +1407,7 @@ impl super::IndexManager {
         first_error.map_or(Ok(()), Err)
     }
 
-    async fn drain_target_write_queue(&self, tenant_id: &TenantId) -> Result<()> {
+    pub(crate) async fn drain_target_write_queue(&self, tenant_id: &TenantId) -> Result<()> {
         drop(self.write_queues.remove(tenant_id));
         let Some(handle) = self
             .write_task_handles
@@ -1449,6 +1449,14 @@ impl super::IndexManager {
     /// handoff: admission stays fenced until the caller finishes reading,
     /// replacing, or removing the tenant tree and drops it.
     pub async fn quiesce_tenant(&self, tenant_id: &TenantId) -> Result<TenantQuiesce> {
+        self.quiesce_tenant_checked(tenant_id, || Ok(())).await
+    }
+
+    pub(crate) async fn quiesce_tenant_checked<F: FnOnce() -> Result<()>>(
+        &self,
+        tenant_id: &TenantId,
+        check: F,
+    ) -> Result<TenantQuiesce> {
         let target = PublicationTarget::new(tenant_id.as_str())?;
         // Fence admission *before* dropping the sender. Between sender removal and
         // the worker's merge-quiescent close there is no queue for a write to land
@@ -1457,6 +1465,7 @@ impl super::IndexManager {
         let admission_fence = self
             .fence_quiesce_publication_admission(tenant_id, target)
             .await?;
+        check()?;
         self.finish_tenant_quiesce(
             tenant_id,
             TenantQuiesceFence::Admission {

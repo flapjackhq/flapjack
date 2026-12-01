@@ -278,6 +278,10 @@ pub struct OpLog {
     node_id: String,
     current_seq: AtomicU64,
     segment_max_bytes: AtomicU64,
+    #[cfg(feature = "s3-snapshots")]
+    ha_trim_limit: AtomicU64,
+    #[cfg(feature = "s3-snapshots")]
+    ha_copy_gate: Option<std::sync::Arc<Mutex<()>>>,
     segment: Mutex<ActiveSegment>,
     // Segment IDs are not sequence numbers. This small in-memory index is
     // rebuilt on open/retraction and maintained while holding the segment lock.
@@ -875,6 +879,17 @@ impl OpLog {
             )));
         }
 
+        #[cfg(feature = "s3-snapshots")]
+        let ha_copy_gate = if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1") {
+            Some(crate::index::snapshot::ha_copy_gate(dir)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "s3-snapshots")]
+        let _copy_guard = ha_copy_gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|poison| poison.into_inner()));
+
         let (_, recovery_sequence_floor) = Self::recover_unmatched_taskless_append(dir)?;
         #[cfg(feature = "s3-snapshots")]
         if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
@@ -921,6 +936,10 @@ impl OpLog {
             node_id: node_id.to_string(),
             current_seq: AtomicU64::new(max_seq),
             segment_max_bytes: AtomicU64::new(SEGMENT_MAX_BYTES),
+            #[cfg(feature = "s3-snapshots")]
+            ha_trim_limit: AtomicU64::new(0),
+            #[cfg(feature = "s3-snapshots")]
+            ha_copy_gate: ha_copy_gate.clone(),
             segment: Mutex::new(ActiveSegment {
                 writer: BufWriter::new(file),
                 path: seg_path,
@@ -1000,6 +1019,8 @@ impl OpLog {
     fn scan_existing(dir: &Path) -> crate::error::Result<(u64, u32, BTreeMap<u32, u64>)> {
         #[cfg(test)]
         BOUND_SCANS.with(|count| count.set(count.get() + 1));
+        #[cfg(any(test, feature = "fault-injection"))]
+        let mut scanned_rows = 0u64;
         let mut bounds = BTreeMap::new();
         let mut max_seq: u64 = 0;
         let mut max_seg_id: u32 = 0;
@@ -1026,6 +1047,10 @@ impl OpLog {
             for line in reader.lines() {
                 let line = line?;
                 if let Ok(entry) = serde_json::from_str::<OpLogEntry>(&line) {
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    {
+                        scanned_rows += 1;
+                    }
                     #[cfg(test)]
                     {
                         *SCAN_ROWS.entry(dir.to_path_buf()).or_insert(0) += 1;
@@ -1039,6 +1064,10 @@ impl OpLog {
             bounds.insert(id, segment_max);
         }
 
+        #[cfg(any(test, feature = "fault-injection"))]
+        if std::env::var("FLAPJACK_HA_TEST_REPORT_OPLOG_SCAN").as_deref() == Ok("1") {
+            tracing::info!(rows = scanned_rows, directory = %dir.display(), "HA oplog scan completed");
+        }
         Ok((max_seq, max_seg_id, bounds))
     }
 
@@ -1772,6 +1801,16 @@ impl OpLog {
         Ok(results)
     }
 
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn set_ha_trim_limit(&self, through: u64) {
+        self.ha_trim_limit.fetch_max(through, Ordering::AcqRel);
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn ha_trim_limit(&self) -> u64 {
+        self.ha_trim_limit.load(Ordering::Acquire)
+    }
+
     /// Remove old segment files whose entries all have sequence numbers below `before_seq`.
     ///
     /// Skips the currently active segment. Only deletes a file when every entry in it has a sequence number less than `before_seq`.
@@ -1780,29 +1819,44 @@ impl OpLog {
     ///
     /// The number of segment files removed.
     pub fn truncate_before(&self, before_seq: u64) -> crate::error::Result<u64> {
+        #[cfg(feature = "s3-snapshots")]
+        let _copy_guard = self
+            .ha_copy_gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|poison| poison.into_inner()));
         let mut seg = self.segment.lock().unwrap();
         seg.writer.flush()?;
         let current_seg_name = seg.path.file_name().unwrap().to_str().unwrap().to_string();
 
         let entries = sorted_segment_entries(&self.dir)?;
         let mut removable = Vec::new();
+        // Sealed segments are immutable. Reuse the maintained sequence bounds
+        // for HA so a snapshot trim never scans gigabytes under the writer lock.
+        let cached_bounds = cfg!(feature = "s3-snapshots")
+            && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1");
 
         for entry in entries {
             let name = entry.file_name().to_str().unwrap().to_string();
             if name == current_seg_name {
                 continue;
             }
-            let f = File::open(entry.path())?;
-            let reader = BufReader::new(f);
-            let mut max_seq_in_file = 0u64;
-            for line in reader.lines() {
-                let line = line?;
-                if let Ok(op) = serde_json::from_str::<OpLogEntry>(&line) {
-                    if op.seq > max_seq_in_file {
-                        max_seq_in_file = op.seq;
+            let id = segment_id_from_path(&entry.path()).unwrap();
+            let cached = cached_bounds
+                .then(|| self.segment_maxima.lock().unwrap().get(&id).copied())
+                .flatten();
+            let max_seq_in_file = match cached {
+                Some(maximum) => maximum,
+                None => {
+                    let reader = BufReader::new(File::open(entry.path())?);
+                    let mut maximum = 0u64;
+                    for line in reader.lines() {
+                        if let Ok(op) = serde_json::from_str::<OpLogEntry>(&line?) {
+                            maximum = maximum.max(op.seq);
+                        }
                     }
+                    maximum
                 }
-            }
+            };
             if max_seq_in_file > 0 && max_seq_in_file < before_seq {
                 removable.push((entry.path(), max_seq_in_file));
             }
@@ -1821,6 +1875,14 @@ impl OpLog {
         )?;
         for (path, _) in &removable {
             remove_segment_file(path)?;
+            if cached_bounds {
+                if let Some(id) = segment_id_from_path(path) {
+                    self.segment_maxima.lock().unwrap().remove(&id);
+                }
+            }
+        }
+        if cached_bounds {
+            *self.bounded_position.lock().unwrap() = None;
         }
 
         Ok(removable.len() as u64)

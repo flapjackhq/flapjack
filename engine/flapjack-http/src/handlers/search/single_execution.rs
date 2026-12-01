@@ -95,7 +95,7 @@ fn prepare_search_params(
     has_personalization: bool,
 ) -> Result<PreparedSearchParams, FlapjackError> {
     let filter = req.build_combined_filter()?;
-    let sort = resolve_search_sort(req);
+    let sort = resolve_search_sort(req)?;
     let loaded_settings = state.manager.get_settings(effective_index);
     if req.hits_per_page.is_none() {
         req.hits_per_page = loaded_settings

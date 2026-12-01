@@ -190,3 +190,10 @@ concurrent archive jobs. Concurrent PR queue latency was not measured in the
 bounded trial. Retain a lane on this pool only when its cold and warm build steps
 are at least 50% shorter than the standard runner; recheck after compiler or
 profile changes. Candidate tests and Clippy continue to use standard runners.
+
+Private PRs also run the complete HA HTTP fault/review/revision suite against a
+disposable SeaweedFS store in `HA local protocol suite`. Its engine has the
+fault-injection feature; no cloud credentials or cloud requests are used. The
+large snapshot proof is explicit and excluded from this routine suite. Check
+this job and the broad Rust shards before merging HA changes, in addition to
+the protected candidate gate.

@@ -12,6 +12,13 @@ use std::io::Read;
 use std::path::{Component, Path};
 use tar::{Archive, Builder};
 
+mod ha_copy;
+#[cfg(feature = "s3-snapshots")]
+pub(crate) use ha_copy::gate_for as ha_copy_gate;
+#[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
+pub use ha_copy::set_ha_copy_hook_for_test;
+pub use ha_copy::with_ha_snapshot_copy;
+
 const SNAPSHOT_KEY_FILE_ENV: &str = "FLAPJACK_SNAPSHOT_KEY_FILE";
 
 // These constants define an on-disk/on-wire format and are not free to change.
@@ -99,7 +106,11 @@ fn validate_snapshot_bytes(data: &[u8]) -> Result<()> {
 
 fn stage_snapshot_tree(index_path: &Path) -> Result<tempfile::TempDir> {
     let staged = tempfile::tempdir()?;
-    copy_dir_recursive(index_path, staged.path())?;
+    if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1") {
+        with_ha_snapshot_copy(index_path, || copy_dir_recursive(index_path, staged.path()))?;
+    } else {
+        copy_dir_recursive(index_path, staged.path())?;
+    }
     Ok(staged)
 }
 
@@ -346,7 +357,7 @@ pub fn export_ha_to_file(index_path: &Path) -> Result<tempfile::NamedTempFile> {
     let staged = tempfile::Builder::new()
         .prefix(".tmp-ha-export-tree-")
         .tempdir_in(volume)?;
-    copy_dir_recursive(index_path, staged.path())?;
+    with_ha_snapshot_copy(index_path, || copy_dir_recursive(index_path, staged.path()))?;
     let mut output = tempfile::Builder::new()
         .prefix(".tmp-ha-export-")
         .tempfile_in(volume)?;

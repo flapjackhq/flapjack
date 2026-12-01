@@ -693,7 +693,9 @@ pub const CUSTOM_RANKING_QUERY: QuerySpec = QuerySpec {
     name: "tieprobe",
     query: "tieprobe",
     query_type: "prefixNone",
-    expected_ids: &["rank_01", "rank_02", "rank_03"],
+    // Algolia's captured custom-ranking ties use descending IDs, including
+    // when the reference records are inserted in reverse order.
+    expected_ids: &["rank_03", "rank_02", "rank_01"],
     expected_total: 3,
 };
 

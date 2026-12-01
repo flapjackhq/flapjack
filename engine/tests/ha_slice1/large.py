@@ -12,7 +12,7 @@ import math
 import time
 
 from memory import PeakMemory
-from step1_probe import Engine, api, request
+from step1_probe import Engine, api, request, ensure_writer
 
 VOCABULARY = tuple(f"word{i:04x}" for i in range(4096))
 
@@ -109,6 +109,7 @@ def run_large(binary, store, output, count=16384, size=65536, peak_method="kerne
         try:
             engine = Engine(binary, root / "data", env, startup_timeout=3600)
             engines.append(engine)
+            ensure_writer(engine)
             # Fail early if the requested peak counter cannot be reset/read.
             with (engine.memory_window() if peak_method=="cgroup" else PeakMemory(engine.process.pid, peak_method)):
                 pass

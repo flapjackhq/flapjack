@@ -1,0 +1,830 @@
+//! Persisted writer intent and ordered follower application.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[default]
+    Follower,
+    Writer,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leadership {
+    pub promotion_number: u64,
+    pub writer_id: String,
+}
+
+impl Leadership {
+    pub fn after(&self, object: &LogObject) -> Result<Self> {
+        match object.record_type.as_str() {
+            "takeover" => {
+                if object.promotion_number <= self.promotion_number || object.writer_id.is_empty() {
+                    return Err(invalid(
+                        "takeover intent is not newer than the applied intent",
+                    ));
+                }
+                Ok(Self {
+                    promotion_number: object.promotion_number,
+                    writer_id: object.writer_id.clone(),
+                })
+            }
+            "batch" => {
+                if object.promotion_number != self.promotion_number
+                    || (self.promotion_number > 0 && object.writer_id != self.writer_id)
+                {
+                    return Err(invalid(
+                        "batch does not belong to the current writer intent",
+                    ));
+                }
+                // Promotion zero is the read-only compatibility format from
+                // slice 1, where process restarts used different writer UUIDs.
+                Ok(Self {
+                    promotion_number: self.promotion_number,
+                    writer_id: object.writer_id.clone(),
+                })
+            }
+            _ => Err(invalid("unsupported log record type")),
+        }
+    }
+}
+
+pub enum NextLogObject {
+    Object(Vec<u8>),
+    End,
+    RestoreRequired(SnapshotNote),
+    Hole,
+}
+
+impl HaLogConfig {
+    /// A 404 alone never establishes the end of a log. Both metadata and every
+    /// page of higher slots are checked before a reader or candidate can stop.
+    pub async fn next_log_object(
+        &self,
+        tenant: &str,
+        identity: &str,
+        cursor: &Cursor,
+    ) -> Result<NextLogObject> {
+        let next = cursor
+            .slot
+            .checked_add(1)
+            .ok_or_else(|| invalid("slot exhausted"))?;
+        for _ in 0..3 {
+            if let Some(bytes) = self.get(&log_key(identity, next)).await? {
+                return Ok(NextLogObject::Object(bytes));
+            }
+            let advertised = if let Some(note) = self.latest_snapshot_note(tenant, identity).await?
+            {
+                if next <= note.floor {
+                    return Ok(NextLogObject::RestoreRequired(note));
+                }
+                note.cursor.slot
+            } else {
+                0
+            };
+            let slots = self.log_slots_after(identity, cursor.slot).await?;
+            if slots.contains(&next) {
+                // A racing conditional create appeared after our GET. Read it
+                // before treating another higher slot as evidence of a hole.
+                continue;
+            }
+            if slots.iter().any(|slot| *slot > next) {
+                return Ok(NextLogObject::Hole);
+            }
+            if advertised >= next {
+                return Ok(NextLogObject::Hole);
+            }
+            return Ok(NextLogObject::End);
+        }
+        Err(invalid(
+            "log end changed while being checked; retry catch-up",
+        ))
+    }
+
+    pub async fn latest_snapshot_note(
+        &self,
+        tenant: &str,
+        identity: &str,
+    ) -> Result<Option<SnapshotNote>> {
+        let keys = self.snapshot_notes(identity).await?;
+        let Some(key) = keys.last() else {
+            return Ok(None);
+        };
+        let bytes = self
+            .get(key)
+            .await?
+            .ok_or_else(|| invalid("listed snapshot note disappeared"))?;
+        let note: SnapshotNote = serde_json::from_slice(&bytes)?;
+        note.validate_identity(tenant, identity)?;
+        if *key != format!("{}.json", note.snapshot_key) {
+            return Err(invalid("snapshot note key mismatch"));
+        }
+        Ok(Some(note))
+    }
+}
+
+impl HaLog {
+    pub async fn status(&self, tenant: &str) -> Result<serde_json::Value> {
+        let upload = self.index_upload(tenant)?;
+        let journal = upload.journal.lock().await;
+        let held = upload.held.lock().unwrap().clone();
+        let registration = upload.registration.read().unwrap().clone();
+        let ready = upload.ready.load(Ordering::Acquire);
+        let writable = upload.writable.load(Ordering::Acquire);
+        let state = if held.is_some()
+            || upload.stopped.load(Ordering::Acquire)
+            || (ready
+                && journal.role == Role::Writer
+                && !writable
+                && journal.promotion_intent.is_none())
+        {
+            "needs_rebuild"
+        } else if !ready {
+            "restoring"
+        } else if writable {
+            "writer"
+        } else {
+            "following"
+        };
+        Ok(serde_json::json!({
+            "identity":registration.identity,"state":state,"snapshots":registration.snapshots,
+            "takeover_slot":journal.takeover_slot,
+            "role":journal.role,"writable":writable,
+            "promotion_number":journal.leadership.promotion_number,"own_writer_id":journal.own_writer_id,
+            "writer_id":journal.leadership.writer_id,"last_applied_slot":journal.cursor.slot,
+            "source_seq":journal.cursor.source_seq,
+            "last_applied_age_ms":chrono::Utc::now().timestamp_millis().saturating_sub(journal.applied_at_ms).max(0),
+            "held":held,"promotion_intent":journal.promotion_intent,
+            "end_confirmed_at_ms":upload.end_confirmed_at_ms(),"s3":self.config.traffic.snapshot()
+        }))
+    }
+
+    /// Admission persists the intent; the per-index worker owns its effects.
+    pub async fn promote(
+        &self,
+        manager: &Arc<IndexManager>,
+        tenant: &str,
+        number: u64,
+    ) -> Result<bool> {
+        self.promote_admitted(manager, tenant, number, None).await
+    }
+
+    pub async fn promote_with_permit<G: Send + Sync + 'static>(
+        &self,
+        manager: &Arc<IndexManager>,
+        tenant: &str,
+        number: u64,
+        permit: G,
+    ) -> Result<bool> {
+        self.promote_admitted(manager, tenant, number, Some(Box::new(permit)))
+            .await
+    }
+
+    async fn promote_admitted(
+        &self,
+        manager: &Arc<IndexManager>,
+        tenant: &str,
+        number: u64,
+        mut permit: Option<Box<dyn Send + Sync>>,
+    ) -> Result<bool> {
+        if number == 0 {
+            return Ok(false);
+        }
+        let upload = self.index_upload(tenant)?;
+        let context = HaIndexContext {
+            upload: Arc::clone(&upload),
+        };
+        context.check_current(self)?;
+        if !upload.ready.load(Ordering::Acquire) {
+            return Err(invalid("index is not ready for promotion"));
+        }
+        let attempt = upload.promotion_attempts.load(Ordering::Acquire);
+        let recorded = {
+            let journal = upload.journal.lock().await;
+            context.check_current(self)?;
+            if upload.held.lock().unwrap().is_some() {
+                return Ok(false);
+            }
+            if let Some(intent) = journal.promotion_intent {
+                if intent != number {
+                    return Ok(false);
+                }
+                let mut owner = upload.promotion_permit.lock().unwrap();
+                if owner.is_none() {
+                    *owner = permit.take();
+                }
+                true
+            } else {
+                if upload.writable.load(Ordering::Acquire)
+                    && journal.leadership.promotion_number == number
+                    && journal.leadership.writer_id == journal.own_writer_id
+                {
+                    return Ok(true);
+                }
+                if number <= journal.leadership.promotion_number {
+                    return Ok(false);
+                }
+                false
+            }
+        };
+        if !recorded {
+            let _gate = upload.apply_gate.lock().await;
+            context.check_current(self)?;
+            let mut journal = upload.journal.lock().await;
+            if upload.held.lock().unwrap().is_some() {
+                return Ok(false);
+            }
+            if let Some(intent) = journal.promotion_intent {
+                if intent != number {
+                    return Ok(false);
+                }
+            } else {
+                if upload.writable.load(Ordering::Acquire)
+                    && journal.leadership.promotion_number == number
+                    && journal.leadership.writer_id == journal.own_writer_id
+                {
+                    return Ok(true);
+                }
+                if number <= journal.leadership.promotion_number {
+                    return Ok(false);
+                }
+                // Fail closed even if persisting the freeze fails. No S3 effect
+                // is allowed until the worker syncs its plan and exact claim.
+                upload.writable.store(false, Ordering::Release);
+                journal.promotion_intent = Some(number);
+                journal.promotion_slots_lost = 0;
+                journal.takeover_slot = None;
+                if let Err(error) = journal.save(&manager.base_path.join(tenant).join(STATE_FILE)) {
+                    fencing::hold(&upload, "local promotion intent persistence failed");
+                    return Err(error);
+                }
+            }
+            let mut owner = upload.promotion_permit.lock().unwrap();
+            if owner.is_none() {
+                *owner = permit.take();
+            }
+        }
+        upload.wake.notify_one();
+        loop {
+            context.check_current(self)?;
+            let journal = upload.journal.lock().await;
+            if journal.promotion_intent.is_none() {
+                return Ok(journal.role == Role::Writer
+                    && journal.leadership.promotion_number == number
+                    && journal.leadership.writer_id == journal.own_writer_id
+                    && upload.writable.load(Ordering::Acquire));
+            }
+            if journal.promotion_intent != Some(number) || upload.held.lock().unwrap().is_some() {
+                return Ok(false);
+            }
+            drop(journal);
+            if upload.promotion_attempts.load(Ordering::Acquire) != attempt {
+                return Err(invalid("promotion has not settled; repeat the same intent"));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+async fn apply_object(
+    manager: &Arc<IndexManager>,
+    tenant: &str,
+    upload: &IndexUpload,
+    journal: &mut Journal,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut group = ReplayGroup::new(journal.cursor.clone(), journal.leadership.clone());
+    group.push(tenant, &journal.identity, bytes)?;
+    super::replay::apply_group(manager, tenant, upload, journal, group).await
+}
+
+pub(super) async fn follow_once(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+) -> Result<bool> {
+    let _gate = upload.apply_gate.lock().await;
+    let mut journal = upload.journal.lock().await.clone();
+    if journal.role != Role::Follower
+        || journal.pending.is_some()
+        || journal.promotion_intent.is_some()
+    {
+        return Ok(false);
+    }
+    let bytes = match upload.probe_next(config, tenant, &journal, false).await? {
+        Some(NextLogObject::Object(bytes)) => bytes,
+        Some(NextLogObject::End) => {
+            super::replay::require_committed_end(manager, tenant, upload, &journal)?;
+            return Ok(false);
+        }
+        None => return Ok(false),
+        Some(NextLogObject::Hole) => return Err(invalid("log hole prevents follower catch-up")),
+        Some(NextLogObject::RestoreRequired(_)) => {
+            super::rebuild::mark(
+                manager,
+                tenant,
+                upload,
+                &journal,
+                "missing log slot requires snapshot restore on restart",
+            )?;
+            return Err(invalid("snapshot restore required on restart"));
+        }
+    };
+    let group = config
+        .read_replay_group(
+            tenant,
+            &journal.identity,
+            &journal.cursor,
+            &journal.leadership,
+            &bytes,
+        )
+        .await?;
+    let end_evidence = if group.reached_missing_slot && upload.full_check_due() {
+        // The prefix is checked before its commit; otherwise continuous new
+        // arrivals can keep a follower from ever observing its own post-commit
+        // cursor at End. Never refresh this evidence from a cheap prefetch miss.
+        match config
+            .next_log_object(tenant, &journal.identity, &group.cursor)
+            .await?
+        {
+            NextLogObject::End => Some((
+                std::time::Instant::now(),
+                chrono::Utc::now().timestamp_millis(),
+            )),
+            NextLogObject::Object(_) => None,
+            NextLogObject::Hole => {
+                upload.invalidate_end();
+                return Err(invalid("log hole prevents follower catch-up"));
+            }
+            NextLogObject::RestoreRequired(_) => {
+                super::rebuild::mark(
+                    manager,
+                    tenant,
+                    upload,
+                    &journal,
+                    "follower is below its snapshot floor",
+                )?;
+                return Err(invalid("snapshot restore required on restart"));
+            }
+        }
+    } else {
+        None
+    };
+    super::replay::apply_group(manager, tenant, upload, &mut journal, group).await?;
+    if let Some((checked, at_ms)) = end_evidence {
+        super::replay::require_committed_end(manager, tenant, upload, &journal)?;
+        upload.confirm_applied_end(checked, at_ms);
+    }
+    Ok(true)
+}
+
+/// Own both boundaries until uncancellable frozen-tree export has finished.
+pub struct HaSnapshotGuard {
+    _quiesce: crate::index::manager::TenantQuiesce,
+    _apply: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl HaLog {
+    pub async fn snapshot_boundary(
+        &self,
+        manager: &Arc<IndexManager>,
+        tenant: &str,
+    ) -> Result<(SnapshotNote, HaSnapshotGuard)> {
+        let context = self
+            .index_context(tenant)
+            .ok_or_else(|| invalid("index is not configured"))?;
+        self.snapshot_boundary_context(manager, &context).await
+    }
+
+    pub async fn snapshot_boundary_context(
+        &self,
+        manager: &Arc<IndexManager>,
+        context: &HaIndexContext,
+    ) -> Result<(SnapshotNote, HaSnapshotGuard)> {
+        context.check_current(self)?;
+        if !context.upload.ready.load(Ordering::Acquire) {
+            return Err(invalid("restoring index cannot publish a checkpoint"));
+        }
+        let registration = context.registration();
+        let tenant = registration.tenant_id.as_str();
+        let upload = &context.upload;
+        let (quiesce, gate) = loop {
+            if upload.held.lock().unwrap().is_some() {
+                return Err(invalid("stopped index cannot publish a checkpoint"));
+            }
+            if upload.writable.load(Ordering::Acquire) {
+                let quiesce = manager
+                    .quiesce_tenant_checked(&tenant.to_owned(), || context.check_current(self))
+                    .await?;
+                context.check_current(self)?;
+                let target = manager
+                    .get_existing_oplog(tenant)?
+                    .map(|log| log.committed_seq())
+                    .transpose()?
+                    .flatten()
+                    .unwrap_or(0);
+                tokio::time::timeout(upload.config.snapshot_timeout, async {
+                    loop {
+                        self.admit(tenant)?;
+                        if upload.confirmed.load(Ordering::Acquire) == target {
+                            break Ok::<_, FlapjackError>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .map_err(|_| invalid("checkpoint upload deadline"))??;
+                let gate = Arc::clone(&upload.apply_gate).lock_owned().await;
+                break (quiesce, gate);
+            }
+            let gate = Arc::clone(&upload.apply_gate).lock_owned().await;
+            // Promotion may have completed while this snapshot waited. Writer
+            // ordering must leave the uploader free until admitted rows settle.
+            if upload.writable.load(Ordering::Acquire) {
+                drop(gate);
+                continue;
+            }
+            let quiesce = manager
+                .quiesce_tenant_checked(&tenant.to_owned(), || context.check_current(self))
+                .await?;
+            context.check_current(self)?;
+            break (quiesce, gate);
+        };
+        let note = self.checkpoint(manager, tenant).await?;
+        Ok((
+            note,
+            HaSnapshotGuard {
+                _quiesce: quiesce,
+                _apply: gate,
+            },
+        ))
+    }
+}
+
+pub(super) async fn validate_confirmed_cursor(
+    manager: &IndexManager,
+    config: &HaLogConfig,
+    tenant: &str,
+    identity: &str,
+    journal: &mut Journal,
+    legacy: bool,
+) -> Result<()> {
+    if journal.cursor.slot > 0 {
+        match config.get(&log_key(identity, journal.cursor.slot)).await? {
+            Some(bytes) => {
+                if sha256(&bytes) != journal.cursor.hash {
+                    return Err(invalid("confirmed local slot has different bytes"));
+                }
+                let object: LogObject = serde_json::from_slice(&bytes)?;
+                let source_matches = match object.record_type.as_str() {
+                    "batch" => {
+                        object.entries.last().map(|entry| entry.seq)
+                            == Some(journal.cursor.source_seq)
+                    }
+                    "takeover" => object.entries.is_empty() && object.digest == sha256(b"[]"),
+                    _ => false,
+                };
+                if !source_matches
+                    || object.slot != journal.cursor.slot
+                    || object.tenant_id != *tenant
+                    || object.index_identity != *identity
+                {
+                    return Err(invalid(
+                        "local cursor does not describe its confirmed object",
+                    ));
+                }
+                if legacy
+                    || (journal.leadership.promotion_number == 0
+                        && journal.leadership.writer_id.is_empty()
+                        && object.promotion_number == 0)
+                {
+                    journal.leadership = Leadership {
+                        promotion_number: object.promotion_number,
+                        writer_id: object.writer_id,
+                    };
+                } else if journal.leadership.promotion_number != object.promotion_number
+                    || journal.leadership.writer_id != object.writer_id
+                {
+                    return Err(invalid(
+                        "local cursor intent differs from its confirmed object",
+                    ));
+                }
+            }
+            None => {
+                // A verified imported image can cover a batch whose slot
+                // has legitimately been removed at the inclusive floor.
+                let embedded: SnapshotNote = serde_json::from_slice(&std::fs::read(
+                    manager.base_path.join(tenant).join(SNAPSHOT_FILE),
+                )?)?;
+                if embedded.tenant_id != *tenant
+                    || embedded.index_identity != *identity
+                    || embedded.cursor != journal.cursor
+                    || embedded.floor < journal.cursor.slot
+                    || embedded.leadership() != journal.leadership
+                {
+                    return Err(invalid(
+                        "confirmed local slot is missing outside its snapshot floor",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn reconcile_legacy(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+    path: &Path,
+) -> Result<()> {
+    manager.get_or_load(tenant)?;
+    manager.drain_target_write_queue(&tenant.to_owned()).await?;
+    tokio::time::timeout(config.snapshot_timeout, async {
+        while upload.journal.lock().await.pending.is_some() {
+            if !upload_once(manager, config, tenant, upload).await? {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok::<_, FlapjackError>(())
+    })
+    .await
+    .map_err(|_| invalid("legacy pending settlement deadline"))??;
+    let cursor = upload.journal.lock().await.cursor.source_seq;
+    if manager
+        .get_existing_oplog(tenant)?
+        .is_some_and(|log| log.current_seq() > cursor)
+    {
+        return Err(invalid(
+            "legacy unuploaded local suffix requires snapshot restore",
+        ));
+    }
+    let mut journal = upload.journal.lock().await;
+    journal.requires_legacy_reconcile = false;
+    journal.save(path)?;
+    Ok(())
+}
+
+pub(super) async fn catch_up_on_start(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+) -> Result<()> {
+    manager.get_or_load(tenant)?;
+    manager.drain_target_write_queue(&tenant.to_owned()).await?;
+    if upload.journal.lock().await.promotion_intent.is_some() {
+        if let Err(error) = super::promotion::drive(manager, config, tenant, upload).await {
+            upload.invalidate_end();
+            tracing::warn!(tenant,%error,"pending promotion awaits authoritative settlement");
+        }
+    }
+    // A valid existing/restored prefix is searchable while the worker tails
+    // new arrivals. Promotion has its separate checked claim/apply boundary.
+    let _ = follow_once(manager, config, tenant, upload).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slice3_replay_skips_whole_objects_covered_by_a_committed_group() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let config = super::super::tests::config("http://127.0.0.1:9");
+        let upload = IndexUpload::new(
+            &config,
+            IndexRegistration {
+                tenant_id: "docs".into(),
+                identity: "unique-docs".into(),
+                bucket: "test".into(),
+                region: "us-east-1".into(),
+                prefix: String::new(),
+                snapshots: false,
+            },
+            uuid::Uuid::new_v4(),
+        );
+        let rows: Vec<_> = (1..=3)
+            .map(|seq| OpLogEntry {
+                seq,
+                timestamp_ms: 1,
+                node_id: "source".into(),
+                tenant_id: "docs".into(),
+                op_type: "upsert".into(),
+                payload: serde_json::json!({"body":{"_id":format!("row-{seq}"),"marker":seq}}),
+            })
+            .collect();
+        // Crash after a multi-object queue commit but before its journal save.
+        // No actual HTTP document acknowledgement is involved in this fixture.
+        manager.replay_ha_entries("docs", &rows[..2]).await.unwrap();
+        let mut journal = Journal::fresh("unique-docs", "");
+        let mut cursor = Cursor::default();
+        for row in rows {
+            let object =
+                LogObject::new("docs", "unique-docs", &cursor, vec![row], "source", 0).unwrap();
+            let wire = serde_json::to_vec(&object).unwrap();
+            let (_, next) =
+                LogObject::decode_stored_after(&wire, "docs", "unique-docs", &cursor).unwrap();
+            apply_object(&manager, "docs", &upload, &mut journal, &wire)
+                .await
+                .unwrap();
+            assert_eq!(journal.cursor, next);
+            cursor = next;
+        }
+        assert_eq!(
+            manager.get_oplog("docs").unwrap().committed_seq().unwrap(),
+            Some(3)
+        );
+        for seq in 1..=3 {
+            assert_eq!(
+                manager
+                    .get_document("docs", &format!("row-{seq}"))
+                    .unwrap()
+                    .unwrap()
+                    .to_json()["marker"],
+                seq
+            );
+        }
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice3_end_check_scopes_start_after_on_every_list_page() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let _credentials = super::super::tests::Credentials::local();
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(|request: &wiremock::Request| {
+            let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
+            let Some(prefix) = query.get("prefix") else { return ResponseTemplate::new(404) };
+            let log = prefix.contains("/log/");
+            let second = query.contains_key("continuation-token");
+            let contents = if log { format!("<Contents><Key>{prefix}{:020}</Key><Size>1</Size><LastModified>2026-11-30T00:00:00Z</LastModified></Contents>", if second {2002} else {1002}) } else { String::new() };
+            let token = if log && !second {"<NextContinuationToken>page-two</NextContinuationToken>"} else {""};
+            ResponseTemplate::new(200).set_body_string(format!("<ListBucketResult><Name>test</Name><Prefix>{prefix}</Prefix><IsTruncated>{}</IsTruncated>{token}{contents}</ListBucketResult>", log && !second))
+        }).mount(&server).await;
+        let mut config = super::super::tests::config(&server.uri());
+        config.prefix = "scoped/run".into();
+        let cursor = Cursor {
+            slot: 1000,
+            source_seq: 0,
+            hash: "prior".into(),
+        };
+        assert!(matches!(
+            config
+                .next_log_object("docs", "unique-docs", &cursor)
+                .await
+                .unwrap(),
+            NextLogObject::Hole
+        ));
+        let requests = server.received_requests().await.unwrap();
+        let lists: Vec<_> = requests
+            .iter()
+            .filter(|r| {
+                r.url
+                    .query_pairs()
+                    .any(|(key, value)| key == "prefix" && value == "scoped/run/log/unique-docs/")
+            })
+            .collect();
+        assert_eq!(lists.len(), 2, "not all continuation pages were read");
+        for request in lists {
+            assert!(
+                request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == "start-after"
+                        && value == "scoped/run/log/unique-docs/00000000000000001000"),
+                "LIST did not exclude the already-applied scoped prefix: {}",
+                request.url
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice3_end_check_racing_next_and_higher_are_read_before_hole() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let _credentials = super::super::tests::Credentials::local();
+        let server = MockServer::start().await;
+        let gets = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&gets);
+        Mock::given(method("GET")).respond_with(move |request: &wiremock::Request| {
+            let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
+            if let Some(prefix) = query.get("prefix") {
+                let contents = if prefix.starts_with("log/") { format!("<Contents><Key>{prefix}{:020}</Key><Size>1</Size><LastModified>2026-11-30T00:00:00Z</LastModified></Contents><Contents><Key>{prefix}{:020}</Key><Size>1</Size><LastModified>2026-11-30T00:00:00Z</LastModified></Contents>",1,2) } else {String::new()};
+                return ResponseTemplate::new(200).set_body_string(format!("<ListBucketResult><Name>test</Name><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"));
+            }
+            if request.url.path().ends_with("00000000000000000001") && observed.fetch_add(1, Ordering::Relaxed) > 0 {
+                return ResponseTemplate::new(200).set_body_bytes(b"racing-slot".to_vec());
+            }
+            ResponseTemplate::new(404)
+        }).mount(&server).await;
+        let config = super::super::tests::config(&server.uri());
+        match config
+            .next_log_object("docs", "unique-docs", &Cursor::default())
+            .await
+            .unwrap()
+        {
+            NextLogObject::Object(bytes) => assert_eq!(bytes, b"racing-slot"),
+            _ => panic!("a listed next slot was incorrectly classified as a hole"),
+        }
+        assert_eq!(gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn slice2_takeovers_preserve_source_and_fence_the_previous_writer() {
+        let mut intent = LogObject::new(
+            "docs",
+            "identity",
+            &Cursor::default(),
+            vec![],
+            "writer-a",
+            1,
+        )
+        .unwrap();
+        intent.record_type = "takeover".into();
+        let wire = serde_json::to_vec(&intent).unwrap();
+        let (_, cursor) =
+            LogObject::decode_stored_after(&wire, "docs", "identity", &Cursor::default()).unwrap();
+        assert_eq!((cursor.slot, cursor.source_seq), (1, 0));
+        let leadership = Leadership::default().after(&intent).unwrap();
+        let row = OpLogEntry {
+            seq: 1,
+            timestamp_ms: 1,
+            node_id: "node".into(),
+            tenant_id: "docs".into(),
+            op_type: "delete".into(),
+            payload: serde_json::json!({"objectID":"one"}),
+        };
+        let mut batch =
+            LogObject::new("docs", "identity", &cursor, vec![row], "writer-a", 1).unwrap();
+        assert!(leadership.after(&batch).is_ok());
+        batch.writer_id = "writer-b".into();
+        assert!(leadership.after(&batch).is_err());
+        let mut newer = LogObject::new("docs", "identity", &cursor, vec![], "writer-b", 2).unwrap();
+        newer.record_type = "takeover".into();
+        let next = newer.validate_after("docs", "identity", &cursor).unwrap();
+        assert_eq!((next.slot, next.source_seq), (2, 0));
+        let highest = leadership.after(&newer).unwrap();
+        assert!(highest.after(&intent).is_err());
+        assert!(highest.after(&batch).is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice2_end_check_reads_every_list_page_and_counts_single_attempt_errors() {
+        use wiremock::{
+            matchers::{method, query_param},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let _credentials = super::super::tests::Credentials::local();
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(query_param("list-type","2")).respond_with(|request:&wiremock::Request| {
+            let prefix=request.url.query_pairs().find(|(key,_)|key=="prefix").unwrap().1.into_owned();
+            let log=prefix.starts_with("log/");
+            let second=request.url.query_pairs().any(|(key,value)|key=="continuation-token" && value=="next");
+            let suffix=if log {format!("<Contents><Key>log/unique-docs/{:020}</Key><LastModified>2026-11-29T00:00:00Z</LastModified><Size>1</Size></Contents>",if second {1002}else{1})}else{String::new()};
+            let continuation=if log && !second {"<NextContinuationToken>next</NextContinuationToken>"}else{""};
+            ResponseTemplate::new(200).set_body_string(format!("<ListBucketResult><Name>test</Name><Prefix>{prefix}</Prefix><IsTruncated>{}</IsTruncated>{continuation}{suffix}</ListBucketResult>",log && !second))
+        }).mount(&server).await;
+        let mut config = super::super::tests::config(&server.uri());
+        config.io_timeout = Duration::from_secs(2);
+        let cursor = Cursor {
+            slot: 1,
+            source_seq: 0,
+            hash: "prior".into(),
+        };
+        assert!(matches!(
+            config
+                .next_log_object("docs", "unique-docs", &cursor)
+                .await
+                .unwrap(),
+            NextLogObject::Hole
+        ));
+        let stats = config.traffic.snapshot();
+        assert_eq!(stats["get_requests"], 1);
+        assert_eq!(stats["list_requests"], 3);
+        assert!(stats["response_payload_bytes"].as_u64().unwrap() > 0);
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/test/failure"))
+            .respond_with(ResponseTemplate::new(503).set_body_bytes(b"failure".to_vec()))
+            .mount(&server)
+            .await;
+        let before = server.received_requests().await.unwrap().len();
+        assert!(config.get("failure").await.is_err());
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            before + 1,
+            "GET automatically retried"
+        );
+        assert_eq!(config.traffic.snapshot()["get_requests"], 2);
+    }
+}

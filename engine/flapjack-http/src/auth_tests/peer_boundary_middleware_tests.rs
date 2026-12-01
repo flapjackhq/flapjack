@@ -440,7 +440,7 @@ async fn peer_credential_is_refused_on_administrative_mutations() {
     }
 }
 
-/// The three high-risk mutations are necessary but not sufficient: missing,
+/// The high-risk mutations are necessary but not sufficient: missing,
 /// search-only, and peer credentials also must not reach any admin-only route.
 #[tokio::test]
 async fn non_admin_credentials_are_refused_on_every_admin_only_internal_route() {

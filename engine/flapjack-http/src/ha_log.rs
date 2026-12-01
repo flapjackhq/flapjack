@@ -1,8 +1,8 @@
 //! Startup restore and snapshot boundaries for the opt-in document S3 log.
 use flapjack::error::{FlapjackError, Result};
 use flapjack::index::ha_log::{
-    log_key, save_recovered_cursor, sha256_file, Cursor, HaLogConfig, LogObject, SnapshotNote,
-    SNAPSHOT_FILE,
+    save_recovered_position, sha256_file, Cursor, HaIndexContext, HaIndexWorkGuard, HaLog,
+    HaLogConfig, Leadership, NextLogObject, SnapshotNote, SNAPSHOT_FILE,
 };
 use flapjack::IndexManager;
 use std::sync::Arc;
@@ -38,10 +38,20 @@ pub(crate) async fn scope_guard(
             "/1/indexes/:indexName"
                 | "/1/indexes/:indexName/batch"
                 | "/1/indexes/:indexName/snapshot"
+                | "/internal/ha/promote"
+                | "/internal/ha/indexes"
         ) | ("PUT" | "DELETE", "/1/indexes/:indexName/:objectID")
+            | ("DELETE", "/internal/ha/indexes")
+            | ("PUT", "/internal/application-configuration")
     );
     if allowed {
-        if route != "/1/indexes/:indexName/snapshot" {
+        if !matches!(
+            route,
+            "/1/indexes/:indexName/snapshot"
+                | "/internal/ha/promote"
+                | "/internal/ha/indexes"
+                | "/internal/application-configuration"
+        ) {
             let log = state.manager.ha_log().unwrap();
             return match log.document_request(next.run(request)).await {
                 Ok(response) => response,
@@ -77,7 +87,11 @@ fn invalid(message: impl Into<String>) -> FlapjackError {
 /// manager reopening remains usable for reads and maintenance outside this map.
 pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Result<()> {
     if let Some(log) = manager.ha_log() {
-        log.admit(tenant)?;
+        log.admit(tenant).map_err(|_| {
+            FlapjackError::Forbidden(
+                "HA writes are not configured or are stopped for this index".into(),
+            )
+        })?;
     }
     Ok(())
 }
@@ -117,136 +131,258 @@ pub(crate) async fn restore_empty_indexes(
     manager: &Arc<IndexManager>,
     config: &HaLogConfig,
 ) -> Result<()> {
+    flapjack::index::ha_log::quarantine_marked_indexes(&manager.base_path, config)?;
     for (tenant, identity) in &config.identities {
-        if manager.base_path.join(tenant).exists() {
-            continue;
-        }
-        let restore_started = std::time::Instant::now();
-        let staging = tempfile::Builder::new()
-            .prefix(".tmp-ha-restore-")
-            .tempdir_in(&manager.base_path)?;
-        let staged = IndexManager::new(staging.path());
-        let mut cursor = Cursor::default();
-        let download_started = std::time::Instant::now();
-        let snapshot_download_ms;
-        let snapshot_install_ms;
-        let mut snapshot_bytes = 0;
-        if let Some(key) = config.snapshot_notes(identity).await?.last() {
-            let bytes = config
-                .get(key)
-                .await?
-                .ok_or_else(|| invalid("listed snapshot note disappeared"))?;
-            let note: SnapshotNote = serde_json::from_slice(&bytes)?;
-            if note.format != 1
-                || note.tenant_id != *tenant
-                || note.index_identity != *identity
-                || note.floor != 0
-                || !note
-                    .snapshot_key
-                    .starts_with(&format!("snapshots/{identity}/"))
-                || !note.snapshot_key.ends_with(".tar.gz")
-            {
-                return Err(invalid("invalid snapshot note identity or floor"));
-            }
-            let archive = tempfile::Builder::new()
-                .prefix(".tmp-ha-download-")
-                .tempfile_in(&manager.base_path)?;
-            snapshot_bytes = config
-                .download_file(&note.snapshot_key, archive.path())
-                .await? as usize;
-            snapshot_download_ms = download_started.elapsed().as_secs_f64() * 1000.0;
-            let install_started = std::time::Instant::now();
-            let expected = note.snapshot_sha256.clone();
-            let destination = staging.path().join(tenant);
-            tokio::task::spawn_blocking(move || {
-                if sha256_file(archive.path())? != expected {
-                    return Err(invalid("snapshot digest mismatch"));
-                }
-                flapjack::index::snapshot::import_ha_from_file(archive.path(), &destination)
-            })
-            .await
-            .map_err(|e| invalid(e.to_string()))??;
-            let embedded: SnapshotNote = serde_json::from_slice(&std::fs::read(
-                staging.path().join(tenant).join(SNAPSHOT_FILE),
-            )?)?;
-            if embedded.format != 1
-                || embedded.tenant_id != *tenant
-                || embedded.index_identity != *identity
-                || embedded.cursor != note.cursor
-                || embedded.floor != note.floor
-                || flapjack::index::oplog::read_committed_seq(&staging.path().join(tenant))
-                    != note.cursor.source_seq
-            {
-                return Err(invalid("snapshot state and log position disagree"));
-            }
-            cursor = note.cursor;
-            snapshot_install_ms = install_started.elapsed().as_secs_f64() * 1000.0;
-        } else {
-            snapshot_download_ms = download_started.elapsed().as_secs_f64() * 1000.0;
-            let install_started = std::time::Instant::now();
-            staged.create_tenant(tenant)?;
-            snapshot_install_ms = install_started.elapsed().as_secs_f64() * 1000.0;
-        }
-        let replay_started = std::time::Instant::now();
-        let mut replayed_objects = 0;
-        let mut replayed_entries = 0;
-        loop {
-            let next = cursor
-                .slot
-                .checked_add(1)
-                .ok_or_else(|| invalid("slot exhausted"))?;
-            let Some(bytes) = config.get(&log_key(identity, next)).await? else {
-                break;
-            };
-            let (object, next_cursor) =
-                LogObject::decode_stored_after(&bytes, tenant, identity, &cursor)?;
-            staged.replay_ha_entries(tenant, &object.entries).await?;
-            let seq = staged
-                .get_existing_oplog(tenant)?
-                .ok_or_else(|| invalid("replay produced no oplog"))?
-                .committed_seq()?
-                .unwrap_or(0);
-            if seq != next_cursor.source_seq {
-                return Err(invalid("replay changed source sequence coordinates"));
-            }
-            cursor = next_cursor;
-            replayed_objects += 1;
-            replayed_entries += object.entries.len();
-        }
-        let log_replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
-        let publish_started = std::time::Instant::now();
-        staged.drain_all_write_queues().await?;
-        save_recovered_cursor(
-            &staging.path().join(tenant),
-            identity,
-            &config.prefix,
-            cursor.clone(),
-        )?;
-        // Release all Tantivy and sqlite handles before the directory is moved.
-        staged.unload(&tenant.to_string())?;
-        drop(staged);
-        let synced_tree = staging.path().join(tenant);
-        tokio::task::spawn_blocking(move || flapjack::index::snapshot::sync_ha_tree(&synced_tree))
-            .await
-            .map_err(|e| invalid(e.to_string()))??;
-        std::fs::rename(staging.path().join(tenant), manager.base_path.join(tenant))?;
-        std::fs::File::open(&manager.base_path)?.sync_all()?;
-        tracing::info!(
-            tenant,
-            slot = cursor.slot,
-            seq = cursor.source_seq,
-            restore_elapsed_ms = restore_started.elapsed().as_secs_f64() * 1000.0,
-            snapshot_download_ms,
-            snapshot_install_ms,
-            log_replay_ms,
-            publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0,
-            snapshot_bytes,
-            replayed_objects,
-            replayed_entries,
-            "HA snapshot plus log restore complete"
-        );
+        restore_one_index(manager, config, tenant, identity, None).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn restore_registered_index(
+    manager: &Arc<IndexManager>,
+    log: &HaLog,
+    context: &HaIndexContext,
+    pin: HaIndexWorkGuard,
+) -> Result<()> {
+    context.check_current(log)?;
+    let registration = context.registration();
+    restore_one_index(
+        manager,
+        context.config(),
+        &registration.tenant_id,
+        &registration.identity,
+        Some((log, context, pin)),
+    )
+    .await
+}
+
+async fn restore_one_index(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    identity: &str,
+    generation: Option<(&HaLog, &HaIndexContext, HaIndexWorkGuard)>,
+) -> Result<()> {
+    if manager.base_path.join(tenant).exists() {
+        return Ok(());
+    }
+    let restore_started = std::time::Instant::now();
+    let staging = tempfile::Builder::new()
+        .prefix(".tmp-ha-restore-")
+        .tempdir_in(&manager.base_path)?;
+    let staging = Arc::new(staging);
+    let staged = IndexManager::new(staging.path());
+    let mut cursor = Cursor::default();
+    let mut leadership = Leadership::default();
+    let download_started = std::time::Instant::now();
+    let snapshot_download_ms;
+    let snapshot_install_ms;
+    let mut snapshot_bytes = 0;
+    if let Some(key) = config.snapshot_notes(identity).await?.last() {
+        let bytes = config
+            .get(key)
+            .await?
+            .ok_or_else(|| invalid("listed snapshot note disappeared"))?;
+        let note: SnapshotNote = serde_json::from_slice(&bytes)?;
+        if note.format != 1
+            || note.tenant_id != tenant
+            || note.index_identity != identity
+            || note.floor > note.cursor.slot
+            || (note.promotion_number > 0 && note.writer_id.is_empty())
+            || !note
+                .snapshot_key
+                .starts_with(&format!("snapshots/{identity}/"))
+            || !note.snapshot_key.ends_with(".tar.gz")
+        {
+            return Err(invalid("invalid snapshot note identity or floor"));
+        }
+        let archive = tempfile::Builder::new()
+            .prefix(".tmp-ha-download-")
+            .tempfile_in(&manager.base_path)?;
+        snapshot_bytes = config
+            .download_file(&note.snapshot_key, archive.path())
+            .await? as usize;
+        snapshot_download_ms = download_started.elapsed().as_secs_f64() * 1000.0;
+        let install_started = std::time::Instant::now();
+        let expected = note.snapshot_sha256.clone();
+        let destination = staging.path().join(tenant);
+        let owner = Arc::clone(&staging);
+        let pin = generation.as_ref().map(|(_, _, pin)| pin.clone());
+        tokio::task::spawn_blocking(move || {
+            let _owner = owner;
+            let _pin = pin;
+            if sha256_file(archive.path())? != expected {
+                return Err(invalid("snapshot digest mismatch"));
+            }
+            flapjack::index::snapshot::import_ha_from_file(archive.path(), &destination)
+        })
+        .await
+        .map_err(|e| invalid(e.to_string()))??;
+        let embedded: SnapshotNote = serde_json::from_slice(&std::fs::read(
+            staging.path().join(tenant).join(SNAPSHOT_FILE),
+        )?)?;
+        if embedded.format != 1
+            || embedded.tenant_id != tenant
+            || embedded.index_identity != identity
+            || embedded.cursor != note.cursor
+            || embedded.floor != note.floor
+            || embedded.leadership() != note.leadership()
+            || flapjack::index::oplog::read_committed_seq(&staging.path().join(tenant))
+                != note.cursor.source_seq
+        {
+            return Err(invalid("snapshot state and log position disagree"));
+        }
+        leadership = note.leadership();
+        cursor = note.cursor;
+        snapshot_install_ms = install_started.elapsed().as_secs_f64() * 1000.0;
+    } else {
+        snapshot_download_ms = download_started.elapsed().as_secs_f64() * 1000.0;
+        let install_started = std::time::Instant::now();
+        staged.create_tenant(tenant)?;
+        snapshot_install_ms = install_started.elapsed().as_secs_f64() * 1000.0;
+    }
+    let replay_started = std::time::Instant::now();
+    let mut replayed_objects = 0;
+    let mut replayed_entries = 0;
+    loop {
+        let bytes = match read_restore_position(config, tenant, identity, &cursor).await? {
+            NextLogObject::Object(bytes) => bytes,
+            NextLogObject::End => break,
+            _ => {
+                return Err(invalid(
+                    "restore must restart from a newer verified image or repair a log hole",
+                ))
+            }
+        };
+        let group =
+            read_restore_group(config, tenant, identity, &cursor, &leadership, &bytes).await?;
+        let complete = if group.reached_missing_slot {
+            match read_restore_position(config, tenant, identity, &group.cursor).await? {
+                NextLogObject::End => true,
+                NextLogObject::Object(_) => false,
+                _ => return Err(invalid("restore reached a hole or a newer snapshot floor")),
+            }
+        } else {
+            false
+        };
+        staged.replay_ha_entries(tenant, &group.entries).await?;
+        let seq = staged
+            .get_existing_oplog(tenant)?
+            .map(|oplog| oplog.committed_seq())
+            .transpose()?
+            .flatten()
+            .unwrap_or(0);
+        if seq != group.cursor.source_seq {
+            return Err(invalid("replay changed source sequence coordinates"));
+        }
+        replayed_objects += group.objects;
+        replayed_entries += group.entries.len();
+        cursor = group.cursor;
+        leadership = group.leadership;
+        // New arrivals during this final commit are tailed after publication.
+        // Waiting for another post-commit End can starve a fresh busy follower.
+        if complete {
+            break;
+        }
+    }
+    let log_replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
+    let publish_started = std::time::Instant::now();
+    staged.drain_all_write_queues().await?;
+    save_recovered_position(
+        &staging.path().join(tenant),
+        identity,
+        &config.prefix,
+        cursor.clone(),
+        leadership,
+    )?;
+    // Release all Tantivy and sqlite handles before the directory is moved.
+    staged.unload(&tenant.to_string())?;
+    drop(staged);
+    let synced_tree = staging.path().join(tenant);
+    let owner = Arc::clone(&staging);
+    let pin = generation.as_ref().map(|(_, _, pin)| pin.clone());
+    tokio::task::spawn_blocking(move || {
+        let _owner = owner;
+        let _pin = pin;
+        flapjack::index::snapshot::sync_ha_tree(&synced_tree)
+    })
+    .await
+    .map_err(|e| invalid(e.to_string()))??;
+    if let Some((log, context, _)) = &generation {
+        context.check_current(log)?;
+    }
+    std::fs::rename(staging.path().join(tenant), manager.base_path.join(tenant))?;
+    std::fs::File::open(&manager.base_path)?.sync_all()?;
+    flapjack::index::ha_log::finish_rebuild(&manager.base_path, tenant)?;
+    tracing::info!(
+        tenant,
+        slot = cursor.slot,
+        seq = cursor.source_seq,
+        restore_elapsed_ms = restore_started.elapsed().as_secs_f64() * 1000.0,
+        snapshot_download_ms,
+        snapshot_install_ms,
+        log_replay_ms,
+        publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0,
+        snapshot_bytes,
+        replayed_objects,
+        replayed_entries,
+        "HA snapshot plus log restore complete"
+    );
+    Ok(())
+}
+
+async fn read_restore_group(
+    config: &HaLogConfig,
+    tenant: &str,
+    identity: &str,
+    cursor: &Cursor,
+    leadership: &Leadership,
+    first: &[u8],
+) -> Result<flapjack::index::ha_log::ReplayGroup> {
+    let mut retries_left = 2;
+    loop {
+        match config
+            .read_replay_group(tenant, identity, cursor, leadership, first)
+            .await
+        {
+            Err(FlapjackError::S3(_)) if retries_left > 0 => {
+                retries_left -= 1;
+                tracing::warn!(
+                    tenant,
+                    retries_left,
+                    "retrying HA restore group at unchanged cursor"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn read_restore_position(
+    config: &HaLogConfig,
+    tenant: &str,
+    identity: &str,
+    cursor: &Cursor,
+) -> Result<NextLogObject> {
+    // Reads alone are safe to repeat. Keep the applied cursor fixed rather than
+    // throwing away committed replay. Exhaustion still fails startup without
+    // publishing the staged index; no failed read establishes absence.
+    let mut retries_left = 2;
+    loop {
+        match config.next_log_object(tenant, identity, cursor).await {
+            Err(FlapjackError::S3(_)) if retries_left > 0 => {
+                retries_left -= 1;
+                tracing::warn!(
+                    tenant,
+                    retries_left,
+                    "retrying HA restore read at unchanged cursor"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// A single quiesce guard covers drain, exact log confirmation, manifest write
@@ -258,18 +394,30 @@ pub(crate) async fn snapshot_to_s3(
     let log = manager
         .ha_log()
         .ok_or_else(|| invalid("HA log is disabled"))?;
+    let context = log.index_context(tenant).ok_or_else(|| {
+        FlapjackError::Forbidden("HA snapshots are not configured for this index".into())
+    })?;
+    let config = context.config();
     let quiesce_started = std::time::Instant::now();
-    let guard = manager.quiesce_tenant(&tenant.to_string()).await?;
+    let (mut note, guard) = log.snapshot_boundary_context(manager, &context).await?;
     let export_started = std::time::Instant::now();
-    let mut note = log.checkpoint(manager, tenant).await?;
     let path = manager.base_path.join(tenant);
-    let archive =
-        tokio::task::spawn_blocking(move || flapjack::index::snapshot::export_ha_to_file(&path))
-            .await
-            .map_err(|e| invalid(e.to_string()))??;
-    drop(guard);
+    let archive = tokio::task::spawn_blocking(move || {
+        // Cancelling the HTTP future cannot cancel blocking I/O. Keep admission
+        // closed in that worker until its immutable export has really finished.
+        let _guard = guard;
+        flapjack::index::snapshot::export_ha_to_file(&path)
+    })
+    .await
+    .map_err(|e| invalid(e.to_string()))??;
     let write_quiesce_ms = quiesce_started.elapsed().as_secs_f64() * 1000.0;
     let snapshot_export_ms = export_started.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        tenant,
+        write_quiesce_ms,
+        snapshot_export_ms,
+        "HA snapshot write admission reopened"
+    );
     let timestamp = chrono::Utc::now()
         .timestamp_nanos_opt()
         .ok_or_else(|| invalid("snapshot clock out of range"))?;
@@ -289,13 +437,15 @@ pub(crate) async fn snapshot_to_s3(
     .map_err(|e| invalid(e.to_string()))??;
     note.snapshot_sha256 = digest;
     let upload_started = std::time::Instant::now();
-    log.config.create_file(&key, archive.path()).await?;
+    config.create_file(&key, archive.path()).await?;
     let snapshot_upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
-    log.config
+    config
         .create(&format!("{key}.json"), &serde_json::to_vec(&note)?)
         .await?;
-    // Slice 1 never invokes retention or deletes log/snapshot objects.
+    log.snapshot_published_context(manager, &context, note.clone())
+        .await?;
+    // Only sealed local segments are trimmed; S3 objects are never deleted here.
     Ok(
-        serde_json::json!({"status": "uploaded", "key": key, "size_bytes": size, "log_number": note.cursor.slot, "source_seq": note.cursor.source_seq, "floor": 0, "write_quiesce_ms": write_quiesce_ms, "snapshot_export_ms": snapshot_export_ms, "snapshot_upload_ms": snapshot_upload_ms}),
+        serde_json::json!({"status": "uploaded", "key": key, "size_bytes": size, "upload_mode": config.snapshot_upload_mode(size), "log_number": note.cursor.slot, "source_seq": note.cursor.source_seq, "floor": 0, "write_quiesce_ms": write_quiesce_ms, "snapshot_export_ms": snapshot_export_ms, "snapshot_upload_ms": snapshot_upload_ms}),
     )
 }

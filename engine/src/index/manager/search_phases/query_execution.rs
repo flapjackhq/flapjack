@@ -35,6 +35,7 @@ pub(in crate::index::manager) struct PreparedSearchFilters {
 /// to the index, searcher, parser, filters, facet requests, and split-alternative
 /// settings to avoid threading individual parameters.
 pub(super) struct ExpandedQueryExecutionContext<'a> {
+    pub global_ranking: Option<Arc<GlobalRankingPlan>>,
     pub rule_count_ids: &'a [String],
     pub manager: &'a super::super::IndexManager,
     pub index: &'a Arc<Index>,
@@ -109,6 +110,9 @@ pub(super) fn execute_expanded_queries(
     Vec<QueryRuleCount>,
     Option<FacetResultCache>,
 )> {
+    if context.global_ranking.is_some() {
+        return execute_global_queries(expanded_queries, facet_result, context);
+    }
     let mut all_results = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut query_totals = Vec::new();
@@ -177,6 +181,98 @@ pub(super) fn execute_expanded_queries(
     Ok((all_results, query_totals, facet_result))
 }
 
+fn execute_global_queries(
+    mut variants: Vec<String>,
+    mut facets: Option<FacetResultCache>,
+    context: &ExpandedQueryExecutionContext<'_>,
+) -> Result<(
+    Vec<ScoredDocument>,
+    Vec<QueryRuleCount>,
+    Option<FacetResultCache>,
+)> {
+    let execute = |variants: &[String]| -> Result<_> {
+        let queries = variants
+            .iter()
+            .map(|text| {
+                context
+                    .parser
+                    .parse(&crate::types::Query { text: text.clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let query = tantivy::query::BooleanQuery::union(queries);
+        let executor = QueryExecutor::new(context.index.converter(), context.schema.clone())
+            .with_global_ranking(context.global_ranking.clone())
+            .with_settings(context.settings.clone())
+            .with_query(context.query_text.to_string())
+            .with_max_values_per_facet(context.max_values_per_facet);
+        let boosts = context
+            .optional_filter_specs
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g.iter().cloned())
+            .collect::<Vec<_>>();
+        executor.execute_with_rule_membership(
+            context.searcher,
+            Box::new(query),
+            context.effective_filter,
+            &crate::query::executor::FacetSearchParams {
+                sort: context.effective_sort,
+                limit: context.effective_limit,
+                offset: 0,
+                has_text_query: !context.query_text.trim().is_empty(),
+                facet_requests: context.facets,
+                distinct_count: context.distinct,
+            },
+            &boosts,
+            context.rule_count_ids,
+        )
+    };
+    let (mut result, mut matching) = execute(&variants)?;
+    if context.allow_split_alternatives
+        && !context.query_text.trim().is_empty()
+        && result.documents.len() < context.effective_limit
+    {
+        let initial = variants.len();
+        append_split_alternatives(
+            &mut variants,
+            context.searcher,
+            context.json_exact_field,
+            context.searchable_paths,
+        );
+        if variants.len() > initial {
+            (result, matching) = execute(&variants)?;
+        }
+    }
+    if !result.facets.is_empty() {
+        maybe_cache_facets(
+            context.manager,
+            context.facet_cache_key,
+            result.total,
+            &result.facets,
+            &result.facets_stats,
+            result.exhaustive_facet_values,
+        );
+        facets = Some((
+            result.total,
+            result.facets.clone(),
+            result.facets_stats.clone(),
+            result.exhaustive_facet_values,
+        ));
+    }
+    let mut seen = HashSet::new();
+    result
+        .documents
+        .retain(|doc| seen.insert(doc.document.id.clone()));
+    Ok((
+        result.documents,
+        vec![QueryRuleCount {
+            total: result.total,
+            matched_rule_ids: matching,
+        }],
+        facets,
+    ))
+}
+
 /// Execute one expanded query: parse it, then let `QueryExecutor` own expansion,
 /// optional boosts, filtering, collection, and phase attribution as one invocation.
 fn execute_single_expanded_query(
@@ -193,6 +289,7 @@ fn execute_single_expanded_query(
     let tq1 = tq0.elapsed();
 
     let executor = QueryExecutor::new(context.index.converter(), context.schema.clone())
+        .with_global_ranking(context.global_ranking.clone())
         .with_settings(context.settings.clone())
         .with_query(expanded_query.to_string())
         .with_max_values_per_facet(context.max_values_per_facet);

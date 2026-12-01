@@ -77,6 +77,90 @@ async fn release_inventory_is_sorted_and_fails_closed_on_missing_counts() {
     );
 }
 
+#[tokio::test]
+async fn release_inventory_excludes_registered_virtual_but_keeps_cold_physical_replicas() {
+    let temp = TempDir::new().unwrap();
+    let manager = release_inventory_replica_fixture(temp.path());
+    for name in ["primary", "standard"] {
+        manager
+            .add_documents_sync(
+                name,
+                vec![Document::from_json(&serde_json::json!({
+                    "objectID": "retained", "title": "Anchor"
+                }))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        manager.unload_tenant(name);
+    }
+
+    prepare_release_inventory(&manager).unwrap();
+    assert_eq!(
+        serde_json::to_value(canonical_release_inventory(&manager).unwrap()).unwrap(),
+        serde_json::json!([
+            {"indexId": "primary", "documentCount": 1},
+            {"indexId": "standard", "documentCount": 1}
+        ])
+    );
+    assert!(!temp.path().join("virtual/meta.json").exists());
+    assert_eq!(
+        IndexSettings::load(temp.path().join("virtual/settings.json"))
+            .unwrap()
+            .primary
+            .as_deref(),
+        Some("primary")
+    );
+}
+
+#[tokio::test]
+async fn release_inventory_does_not_hide_damaged_standard_replica() {
+    let temp = TempDir::new().unwrap();
+    let manager = release_inventory_replica_fixture(temp.path());
+    std::fs::remove_dir_all(temp.path().join("virtual")).unwrap();
+    manager.unload_tenant("standard");
+    std::fs::remove_file(temp.path().join("standard/meta.json")).unwrap();
+    assert!(prepare_release_inventory(&manager)
+        .unwrap_err()
+        .contains("standard"));
+}
+
+#[tokio::test]
+async fn release_inventory_does_not_hide_physical_artifacts_under_virtual_name() {
+    let temp = TempDir::new().unwrap();
+    let manager = release_inventory_replica_fixture(temp.path());
+    std::fs::write(temp.path().join("virtual/.managed.json"), "[]").unwrap();
+    assert!(prepare_release_inventory(&manager)
+        .unwrap_err()
+        .contains("virtual"));
+}
+
+fn release_inventory_replica_fixture(root: &Path) -> Arc<IndexManager> {
+    let manager = IndexManager::new(root);
+    manager.create_tenant("primary").unwrap();
+    manager.create_tenant("standard").unwrap();
+    IndexSettings {
+        replicas: Some(vec!["standard".into(), "virtual(virtual)".into()]),
+        ..Default::default()
+    }
+    .save(root.join("primary/settings.json"))
+    .unwrap();
+    let replica_settings = IndexSettings {
+        primary: Some("primary".into()),
+        ..Default::default()
+    };
+    replica_settings
+        .save(root.join("standard/settings.json"))
+        .unwrap();
+    std::fs::create_dir(root.join("virtual")).unwrap();
+    replica_settings
+        .save(root.join("virtual/settings.json"))
+        .unwrap();
+    manager.invalidate_settings_cache("primary");
+    manager.invalidate_settings_cache("standard");
+    manager
+}
+
 /// Build an `OpLogEntry` with op_type `"upsert"` for use in tests.
 ///
 /// # Arguments

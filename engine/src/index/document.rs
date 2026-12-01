@@ -90,9 +90,17 @@ pub struct DocumentConverter {
     facets_field: Field,
     geo_lat_field: Option<Field>,
     geo_lng_field: Option<Field>,
+    #[cfg(test)]
+    decoded_documents: std::sync::atomic::AtomicUsize,
 }
 
 impl DocumentConverter {
+    #[cfg(test)]
+    pub(crate) fn decoded_document_count(&self) -> usize {
+        self.decoded_documents
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Create a converter by resolving the required Tantivy field handles from the schema.
     ///
     /// Geo-location fields (`_geo_lat`, `_geo_lng`) are optional; all other fields must be present.
@@ -127,6 +135,8 @@ impl DocumentConverter {
             facets_field,
             geo_lat_field,
             geo_lng_field,
+            #[cfg(test)]
+            decoded_documents: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -257,6 +267,9 @@ impl DocumentConverter {
         _tantivy_schema: &tantivy::schema::Schema,
         _ignored_doc_id: DocumentId,
     ) -> Result<Document> {
+        #[cfg(test)]
+        self.decoded_documents
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let doc_id = tantivy_doc
             .get_first(self.id_field)
             .and_then(|v| {

@@ -155,6 +155,15 @@ fn fixed_path_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
     if path == "/metrics" {
         return Some(required("admin", RouteEffect::Read));
     }
+    if *method == Method::POST && path == "/internal/ha/promote" {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
+    if matches!(*method, Method::POST | Method::DELETE) && path == "/internal/ha/indexes" {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
+    if *method == Method::GET && path == "/internal/ha/status" {
+        return Some(required("admin", RouteEffect::Read));
+    }
     if matches!(
         (method, path),
         (&Method::GET, "/internal/release-write-fence/status")

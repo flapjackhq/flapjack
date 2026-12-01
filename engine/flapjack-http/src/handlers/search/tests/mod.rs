@@ -25,7 +25,10 @@ use std::collections::{BTreeMap, HashMap};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod algolia_ranking;
+mod numeric_sort_paths;
 mod rule_counts;
+mod secondary_sort;
 
 #[tokio::test]
 async fn release_fence_keeps_search_available_without_analytics_persistence() {

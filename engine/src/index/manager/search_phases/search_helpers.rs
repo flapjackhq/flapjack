@@ -226,10 +226,26 @@ pub(super) fn execute_ranked_search(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
+    let global_ranking = if matches!(context.effective_sort, None | Some(Sort::ByRelevance))
+        && GlobalRankingPlan::enabled(resolved.settings.as_deref())
+    {
+        Some(Arc::new(
+            GlobalRankingPlan::new(super::ranking_context(
+                resolved,
+                preprocessed,
+                prepared,
+                context.opts,
+            ))
+            .with_column_cache(Arc::clone(&resolved.index.ranking_columns)),
+        ))
+    } else {
+        None
+    };
     let (mut all_results, query_counts, facet_result) = execute_expanded_queries(
         prepared.expanded_queries.clone(),
         context.facet_result,
         &ExpandedQueryExecutionContext {
+            global_ranking: global_ranking.clone(),
             rule_count_ids: &rule_count_ids,
             manager,
             index: &resolved.index,
@@ -252,14 +268,16 @@ pub(super) fn execute_ranked_search(
         },
     )?;
 
-    sort_with_stage2_ranking(
-        &mut all_results,
-        context.effective_sort,
-        resolved,
-        preprocessed,
-        prepared,
-        context.opts,
-    );
+    if global_ranking.is_none() {
+        sort_with_stage2_ranking(
+            &mut all_results,
+            context.effective_sort,
+            resolved,
+            preprocessed,
+            prepared,
+            context.opts,
+        );
+    }
 
     let query_totals: Vec<_> = query_counts.iter().map(|query| query.total).collect();
     let total = resolve_total_hits(&query_totals, all_results.len(), context.effective_limit);
@@ -282,7 +300,8 @@ pub(super) fn execute_ranked_search(
     })
 }
 
-/// TODO: Document build_execution_limits.
+/// Retention and pagination capacity. Configured global ranking evaluates every
+/// match before retaining this many hits; this is not its candidate sample.
 pub(super) fn build_execution_limits(
     prepared: &PreparedSearchFilters,
     preprocessed: &PreprocessedQuery,

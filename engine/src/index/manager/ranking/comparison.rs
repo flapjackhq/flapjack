@@ -7,13 +7,7 @@ pub(in crate::index::manager) struct CustomRankingSpec {
     pub asc: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(in crate::index::manager) enum RankingSortValue {
-    Integer(i64),
-    Float(f64),
-    Text(String),
-    Missing,
-}
+pub(in crate::index::manager) type RankingSortValue = crate::query::executor::SortValue;
 
 /// Parse custom ranking specifications from index settings into `(field_path,
 /// direction)` pairs. Each spec is formatted as `asc(field)` or `desc(field)`.
@@ -37,26 +31,13 @@ pub(in crate::index::manager) fn parse_custom_ranking_specs(
     specs
 }
 
-/// Compare two `SortValue` entries for ranking. Handles numeric, string, and
-/// boolean types with null-last semantics and directional ordering (asc/desc).
+/// Compare scalar values by numeric magnitude or text. The caller applies
+/// direction and missing-last semantics.
 pub(in crate::index::manager) fn compare_ranking_sort_value(
     a: &RankingSortValue,
     b: &RankingSortValue,
 ) -> Ordering {
-    match (a, b) {
-        (RankingSortValue::Missing, RankingSortValue::Missing) => Ordering::Equal,
-        (RankingSortValue::Missing, _) => Ordering::Less,
-        (_, RankingSortValue::Missing) => Ordering::Greater,
-        (RankingSortValue::Integer(x), RankingSortValue::Integer(y)) => x.cmp(y),
-        (RankingSortValue::Float(x), RankingSortValue::Float(y)) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
-        (RankingSortValue::Text(x), RankingSortValue::Text(y)) => x.cmp(y),
-        (RankingSortValue::Integer(_), _) => Ordering::Less,
-        (RankingSortValue::Float(_), RankingSortValue::Text(_)) => Ordering::Less,
-        (RankingSortValue::Float(_), _) => Ordering::Greater,
-        (RankingSortValue::Text(_), _) => Ordering::Greater,
-    }
+    a.cmp(b)
 }
 
 /// Compare two `FieldValue` entries for custom ranking. Coerces across types
@@ -70,24 +51,32 @@ pub(in crate::index::manager) fn compare_custom_values(
     for (idx, spec) in specs.iter().enumerate() {
         let a = a_values.get(idx).unwrap_or(&RankingSortValue::Missing);
         let b = b_values.get(idx).unwrap_or(&RankingSortValue::Missing);
-        let cmp = match (a, b) {
-            (RankingSortValue::Missing, RankingSortValue::Missing) => Ordering::Equal,
-            (RankingSortValue::Missing, _) => Ordering::Greater,
-            (_, RankingSortValue::Missing) => Ordering::Less,
-            _ => {
-                let value_cmp = compare_ranking_sort_value(a, b);
-                if spec.asc {
-                    value_cmp
-                } else {
-                    value_cmp.reverse()
-                }
-            }
-        };
+        let cmp = compare_ordered_ranking_value(a, b, spec.asc);
         if cmp != Ordering::Equal {
             return cmp;
         }
     }
     Ordering::Equal
+}
+
+pub(super) fn compare_ordered_ranking_value(
+    a: &RankingSortValue,
+    b: &RankingSortValue,
+    asc: bool,
+) -> Ordering {
+    match (a, b) {
+        (RankingSortValue::Missing, RankingSortValue::Missing) => Ordering::Equal,
+        (RankingSortValue::Missing, _) => Ordering::Greater,
+        (_, RankingSortValue::Missing) => Ordering::Less,
+        _ => {
+            let value_cmp = compare_ranking_sort_value(a, b);
+            if asc {
+                value_cmp
+            } else {
+                value_cmp.reverse()
+            }
+        }
+    }
 }
 
 /// Extract a `FieldValue` from a document's JSON by dotted field path. Traverses
@@ -275,6 +264,25 @@ pub(in crate::index::manager) fn compute_optional_filter_score(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_sort_stage2_compares_mixed_values_by_magnitude() {
+        assert_eq!(
+            compare_ranking_sort_value(
+                &RankingSortValue::Integer(2),
+                &RankingSortValue::Float(1.5)
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_ranking_sort_value(
+                &RankingSortValue::Integer(9_007_199_254_740_993),
+                &RankingSortValue::Float(9_007_199_254_740_992.0)
+            ),
+            Ordering::Greater
+        );
+    }
+
     use std::collections::HashMap;
 
     #[test]

@@ -1,5 +1,6 @@
 //! Stub summary for single_support.rs.
 use crate::dto::SearchRequest;
+use flapjack::error::{FlapjackError, Result};
 use flapjack::index::settings::IndexSettings;
 use flapjack::index::DEFAULT_RELEVANCY_STRICTNESS;
 use flapjack::types::{FacetRequest, Sort, SortOrder};
@@ -18,23 +19,37 @@ pub(super) struct SearchWindow {
 }
 
 /// Parses sort specifications (`field:asc`/`field:desc`) from the search request.
-pub(super) fn resolve_search_sort(req: &SearchRequest) -> Option<Sort> {
-    req.sort.as_ref().and_then(|sort_specs| {
-        sort_specs.first().and_then(|first| {
-            if first.ends_with(":asc") {
-                Some(Sort::ByField {
-                    field: first.trim_end_matches(":asc").to_string(),
-                    order: SortOrder::Asc,
-                })
-            } else if first.ends_with(":desc") {
-                Some(Sort::ByField {
-                    field: first.trim_end_matches(":desc").to_string(),
-                    order: SortOrder::Desc,
-                })
-            } else {
-                None
+pub(super) fn resolve_search_sort(req: &SearchRequest) -> Result<Option<Sort>> {
+    let Some(sort_specs) = &req.sort else {
+        return Ok(None);
+    };
+    let mut fields = sort_specs
+        .iter()
+        .map(|spec| {
+            let invalid = || {
+                FlapjackError::InvalidQuery(format!(
+                    "Invalid sort specification: {spec}. Expected field:asc or field:desc"
+                ))
+            };
+            let (field, direction) = spec.rsplit_once(':').ok_or_else(invalid)?;
+            if field.is_empty() {
+                return Err(invalid());
             }
+            let order = match direction {
+                "asc" => SortOrder::Asc,
+                "desc" => SortOrder::Desc,
+                _ => return Err(invalid()),
+            };
+            Ok((field.to_string(), order))
         })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(match fields.len() {
+        0 => None,
+        1 => {
+            let (field, order) = fields.pop().unwrap();
+            Some(Sort::ByField { field, order })
+        }
+        _ => Some(Sort::ByFields { fields }),
     })
 }
 
@@ -198,7 +213,7 @@ fn resolve_search_sort_parses_asc_and_desc_suffixes() {
         ..Default::default()
     };
     assert!(matches!(
-        resolve_search_sort(&req),
+        resolve_search_sort(&req).unwrap(),
         Some(Sort::ByField {
             field,
             order: SortOrder::Asc,
@@ -210,7 +225,7 @@ fn resolve_search_sort_parses_asc_and_desc_suffixes() {
         ..Default::default()
     };
     assert!(matches!(
-        resolve_search_sort(&req),
+        resolve_search_sort(&req).unwrap(),
         Some(Sort::ByField {
             field,
             order: SortOrder::Desc,

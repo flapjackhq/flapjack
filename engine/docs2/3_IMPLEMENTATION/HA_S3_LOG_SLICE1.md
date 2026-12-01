@@ -1,4 +1,4 @@
-# Experimental HA slice 1 document log
+# Experimental HA S3 document log
 
 Ported from public-base `v1.0.21..6700109` onto private main after #149 and #150.
 Historical run output and reports are intentionally excluded from this change.
@@ -22,15 +22,16 @@ export FLAPJACK_HA_S3_PREFIX='' # optional isolated object namespace
 # Optional; defaults shown:
 export FLAPJACK_HA_ACK_TIMEOUT_MS=10000
 export FLAPJACK_HA_IO_TIMEOUT_MS=3000
+export FLAPJACK_HA_POLL_INTERVAL_MS=2000
 export FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS=1800000
 # Optional manual/scheduled snapshot production uses the same checkpoint:
 export FLAPJACK_SNAPSHOT_INTERVAL=0
 ```
 
 Every configured index needs a distinct, stable identity. A recreated index
-must get a new identity. This slice accepts that mapping as configuration; it
-does not integrate the Go API. Startup creates/restores configured absent indexes
-before serving HTTP. Enabling HA on an existing nonempty tree without HA state
+must get a new identity. The environment mapping is an optional bootstrap input;
+with it absent the engine loads only persisted runtime registrations. Startup
+creates/restores configured absent indexes before serving HTTP. Enabling HA on an existing nonempty tree without HA state
 is refused. Use an empty data folder for the experiment.
 
 The existing `FLAPJACK_S3_SSE` and optional KMS key ID apply. Snapshot key-file
@@ -44,7 +45,7 @@ There is one uploader and one journal per index. New log objects contain at most
 A larger committed backlog advances through consecutive confirmed slots. The journal contains the last
 confirmed cursor and an optional pending object. The pending object contains
 the immutable entries, consecutive slot, UUID batch identity, entry digest,
-promotion number (zero in this slice), writer identity and previous-object hash.
+promotion number, writer identity and previous-object hash.
 The journal stores the exact serialized payload once as `pending_wire`,
 so every restart and re-send uses those bytes directly. Existing slice-1a
 journals migrate from their raw pending JSON field. Entry and chain hashes are
@@ -55,7 +56,7 @@ sync, before the first network PUT. PUT carries `If-None-Match: *`.
 An initial create-if-absent PUT returning a clean 200 confirms that slot directly,
 without a read-back. Every other initial outcome, and every pending slot found
 on restart, settles by GET. Only exact byte equality with the journaled object
-advances a pending cursor. A takeover or foreign batch stops/holds that index.
+advances a pending cursor. A takeover or foreign batch stops/holds a writer for that index.
 A confirmed 404 permits a conditional re-send of identical journaled bytes to
 the identical slot, followed by GET even if that re-send returns 200. A 412 is
 also settled by GET. Failed reads do not establish absence. Pending retries
@@ -66,7 +67,12 @@ HA snapshot export/download/digest/install stream through files on the index
 volume. The existing whole-message FJSNAPE1 encrypted envelope cannot use that
 bounded-memory path: HA plus a snapshot key is refused at startup. Non-HA
 encrypted and byte-based snapshot APIs keep their existing behavior.
-Single-PUT snapshots above 5,000,000,000 bytes are refused; no multipart path is added.
+Snapshots above 5,000,000,000 bytes use bounded multipart upload. Each part is
+at least 64 MiB except the last; completion carries `If-None-Match: *` and must
+return a valid success body. An HTTP 200 containing an S3 error is refused.
+Initiation, parts and completion share one absolute transfer deadline. Failed or
+cancelled uploads abort their own multipart ID with a separate bounded cleanup. Fault-test builds can
+lower the threshold with `FLAPJACK_HA_TEST_MULTIPART_THRESHOLD_BYTES`.
 
 HA requests share a connection pool while loading current credentials for every
 request, including after credentials-file rotation. Snapshot transfers have their
@@ -84,15 +90,25 @@ confirmed by the uploader. It never searches old oplog rows for task evidence.
 The uploader uses segment sequence bounds and a byte cursor to read only a capped
 committed suffix. Queue recreation streams task IDs rather than retaining row
 payload history. Rejected/incomplete task evidence does not produce an HA 200. Local
-oplog retention is disabled while this flag is enabled so neither unuploaded
-entries nor the task evidence can be retired. Storage grows without cleanup.
+oplog retention removes only whole sealed segments bounded by one more than the
+minimum of the committed sequence, confirmed upload source sequence and latest
+verified snapshot source sequence. Followers have no upload bound and use the
+committed and verified snapshot sequences. The active segment stays. The bound refreshes
+on commit, snapshot publication and observation of a verified snapshot note.
+The frozen-tree copy and every local trim share a path-stable exclusion pin,
+including across oplog reopen. A cancelled HTTP request retains its checkpoint
+until its blocking copy has finished. Compression runs after the copy pin ends.
+S3 objects are never cleaned up in this slice.
 
 S3 log slots and local oplog sequence numbers are different coordinates: a slot
 can contain several consecutive entries. Both are recorded in the cursor.
 
-Snapshots hold the existing tenant quiesce guard across queue drain, log
-confirmation, writing `ha-snapshot.json`, and byte export. The embedded manifest
-records the exact S3 slot, source sequence, chain hash and floor (always zero).
+Writer snapshots drain admitted writes and await confirmation before holding the
+per-index apply gate. Follower snapshots hold that gate between whole log
+objects, then drain replay tasks. Both keep the existing tenant quiesce guard
+and exact cursor through the frozen-tree copy, including HTTP cancellation.
+The embedded manifest records the exact S3 slot, source sequence, chain hash,
+floor and current writer intent. The floor stays zero without S3 cleanup.
 `POST /1/indexes/<index>/snapshot` uploads immutable bytes under the configured
 identity and then a digest-bound JSON note. Scheduled backups use that same
 path. HA snapshots bypass the ordinary snapshot retention/deletion routine.
@@ -117,8 +133,11 @@ the delimiter. Complete malformed lines still fail the HA reader's checks.
 After a snapshot, HA reopen uses the
 canonical load lock so the reader and writer share the same runtime index. It checks identity, consecutive slots and entries,
 payload digests, hash chaining, and restored local sequence coordinates. A new
-index with no snapshot can recover from slot 1 alone. Only HTTP 404 means end of
-log; other store errors fail startup. With no cleanup, the floor remains zero.
+index with no snapshot can recover from slot 1 alone. A 404 establishes end only after re-reading the latest note and listing all
+pages for higher numbered slots. A hole refuses promotion and holds application;
+a missing slot at or below the floor requires snapshot restore. Store failures during position discovery retry at the same applied cursor
+(up to three attempts with 100 ms backoff); exhaustion fails startup without
+publishing a partial tree. Invalid contents and holes never become end-of-log. With no cleanup, the floor remains zero.
 
 All restore/replay work happens in a temporary data root. The completely restored
 tenant tree, including its recovered cursor, is renamed into the absent live
@@ -126,10 +145,139 @@ location after writers close. A crash during restore leaves the live index
 absent so restart repeats recovery. Same-disk primary restart instead reads the
 existing journal and settles its pending slot before uploading another batch.
 
-Followers, takeover execution, settings and other write implementations, task
-IDs after recovery, Go API integration, log cleanup and customer deletion remain
-outside this slice. The HTTP scope guard prevents those mutations from
-invalidating the active document log's coordinates.
+Settings and other write implementations, task IDs after recovery, Go API
+integration, S3 log cleanup and customer deletion remain outside this slice.
+The HTTP scope guard prevents those mutations from invalidating coordinates.
+
+## Runtime local membership
+
+With HA enabled, private admin `POST /internal/ha/indexes` accepts `tenant_id`,
+`identity`, `bucket`, `region`, `prefix` and `snapshots` and returns 202 after
+persisting local membership. Restore and following start in the background;
+status remains `restoring` until activation completes. Repeating the same body
+succeeds; only `snapshots` is mutable. Other changes return 409. Until per-index
+storage is enabled, the storage tuple must match this engine's global settings.
+Snapshot duty still follows startup configuration in this revision.
+
+`DELETE /internal/ha/indexes` accepts `tenant_id` and `identity`, probes the next
+slot, and returns 409 if this engine remains the writer. A follower or superseded
+writer is stopped and removed through canonical local deletion, including its
+analytics data. No S3 object is deleted. The call returns 200 when settled, 404
+for unknown membership, 409 for a different identity, or 503 while removal is
+unfinished. Repeating after 503 continues the same owned work. An explicitly
+removed bootstrap name stays suppressed across restart until explicitly added
+again. Removing and registering is the online rebuild path for `needs_rebuild`.
+Other indexes retain their workers and queues.
+
+Status adds `identity`, `state` (`restoring`, `following`, `writer`,
+`needs_rebuild`), `takeover_slot`, `end_confirmed_at_ms` and `snapshots`.
+Unknown membership returns 404. Local registration generations bind background
+work and task certificates so a replacement cannot confirm an old task using
+its watermark. Runtime registration routes are not mounted with HA off or
+with authentication disabled. Private admin application-configuration PUT is
+allowed before registration; other non-document mutations remain refused.
+
+## Follower and manual promotion
+
+With HA enabled every new or fresh-folder-restored engine starts as a follower,
+including on an empty log. It serves reads and returns plain 403 before document
+admission. Its UUID, role, applied cursor, highest intent and any uncertain
+promotion persist in the journal. A same-disk writer restart retains its intent.
+An existing slice-1 journal is reconciled before it can be treated as a follower;
+unlogged legacy local writes refuse startup rather than being discarded.
+
+Authenticated admin routes (unavailable in `--no-auth` mode):
+
+```sh
+curl -H 'X-Algolia-Application-Id: <app>' -H 'X-Algolia-API-Key: <admin-key>' \
+  -H 'Content-Type: application/json' -d '{"tenant_id":"products","promotion_number":1}' \
+  http://127.0.0.1:7700/internal/ha/promote
+curl -H 'X-Algolia-Application-Id: <app>' -H 'X-Algolia-API-Key: <admin-key>' \
+  'http://127.0.0.1:7700/internal/ha/status?tenant_id=products'
+```
+
+The caller supplies the operator's recorded positive promotion number. A candidate
+reads and validates the chain to the full confirmed end before applying its
+backlog. It persists the checked slot hashes and exact conditional takeover
+bytes, then claims the next slot. A takeover has zero entries and may occupy
+slot 1. Every subsequent batch carries its intent and writer UUID.
+
+The claimed `takeover_slot` is persisted separately from the applied cursor.
+Status stays `following`, with writes disabled and its previous End timestamp
+aging, while the candidate re-reads the checked objects and verifies their hashes.
+Only application through the own takeover publishes writer readiness and its
+confirmation watermark. A restart or cancelled HTTP waiter resumes the same
+persisted plan and claim through the per-index worker. The admitted HTTP mutation
+permit remains owned until that promotion settles or is stopped.
+
+Repeating the current own intent succeeds without another object. A higher
+number on the current writer first freezes admission and drains/uploads its
+already-admitted suffix, then creates a new permanent takeover. A foreign next
+object fences that old writer; it never merges foreign rows into its task state.
+A new intent clears the previous `takeover_slot` until the new claim is stored.
+Lower/equal foreign numbers and a different number during an admitted promotion
+are refused. An uncertain attempt returns 503; repeat the SAME number. Restart
+and missing-slot re-sends retain the SAME journaled bytes and slot. Authoritative
+foreign bytes resolve a lost claim: a candidate checks that one object and tries
+the next slot directly, without another full end scan. A higher/equal foreign
+intent stops its claim.
+
+Following and fresh-folder restore combine consecutive objects up to 8 MiB of
+encoded bytes per replay group; one oversized object still makes progress.
+Every canonical row remains ordered, including repeated IDs. The applied cursor
+moves only after the group commits. After a crash, whole objects already covered
+by the committed position are skipped before exact endpoint checks. Snapshot
+checkpoints still require equality between the committed and applied positions.
+A prefetch 404 ends only a group and never establishes End.
+Live replay retains the exact admitted task and expected source endpoint outside
+the HTTP waiter. After a cancelled promotion, a retry settles that task before
+choosing another suffix; it cannot admit the same uncommitted rows again. Temporary
+backpressure or queue-capacity refusal before task admission waits and retries the
+same ordered actions; ordinary document admission keeps its existing refusals. A
+process restart drains durable admissions before recovering the committed prefix.
+Status reports role, intent, applied slot/source, age, held state and **engine-wide**
+S3 request/payload-byte counters (not HTTP/TLS overhead). GET/LIST counters count
+attempts, including error responses; body counters measure attempted request
+payloads and received response payloads. Snapshot notes carry the highest intent.
+Set `FLAPJACK_SNAPSHOT_INTERVAL` only on the snapshot-producing engine, normally
+the follower; both roles observe and verify notes before trimming sealed local
+segments. Follower write refusal is separate from snapshot quiescence.
+
+If a running follower falls below a snapshot floor, it holds and persists an
+external rebuild mark. Restart moves its tree to a sibling quarantine directory
+before ordinary fresh-folder restore. There is no live wipe or automatic deletion
+of the quarantined tree.
+
+### Superseded writers and moving home
+
+A writer's conditional upload fences competing writers at the next slot. When
+that slot contains a valid newer takeover, the old writer stops admission without
+advancing its confirmed source or applying foreign rows to its own queued tasks.
+An idle writer also probes its next slot after the polling interval without
+successful upload progress. Read failures confer no authority; an unexpected
+occupant or log hole holds the writer rather than confirming local work.
+
+Every superseded writer conservatively persists a rebuild mark outside the index,
+even if it appears clean: a concurrent admission makes a dirty/clean classification
+unsafe. The cursor, uncertain bytes and confirmed source stay unchanged. Restart
+moves the marked tree aside, restores from the snapshot and ordered log, and
+returns as a follower. No live wipe or quarantine cleanup occurs.
+
+To move back, start a fresh home-region engine with the same index identity and
+namespace. After it catches up, promote it with the next recorded number. The
+other writer fences on its next conditional upload or idle probe and becomes a
+follower after restart. The experimental engine does not record the Go API intent
+or change placement; the operator supplies that intent through the admin call.
+
+### Behavior with HA off
+
+No role journal, polling, promotion or HA transport is enabled. The two private
+admin routes return disabled/not-found when authenticated; the admin route
+inventory and ACL include them. Ordinary write admission and peer replay retain
+their existing paths. Internal peer snapshot export now uses the shared snapshot
+boundary helper, whose HA-off branch preserves its existing quiesce guard. The
+new replay admission mode is private and selected only by HA replay. Public
+OpenAPI excludes these private admin controls, like the release-fence controls.
 
 ## Reproduce the proof
 
@@ -242,3 +390,61 @@ immutable segments and safe copies/reflinks of mutable SQLite/oplog metadata.
   time; the new raw-log/file APIs are unused by ordinary off request handling.
   Writer-lifecycle import cfg changes are compile-only. The allocation meter and
   row-read instrumentation are test-only.
+
+## Slice 2 snapshot extension
+
+A document write refused before admission because its identity is unconfigured
+or held returns a plain 403, without the ambiguous-write header. Already admitted
+writes whose confirmation deadline expires retain the ambiguous 503 contract.
+Snapshots use an independent upload budget. Their response reports export,
+upload and write-quiesce milliseconds; write admission reopens before upload.
+
+With the flag off, the additional atomic trim ceiling is initialized to zero
+and the optional copy pin to None. Oplog open and snapshot staging check the
+flag; export checks the empty HA owner. Truncation checks the empty copy pin
+and evaluates the HA cache predicate before taking its original scan path. No multipart upload, observer or HA trim runs. The public
+snapshot OpenAPI response documentation now includes the HA 403 and removes
+the obsolete single-PUT size refusal; test-only oplog scan diagnostics are
+compiled only for unit/fault builds and require an explicit environment setting.
+The local retention fast path is selected only with the HA flag on. The existing
+flag-off truncation path and snapshot upload path are preserved.
+
+## Slice 3 end checks
+
+With `FLAPJACK_HA_S3_LOG=1`, startup and promotion use the full missing-slot
+check: re-read snapshot metadata and list every remaining page above the
+current slot, using its fully scoped key as `start-after`. A racing next slot
+is re-read before a higher slot is classified as a hole.
+
+Waiting followers and idle writers normally read just the next slot. A cheap
+404 does not establish the end. They repeat the full check once a minute,
+polling every two seconds after seeing an object and every ten seconds after
+a minute without one. `FLAPJACK_HA_POLL_INTERVAL_MS` still overrides the active
+interval; an override longer than ten seconds also bounds the idle interval.
+The separate snapshot-note observer runs once a minute and verifies archives
+outside the uploader/apply gate.
+
+Private HA status adds nullable `end_confirmed_at_ms`. Only a successful full
+end check sets it; cheap misses and successful uploads never refresh it. A
+hole, floor miss, error or rebuild clears it. It is runtime evidence, reset
+on restart rather than recovered from disk.
+
+This extension changes no execution path with the flag off. Its state,
+workers, store requests and status field exist only in the enabled HA owner;
+there are no new public routes, schemas or switch defaults.
+
+## Slice 3 busy promotion and grouped replay
+
+These paths require `FLAPJACK_HA_S3_LOG=1`; no new execution path runs with the
+flag off. The existing HA replay settlement helper has crate visibility so the
+HA group applier can join its exact outstanding task before inspecting the
+committed position. That visibility change adds no flag-off work. Private
+controls and public OpenAPI routes/schemas are unchanged.
+
+A fresh restore finishes a fully checked prefix rather than chasing arrivals
+through another post-commit End check. Startup performs one bounded catch-up
+group before background following. When a due full End check covers a prefetched
+group, its original check time is published only after that prefix commits.
+This lets a busy follower become eligible while retaining the minute cadence;
+a cheap prefetch miss alone still supplies no End evidence. Promotion scans
+never publish that follower evidence while their plan is unapplied.
