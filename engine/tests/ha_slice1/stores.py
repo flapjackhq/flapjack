@@ -159,7 +159,10 @@ class S3Store:
                 # operation query (uploadId, partNumber, acl, etc.) is unsafe.
                 auth_fields = {"X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
                                "X-Amz-SignedHeaders", "X-Amz-Signature", "X-Amz-Security-Token"}
-                query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+                query = parse_qs(url.query, keep_blank_values=True)
+                operation = {key: values for key, values in query.items() if key not in auth_fields}
+                if operation:
+                    return self._multipart(parsed[1], method, operation, body, hdr)
                 if (method != "PUT" or set(query) - auth_fields
                         or any(len(values) != 1 or not values[0] for values in query.values())
                         or query.get("X-Amz-Algorithm", ["AWS4-HMAC-SHA256"]) != ["AWS4-HMAC-SHA256"]):
@@ -184,6 +187,40 @@ class S3Store:
             raise ValueError("unsupported object-store test method")
         except ClientError as error:
             return error.response["ResponseMetadata"]["HTTPStatusCode"], json.dumps({"Code": error.response["Error"]["Code"]}).encode(), {}
+
+    def _multipart(self, key, method, query, body, headers):
+        if any(len(values) != 1 for values in query.values()):
+            raise ValueError("ambiguous multipart parameters")
+        args = {"Bucket": self.bucket, "Key": key}
+        values = {name: items[0] for name, items in query.items()}
+        if method == "POST" and values == {"uploads": ""}:
+            for header, argument in [("content-type", "ContentType"),
+                                     ("x-amz-server-side-encryption", "ServerSideEncryption"),
+                                     ("x-amz-server-side-encryption-aws-kms-key-id", "SSEKMSKeyId")]:
+                if header in headers:
+                    args[argument] = headers[header]
+            result = self.client.create_multipart_upload(**args)
+            root = ET.Element("InitiateMultipartUploadResult")
+            for name, value in [("Bucket", self.bucket), ("Key", key), ("UploadId", result["UploadId"])]:
+                ET.SubElement(root, name).text = value
+        elif method == "PUT" and set(values) == {"uploadId", "partNumber"} and values["uploadId"] and values["partNumber"].isdigit():
+            result = self.client.upload_part(**args, UploadId=values["uploadId"], PartNumber=int(values["partNumber"]), Body=body or b"")
+            return result["ResponseMetadata"]["HTTPStatusCode"], b"", {"ETag": result["ETag"]}
+        elif method == "POST" and set(values) == {"uploadId"} and values["uploadId"]:
+            if headers.get("if-none-match") != "*":
+                raise ValueError("multipart completion must be create-if-absent")
+            document = ET.fromstring(body)
+            parts = [{"PartNumber": int(part.findtext("{*}PartNumber")), "ETag": part.findtext("{*}ETag")} for part in document.findall("{*}Part")]
+            result = self.client.complete_multipart_upload(**args, UploadId=values["uploadId"], MultipartUpload={"Parts": parts}, IfNoneMatch="*")
+            root = ET.Element("CompleteMultipartUploadResult")
+            for name, value in [("Bucket", self.bucket), ("Key", key), ("ETag", result["ETag"])]:
+                ET.SubElement(root, name).text = value
+        elif method == "DELETE" and set(values) == {"uploadId"} and values["uploadId"]:
+            result = self.client.abort_multipart_upload(**args, UploadId=values["uploadId"])
+            return result["ResponseMetadata"]["HTTPStatusCode"], b"", {}
+        else:
+            raise ValueError("unsupported multipart parameters")
+        return result["ResponseMetadata"]["HTTPStatusCode"], ET.tostring(root), {"Content-Type": "application/xml"}
 
     def _list_xml(self, query):
         # rust-s3 uses S3's XML wire protocol. The SDK returns a dict, so the

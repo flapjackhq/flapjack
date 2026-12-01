@@ -19,15 +19,27 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from step1_probe import Engine, api, request
+from step1_probe import ensure_writer, Engine, api, request
+
+
+def snapshot_diagnostic_path(path):
+    parsed=urlsplit(path)
+    operations=[(key,value) for key,value in parse_qsl(parsed.query,keep_blank_values=True)
+                if key in {'uploads','uploadId','partNumber'}]
+    return urlunsplit(('', '', parsed.path, urlencode(operations), ''))
 
 
 class Proxy:
     def __init__(self, store):
         self.store = store
         self.mode = "normal"
+        self.takeover_mode = "normal"
         self.puts = []
+        self.takeovers = []
+        self.before_log_put = None
+        self.before_log_get = None
         self.events = []
         self.data_root = None
         self.original = None
@@ -39,8 +51,12 @@ class Proxy:
         self.connections = 0
         self.close_every = 0
         self.server_closes = 0
+        self.snapshot_requests = []
         self.allow_log_through = None
         self.blocked_log_put = threading.Event()
+        self.snapshot_reply_reached = threading.Event()
+        self.snapshot_reply_release = threading.Event()
+        self.snapshot_reply_release.set()
         self.download_reached = threading.Event()
         self.download_release = threading.Event()
         self.download_release.set()
@@ -68,28 +84,47 @@ class Proxy:
             def do_PUT(self):
                 self.forward()
 
+            def do_POST(self):
+                self.forward()
+
+            def do_DELETE(self):
+                self.forward()
+
             def forward(self):
                 self.connection_requests += 1
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                transfer = None
+                if "/snapshots/" in self.path:
+                    transfer = {"method": self.command, "path": snapshot_diagnostic_path(self.path), "request_bytes": len(body),
+                                "if_none_match": self.headers.get("If-None-Match")}
+                    with proxy.lock:
+                        proxy.snapshot_requests.append(transfer)
                 mode = proxy.mode if self.command == "PUT" and ("/log/" in self.path or (proxy.mode == "snapshot_delay" and self.path.split("?",1)[0].endswith(".tar.gz"))) else "normal"
                 if self.command == "PUT" and "/log/" in self.path:
                     obj = json.loads(body)
-                    if obj["tenant_id"] != "docs":
-                        mode = "normal"
+                    if obj["tenant_id"] != "docs":mode="normal"
+                    elif obj["record_type"]=="takeover":mode=proxy.takeover_mode
                     try:
                         journal = json.loads((proxy.data_root / obj["tenant_id"] / "ha-log-state.json").read_text())
                         journal_matches = (journal["pending_wire"].encode() == body)
                     except (OSError, ValueError, TypeError):
                         journal_matches = False
                     with proxy.lock:
-                        recorded = {"path": self.path, "body": body, "conditional": self.headers.get("If-None-Match"), "mode": mode, "journal_matches": journal_matches,
+                        recorded = {"path": self.path, "body": body, "time": time.monotonic(), "conditional": self.headers.get("If-None-Match"), "mode": mode, "journal_matches": journal_matches,
                                     "headers": {k: v for k, v in self.headers.items() if k.lower() in ("if-none-match", "x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id", "content-type")}}
-                        proxy.puts.append(recorded)
-                        proxy.events.append(("PUT", recorded))
-                    if proxy.allow_log_through is not None and obj["slot"] > proxy.allow_log_through:
+                        if obj["record_type"]=="batch":
+                            proxy.puts.append(recorded)
+                            proxy.events.append(("PUT", recorded))
+                        else:
+                            proxy.takeovers.append(recorded)
+                    if proxy.before_log_put is not None:
+                        proxy.before_log_put(self.path,body)
+                    if obj["record_type"]=="batch" and proxy.allow_log_through is not None and obj["slot"] > proxy.allow_log_through:
                         proxy.blocked_log_put.set()
                         self.close_connection = True
                         return
+                if self.command=="GET" and "/log/" in self.path and proxy.before_log_get is not None:
+                    proxy.before_log_get(self.path)
                 if self.command == "GET" and "/log/" in self.path and proxy.read_error:
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
@@ -105,7 +140,9 @@ class Proxy:
                     self.close_connection = True
                     return
                 try:
-                    status, data, headers = proxy.store.request(self.path, self.command, body if self.command == "PUT" else None, dict(self.headers))
+                    status, data, headers = proxy.store.request(self.path, self.command, body if self.command in ("PUT", "POST") else None, dict(self.headers))
+                    if transfer is not None:
+                        transfer.update({"status": status, "response_bytes": len(data)})
                     if self.command == "GET" and self.path.split("?",1)[0].endswith(".tar.gz"):
                         proxy.download_reached.set()
                         proxy.download_release.wait(120)
@@ -114,6 +151,11 @@ class Proxy:
                             proxy.reads.append({"path": self.path, "status": status, "time": time.monotonic()})
                         proxy.read_reached.set()
                         if not proxy.read_release.wait(15):
+                            self.close_connection = True
+                            return
+                    if self.command == "PUT" and self.path.split("?", 1)[0].endswith(".tar.gz"):
+                        proxy.snapshot_reply_reached.set()
+                        if not proxy.snapshot_reply_release.wait(120):
                             self.close_connection = True
                             return
                     if mode == "precondition_reply":
@@ -163,6 +205,7 @@ class Proxy:
         self.closed = True
         self.read_release.set()
         self.download_release.set()
+        self.snapshot_reply_release.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
@@ -216,7 +259,7 @@ class Proof(unittest.TestCase):
             shutil.copyfile(log, evidence / log.name)
         self.tmp.cleanup()
 
-    def engine(self, folder="data", proxy=None, enabled=True, io_timeout=None, extra_env=None):
+    def engine(self, folder="data", proxy=None, enabled=True, io_timeout=None, extra_env=None, startup_timeout=60, promote=True):
         io_timeout = io_timeout or (30000 if self.store.real_s3 else 3000)
         if proxy:
             proxy.data_root = self.root / folder
@@ -228,9 +271,12 @@ class Proof(unittest.TestCase):
         env["RUST_LOG"] = "warn,flapjack_http::ha_log=info"
         env["FLAPJACK_HA_TEST_PAUSE_AFTER_JOURNAL_SYNC"] = None
         env.update(extra_env or {})
-        engine = Engine(self.binary, self.root / folder, env)
+        engine = Engine(self.binary, self.root / folder, env, startup_timeout=startup_timeout)
         self.engines.append(engine)
         self.live_engines.append(engine)
+        if env.get("FLAPJACK_HA_S3_LOG")=="1" and promote:
+            for tenant in json.loads(env["FLAPJACK_HA_INDEX_IDENTITIES"]):
+                ensure_writer(engine,tenant)
         return engine
 
     def proxy(self):
@@ -245,10 +291,12 @@ class Proof(unittest.TestCase):
     def batch(self, engine, docs, tenant="docs"):
         return request(engine.base + f"/1/indexes/{tenant}/batch", "POST", {"requests": [{"action": "addObject", "body": d} for d in docs]})
 
-    def logs(self, tenant="docs"):
+    def logs(self, tenant="docs", include_takeovers=False):
         result = []
         previous = ""
         source_seq = 0
+        promotion=0
+        writer=None
         ids = set()
         for slot in range(1, 10000):
             status, raw, _ = self.remote(f"log/{self.identities[tenant]}/{slot:020}")
@@ -260,11 +308,21 @@ class Proof(unittest.TestCase):
             self.assertEqual(obj["previous_hash"], previous)
             self.assertNotIn(obj["batch_id"], ids, "a batch appeared in two slots")
             ids.add(obj["batch_id"])
+            if obj['record_type']=='takeover':
+                self.assertEqual(obj['entries'],[])
+                self.assertGreater(obj['promotion_number'],promotion)
+                self.assertEqual(obj['digest'],hashlib.sha256(b'[]').hexdigest())
+                promotion,writer=obj['promotion_number'],obj['writer_id']
+            else:
+                self.assertEqual(obj['record_type'],'batch')
+                self.assertTrue(obj['entries'])
+                self.assertEqual(obj['promotion_number'],promotion)
+                if promotion:self.assertEqual(obj['writer_id'],writer)
             for entry in obj["entries"]:
                 source_seq += 1
                 self.assertEqual(entry["seq"], source_seq)
             previous = hashlib.sha256(raw).hexdigest()
-            result.append(obj)
+            if include_takeovers or obj['record_type']=='batch':result.append(obj)
         return result
 
     def assert_acks_logged_and_restored(self, engine, acks):
@@ -443,13 +501,13 @@ class Proof(unittest.TestCase):
 
     def test_4_occupied_slot_stops_writer(self):
         engine = self.engine()
-        key = f"log/{self.identities['docs']}/{1:020}"
+        key = f"log/{self.identities['docs']}/{2:020}"
         foreign = b'{"record_type":"takeover","promotion_number":1}'
         self.assertEqual(self.remote(key, "PUT", foreign, {"If-None-Match": "*"})[0], 200)
         self.assertEqual(self.batch(engine, [{"objectID": "fenced", "marker": "fenced"}])[0], 503)
-        self.assertEqual(self.batch(engine, [{"objectID": "still-fenced", "marker": "still-fenced"}])[0], 503)
+        self.assertEqual(self.batch(engine, [{"objectID": "still-fenced", "marker": "still-fenced"}])[0], 403)
         self.assertEqual(self.remote(key)[1], foreign)
-        self.assertEqual(self.remote(key[:-20] + f"{2:020}")[0], 404)
+        self.assertEqual(self.remote(key[:-20] + f"{3:020}")[0], 404)
         self.assertEqual(self.batch(engine, [{"objectID": "second", "marker": "second"}], "second")[0], 200)
         self.measurements["occupied_slot"] = "held without overwrite, next slot or 200; other index continues"
 

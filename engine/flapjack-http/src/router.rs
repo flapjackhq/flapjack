@@ -659,6 +659,14 @@ fn build_internal_routes(
             .route("/internal/storage", get(internal::storage_all))
             .route("/internal/storage/:indexName", get(internal::storage_index))
             .route(
+                "/internal/ha/status",
+                get(crate::handlers::ha_control::status),
+            )
+            .route(
+                "/internal/ha/promote",
+                post(crate::handlers::ha_control::promote),
+            )
+            .route(
                 "/internal/release-write-fence/status",
                 get(internal::release_write_fence_status),
             )
@@ -677,6 +685,19 @@ fn build_internal_routes(
                 post(internal::rotate_admin_key),
             )
             .with_state(state.clone());
+        let admin_internal_routes = if state.manager.ha_log().is_some() {
+            admin_internal_routes.merge(
+                Router::new()
+                    .route(
+                        "/internal/ha/indexes",
+                        post(handlers::ha_control::register_index)
+                            .delete(handlers::ha_control::remove_index),
+                    )
+                    .with_state(state.clone()),
+            )
+        } else {
+            admin_internal_routes
+        };
         #[cfg(feature = "fault-injection")]
         let admin_internal_routes = admin_internal_routes.merge(build_fault_routes(state.clone()));
         let admin_routes = Router::new()
@@ -1183,8 +1204,9 @@ fn apply_middleware(
         .layer(middleware::from_fn(
             move |request: Request<axum::body::Body>, next: middleware::Next| {
                 let timeout = if request.method() == Method::POST
-                    && request.uri().path().starts_with("/1/indexes/")
-                    && request.uri().path().ends_with("/snapshot")
+                    && ((request.uri().path().starts_with("/1/indexes/")
+                        && request.uri().path().ends_with("/snapshot"))
+                        || request.uri().path() == "/internal/ha/promote")
                 {
                     // Export, checkpoint, blob and note each retain a bounded
                     // snapshot budget; the generic five-minute HTTP deadline must

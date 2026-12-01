@@ -203,23 +203,35 @@ pub async fn export_snapshot(
     // quiesced generation rather than a mid-commit snapshot. The guard stays held
     // across the blocking read so no replacement writer can commit into the tree
     // while it is being packed.
-    let _quiesce = match state.manager.quiesce_tenant(&index_name.to_string()).await {
-        Ok(quiesce) => quiesce,
-        Err(error) => return internal_error("Export quiesce failed", error),
+    let (ha_guard, _ordinary_guard) = if let Some(log) = state.manager.ha_log() {
+        match log.snapshot_boundary(&state.manager, &index_name).await {
+            Ok((_, guard)) => (Some(guard), None),
+            Err(error) => return internal_error("HA checkpoint failed", error),
+        }
+    } else {
+        match state.manager.quiesce_tenant(&index_name).await {
+            Ok(guard) => (None, Some(guard)),
+            Err(error) => return internal_error("Export quiesce failed", error),
+        }
     };
-    if let Err(error) = state.manager.checkpoint_ha_snapshot(&index_name).await {
-        return internal_error("HA checkpoint failed", error);
-    }
 
     // Synchronous gzip+tar I/O is moved off the tokio worker pool so it
     // cannot starve sibling async tasks (health checks, task polling) on
     // CPU-constrained runners. Stage 1 RCA:
     // engine/docs/research/jun02_snapshot_flake_stage1.md (defect 1).
     let export_index_name = index_name.clone();
-    let export_result = tokio::task::spawn_blocking(move || {
-        crate::snapshot_byte_ops::export_snapshot_bytes(&index_path, &export_index_name)
-    })
-    .await;
+    let export_result = if let Some(guard) = ha_guard {
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            crate::snapshot_byte_ops::export_snapshot_bytes(&index_path, &export_index_name)
+        })
+        .await
+    } else {
+        tokio::task::spawn_blocking(move || {
+            crate::snapshot_byte_ops::export_snapshot_bytes(&index_path, &export_index_name)
+        })
+        .await
+    };
 
     match export_result {
         Ok(Ok(bytes)) => {
@@ -303,7 +315,8 @@ pub async fn import_snapshot(
     ),
     responses(
         (status = 200, description = "Snapshot uploaded to S3", body = serde_json::Value),
-        (status = 400, description = "HA snapshot exceeds the single-PUT limit or uses an unsupported configuration"),
+        (status = 400, description = "Unsupported snapshot configuration"),
+        (status = 403, description = "HA snapshot is not configured for this index"),
         (status = 503, description = "S3 not configured"),
         (status = 404, description = "Index not found"),
         (status = 500, description = "Snapshot upload or retention failed")
@@ -319,9 +332,10 @@ pub async fn snapshot_to_s3(
     if state.manager.ha_log().is_some() {
         return match crate::ha_log::snapshot_to_s3(&state.manager, &index_name).await {
             Ok(value) => Json(value).into_response(),
-            Err(error @ flapjack::error::FlapjackError::InvalidDocument(_)) => {
-                error.into_response()
-            }
+            Err(
+                error @ (flapjack::error::FlapjackError::InvalidDocument(_)
+                | flapjack::error::FlapjackError::Forbidden(_)),
+            ) => error.into_response(),
             Err(error) => internal_error("HA snapshot failed", error),
         };
     }
@@ -979,6 +993,159 @@ mod tests {
         );
         assert_release_import_content(&destination);
         assert_release_import_proof(&response_headers, &snapshot_digest, "7");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice2_cancelled_ha_exports_keep_quiesce_until_blocking_copy_finishes() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+        let _env_lock = ENV_MUTEX.lock().unwrap();
+        let s3 = MockServer::start().await;
+        // Promotion re-reads its claim before applying. A successful PUT must
+        // therefore leave the exact bytes available to GET, like the store.
+        let stored = Arc::new(std::sync::Mutex::new(HashMap::<String, Vec<u8>>::new()));
+        let put_objects = Arc::clone(&stored);
+        Mock::given(method("PUT"))
+            .respond_with(move |request: &wiremock::Request| {
+                let mut objects = put_objects.lock().unwrap();
+                let key = request.url.path().to_owned();
+                if request.headers.contains_key("if-none-match") && objects.contains_key(&key) {
+                    return ResponseTemplate::new(412);
+                }
+                objects.insert(key, request.body.clone());
+                ResponseTemplate::new(200)
+            })
+            .mount(&s3)
+            .await;
+        Mock::given(method("GET")).and(wiremock::matchers::query_param("list-type","2"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<ListBucketResult><Name>copy-test</Name><IsTruncated>false</IsTruncated></ListBucketResult>"))
+            .with_priority(1)
+            .mount(&s3).await;
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                match stored.lock().unwrap().get(request.url.path()) {
+                    Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            })
+            .with_priority(2)
+            .mount(&s3)
+            .await;
+        let _ha = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_LOG", "1");
+        let _bucket = EnvVarRestoreGuard::set("FLAPJACK_S3_BUCKET", "copy-test");
+        let _region = EnvVarRestoreGuard::set("FLAPJACK_S3_REGION", "us-east-1");
+        let _endpoint = EnvVarRestoreGuard::set("FLAPJACK_S3_ENDPOINT", &s3.uri());
+        let _access = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "local-test");
+        let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
+        let _identities =
+            EnvVarRestoreGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"docs":"copy-cancel"}"#);
+        for (method_name, route) in [("GET", "export"), ("POST", "snapshot"), ("GET", "internal")] {
+            let _prefix = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_PREFIX", route);
+            let tmp = TempDir::new().unwrap();
+            let state = TestStateBuilder::new(&tmp).build_shared();
+            state.manager.create_tenant("docs").unwrap();
+            state
+                .manager
+                .enable_ha_log(
+                    flapjack::index::ha_log::HaLogConfig::from_env()
+                        .unwrap()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(state
+                .manager
+                .ha_log()
+                .unwrap()
+                .promote(&state.manager, "docs", 1)
+                .await
+                .unwrap());
+            state
+                .manager
+                .add_documents_durable("docs", vec![test_document("before", "before")])
+                .await
+                .unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release = ReleaseOnDrop(Some(release_tx));
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let _hook = flapjack::index::snapshot::set_ha_copy_hook_for_test(
+                state.manager.base_path.join("docs"),
+                Arc::new(move || {
+                    let _ = entered_tx.lock().unwrap().take().unwrap().send(());
+                    release_rx.lock().unwrap().recv().unwrap();
+                }),
+            );
+            let app = Router::new()
+                .route("/1/indexes/:indexName/export", get(export_snapshot))
+                .route("/1/indexes/:indexName/snapshot", post(snapshot_to_s3))
+                .route(
+                    "/internal/snapshot/:tenantId",
+                    get(crate::handlers::internal::internal_snapshot),
+                )
+                .with_state(Arc::clone(&state));
+            let task = tokio::spawn(
+                app.oneshot(
+                    Request::builder()
+                        .method(method_name)
+                        .uri(if route == "internal" {
+                            "/internal/snapshot/docs".to_owned()
+                        } else {
+                            format!("/1/indexes/docs/{route}")
+                        })
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            task.abort();
+            let _ = task.await;
+            let target =
+                flapjack::index::manager::publication::PublicationTarget::new("docs").unwrap();
+            let blocked = flapjack::index::manager::publication::publication_admission_is_fenced(
+                &state.manager.base_path,
+                &target,
+            );
+            drop(release);
+            let after = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match state
+                        .manager
+                        .add_documents("docs", vec![test_document("after", "after")])
+                    {
+                        Ok(task) => break task,
+                        Err(flapjack::FlapjackError::IndexPaused(_)) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            state
+                .manager
+                .wait_for_write_durable(&after.id)
+                .await
+                .unwrap();
+            state.manager.graceful_shutdown().await;
+            assert!(
+                blocked,
+                "{route}: request cancellation released a still-copying checkpoint"
+            );
+        }
     }
 
     #[allow(clippy::await_holding_lock)]

@@ -1,0 +1,143 @@
+"""Offline multipart proxy regressions; no provider chain or cloud calls."""
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+from xml.etree import ElementTree as ET
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ha_slice1'))
+from stores import S3Store
+from http_proof import Proxy
+from step1_probe import request
+
+
+class MultipartProxyTests(unittest.TestCase):
+    def store(self):
+        store = S3Store.__new__(S3Store)
+        store.bucket, store.run_prefix, store.client = 'local-bucket', 'ha/run', Mock()
+        return store
+
+    def test_multipart_query_forwarding_preserves_completion_condition_and_abort(self):
+        store = self.store()
+        store.client.create_multipart_upload.return_value = {'UploadId': 'owned-upload', 'ResponseMetadata': {'HTTPStatusCode': 200}}
+        store.client.upload_part.return_value = {'ETag': '"part"', 'ResponseMetadata': {'HTTPStatusCode': 200}}
+        store.client.complete_multipart_upload.return_value = {'ETag': '"complete"', 'Key': 'ha/run/archive.tar.gz', 'ResponseMetadata': {'HTTPStatusCode': 200}}
+        store.client.abort_multipart_upload.return_value = {'ResponseMetadata': {'HTTPStatusCode': 204}}
+        path = '/local-bucket/ha/run/archive.tar.gz'
+        status, body, _ = store.request(path+'?uploads', 'POST', b'', {'Content-Type': 'application/gzip'})
+        self.assertEqual(status, 200)
+        self.assertEqual(ET.fromstring(body).findtext('.//{*}UploadId'), 'owned-upload')
+        status, _, headers = store.request(path+'?partNumber=1&uploadId=owned-upload', 'PUT', b'part bytes')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['ETag'], '"part"')
+        xml=b'<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"part"</ETag></Part></CompleteMultipartUpload>'
+        status, body, _ = store.request(path+'?uploadId=owned-upload', 'POST', xml, {'If-None-Match': '*'})
+        self.assertEqual(status, 200)
+        self.assertIn(b'CompleteMultipartUploadResult', body)
+        store.client.complete_multipart_upload.assert_called_once_with(Bucket='local-bucket',Key='ha/run/archive.tar.gz',UploadId='owned-upload',MultipartUpload={'Parts':[{'PartNumber':1,'ETag':'"part"'}]},IfNoneMatch='*')
+        self.assertEqual(store.request(path+'?uploadId=owned-upload', 'DELETE')[0], 204)
+        store.client.abort_multipart_upload.assert_called_once_with(Bucket='local-bucket',Key='ha/run/archive.tar.gz',UploadId='owned-upload')
+        with self.assertRaises(ValueError):
+            store.request('/local-bucket/other/archive.tar.gz?uploadId=owned-upload','DELETE')
+
+    def test_proxy_forwards_multipart_post_and_delete(self):
+        store=Mock()
+        store.request.return_value=(200,b'<response/>',{'Content-Type':'application/xml'})
+        proxy=Proxy(store)
+        try:
+            for method in ['POST','DELETE']:
+                status,body,_=request(proxy.base+'/local-bucket/ha/run/archive.tar.gz?uploadId=owned-upload',method,b'body')
+                self.assertEqual(status,200)
+                self.assertEqual(body,b'<response/>')
+            self.assertEqual([c.args[1] for c in store.request.call_args_list],['POST','DELETE'])
+        finally:proxy.close()
+
+
+    def test_presigned_auth_is_forwarded_but_never_captured_in_diagnostics(self):
+        store=Mock();store.request.return_value=(200,b'',{})
+        proxy=Proxy(store)
+        path='/bucket/run/snapshots/id/file.tar.gz?X-Amz-Credential=example-private-access&X-Amz-Security-Token=example-private-token&X-Amz-Signature=example-private-signature'
+        try:
+            self.assertEqual(request(proxy.base+path,'PUT',b'snapshot',{'If-None-Match':'*'})[0],200)
+            self.assertEqual(store.request.call_args.args[0],path)
+            self.assertNotIn('example-private',json.dumps(proxy.snapshot_requests))
+            self.assertEqual(proxy.snapshot_requests[0]['if_none_match'],'*')
+        finally:proxy.close()
+
+
+class LargeIngestTests(unittest.TestCase):
+    def test_backpressure_retries_identical_input_and_records_only_confirmed_receipt(self):
+        import importlib.util
+        import tempfile
+        spec=importlib.util.spec_from_file_location('slice2_large',Path(__file__).with_name('large.py'))
+        large=importlib.util.module_from_spec(spec);spec.loader.exec_module(large)
+        engine=Mock();engine.base='http://local-engine'
+        responses=[(503,b'Index is temporarily unavailable',{}),(200,b'{}',{})]
+        with tempfile.TemporaryDirectory() as folder, patch.object(large._slice1,'request',side_effect=responses) as send, patch.object(large._slice1.time,'sleep'):
+            large.ingest(engine,1,1024,Path(folder))
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_args_list[0].args,send.call_args_list[1].args)
+            rows=[json.loads(line) for line in (Path(folder)/'accepted.jsonl').read_text().splitlines()]
+            self.assertEqual(rows,[{'status':200,'start':0,'count':1}])
+            refused=json.loads((Path(folder)/'ingest-refusals.json').read_text())
+            self.assertEqual([row['kind'] for row in refused],['index_paused'])
+
+
+class OwnedMultipartCleanup(unittest.TestCase):
+    def test_every_owned_upload_is_aborted_after_first_cleanup_failure(self):
+        import importlib.util
+        import threading
+        from urllib.parse import parse_qs,urlsplit
+        spec=importlib.util.spec_from_file_location('slice2_large',Path(__file__).with_name('large.py'))
+        large=importlib.util.module_from_spec(spec);spec.loader.exec_module(large)
+        for transport_error in (False,True):
+            with self.subTest(transport_error=transport_error):
+                self.identities={'docs':'local-id'};self.bucket='local-bucket';self.prefix='ha/run'
+                self.measurements={};self.store=Mock();started=[];aborted=[];lock=threading.Lock()
+                def respond(path,method,body=None,headers=None):
+                    query=parse_qs(urlsplit(path).query,keep_blank_values=True)
+                    with lock:
+                        if method=='POST' and 'uploads' in query:
+                            value='owned-'+str(len(started)+1);started.append(value)
+                            return 200,('<InitiateMultipartUploadResult><UploadId>'+value+'</UploadId></InitiateMultipartUploadResult>').encode(),{}
+                        if method=='PUT':return 503,b'part refused',{}
+                        if method=='DELETE':
+                            value=query['uploadId'][0];aborted.append(value)
+                            if value=='owned-1':
+                                if transport_error:raise OSError('injected abort reply loss')
+                                return 503,b'cleanup refused',{}
+                            return 204,b'',{}
+                    raise AssertionError((path,method))
+                self.store.request.side_effect=respond
+                failure=None
+                try:large.completion_race(self)
+                except Exception as error:failure=error
+                self.assertIsNotNone(failure)
+                self.assertEqual(aborted,['owned-1','owned-2'])
+                self.assertIsInstance(failure.__cause__,AssertionError,'original part failure must remain visible')
+
+
+class RegistrationInventoryTests(unittest.TestCase):
+    def test_registration_inventory_uses_scoped_sdk_listing_on_every_page(self):
+        from types import SimpleNamespace
+        from registration_cases import RegistrationCases
+        store = S3Store.__new__(S3Store)
+        store.bucket, store.run_prefix, store.client = 'local-bucket', 'ha/run', Mock()
+        store.client.list_objects_v2.side_effect = [
+            {'IsTruncated': True, 'NextContinuationToken': 'page-two',
+             'Contents': [{'Key': 'ha/run/case/one'}]},
+            {'IsTruncated': False, 'Contents': [{'Key': 'ha/run/case/two'}]},
+        ]
+        proof = SimpleNamespace(bucket=store.bucket, prefix='ha/run/case', store=store,
+            assertEqual=self.assertEqual, assertTrue=self.assertTrue)
+        with patch('socket.socket.connect', side_effect=AssertionError('network forbidden')):
+            keys = RegistrationCases.registration_object_keys(proof)
+        self.assertEqual(keys, ['ha/run/case/one', 'ha/run/case/two'])
+        self.assertEqual([call.kwargs for call in store.client.list_objects_v2.call_args_list], [
+            {'Bucket': 'local-bucket', 'Prefix': 'ha/run/case/'},
+            {'Bucket': 'local-bucket', 'Prefix': 'ha/run/case/', 'ContinuationToken': 'page-two'},
+        ])
+
+
+if __name__ == '__main__':
+    unittest.main()

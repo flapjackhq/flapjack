@@ -74,10 +74,14 @@ impl QueryExecutor {
             (true, _, _) => QueryExecutionPath::CountOnly,
             (false, Some(_), _) => QueryExecutionPath::RelevanceFacets,
             (false, None, None | Some(Sort::ByRelevance)) => QueryExecutionPath::Relevance,
-            (false, None, Some(Sort::ByField { .. })) if params.has_text_query => {
+            (false, None, Some(Sort::ByField { .. } | Sort::ByFields { .. }))
+                if params.has_text_query =>
+            {
                 QueryExecutionPath::SortFallback
             }
-            (false, None, Some(Sort::ByField { .. })) => QueryExecutionPath::SortFast,
+            (false, None, Some(Sort::ByField { .. } | Sort::ByFields { .. })) => {
+                QueryExecutionPath::SortFast
+            }
         };
         let _phase_guard = self.begin_phase_report(searcher, execution_path);
         let mut matching_rule_ids = std::collections::HashSet::new();
@@ -138,6 +142,16 @@ impl QueryExecutor {
                     params.limit,
                     params.offset,
                 )?,
+                Some(Sort::ByFields { fields }) => {
+                    let (documents, total, _) = self.execute_exact_field_sort(
+                        searcher,
+                        final_query,
+                        fields.clone(),
+                        (params.limit, params.offset),
+                        None,
+                    )?;
+                    (documents, total)
+                }
             };
 
             let (documents, total) =
@@ -228,7 +242,15 @@ impl QueryExecutor {
             });
         }
 
+        let ranking = self.ranking_plan();
         let (documents, total, facet_counts) = match sort {
+            None | Some(Sort::ByRelevance) if ranking.is_some() => self.execute_global_ranking(
+                searcher,
+                query,
+                ranking.unwrap(),
+                (limit, offset),
+                Some(facet_collector),
+            )?,
             None | Some(Sort::ByRelevance) => {
                 let prelim_limit = if self
                     .settings
@@ -273,43 +295,24 @@ impl QueryExecutor {
                 );
                 (docs, count, facets)
             }
-            Some(Sort::ByField { field, order }) => {
-                if has_text_query {
-                    let prelim_limit = (limit + offset).saturating_mul(3).max(50);
-                    let top_collector = TopDocs::with_limit(prelim_limit)
-                        .and_offset(offset)
-                        .order_by_score();
-                    let collect_started_at = std::time::Instant::now();
-                    let (count, prelim, facets) = self.search_bounded(
-                        searcher,
-                        query.as_ref(),
-                        &(Count, top_collector, facet_collector),
-                    )?;
-                    self.observe_phase(QueryPhase::Collect, collect_started_at);
-                    self.set_matched_docs(count);
-                    self.set_candidates_collected(prelim.len());
-                    let rank_started_at = std::time::Instant::now();
-                    let sorted =
-                        self.sort_docs_by_json_field(searcher, prelim, field, order, limit, 0)?;
-                    self.observe_phase(QueryPhase::Rank, rank_started_at);
-                    let fetch_started_at = std::time::Instant::now();
-                    let documents = self.reconstruct_documents(searcher, sorted)?;
-                    self.observe_phase(QueryPhase::Fetch, fetch_started_at);
-                    (documents, count, facets)
-                } else {
-                    self.execute_pure_sort_internal(
-                        searcher,
-                        query,
-                        &super::sorting::SortExecutionParams {
-                            field,
-                            order,
-                            limit,
-                            offset,
-                        },
-                        Some(facet_collector),
-                    )?
-                }
-            }
+            Some(Sort::ByField { field, order }) => self.execute_pure_sort_internal(
+                searcher,
+                query,
+                &super::sorting::SortExecutionParams {
+                    field,
+                    order,
+                    limit,
+                    offset,
+                },
+                Some(facet_collector),
+            )?,
+            Some(Sort::ByFields { fields }) => self.execute_exact_field_sort(
+                searcher,
+                query,
+                fields.clone(),
+                (limit, offset),
+                Some(facet_collector),
+            )?,
         };
 
         let (documents, total) =

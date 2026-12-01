@@ -243,6 +243,7 @@ pub enum SortOrder {
 #[derive(Debug, Clone)]
 pub enum Sort {
     ByField { field: String, order: SortOrder },
+    ByFields { fields: Vec<(String, SortOrder)> },
     ByRelevance,
 }
 
@@ -333,6 +334,8 @@ pub struct TaskInfo {
     // rows. A high uploader watermark cannot fabricate task-specific evidence.
     #[serde(skip)]
     pub(crate) committed_oplog_seqs: Option<std::sync::Arc<[u64]>>,
+    #[serde(skip)]
+    pub(crate) ha_registration_generation: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -365,6 +368,7 @@ impl TaskInfo {
             explicit_delete_term_count: 0,
             document_write_delete_term_count: 0,
             committed_oplog_seqs: None,
+            ha_registration_generation: None,
         }
     }
 }

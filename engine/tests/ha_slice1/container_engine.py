@@ -5,7 +5,7 @@ import subprocess
 import shutil
 import time
 import uuid
-from step1_probe import request
+from step1_probe import request, _TEST_ADMIN_KEY, register_engine_auth, release_engine_auth
 
 class ContainerProcess:
     def __init__(self, engine): self.engine=engine;self.pid=0
@@ -52,9 +52,9 @@ class ContainerEngine:
         environment['FLAPJACK_S3_ENDPOINT']='http://ha-local-store:8333'
         environment['FLAPJACK_LOG_FORMAT']='text'
         # Container bind is reachable only through the host's loopback publish.
-        environment['FLAPJACK_ALLOW_NO_AUTH_PUBLIC_BIND']='1'
+        environment['FLAPJACK_ADMIN_KEY']=_TEST_ADMIN_KEY
         # Keep PID 1 alive after OOM/SIGKILL so memory.peak/events remain readable.
-        command=f'/ha-target/release/flapjack --no-auth --bind-addr 0.0.0.0:7700 --data-dir /ha-run/{self.folder.name} > /ha-run/{logfile.name} 2>&1 & engine=$!; echo "$engine" > /ha-run/{self.pidfile.name}; wait "$engine"; echo "$?" > /ha-run/{self.status.name}; while :; do sleep 3600; done'
+        command=f'/ha-target/release/flapjack --bind-addr 0.0.0.0:7700 --data-dir /ha-run/{self.folder.name} > /ha-run/{logfile.name} 2>&1 & engine=$!; echo "$engine" > /ha-run/{self.pidfile.name}; wait "$engine"; echo "$?" > /ha-run/{self.status.name}; while :; do sleep 3600; done'
         arguments=['docker','run','-d','--name',self.name,'--memory=1500m','--memory-swap=1500m',
             '--network',self.network,'-p','127.0.0.1::7700','-v',str(self.folder.parent)+':/ha-run',
             '-v',self.target_volume+':/ha-target:ro']
@@ -64,6 +64,7 @@ class ContainerEngine:
         self.live.append(self)
         binding=subprocess.check_output(['docker','port',self.name,'7700/tcp'],text=True).strip()
         self.base='http://'+binding
+        self._auth_headers=register_engine_auth(self.base)
         try:
             deadline=time.monotonic()+startup_timeout
             while time.monotonic()<deadline:
@@ -100,4 +101,5 @@ class ContainerEngine:
             except subprocess.TimeoutExpired:self.process.kill();self.process.wait(10)
         subprocess.run(['docker','rm','-fv',self.name],check=True,stdout=subprocess.DEVNULL)
         self.closed=True;self.log.close()
+        release_engine_auth(self.base,self._auth_headers)
         shutil.copyfile(self.log.name,self.output/(self.phase+"-"+Path(self.log.name).name))

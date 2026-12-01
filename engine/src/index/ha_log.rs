@@ -1,4 +1,4 @@
-//! Experimental single-writer document log. No cleanup, followers or takeover.
+//! Opt-in ordered document log, snapshots, followers and fenced promotions.
 //!
 //! The journal is synced before PUT. Uncertainty is settled by GET; a confirmed
 //! missing slot permits a conditional re-send of identical bytes to that slot.
@@ -17,6 +17,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+mod end_check;
+mod fencing;
+mod local_trim;
+mod multipart;
+mod promotion;
+mod rebuild;
+mod registry;
+mod replay;
+mod roles;
+mod runtime;
+mod traffic;
+pub use rebuild::{finish_rebuild, quarantine_marked_indexes};
+pub use registry::{HaIndexContext, IndexRegistration, RegistrationOutcome};
+pub use replay::ReplayGroup;
+pub use roles::{HaSnapshotGuard, Leadership, NextLogObject, Role};
+pub use runtime::{HaIndexWorkGuard, RemovalOutcome};
 
 pub const MAX_ENTRIES_BYTES: usize = 8 * 1024 * 1024;
 tokio::task_local! { static DOCUMENT_DEADLINE: tokio::time::Instant; }
@@ -41,7 +58,9 @@ pub struct HaLogConfig {
     pub io_timeout: Duration,
     pub snapshot_timeout: Duration,
     pool: Arc<std::sync::OnceLock<s3::Bucket>>,
-    pub writer_id: String,
+    pub poll_interval: Duration,
+    traffic: Arc<traffic::Traffic>,
+    startup_registry: Option<registry::Registry>,
 }
 
 impl HaLogConfig {
@@ -57,13 +76,9 @@ impl HaLogConfig {
         let prefix = std::env::var("FLAPJACK_HA_S3_PREFIX").unwrap_or_default();
         validate_prefix(&prefix)?;
         let identities: BTreeMap<String, String> = serde_json::from_str(
-            &std::env::var("FLAPJACK_HA_INDEX_IDENTITIES")
-                .map_err(|_| invalid("FLAPJACK_HA_INDEX_IDENTITIES is required"))?,
+            &std::env::var("FLAPJACK_HA_INDEX_IDENTITIES").unwrap_or_else(|_| "{}".into()),
         )?;
         let mut seen = BTreeSet::new();
-        if identities.is_empty() {
-            return Err(invalid("at least one index identity is required"));
-        }
         for (tenant, identity) in &identities {
             crate::validate_index_name(tenant)?;
             if identity.is_empty()
@@ -95,7 +110,9 @@ impl HaLogConfig {
             io_timeout: duration("FLAPJACK_HA_IO_TIMEOUT_MS", 3_000)?,
             snapshot_timeout: duration("FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS", 1_800_000)?,
             pool: Arc::new(std::sync::OnceLock::new()),
-            writer_id: uuid::Uuid::new_v4().to_string(),
+            poll_interval: duration("FLAPJACK_HA_POLL_INTERVAL_MS", 2_000)?,
+            traffic: Arc::new(traffic::Traffic::default()),
+            startup_registry: None,
         }))
     }
 
@@ -136,18 +153,26 @@ impl HaLogConfig {
 
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let bucket = self.bucket()?;
-        let response = tokio::time::timeout(
-            self.transfer_timeout(key),
-            bucket.get_object(self.scoped_key(key)),
-        )
+        let scoped = self.scoped_key(key);
+        let request = ReqwestRequest::new(&bucket, &scoped, Command::GetObject)
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
+        tokio::time::timeout(self.transfer_timeout(key), async {
+            self.traffic.get.fetch_add(1, Ordering::Relaxed);
+            let response = request
+                .response()
+                .await
+                .map_err(|error| invalid(format!("GET: {error}")))?;
+            let status = response.status().as_u16();
+            let bytes = self.measured_body(response).await?;
+            match status {
+                200 => Ok(Some(bytes)),
+                404 => Ok(None),
+                status => Err(invalid(format!("GET HTTP {status}"))),
+            }
+        })
         .await
         .map_err(|_| invalid("GET deadline"))?
-        .map_err(|e| invalid(format!("GET: {e}")))?;
-        match response.status_code() {
-            200 => Ok(Some(response.to_vec())),
-            404 => Ok(None),
-            status => Err(invalid(format!("GET HTTP {status}"))),
-        }
     }
 
     pub async fn create(&self, key: &str, bytes: &[u8]) -> Result<()> {
@@ -186,6 +211,10 @@ impl HaLogConfig {
         .await
         .map_err(|e| invalid(e.to_string()))?;
         let response = tokio::time::timeout(self.transfer_timeout(key), async {
+            self.traffic.put.fetch_add(1, Ordering::Relaxed);
+            self.traffic
+                .attempted_send
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             let response = if bytes.len() > 16 * 1024 * 1024 {
                 // A single >2 GiB buffer reaches macOS writev as an invalid
                 // write. Keep one signed conditional PUT and its exact length,
@@ -202,7 +231,7 @@ impl HaLogConfig {
             };
             let status = response.status();
             // Drain the response so its connection returns to the shared pool.
-            let _ = response.bytes().await?;
+            let _ = self.measured_wire_body(response).await?;
             Ok::<_, s3::error::S3Error>(status)
         })
         .await
@@ -214,14 +243,20 @@ impl HaLogConfig {
         Ok(())
     }
 
-    /// A single conditional file PUT; the body and digest are both streamed.
+    pub fn snapshot_upload_mode(&self, size: u64) -> &'static str {
+        if size > multipart::threshold() {
+            "multipart"
+        } else {
+            "single"
+        }
+    }
+
+    /// Stream a snapshot, conditionally completing multipart uploads above the
+    /// single-request limit. Neither path buffers the complete snapshot.
     pub async fn create_file(&self, key: &str, path: &Path) -> Result<()> {
         let size = std::fs::metadata(path)?.len();
-        if size > 5_000_000_000 {
-            return Err(FlapjackError::InvalidDocument(
-                "snapshot exceeds the 5 GB single-PUT limit; multipart upload is not supported"
-                    .into(),
-            ));
+        if size > multipart::threshold() {
+            return multipart::upload(self, key, path, size).await;
         }
         let bucket = self.bucket()?;
         let mut headers = http::HeaderMap::new();
@@ -271,6 +306,10 @@ impl HaLogConfig {
             }
         });
         tokio::time::timeout(self.snapshot_timeout, async {
+            self.traffic.put.fetch_add(1, Ordering::Relaxed);
+            self.traffic
+                .attempted_send
+                .fetch_add(size, Ordering::Relaxed);
             let response = bucket
                 .http_client()
                 .put(url)
@@ -280,10 +319,7 @@ impl HaLogConfig {
                 .await
                 .map_err(|e| invalid(format!("file PUT: {}", e.without_url())))?;
             let status = response.status();
-            response
-                .bytes()
-                .await
-                .map_err(|e| invalid(format!("file PUT body: {}", e.without_url())))?;
+            self.measured_body(response).await?;
             if status.as_u16() != 200 {
                 return Err(invalid(format!("conditional file PUT HTTP {status}")));
             }
@@ -302,15 +338,15 @@ impl HaLogConfig {
             .await
             .map_err(|e| invalid(e.to_string()))?;
         tokio::time::timeout(self.snapshot_timeout, async {
+            self.traffic.get.fetch_add(1, Ordering::Relaxed);
             let response = request
                 .response()
                 .await
                 .map_err(|e| invalid(format!("file GET: {e}")))?;
             if response.status().as_u16() != 200 {
-                return Err(invalid(format!(
-                    "snapshot file GET HTTP {}",
-                    response.status()
-                )));
+                let status = response.status();
+                self.measured_body(response).await?;
+                return Err(invalid(format!("snapshot file GET HTTP {status}")));
             }
             let mut stream = response.bytes_stream();
             let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
@@ -319,6 +355,9 @@ impl HaLogConfig {
                 let chunk =
                     chunk.map_err(|e| invalid(format!("file GET body: {}", e.without_url())))?;
                 total += chunk.len() as u64;
+                self.traffic
+                    .received
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 file.write_all(&chunk)?;
             }
             file.flush()?;
@@ -330,30 +369,12 @@ impl HaLogConfig {
     }
 
     pub async fn snapshot_notes(&self, identity: &str) -> Result<Vec<String>> {
-        let bucket = self.bucket()?;
-        let pages = tokio::time::timeout(
-            self.snapshot_timeout,
-            bucket.list(self.scoped_key(&format!("snapshots/{identity}/")), None),
-        )
-        .await
-        .map_err(|_| invalid("snapshot LIST deadline"))?
-        .map_err(|e| invalid(format!("snapshot LIST: {e}")))?;
-        let mut keys: Vec<_> = pages
+        Ok(self
+            .list_keys(&format!("snapshots/{identity}/"))
+            .await?
             .into_iter()
-            .flat_map(|p| p.contents)
-            .map(|o| o.key)
-            .filter_map(|key| {
-                if self.prefix.is_empty() {
-                    Some(key)
-                } else {
-                    key.strip_prefix(&format!("{}/", self.prefix))
-                        .map(str::to_owned)
-                }
-            })
-            .filter(|k| k.ends_with(".json"))
-            .collect();
-        keys.sort();
-        Ok(keys)
+            .filter(|key| key.ends_with(".json"))
+            .collect())
     }
 
     fn scoped_key(&self, key: &str) -> String {
@@ -411,11 +432,12 @@ pub fn log_key(identity: &str, slot: u64) -> String {
 
 impl LogObject {
     fn new(
-        config: &HaLogConfig,
         tenant: &str,
         identity: &str,
         cursor: &Cursor,
         entries: Vec<OpLogEntry>,
+        writer_id: &str,
+        promotion_number: u64,
     ) -> Result<Self> {
         Ok(Self {
             format: 1,
@@ -428,8 +450,8 @@ impl LogObject {
                 .ok_or_else(|| invalid("slot exhausted"))?,
             batch_id: uuid::Uuid::new_v4().to_string(),
             digest: sha256(&serde_json::to_vec(&entries)?),
-            promotion_number: 0,
-            writer_id: config.writer_id.clone(),
+            promotion_number,
+            writer_id: writer_id.into(),
             previous_hash: cursor.hash.clone(),
             entries,
         })
@@ -437,12 +459,15 @@ impl LogObject {
 
     fn validate_coordinates(&self, tenant: &str, identity: &str, cursor: &Cursor) -> Result<u64> {
         if self.format != 1
-            || self.record_type != "batch"
+            || !matches!(self.record_type.as_str(), "batch" | "takeover")
             || self.index_identity != identity
             || self.tenant_id != tenant
             || cursor.slot.checked_add(1) != Some(self.slot)
             || self.previous_hash != cursor.hash
-            || self.entries.is_empty()
+            || (self.record_type == "batch" && self.entries.is_empty())
+            || (self.record_type == "takeover"
+                && (!self.entries.is_empty() || self.promotion_number == 0))
+            || self.writer_id.is_empty()
             || self.batch_id.is_empty()
         {
             return Err(invalid("invalid log identity, slot, chain or digest"));
@@ -525,6 +550,24 @@ struct Journal {
     pending: Option<LogObject>,
     #[serde(default)]
     pending_wire: Option<String>,
+    #[serde(default)]
+    role: Role,
+    #[serde(default)]
+    own_writer_id: String,
+    #[serde(default)]
+    leadership: Leadership,
+    #[serde(default)]
+    promotion_intent: Option<u64>,
+    #[serde(default)]
+    promotion_plan: Option<promotion::PromotionPlan>,
+    #[serde(default)]
+    promotion_slots_lost: u64,
+    #[serde(default)]
+    takeover_slot: Option<u64>,
+    #[serde(default)]
+    applied_at_ms: i64,
+    #[serde(default)]
+    requires_legacy_reconcile: bool,
 }
 
 impl Journal {
@@ -572,6 +615,16 @@ pub fn save_recovered_cursor(
     prefix: &str,
     cursor: Cursor,
 ) -> Result<()> {
+    save_recovered_position(path, identity, prefix, cursor, Leadership::default())
+}
+
+pub fn save_recovered_position(
+    path: &Path,
+    identity: &str,
+    prefix: &str,
+    cursor: Cursor,
+    leadership: Leadership,
+) -> Result<()> {
     Journal {
         format: 1,
         identity: identity.into(),
@@ -579,6 +632,15 @@ pub fn save_recovered_cursor(
         cursor,
         pending: None,
         pending_wire: None,
+        role: Role::Follower,
+        own_writer_id: uuid::Uuid::new_v4().to_string(),
+        leadership,
+        promotion_intent: None,
+        promotion_plan: None,
+        promotion_slots_lost: 0,
+        takeover_slot: None,
+        requires_legacy_reconcile: false,
+        applied_at_ms: chrono::Utc::now().timestamp_millis(),
     }
     .save(&path.join(STATE_FILE))
 }
@@ -593,18 +655,47 @@ pub struct SnapshotNote {
     pub floor: u64,
     pub snapshot_key: String,
     pub snapshot_sha256: String,
+    #[serde(default)]
+    pub promotion_number: u64,
+    #[serde(default)]
+    pub writer_id: String,
+}
+impl SnapshotNote {
+    pub fn leadership(&self) -> Leadership {
+        Leadership {
+            promotion_number: self.promotion_number,
+            writer_id: self.writer_id.clone(),
+        }
+    }
 }
 
 struct IndexUpload {
+    config: HaLogConfig,
+    registration: std::sync::RwLock<IndexRegistration>,
+    generation: uuid::Uuid,
+    ready: std::sync::atomic::AtomicBool,
+    stopped: std::sync::atomic::AtomicBool,
+    workers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    removal: Mutex<Option<tokio::task::JoinHandle<std::result::Result<RemovalOutcome, String>>>>,
+    end_check: std::sync::Mutex<end_check::EndCheck>,
     journal: Mutex<Journal>,
+    replay_pending: Mutex<Option<crate::index::manager::HaReplayTask>>,
+    promotion_attempts: AtomicU64,
+    promotion_permit: std::sync::Mutex<Option<Box<dyn Send + Sync>>>,
     confirmed: AtomicU64,
+    writable: std::sync::atomic::AtomicBool,
+    apply_gate: Arc<Mutex<()>>,
+    wake: tokio::sync::Notify,
     held: std::sync::Mutex<Option<String>>,
+    verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
 }
 
 pub struct HaLog {
     pub config: HaLogConfig,
-    indexes: BTreeMap<String, Arc<IndexUpload>>,
-    workers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    indexes: std::sync::RwLock<BTreeMap<String, Arc<IndexUpload>>>,
+    workers: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+    registration_gate: Mutex<()>,
+    suppressed_bootstrap: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl Drop for HaLog {
@@ -617,90 +708,7 @@ impl Drop for HaLog {
 
 impl HaLog {
     pub async fn start(manager: &Arc<IndexManager>, config: HaLogConfig) -> Result<Arc<Self>> {
-        let mut indexes = BTreeMap::new();
-        for (tenant, identity) in &config.identities {
-            let path = manager.base_path.join(tenant).join(STATE_FILE);
-            let journal = match std::fs::read(&path) {
-                Ok(bytes) => Journal::load(&bytes)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if manager
-                        .get_existing_oplog(tenant)?
-                        .is_some_and(|o| o.current_seq() != 0)
-                        || manager.tenant_durable_doc_count(tenant)? != 0
-                    {
-                        return Err(invalid("enable HA on an empty index or a restored HA tree"));
-                    }
-                    Journal {
-                        format: 1,
-                        identity: identity.clone(),
-                        prefix: config.prefix.clone(),
-                        cursor: Cursor::default(),
-                        pending: None,
-                        pending_wire: None,
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if journal.format != 1
-                || &journal.identity != identity
-                || journal.prefix != config.prefix
-            {
-                return Err(invalid("local journal identity mismatch"));
-            }
-            if journal.cursor.slot > 0 {
-                let bytes = config
-                    .get(&log_key(identity, journal.cursor.slot))
-                    .await?
-                    .ok_or_else(|| invalid("confirmed local slot is missing remotely"))?;
-                if sha256(&bytes) != journal.cursor.hash {
-                    return Err(invalid("confirmed local slot has different bytes"));
-                }
-                let object: LogObject = serde_json::from_slice(&bytes)?;
-                if object.slot != journal.cursor.slot
-                    || object.tenant_id != *tenant
-                    || object.index_identity != *identity
-                    || object.entries.last().map(|e| e.seq) != Some(journal.cursor.source_seq)
-                {
-                    return Err(invalid(
-                        "local cursor does not describe its confirmed object",
-                    ));
-                }
-            }
-            if let Some(pending) = &journal.pending {
-                let (decoded, _) = LogObject::decode_stored_after(
-                    journal.pending_wire.as_ref().unwrap().as_bytes(),
-                    tenant,
-                    identity,
-                    &journal.cursor,
-                )?;
-                if !pending.same_batch_header(&decoded) {
-                    return Err(invalid("pending wire header mismatch"));
-                }
-            }
-            indexes.insert(
-                tenant.clone(),
-                Arc::new(IndexUpload {
-                    confirmed: AtomicU64::new(journal.cursor.source_seq),
-                    journal: Mutex::new(journal),
-                    held: std::sync::Mutex::new(None),
-                }),
-            );
-        }
-        let log = Arc::new(Self {
-            config,
-            indexes,
-            workers: std::sync::Mutex::new(Vec::new()),
-        });
-        for (tenant, upload) in &log.indexes {
-            let weak = Arc::downgrade(manager);
-            let config = log.config.clone();
-            let upload = Arc::clone(upload);
-            let tenant = tenant.clone();
-            log.workers.lock().unwrap().push(tokio::spawn(async move {
-                run_uploader(weak, config, tenant, upload).await;
-            }));
-        }
-        Ok(log)
+        runtime::start(manager, config).await
     }
 
     pub fn write_deadline(&self) -> tokio::time::Instant {
@@ -718,25 +726,53 @@ impl HaLog {
     }
 
     pub fn admit(&self, tenant: &str) -> Result<()> {
-        if let Some(upload) = self.indexes.get(tenant) {
-            if upload.held.lock().unwrap().is_none() {
+        if let Ok(upload) = self.index_upload(tenant) {
+            if upload.ready.load(Ordering::Acquire)
+                && !upload.stopped.load(Ordering::Acquire)
+                && upload.writable.load(Ordering::Acquire)
+                && upload.held.lock().unwrap().is_none()
+            {
                 return Ok(());
             }
         }
         Err(FlapjackError::WriteAckTimeout)
     }
 
+    pub(crate) fn admission_generation(&self, tenant: &str) -> Result<uuid::Uuid> {
+        self.admit(tenant)?;
+        Ok(self.index_upload(tenant)?.generation)
+    }
+
+    pub(crate) fn validate_admission_generation(
+        &self,
+        tenant: &str,
+        generation: uuid::Uuid,
+    ) -> Result<()> {
+        self.admit(tenant)?;
+        if self.index_upload(tenant)?.generation != generation {
+            return Err(FlapjackError::WriteAckTimeout);
+        }
+        Ok(())
+    }
+
     /// The task identity and its complete committed rows, rather than a high
     /// watermark alone, establish exactly which operation the caller awaits.
     pub async fn confirm_task(&self, manager: &IndexManager, task_id: &str) -> Result<()> {
         let task = manager.get_task(task_id)?;
-        let tenant = self
-            .indexes
-            .keys()
-            .filter(|t| task_id.starts_with(&format!("task_{t}_")))
-            .max_by_key(|t| t.len())
-            .ok_or_else(|| invalid("task has no configured index"))?;
-        let upload = &self.indexes[tenant];
+        let (tenant, upload) = {
+            let indexes = self.indexes.read().unwrap();
+            let tenant = indexes
+                .keys()
+                .filter(|t| task.id.starts_with(&format!("task_{t}_")))
+                .max_by_key(|t| t.len())
+                .cloned()
+                .ok_or_else(|| invalid("task has no configured index"))?;
+            let upload = Arc::clone(&indexes[&tenant]);
+            (tenant, upload)
+        };
+        if task.ha_registration_generation != Some(upload.generation) {
+            return Err(FlapjackError::WriteAckTimeout);
+        }
         if task.status != crate::types::TaskStatus::Succeeded || task.rejected_count != 0 {
             return Err(FlapjackError::WriteAckTimeout);
         }
@@ -751,7 +787,7 @@ impl HaLog {
         }
         let through = sequences.last().copied().unwrap_or(0);
         loop {
-            self.admit(tenant)?;
+            self.validate_admission_generation(&tenant, upload.generation)?;
             if upload.confirmed.load(Ordering::Acquire) >= through {
                 return Ok(());
             }
@@ -759,46 +795,41 @@ impl HaLog {
         }
     }
 
-    /// Caller holds TenantQuiesce throughout this call AND byte export.
-    pub async fn checkpoint(&self, manager: &IndexManager, tenant: &str) -> Result<SnapshotNote> {
-        self.admit(tenant)?;
-        let upload = &self.indexes[tenant];
+    /// Called only while snapshot_boundary owns quiesce and whole-object gate.
+    async fn checkpoint(&self, manager: &IndexManager, tenant: &str) -> Result<SnapshotNote> {
+        let upload = self.index_upload(tenant)?;
+        if upload.held.lock().unwrap().is_some() {
+            return Err(invalid("stopped index cannot checkpoint"));
+        }
         let target = manager
             .get_existing_oplog(tenant)?
-            .map(|o| o.committed_seq())
+            .map(|log| log.committed_seq())
             .transpose()?
             .flatten()
             .unwrap_or(0);
-        let wait = async {
-            loop {
-                self.admit(tenant)?;
-                if upload.confirmed.load(Ordering::Acquire) == target {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let journal = upload.journal.lock().await;
-            if journal.cursor.source_seq != target || journal.pending.is_some() {
-                return Err(invalid("snapshot checkpoint did not settle exactly"));
-            }
-            let note = SnapshotNote {
-                format: 1,
-                tenant_id: tenant.into(),
-                index_identity: journal.identity.clone(),
-                cursor: journal.cursor.clone(),
-                floor: 0,
-                snapshot_key: String::new(),
-                snapshot_sha256: String::new(),
-            };
-            atomic_write(
-                &manager.base_path.join(tenant).join(SNAPSHOT_FILE),
-                &serde_json::to_vec(&note)?,
-            )?;
-            Ok(note)
+        let journal = upload.journal.lock().await;
+        if journal.cursor.source_seq != target
+            || journal.pending.is_some()
+            || journal.promotion_intent.is_some()
+        {
+            return Err(invalid("checkpoint is not a whole settled log object"));
+        }
+        let note = SnapshotNote {
+            format: 1,
+            tenant_id: tenant.into(),
+            index_identity: journal.identity.clone(),
+            cursor: journal.cursor.clone(),
+            floor: 0,
+            snapshot_key: String::new(),
+            snapshot_sha256: String::new(),
+            promotion_number: journal.leadership.promotion_number,
+            writer_id: journal.leadership.writer_id.clone(),
         };
-        tokio::time::timeout(self.config.snapshot_timeout, wait)
-            .await
-            .map_err(|_| FlapjackError::WriteAckTimeout)?
+        atomic_write(
+            &manager.base_path.join(tenant).join(SNAPSHOT_FILE),
+            &serde_json::to_vec(&note)?,
+        )?;
+        Ok(note)
     }
 }
 
@@ -823,26 +854,187 @@ impl IndexManager {
     }
 }
 
+async fn follower_tick(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+    poll_at: &mut tokio::time::Instant,
+) -> Duration {
+    let now = tokio::time::Instant::now();
+    if now < *poll_at {
+        return *poll_at - now;
+    }
+    let result = roles::follow_once(manager, config, tenant, upload).await;
+    match result {
+        Ok(true) => {
+            *poll_at = tokio::time::Instant::now();
+            Duration::ZERO
+        }
+        Ok(false) => {
+            let interval = upload.poll_interval(config);
+            *poll_at = tokio::time::Instant::now() + interval;
+            interval
+        }
+        Err(error) => {
+            upload.invalidate_end();
+            tracing::warn!(tenant,%error,"HA follower did not advance; no writer authority granted");
+            let interval = upload.poll_interval(config);
+            *poll_at = tokio::time::Instant::now() + interval;
+            interval
+        }
+    }
+}
+
+async fn writer_tick(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+) -> Result<Duration> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if std::env::var_os("FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE")
+        .is_some_and(|path| Path::new(&path).exists())
+    {
+        return Ok(Duration::from_millis(10));
+    }
+    let result = {
+        let _gate = upload.apply_gate.lock().await;
+        upload_once(manager, config, tenant, upload).await
+    };
+    result.map(|pending| Duration::from_millis(if pending { 100 } else { 10 }))
+}
+
+async fn advance_index(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+    poll_at: &mut tokio::time::Instant,
+) -> Option<Duration> {
+    let (role, promoting) = {
+        let journal = upload.journal.lock().await;
+        (journal.role, journal.promotion_intent.is_some())
+    };
+    if promoting {
+        return advance_promotion(manager, config, tenant, upload, poll_at).await;
+    }
+    match role {
+        Role::Follower => Some(follower_tick(manager, config, tenant, upload, poll_at).await),
+        Role::Writer => advance_writer(manager, config, tenant, upload, poll_at).await,
+    }
+}
+
+async fn advance_promotion(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+    poll_at: &mut tokio::time::Instant,
+) -> Option<Duration> {
+    let result = promotion::drive(manager, config, tenant, upload).await;
+    upload.promotion_attempts.fetch_add(1, Ordering::Release);
+    if let Err(error) = &result {
+        upload.invalidate_end();
+        tracing::warn!(tenant,%error,"HA promotion remains nonwritable; same intent retained");
+    }
+    if upload.held.lock().unwrap().is_some() {
+        return None;
+    }
+    if matches!(result, Ok(true)) {
+        *poll_at = tokio::time::Instant::now();
+        return Some(Duration::ZERO);
+    }
+    Some(upload.poll_interval(config).min(Duration::from_secs(1)))
+}
+
+async fn advance_writer(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+    poll_at: &mut tokio::time::Instant,
+) -> Option<Duration> {
+    let before = upload.confirmed.load(Ordering::Acquire);
+    let result = writer_tick(manager, config, tenant, upload).await;
+    match result {
+        Ok(next_delay) => {
+            let now = tokio::time::Instant::now();
+            if upload.confirmed.load(Ordering::Acquire) != before {
+                // Every successful conditional upload already checked this
+                // writer's next slot. The timer fills only the idle gap.
+                *poll_at = now + upload.poll_interval(config);
+            } else if now >= *poll_at {
+                *poll_at = now + upload.poll_interval(config);
+                if let Err(error) =
+                    fencing::observe_writer(manager, config, tenant, upload, false).await
+                {
+                    upload.invalidate_end();
+                    tracing::warn!(tenant,%error,"HA idle writer probe did not establish an outcome");
+                }
+            }
+            upload.held.lock().unwrap().is_none().then_some(next_delay)
+        }
+        Err(error) => {
+            upload.invalidate_end();
+            upload.writable.store(false, Ordering::Release);
+            tracing::error!(tenant,%error,"HA uploader held; no further writes can be acknowledged");
+            *upload.held.lock().unwrap() = Some(error.to_string());
+            None
+        }
+    }
+}
+
 async fn run_uploader(
     manager: Weak<IndexManager>,
-    config: HaLogConfig,
+    log: Weak<HaLog>,
     tenant: String,
     upload: Arc<IndexUpload>,
 ) {
+    let config = upload.config.clone();
+    let mut last_trim_confirmed = 0;
     let mut delay = Duration::from_millis(10);
+    let mut poll_at = tokio::time::Instant::now() + upload.poll_interval(&config);
     loop {
-        tokio::time::sleep(delay).await;
+        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=upload.wake.notified()=>{} }
         let Some(manager) = manager.upgrade() else {
             return;
         };
-        if !manager.base_path.join(&tenant).exists() {
-            continue;
+        if upload.stopped.load(Ordering::Acquire) {
+            return;
         }
-        match upload_once(&manager, &config, &tenant, &upload).await {
-            Ok(pending) => delay = Duration::from_millis(if pending { 100 } else { 10 }),
-            Err(error) => {
-                tracing::error!(tenant, %error, "HA uploader held; no further writes can be acknowledged");
-                *upload.held.lock().unwrap() = Some(error.to_string());
+        if !manager.base_path.join(&tenant).exists() {
+            upload.invalidate_end();
+            upload.writable.store(false, Ordering::Release);
+            *upload.held.lock().unwrap() =
+                Some("local data folder disappeared; rebuild required".into());
+            return;
+        }
+        if upload.held.lock().unwrap().is_some() {
+            return;
+        }
+        let Some(next_delay) =
+            advance_index(&manager, &config, &tenant, &upload, &mut poll_at).await
+        else {
+            return;
+        };
+        delay = next_delay;
+        let confirmed = upload.confirmed.load(Ordering::Acquire);
+        if confirmed != last_trim_confirmed {
+            last_trim_confirmed = confirmed;
+            if let Some(log) = log.upgrade() {
+                if let Err(error) = log
+                    .trim_context(
+                        &manager,
+                        &HaIndexContext {
+                            upload: Arc::clone(&upload),
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!(tenant,%error,"HA local trim did not advance");
+                }
+            } else {
                 return;
             }
         }
@@ -858,6 +1050,9 @@ async fn upload_once(
     let mut journal = upload.journal.lock().await;
     let state_path: PathBuf = manager.base_path.join(tenant).join(STATE_FILE);
     if journal.pending.is_none() {
+        if journal.role != Role::Writer {
+            return Ok(false);
+        }
         let Some(oplog) = manager.get_existing_oplog(tenant)? else {
             return Ok(false);
         };
@@ -870,7 +1065,15 @@ async fn upload_once(
         if entries.is_empty() {
             return Err(invalid("committed HA suffix is missing"));
         }
-        let object = LogObject::new(config, tenant, &journal.identity, &journal.cursor, entries)?;
+        let object = LogObject::new(
+            tenant,
+            &journal.identity,
+            &journal.cursor,
+            entries,
+            &journal.own_writer_id,
+            journal.leadership.promotion_number,
+        )?;
+        journal.leadership.after(&object)?;
         object.validate_after(tenant, &journal.identity, &journal.cursor)?;
         journal.pending_wire = Some(serde_json::to_string(&object)?);
         journal.pending = Some(object);
@@ -925,6 +1128,7 @@ async fn upload_once(
         Err(_) => return Ok(true),
     };
     if bytes != identical_bytes {
+        fencing::fence_takeover(manager, tenant, upload, &journal, &bytes)?;
         return Err(invalid(
             "slot occupied by takeover or different batch; stopping",
         ));
@@ -944,13 +1148,37 @@ fn confirm_journal(
     state_path: &Path,
     upload: &IndexUpload,
 ) -> Result<()> {
+    let pending = journal
+        .pending
+        .as_ref()
+        .ok_or_else(|| invalid("confirmation has no pending record"))?;
+    journal.leadership = journal.leadership.after(pending)?;
+    let own_intent = pending.record_type == "takeover";
+    if own_intent {
+        if pending.writer_id != journal.own_writer_id
+            || journal.promotion_intent != Some(pending.promotion_number)
+        {
+            return Err(invalid("confirmed takeover does not match recorded intent"));
+        }
+        journal.role = Role::Writer;
+        journal.takeover_slot = Some(pending.slot);
+        journal.promotion_intent = None;
+    }
     journal.cursor = cursor;
+    journal.applied_at_ms = chrono::Utc::now().timestamp_millis();
     journal.pending = None;
     journal.pending_wire = None;
     journal.save(state_path)?;
-    upload
-        .confirmed
-        .store(journal.cursor.source_seq, Ordering::Release);
+    upload.note_object();
+    if journal.promotion_intent.is_none() {
+        upload
+            .confirmed
+            .store(journal.cursor.source_seq, Ordering::Release);
+    }
+    if own_intent {
+        upload.writable.store(true, Ordering::Release);
+        upload.wake.notify_one();
+    }
     Ok(())
 }
 
@@ -981,10 +1209,222 @@ fn upload_chunks(bytes: Vec<u8>) -> impl futures::Stream<Item = std::io::Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::{Document, TaskInfo, TaskStatus};
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    pub(crate) async fn mock_empty_listing(server: &MockServer) {
+        Mock::given(method("GET")).and(wiremock::matchers::query_param("list-type","2"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<ListBucketResult><Name>test</Name><IsTruncated>false</IsTruncated></ListBucketResult>"))
+            .mount(server).await;
+    }
+
+    async fn mock_persistent_log(server: &MockServer) {
+        let objects = Arc::new(std::sync::Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        Mock::given(wiremock::matchers::any()).respond_with(move |request: &wiremock::Request| {
+            let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
+            let key = request.url.path().trim_start_matches("/test/").to_owned();
+            let mut objects = objects.lock().unwrap();
+            if request.method.as_str() == "GET" && query.contains_key("list-type") {
+                let prefix = query.get("prefix").map(String::as_str).unwrap_or("");
+                let after = query.get("start-after").map(String::as_str).unwrap_or("");
+                let contents: String = objects.keys().filter(|key| key.starts_with(prefix) && key.as_str() > after)
+                    .map(|key| format!("<Contents><Key>{key}</Key><Size>1</Size><LastModified>2026-11-30T00:00:00Z</LastModified></Contents>")).collect();
+                return ResponseTemplate::new(200).set_body_string(format!("<ListBucketResult><Name>test</Name><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"));
+            }
+            match request.method.as_str() {
+                "PUT" => {
+                    if request.headers.get("if-none-match").and_then(|h| h.to_str().ok()) != Some("*") { return ResponseTemplate::new(400); }
+                    if objects.contains_key(&key) { return ResponseTemplate::new(412); }
+                    objects.insert(key, request.body.clone());
+                    ResponseTemplate::new(200)
+                }
+                "GET" => objects.get(&key).map(|bytes| ResponseTemplate::new(200).set_body_bytes(bytes.clone())).unwrap_or_else(|| ResponseTemplate::new(404)),
+                _ => ResponseTemplate::new(405),
+            }
+        }).mount(server).await;
+    }
+
+    async fn synthetic_committed_row(manager: &IndexManager) {
+        // A local coordinate discrepancy, not an acknowledged HTTP document.
+        manager
+            .replay_ha_entries(
+                "docs",
+                &[OpLogEntry {
+                    seq: 1,
+                    timestamp_ms: 1,
+                    node_id: "fixture".into(),
+                    tenant_id: "docs".into(),
+                    op_type: "upsert".into(),
+                    payload: serde_json::json!({"body":{"_id":"synthetic-local-row"}}),
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice3_writer_refresh_yields_apply_gate_to_existing_snapshot_fence() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        let upload = IndexUpload::new(
+            &cfg,
+            IndexRegistration {
+                tenant_id: "docs".into(),
+                identity: "unique-docs".into(),
+                bucket: "test".into(),
+                region: "us-east-1".into(),
+                prefix: String::new(),
+                snapshots: false,
+            },
+            uuid::Uuid::new_v4(),
+        );
+        let mut journal = Journal::fresh("unique-docs", "");
+        let mut first = LogObject::new(
+            "docs",
+            "unique-docs",
+            &journal.cursor,
+            vec![],
+            &journal.own_writer_id,
+            1,
+        )
+        .unwrap();
+        first.record_type = "takeover".into();
+        let wire = serde_json::to_vec(&first).unwrap();
+        cfg.create(&log_key("unique-docs", 1), &wire).await.unwrap();
+        journal.cursor =
+            LogObject::decode_stored_after(&wire, "docs", "unique-docs", &journal.cursor)
+                .unwrap()
+                .1;
+        journal.leadership = journal.leadership.after(&first).unwrap();
+        journal.role = Role::Writer;
+        journal.promotion_intent = Some(2);
+        journal
+            .save(&root.path().join("docs").join(STATE_FILE))
+            .unwrap();
+        *upload.journal.lock().await = journal;
+        // Simulate the existing writer-snapshot ordering: quiesce first,
+        // then wait for the apply gate after its confirmation check.
+        let quiesce = manager.quiesce_tenant(&"docs".to_owned()).await.unwrap();
+        let mut drive = Box::pin(promotion::drive(&manager, &cfg, "docs", &upload));
+        let early = tokio::select! {
+            result=&mut drive => Some(result),
+            _=tokio::time::sleep(Duration::from_millis(100)) => None,
+        };
+        let gate_available =
+            tokio::time::timeout(Duration::from_millis(100), upload.apply_gate.lock())
+                .await
+                .is_ok();
+        drop(quiesce);
+        if early.is_none() {
+            drive.await.unwrap();
+        } else {
+            promotion::drive(&manager, &cfg, "docs", &upload)
+                .await
+                .unwrap();
+        }
+        manager.graceful_shutdown().await;
+        assert!(
+            gate_available,
+            "refresh held apply gate while waiting on a snapshot's publication fence"
+        );
+        assert!(upload.writable.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice3_end_coordinate_follower_refuses_uncovered_committed_state() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        synthetic_committed_row(&manager).await;
+        save_recovered_cursor(
+            &root.path().join("docs"),
+            "unique-docs",
+            "",
+            Cursor::default(),
+        )
+        .unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        assert!(
+            manager.enable_ha_log(cfg).await.is_err(),
+            "follower published End below its committed state"
+        );
+        assert!(root.path().join(".ha-rebuild-docs.json").exists());
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice3_end_coordinate_promotion_refuses_uncovered_committed_state() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(cfg).await.unwrap();
+        synthetic_committed_row(&manager).await;
+        let log = manager.ha_log().unwrap();
+        assert!(
+            !log.promote(&manager, "docs", 1).await.unwrap_or(false),
+            "promotion became writable below committed state"
+        );
+        assert!(!log
+            .index_upload("docs")
+            .unwrap()
+            .writable
+            .load(Ordering::Acquire));
+        assert_eq!(log.status("docs").await.unwrap()["state"], "needs_rebuild");
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice2_client_can_conditionally_complete_multipart() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(412))
+            .mount(&server)
+            .await;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::IF_NONE_MATCH,
+            http::HeaderValue::from_static("*"),
+        );
+        let bucket = config(&server.uri())
+            .bucket()
+            .unwrap()
+            .with_extra_headers(headers)
+            .unwrap();
+        let response = bucket
+            .complete_multipart_upload("snapshot", "test-upload", vec![])
+            .await
+            .unwrap();
+        assert_eq!(response.status_code(), 412);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].headers.get("if-none-match").unwrap(), "*");
+        assert!(requests[0]
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "uploadId" && value == "test-upload"));
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1035,22 +1475,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revision_snapshot_refuses_single_put_above_five_gb() {
+    #[serial_test::serial]
+    async fn slice2_snapshot_above_five_gb_initiates_multipart_without_reading_the_file() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("oversized");
         std::fs::File::create(&file)
             .unwrap()
             .set_len(5_000_000_001)
             .unwrap();
-        let error = config("http://127.0.0.1:1")
+        let error = config(&server.uri())
             .create_file("snapshots/id/large.tar.gz", &file)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("5 GB"), "{error}");
-        assert!(error.api_message().contains("5 GB"));
+        assert!(
+            error.to_string().contains("multipart initiation HTTP 503"),
+            "{error}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "POST");
+        assert!(requests[0]
+            .url
+            .query_pairs()
+            .any(|(key, _)| key == "uploads"));
     }
 
-    fn config(endpoint: &str) -> HaLogConfig {
+    pub(super) fn config(endpoint: &str) -> HaLogConfig {
         HaLogConfig {
             prefix: String::new(),
             s3: S3Config {
@@ -1063,13 +1519,15 @@ mod tests {
             io_timeout: Duration::from_millis(50),
             snapshot_timeout: Duration::from_secs(2),
             pool: Arc::new(std::sync::OnceLock::new()),
-            writer_id: "test-writer".into(),
+            poll_interval: Duration::from_secs(2),
+            traffic: Arc::new(traffic::Traffic::default()),
+            startup_registry: None,
         }
     }
 
-    struct Credentials(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    pub(super) struct Credentials(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Credentials {
-        fn local() -> Self {
+        pub(super) fn local() -> Self {
             Self(
                 [
                     ("AWS_ACCESS_KEY_ID", "local-test"),
@@ -1100,7 +1558,6 @@ mod tests {
 
     #[test]
     fn log_validation_rejects_gaps_changed_effects_and_wrong_chain() {
-        let cfg = config("http://127.0.0.1:1");
         let row = OpLogEntry {
             seq: 1,
             timestamp_ms: 10,
@@ -1109,8 +1566,15 @@ mod tests {
             op_type: "delete".into(),
             payload: serde_json::json!({"objectID": "a"}),
         };
-        let object =
-            LogObject::new(&cfg, "docs", "unique-docs", &Cursor::default(), vec![row]).unwrap();
+        let object = LogObject::new(
+            "docs",
+            "unique-docs",
+            &Cursor::default(),
+            vec![row],
+            "test-writer",
+            0,
+        )
+        .unwrap();
         assert_eq!(
             object
                 .validate_after("docs", "unique-docs", &Cursor::default())
@@ -1163,10 +1627,21 @@ mod tests {
     async fn admission_only_and_fabricated_task_success_cannot_be_acknowledged() {
         let _credentials = Credentials::local();
         let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
         let tmp = tempfile::tempdir().unwrap();
         let manager = IndexManager::new(tmp.path());
         manager.create_tenant("docs").unwrap();
-        manager.enable_ha_log(config(&server.uri())).await.unwrap();
+        let mut protocol_config = config(&server.uri());
+        // Discovery/promotion are new fixture setup, independent of the kept
+        // three50ms upload uncertainty fixtures below.
+        protocol_config.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(protocol_config).await.unwrap();
+        assert!(manager
+            .ha_log()
+            .unwrap()
+            .promote(&manager, "docs", 1)
+            .await
+            .unwrap());
         let mut task = TaskInfo::new("task_docs_waiting".into(), 1, 1);
         manager.insert_task_for_test(task.clone());
         assert!(matches!(
@@ -1176,7 +1651,16 @@ mod tests {
         task.status = TaskStatus::Succeeded;
         manager.insert_task_for_test(task.clone());
         assert!(manager.wait_for_write_durable(&task.id).await.is_err());
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .all(|r| serde_json::from_slice::<LogObject>(&r.body)
+                .unwrap()
+                .record_type
+                == "takeover"));
     }
 
     #[tokio::test]
@@ -1184,14 +1668,22 @@ mod tests {
     async fn failed_journal_persistence_prevents_every_put() {
         let _credentials = Credentials::local();
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
+        mock_persistent_log(&server).await;
         let tmp = tempfile::tempdir().unwrap();
         let manager = IndexManager::new(tmp.path());
         manager.create_tenant("docs").unwrap();
-        manager.enable_ha_log(config(&server.uri())).await.unwrap();
+        let mut protocol_config = config(&server.uri());
+        // Discovery/promotion are new fixture setup, independent of the kept
+        // three50ms upload uncertainty fixtures below.
+        protocol_config.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(protocol_config).await.unwrap();
+        assert!(manager
+            .ha_log()
+            .unwrap()
+            .promote(&manager, "docs", 1)
+            .await
+            .unwrap());
+        std::fs::remove_file(tmp.path().join("docs").join(STATE_FILE)).unwrap();
         std::fs::create_dir(tmp.path().join("docs").join(STATE_FILE)).unwrap();
         let doc =
             Document::from_json(&serde_json::json!({"objectID": "a", "title": "durable"})).unwrap();
@@ -1199,13 +1691,211 @@ mod tests {
             .add_documents_durable("docs", vec![doc])
             .await
             .is_err());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager
+                .ha_log()
+                .unwrap()
+                .index_upload("docs")
+                .unwrap()
+                .held
+                .lock()
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(server
             .received_requests()
             .await
             .unwrap()
             .iter()
-            .all(|r| r.method.as_str() != "PUT"));
+            .filter(|r| r.method.as_str() == "PUT")
+            .all(|r| serde_json::from_slice::<LogObject>(&r.body)
+                .unwrap()
+                .record_type
+                == "takeover"));
         manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_registration_rejects_old_task_against_replacement_watermark() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        let cfg = config("http://127.0.0.1:1");
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.confirmed.store(100, Ordering::Release);
+        let mut task = crate::types::TaskInfo::new("task_docs_old".into(), 1, 1);
+        task.status = crate::types::TaskStatus::Succeeded;
+        task.committed_oplog_seqs = Some(Arc::from([1_u64]));
+        task.ha_registration_generation = Some(uuid::Uuid::new_v4());
+        manager.insert_task_for_test(task.clone());
+        let log = HaLog {
+            config: cfg,
+            indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload)])),
+            workers: std::sync::Mutex::new(Vec::new()),
+            registration_gate: Mutex::new(()),
+            suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+        };
+        assert!(
+            log.confirm_task(&manager, &task.id).await.is_err(),
+            "a replacement generation's watermark confirmed an old task"
+        );
+        task.ha_registration_generation = Some(log.index_upload("docs").unwrap().generation);
+        manager.insert_task_for_test(task.clone());
+        log.confirm_task(&manager, &task.numeric_id.to_string())
+            .await
+            .unwrap();
+    }
+
+    fn membership_log(cfg: HaLogConfig, upload: Arc<IndexUpload>) -> Arc<HaLog> {
+        Arc::new(HaLog {
+            config: cfg,
+            indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload)])),
+            workers: std::sync::Mutex::new(Vec::new()),
+            registration_gate: Mutex::new(()),
+            suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    async fn empty_membership_store() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        mock_empty_listing(&server).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn runtime_registration_stale_removal_cannot_delete_replacement_tree() {
+        let _credentials = Credentials::local();
+        let server = empty_membership_store().await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(root.path()));
+        manager.create_tenant("docs").unwrap();
+        let marker = root.path().join("docs/replacement-marker");
+        std::fs::write(&marker, "no document has been acknowledged").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        let old = Arc::new(pending_upload(&cfg));
+        old.writable.store(false, Ordering::Release);
+        old.stopped.store(true, Ordering::Release);
+        {
+            let mut journal = old.journal.lock().await;
+            *journal = Journal::fresh("unique-docs", &cfg.prefix);
+        }
+        let replacement = Arc::new(pending_upload(&cfg));
+        let log = membership_log(cfg, replacement);
+        let _ = log
+            .perform_remove(&manager, &HaIndexContext { upload: old })
+            .await;
+        assert!(
+            marker.exists(),
+            "stale removal deleted a replacement generation's tree"
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "stale removal touched S3 before rejecting its generation"
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn runtime_registration_promotion_rechecks_generation_after_gate_wait() {
+        let _credentials = Credentials::local();
+        let server = empty_membership_store().await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(root.path()));
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        let old = Arc::new(pending_upload(&cfg));
+        old.writable.store(false, Ordering::Release);
+        *old.journal.lock().await = Journal::fresh("unique-docs", &cfg.prefix);
+        let log = membership_log(cfg.clone(), Arc::clone(&old));
+        let gate = old.apply_gate.lock().await;
+        let owner = Arc::clone(&log);
+        let manager_copy = Arc::clone(&manager);
+        let promotion = tokio::spawn(async move { owner.promote(&manager_copy, "docs", 1).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&old) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        old.stopped.store(true, Ordering::Release);
+        old.ready.store(false, Ordering::Release);
+        log.indexes
+            .write()
+            .unwrap()
+            .insert("docs".into(), Arc::new(pending_upload(&cfg)));
+        drop(gate);
+        assert!(
+            !matches!(promotion.await.unwrap(), Ok(true)),
+            "a removed generation claimed a promotion after waiting for the apply gate"
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "stale promotion touched S3 before rejecting its generation"
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn runtime_registration_stopped_current_removal_remains_retryable() {
+        let _credentials = Credentials::local();
+        let server = empty_membership_store().await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(root.path()));
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.stopped.store(true, Ordering::Release);
+        upload.ready.store(false, Ordering::Release);
+        upload.writable.store(false, Ordering::Release);
+        *upload.journal.lock().await = Journal::fresh("unique-docs", &cfg.prefix);
+        let log = membership_log(cfg, Arc::clone(&upload));
+        assert!(matches!(
+            log.perform_remove(&manager, &HaIndexContext { upload })
+                .await
+                .unwrap(),
+            RemovalOutcome::Removed
+        ));
+        assert!(!root.path().join("docs").exists());
+        assert!(!log.contains_index("docs"));
+        manager.graceful_shutdown().await;
+    }
+
+    fn trim_pin(manager: &IndexManager) -> HaIndexWorkGuard {
+        use crate::index::manager::publication;
+        let target = publication::PublicationTarget::new("docs").unwrap();
+        let epoch = publication::capture_publication_epoch(&manager.base_path, &target).unwrap();
+        HaIndexWorkGuard {
+            _admission: Arc::new(
+                publication::try_validate_publication_epoch_admission(
+                    &manager.base_path,
+                    &target,
+                    epoch,
+                )
+                .unwrap(),
+            ),
+        }
     }
 
     fn pending_upload(config: &HaLogConfig) -> IndexUpload {
@@ -1218,8 +1908,34 @@ mod tests {
             payload: serde_json::json!({"objectID": "deleted"}),
         };
         let cursor = Cursor::default();
-        let object = LogObject::new(config, "docs", "unique-docs", &cursor, vec![entry]).unwrap();
+        let object = LogObject::new(
+            "docs",
+            "unique-docs",
+            &cursor,
+            vec![entry],
+            "test-writer",
+            0,
+        )
+        .unwrap();
         IndexUpload {
+            config: config.clone(),
+            registration: std::sync::RwLock::new(IndexRegistration {
+                tenant_id: "docs".into(),
+                identity: "unique-docs".into(),
+                bucket: config.s3.bucket_name.clone(),
+                region: config.s3.region.clone(),
+                prefix: config.prefix.clone(),
+                snapshots: false,
+            }),
+            generation: uuid::Uuid::new_v4(),
+            ready: std::sync::atomic::AtomicBool::new(true),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            workers: std::sync::Mutex::new(Vec::new()),
+            removal: Mutex::new(None),
+            end_check: std::sync::Mutex::new(end_check::EndCheck::default()),
+            replay_pending: Mutex::new(None),
+            promotion_attempts: AtomicU64::new(0),
+            promotion_permit: std::sync::Mutex::new(None),
             journal: Mutex::new(Journal {
                 format: 1,
                 identity: "unique-docs".into(),
@@ -1227,10 +1943,76 @@ mod tests {
                 pending_wire: Some(serde_json::to_string(&object).unwrap()),
                 pending: Some(object),
                 cursor,
+                role: Role::Writer,
+                own_writer_id: "test-writer".into(),
+                leadership: Leadership::default(),
+                promotion_intent: None,
+                promotion_plan: None,
+                promotion_slots_lost: 0,
+                takeover_slot: None,
+                applied_at_ms: 0,
+                requires_legacy_reconcile: false,
             }),
             confirmed: AtomicU64::new(0),
+            writable: std::sync::atomic::AtomicBool::new(true),
+            apply_gate: Arc::new(Mutex::new(())),
+            wake: tokio::sync::Notify::new(),
             held: std::sync::Mutex::new(None),
+            verified_snapshot: std::sync::Mutex::new(None),
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice2_takeover_fences_without_confirming_unlogged_local_source() {
+        let _credentials = Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(root.path()));
+        manager.create_tenant("docs").unwrap();
+        let task = manager
+            .add_documents_durable(
+                "docs",
+                vec![Document::from_json(
+                    &serde_json::json!({"objectID":"local-only","marker":"unlogged"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        manager.wait_for_write_durable(&task.id).await.unwrap();
+        let config = config("http://127.0.0.1:9");
+        let upload = pending_upload(&config);
+        let mut takeover = LogObject::new(
+            "docs",
+            "unique-docs",
+            &Cursor::default(),
+            vec![],
+            "new-writer",
+            1,
+        )
+        .unwrap();
+        takeover.record_type = "takeover".into();
+        let wire = serde_json::to_vec(&takeover).unwrap();
+        let journal = upload.journal.lock().await;
+        let pending = journal.pending_wire.clone();
+        assert!(fencing::fence_takeover(&manager, "docs", &upload, &journal, &wire).unwrap());
+        assert_eq!(upload.confirmed.load(Ordering::Acquire), 0);
+        assert_eq!(journal.cursor.source_seq, 0);
+        assert_eq!(journal.pending_wire, pending);
+        assert_eq!(
+            manager
+                .get_existing_oplog("docs")
+                .unwrap()
+                .unwrap()
+                .committed_seq()
+                .unwrap(),
+            Some(1)
+        );
+        assert!(!upload.writable.load(Ordering::Acquire));
+        assert!(upload.held.lock().unwrap().is_some());
+        assert!(root.path().join(".ha-rebuild-docs.json").exists());
+        drop(journal);
+        manager.graceful_shutdown().await;
     }
 
     #[test]
@@ -1295,6 +2077,96 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn slice2_local_trim_respects_all_three_sequence_bounds_and_active_segment() {
+        for (committed, uploaded, snapshot) in [(1, 3, 3), (3, 1, 3), (3, 3, 1)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let manager = IndexManager::new(tmp.path());
+            manager.create_tenant("docs").unwrap();
+            for number in 1..=3 {
+                manager
+                    .add_documents_durable(
+                        "docs",
+                        vec![Document::from_json(
+                            &serde_json::json!({"objectID": number.to_string()}),
+                        )
+                        .unwrap()],
+                    )
+                    .await
+                    .unwrap();
+                if number < 3 {
+                    manager
+                        .get_oplog("docs")
+                        .unwrap()
+                        .rotate_segment_for_test()
+                        .unwrap();
+                }
+            }
+            let upload = pending_upload(&config("http://127.0.0.1:1"));
+            upload.journal.lock().await.cursor.source_seq = uploaded;
+            *upload.verified_snapshot.lock().unwrap() = Some((
+                "verified".into(),
+                SnapshotNote {
+                    format: 1,
+                    tenant_id: "docs".into(),
+                    index_identity: "unique-docs".into(),
+                    cursor: Cursor {
+                        source_seq: snapshot,
+                        ..Default::default()
+                    },
+                    floor: 0,
+                    snapshot_key: String::new(),
+                    snapshot_sha256: String::new(),
+                    promotion_number: 0,
+                    writer_id: String::new(),
+                },
+            ));
+            crate::index::oplog::write_committed_seq(&tmp.path().join("docs"), committed).unwrap();
+            local_trim::trim(&manager, "docs", &upload, trim_pin(&manager))
+                .await
+                .unwrap();
+            let oplog = manager.get_oplog("docs").unwrap();
+            assert_eq!(oplog.ha_trim_limit(), 1);
+            let remaining: Vec<_> = std::fs::read_dir(tmp.path().join("docs/oplog"))
+                .unwrap()
+                .filter_map(|e| {
+                    let p = e.unwrap().path();
+                    (p.extension().is_some_and(|e| e == "jsonl")).then_some(p)
+                })
+                .collect();
+            assert_eq!(remaining.len(), 2);
+            crate::index::oplog::write_committed_seq(&tmp.path().join("docs"), 3).unwrap();
+            upload.journal.lock().await.cursor.source_seq = 3;
+            upload
+                .verified_snapshot
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .1
+                .cursor
+                .source_seq = 3;
+            local_trim::trim(&manager, "docs", &upload, trim_pin(&manager))
+                .await
+                .unwrap();
+            assert_eq!(oplog.ha_trim_limit(), 3);
+            assert_eq!(
+                std::fs::read_dir(tmp.path().join("docs/oplog"))
+                    .unwrap()
+                    .filter(|e| e
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|e| e == "jsonl"))
+                    .count(),
+                1
+            );
+            manager.graceful_shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn missing_slot_resends_exact_bytes_then_reads_before_confirmation() {
         let _credentials = Credentials::local();
         let server = MockServer::start().await;
@@ -1330,8 +2202,14 @@ mod tests {
             .await
             .save(&tmp.path().join("docs").join(STATE_FILE))
             .unwrap();
-        assert!(!upload_once(&manager, &cfg, "docs", &upload).await.unwrap());
+        let started = std::time::Instant::now();
+        let outcome = upload_once(&manager, &cfg, "docs", &upload).await;
         let requests = server.received_requests().await.unwrap();
+        assert!(
+            !outcome.unwrap(),
+            "elapsed={:?}, requests={requests:?}",
+            started.elapsed()
+        );
         assert_eq!(
             requests
                 .iter()
@@ -1429,7 +2307,11 @@ mod tests {
             manager.create_tenant("docs").unwrap();
             let result = upload_once(&manager, &cfg, "docs", &upload).await;
             if own {
-                assert!(!result.unwrap());
+                assert!(
+                    !result.unwrap(),
+                    "own={own}, requests={:?}",
+                    server.received_requests().await
+                );
                 assert_eq!(upload.confirmed.load(Ordering::Acquire), 1);
             } else {
                 assert!(result.is_err());
@@ -1652,9 +2534,14 @@ mod tests {
         );
         let log = HaLog {
             config: cfg,
-            indexes: BTreeMap::from([("docs".into(), upload)]),
+            indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload)])),
+            registration_gate: Mutex::new(()),
+            suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
             workers: std::sync::Mutex::new(Vec::new()),
         };
+        let mut bound = manager.get_task(&task.id).unwrap();
+        bound.ha_registration_generation = Some(log.index_upload("docs").unwrap().generation);
+        manager.insert_task_for_test(bound);
         log.confirm_task(&manager, &task.id).await.unwrap();
         assert_eq!(
             oplog.take_read_segments(),
@@ -1709,9 +2596,14 @@ mod tests {
         assert!(first.entries.len() < 420);
         let log = HaLog {
             config: cfg.clone(),
-            indexes: BTreeMap::from([("docs".into(), upload.clone())]),
+            indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload.clone())])),
+            registration_gate: Mutex::new(()),
+            suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
             workers: std::sync::Mutex::new(Vec::new()),
         };
+        let mut bound = manager.get_task(&task.id).unwrap();
+        bound.ha_registration_generation = Some(log.index_upload("docs").unwrap().generation);
+        manager.insert_task_for_test(bound);
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(20),
@@ -1778,7 +2670,15 @@ mod tests {
                 format!("[default]\naws_access_key_id={key}\naws_secret_access_key=local-test\n"),
             )
             .unwrap();
-            cfg.create("log/id/1", b"body").await.unwrap();
+            let started = std::time::Instant::now();
+            cfg.create("log/id/1", b"body")
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "rotation={key}, elapsed={:?}, error={error}",
+                        started.elapsed()
+                    )
+                });
         }
         let requests = server.received_requests().await.unwrap();
         for (request, key) in requests.iter().zip(["local-old", "local-new"]) {

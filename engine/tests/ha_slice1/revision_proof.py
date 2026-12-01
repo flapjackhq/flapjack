@@ -28,10 +28,10 @@ class RevisionProof(ReviewProof):
         engine=self.engine(proxy=proxy,extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS':'1500'})
         self.assertEqual(self.batch(engine,[{'objectID':'A','value':'v1'}])[0],200)
         api(engine.base,'/1/indexes/docs/snapshot','POST',{})
-        # Freeze slot 2 so the remaining committed backlog is cut in one pass.
+        # Freeze slot 3 so the remaining committed backlog is cut in one pass.
         proxy.mode='interrupt'
         self.assertEqual(self.batch(engine,[{'objectID':'held','value':'pending'}])[0],503)
-        self.assertTrue(any(json.loads(p['body'])['slot']==2 for p in proxy.puts))
+        self.assertTrue(any(json.loads(p['body'])['slot']==3 for p in proxy.puts))
         fillers=[{'objectID':f'filler-{i}','padding':'x'*99000} for i in range(84)]
         self.assertEqual(self.batch(engine,fillers)[0],503)
         self.wait_for_committed_sequence(86)
@@ -60,13 +60,13 @@ class RevisionProof(ReviewProof):
             self.assertLess(time.monotonic(),deadline,'replacement did not commit locally')
             time.sleep(.02)
         self.wait_for_committed_sequence(self.committed_rows()[-1]['seq'])
-        proxy.allow_log_through=3
+        proxy.allow_log_through=4
         proxy.mode='normal'
         self.assertTrue(proxy.blocked_log_put.wait(30),'next log object was not held')
         journal=json.loads((self.root/'data'/'docs'/'ha-log-state.json').read_text())
-        self.assertEqual(journal['cursor']['slot'],3)
+        self.assertEqual(journal['cursor']['slot'],4)
         cut=self.logs()[-1]
-        self.assertEqual(cut['slot'],3)
+        self.assertEqual(cut['slot'],4)
         cut_actions=[e['op_type'] for e in cut['entries'] if e['payload'].get('objectID')=='A']
         engine.process.kill();engine.process.wait()
         shutil.rmtree(self.root/'data')
@@ -75,7 +75,7 @@ class RevisionProof(ReviewProof):
         self.assertEqual(status,200,{'body':raw.decode(),'cut_actions':cut_actions})
         self.assertIn(json.loads(raw)['value'],('v1','v2'))
         self.measurements['put_log_cut']={'cap_bytes':cap,'remaining_before_put':remaining,
-                                        'confirmed_slot':3,'cut_actions_for_A':cut_actions,
+                                        'confirmed_slot':4,'cut_actions_for_A':cut_actions,
                                         'restored_value':json.loads(raw)['value']}
 
     def unconfigured_identity_preserves_history(self, route):
@@ -93,7 +93,7 @@ class RevisionProof(ReviewProof):
             status,_,_=request(engine.base+'/1/indexes/later','POST',{'objectID':'attempt','value':'refused'})
         else:
             status,_,_=self.batch(engine,[{'objectID':'attempt','value':'refused'}],tenant='later')
-        self.assertEqual(status,503)
+        self.assertEqual(status,403)
         self.assertFalse((self.root/'data'/'later').exists(),'refusal created a tenant tree')
         engine.close()
         restored=self.engine(extra_env=config)

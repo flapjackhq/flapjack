@@ -53,6 +53,37 @@ pub(crate) fn is_virtual_settings_only_index(state: &Arc<AppState>, index_name: 
     settings.primary.is_some() && !has_physical_index_data(state, index_name)
 }
 
+/// Release inventory needs the parent's explicit virtual registration: a
+/// damaged standard replica must not look virtual merely because meta.json
+/// disappeared. Physical artifacts and unreadable metadata remain fail-closed.
+pub(crate) fn is_registered_virtual_replica(
+    manager: &IndexManager,
+    index_name: &str,
+) -> Result<bool, FlapjackError> {
+    validate_index_name(index_name)?;
+    let Some(settings) = manager.get_settings(index_name) else {
+        return Ok(false);
+    };
+    let Some(primary_name) = settings.primary.as_deref() else {
+        return Ok(false);
+    };
+    for marker in ["meta.json", ".managed.json"] {
+        match std::fs::symlink_metadata(manager.base_path.join(index_name).join(marker)) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let Some(primary) = manager.get_settings(primary_name) else {
+        return Ok(false);
+    };
+    Ok(primary.replicas.as_ref().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            matches!(parse_replica_entry(entry), Ok(ReplicaEntry::Virtual(name)) if name == index_name)
+        })
+    }))
+}
+
 pub(crate) fn reject_writes_to_virtual_replica(
     state: &Arc<AppState>,
     index_name: &str,

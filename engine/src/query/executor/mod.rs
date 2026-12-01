@@ -24,6 +24,7 @@ type SettingsRef = Option<Arc<IndexSettings>>;
 mod bounded_tests;
 mod facet_collector;
 mod facets;
+mod field_sort_collector;
 mod metrics;
 #[cfg(test)]
 mod metrics_tests;
@@ -31,8 +32,11 @@ mod metrics_tests;
 mod parity_fixtures;
 #[cfg(test)]
 mod parity_tests;
+mod ranking;
 mod relevance;
 mod rules;
+#[cfg(test)]
+mod sort_completeness_tests;
 mod sorting;
 
 pub use facets::FacetSearchParams;
@@ -40,6 +44,7 @@ pub use facets::FacetSearchParams;
 pub(crate) use metrics::capture_query_phase_reports;
 pub use metrics::{gather_query_phase_metric_families, QueryPhaseReport};
 use metrics::{QueryExecutionPath, QueryPhase, QueryPhaseCell, QueryPhaseGuard};
+pub(crate) use sorting::SortValue;
 
 fn group_doc_addresses_for_fetch(
     doc_addresses: Vec<(f32, tantivy::DocAddress)>,
@@ -97,6 +102,7 @@ pub struct QueryExecutor {
     pub(crate) filter_compiler: FilterCompiler,
     pub(crate) tantivy_schema: tantivy::schema::Schema,
     pub(crate) settings: SettingsRef,
+    pub(crate) global_ranking: Option<Arc<crate::index::manager::GlobalRankingPlan>>,
     pub(crate) json_search_field: tantivy::schema::Field,
     pub(crate) searchable_paths: Vec<String>,
     /// Set of paths that have the `unordered(...)` modifier - position penalty is disabled
@@ -118,6 +124,7 @@ impl QueryExecutor {
             filter_compiler: FilterCompiler::new(schema.clone()),
             tantivy_schema: schema,
             settings: None,
+            global_ranking: None,
             json_search_field,
             searchable_paths: vec![],
             unordered_paths: HashSet::new(),

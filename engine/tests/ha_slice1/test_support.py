@@ -70,12 +70,13 @@ class HarnessTests(unittest.TestCase):
                 log=Path(str(folder)+'.log').open('wb')
                 return SimpleNamespace(base='http://local',process=Mock(),log=log,close=log.close)
             snapshot=json.dumps({'size_bytes':1,'write_quiesce_ms':1}).encode()
-            with patch('large.Engine',side_effect=engine), patch('large.PeakMemory') as peak, patch('large.loaded_write_latency',return_value={}), patch('large.confirmed_batch',side_effect=[None,StopAfterFirstWrite()]), patch('large.request',side_effect=[(200,snapshot,{}),(200,b'{}',{})]), patch('large.threading.Thread') as thread:
+            with patch('large.Engine',side_effect=engine), patch('large.ensure_writer') as promote, patch('large.PeakMemory') as peak, patch('large.loaded_write_latency',return_value={}), patch('large.confirmed_batch',side_effect=[None,StopAfterFirstWrite()]), patch('large.request',side_effect=[(200,snapshot,{}),(200,b'{}',{})]), patch('large.threading.Thread') as thread:
                 peak.return_value.__enter__.return_value.result.return_value={}
                 thread.return_value.is_alive.return_value=False
                 with self.assertRaises(StopAfterFirstWrite):
                     large.run_large(Path('unused'),store,output,1,1024,'sampled',root/'work',tail_writes=1,small_records=True,probe_writes=False)
                 thread.return_value.start.assert_not_called()
+                promote.assert_called_once()
                 record=json.loads((output/'first-write-after-snapshot.json').read_text())
                 self.assertFalse(record['snapshot_probes_enabled'])
                 ingest=json.loads((output/'ingest-measurements.json').read_text())
@@ -97,6 +98,8 @@ class HarnessTests(unittest.TestCase):
                 values=engine.capture_memory('ingest')
                 engine.close()
                 arguments=run.call_args_list[0].args[0]
+                self.assertNotIn('--no-auth',arguments[-1])
+                self.assertTrue(any(arg.startswith('FLAPJACK_ADMIN_KEY=') for arg in arguments))
                 self.assertIn('--memory=1500m',arguments)
                 self.assertIn('--memory-swap=1500m',arguments)
                 self.assertEqual(values['peak_memory_bytes'],123456)
@@ -322,6 +325,7 @@ class HarnessTests(unittest.TestCase):
                  'FLAPJACK_SNAPSHOT_INTERVAL':'0','FLAPJACK_REQUEST_TIMEOUT_SECS':'1'}
             engine=Engine(Path(os.environ['HA_TEST_BINARY']).resolve(),root/'data',env)
             try:
+                api(engine.base,'/internal/ha/promote','POST',{'tenant_id':'docs','promotion_number':1})
                 api(engine.base,'/1/indexes/docs/batch','POST',{'requests':[{'action':'addObject','body':{'objectID':'one','marker':'saved'}}]})
                 proxy.mode='snapshot_delay'
                 started=time.monotonic()
@@ -391,9 +395,13 @@ class HarnessTests(unittest.TestCase):
             work.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=work) as tmp, Stubber(client) as stub:
                 stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": []},
-                    {"Bucket": "test-bucket", "Prefix": "ha/run/case/snapshots/unique-docs/"})
-                stub.add_client_error("get_object", "NoSuchKey", http_status_code=404,
-                    expected_params={"Bucket": "test-bucket", "Key": "ha/run/case/log/unique-docs/00000000000000000001"})
+                    {"Bucket": "test-bucket", "Prefix": "ha/run/case/snapshots/unique-docs/", "MaxKeys":1000})
+                for iteration in range(2):
+                    stub.add_client_error("get_object", "NoSuchKey", http_status_code=404,
+                        expected_params={"Bucket": "test-bucket", "Key": "ha/run/case/log/unique-docs/00000000000000000001"})
+                    for prefix in ("snapshots/unique-docs/","log/unique-docs/"):
+                        stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": []},
+                            {"Bucket": "test-bucket", "Prefix": "ha/run/case/"+prefix,"MaxKeys":1000})
                 proxy = Proxy(store)
                 proxy.data_root = Path(tmp) / "data"
                 engine = Engine(Path(os.environ["HA_TEST_BINARY"]).resolve(), proxy.data_root,

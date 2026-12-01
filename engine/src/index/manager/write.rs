@@ -20,10 +20,19 @@ tokio::task_local! {
     static WRITE_DURABLE_TIMEOUT_FOR_TEST: Duration;
 }
 
+/// Runtime HA application retains this completion owner across HTTP cancellation.
+#[cfg(feature = "s3-snapshots")]
+pub(crate) struct HaReplayTask {
+    id: String,
+    source_seq: u64,
+}
+
 #[derive(Clone, Copy)]
 enum WriteAdmissionMode {
     Live,
     Durable,
+    #[cfg(feature = "s3-snapshots")]
+    HaReplay,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,8 +315,37 @@ impl super::IndexManager {
         tenant: &str,
         entries: &[crate::index::oplog::OpLogEntry],
     ) -> Result<()> {
+        // Startup restore owns an isolated manager and cannot be retried inside
+        // the serving process. Live application supplies its persistent owner.
+        self.replay_ha_entries_owned(tenant, entries, &mut None)
+            .await
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) async fn replay_ha_entries_owned(
+        &self,
+        tenant: &str,
+        entries: &[crate::index::oplog::OpLogEntry],
+        pending: &mut Option<HaReplayTask>,
+    ) -> Result<()> {
         let index = self.get_or_load(tenant)?;
-        let mut start = 0;
+        // A cancelled waiter may have admitted work which still owns the queue.
+        // Join that exact task BEFORE choosing a suffix from committed_seq.
+        self.settle_ha_replay_task(tenant, pending).await?;
+        let committed = self
+            .get_existing_oplog(tenant)?
+            .map(|log| log.committed_seq())
+            .transpose()?
+            .flatten()
+            .unwrap_or(0);
+        let mut start = entries.partition_point(|entry| entry.seq <= committed);
+        if let Some(first) = entries.get(start) {
+            if committed.checked_add(1) != Some(first.seq) {
+                return Err(FlapjackError::InvalidDocument(
+                    "HA replay suffix is not contiguous with committed state".into(),
+                ));
+            }
+        }
         while start < entries.len() {
             let mut seen = std::collections::HashSet::new();
             let mut actions = Vec::new();
@@ -349,17 +387,84 @@ impl super::IndexManager {
                 actions.push(action);
                 end += 1;
             }
-            let task =
-                self.admit_write_actions(tenant, &index, actions, WriteAdmissionMode::Durable)?;
-            self.wait_for_write_durable(&task.id).await?;
-            let task = self.get_task(&task.id)?;
-            if task.status != TaskStatus::Succeeded || task.rejected_count != 0 {
-                return Err(FlapjackError::InvalidDocument(
-                    "HA replay rejected a row".into(),
-                ));
+            let task = self
+                .admit_ha_replay_actions(tenant, &index, actions)
+                .await?;
+            let applied = entries[end - 1].seq;
+            // No await occurs between durable admission and recording its owner.
+            *pending = Some(HaReplayTask {
+                id: task.id,
+                source_seq: applied,
+            });
+            self.settle_ha_replay_task(tenant, pending).await?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            if self.ha_log().is_some()
+                && std::env::var("FLAPJACK_HA_TEST_PAUSE_AFTER_REPLAY_SEQ")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    == Some(applied)
+            {
+                tracing::warn!("HA replay paused after committed source sequence {applied}");
+                std::future::pending::<()>().await;
             }
             start = end;
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    async fn admit_ha_replay_actions(
+        &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        actions: Vec<WriteAction>,
+    ) -> Result<TaskInfo> {
+        loop {
+            match self.admit_write_actions(
+                tenant,
+                index,
+                actions.clone(),
+                WriteAdmissionMode::HaReplay,
+            ) {
+                // These errors precede task allocation and durable admission.
+                // Retry the same ordered actions without bypassing pressure or
+                // publication fences. Once admitted, the caller retains its owner.
+                Err(FlapjackError::IndexPaused(_) | FlapjackError::QueueFull) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) async fn settle_ha_replay_task(
+        &self,
+        tenant: &str,
+        pending: &mut Option<HaReplayTask>,
+    ) -> Result<()> {
+        let Some(owner) = pending.as_ref() else {
+            return Ok(());
+        };
+        self.await_task_terminal(&owner.id, None).await?;
+        let task = self.get_task(&owner.id)?;
+        if task.status != TaskStatus::Succeeded || task.rejected_count != 0 {
+            return Err(FlapjackError::InvalidDocument(
+                "HA replay rejected a row".into(),
+            ));
+        }
+        let committed = self
+            .get_existing_oplog(tenant)?
+            .map(|log| log.committed_seq())
+            .transpose()?
+            .flatten()
+            .unwrap_or(0);
+        if committed != owner.source_seq {
+            return Err(FlapjackError::InvalidDocument(
+                "HA replay changed source sequence coordinates".into(),
+            ));
+        }
+        *pending = None;
         Ok(())
     }
 
@@ -523,9 +628,16 @@ impl super::IndexManager {
         admission_mode: WriteAdmissionMode,
     ) -> Result<TaskInfo> {
         #[cfg(feature = "s3-snapshots")]
-        if let Some(log) = self.ha_log.get() {
-            log.admit(tenant_id)?;
-        }
+        let ha_generation = if !matches!(admission_mode, WriteAdmissionMode::HaReplay) {
+            self.ha_log
+                .get()
+                .map(|log| log.admission_generation(tenant_id))
+                .transpose()?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "s3-snapshots"))]
+        let ha_generation: Option<uuid::Uuid> = None;
         let target = publication::PublicationTarget::new(tenant_id)?;
         let observed_epoch = publication::capture_publication_epoch(&self.base_path, &target)
             .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
@@ -554,12 +666,14 @@ impl super::IndexManager {
                 tenant_id,
                 WriteAdmissionCheckpoint::Validated,
             );
+            self.validate_ha_admission(tenant_id, index, ha_generation)?;
             return self.send_admitted_write(
                 tenant_id,
                 actions,
                 admission_mode,
                 admission_guard,
                 permit,
+                ha_generation,
             );
         }
         let admission_guard = publication::try_validate_publication_epoch_admission(
@@ -573,12 +687,20 @@ impl super::IndexManager {
             tenant_id,
             WriteAdmissionCheckpoint::Validated,
         );
+        self.validate_ha_admission(tenant_id, index, ha_generation)?;
         let tx = self.get_or_create_write_queue(tenant_id, index)?;
         // Preserve the pre-admission API contract from `try_send`: callers can retry
         // both capacity pressure and a queue consumer that is being restarted.
         let permit = tx.try_reserve().map_err(|_| FlapjackError::QueueFull)?;
 
-        self.send_admitted_write(tenant_id, actions, admission_mode, admission_guard, permit)
+        self.send_admitted_write(
+            tenant_id,
+            actions,
+            admission_mode,
+            admission_guard,
+            permit,
+            ha_generation,
+        )
     }
 
     fn send_admitted_write(
@@ -588,6 +710,7 @@ impl super::IndexManager {
         admission_mode: WriteAdmissionMode,
         admission_guard: publication::PublicationEpochAdmissionGuard,
         permit: tokio::sync::mpsc::Permit<'_, WriteOp>,
+        ha_generation: Option<uuid::Uuid>,
     ) -> Result<TaskInfo> {
         let numeric_id = self.next_numeric_task_id();
         let task_id = format!("task_{}_{}", tenant_id, uuid::Uuid::new_v4());
@@ -602,11 +725,16 @@ impl super::IndexManager {
         );
         let record = match admission_mode {
             WriteAdmissionMode::Live => record,
+            #[cfg(feature = "s3-snapshots")]
+            WriteAdmissionMode::HaReplay => self
+                .get_or_create_admission_store(tenant_id)?
+                .append_record(record)?,
             WriteAdmissionMode::Durable => self
                 .get_or_create_admission_store(tenant_id)?
                 .append_record(record)?,
         };
-        let task = record.task_info();
+        let mut task = record.task_info();
+        task.ha_registration_generation = ha_generation;
         self.task_retention
             .insert(&self.tasks, tenant_id, task.clone(), MAX_TASKS_PER_TENANT);
 
@@ -615,7 +743,32 @@ impl super::IndexManager {
         Ok(task)
     }
 
-    pub(super) fn admission_epoch_error(
+    fn validate_ha_admission(
+        &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        generation: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        #[cfg(feature = "s3-snapshots")]
+        if let Some(generation) = generation {
+            self.ha_log
+                .get()
+                .ok_or(FlapjackError::WriteAckTimeout)?
+                .validate_admission_generation(tenant, generation)?;
+            if !self
+                .loaded
+                .get(tenant)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), index))
+            {
+                return Err(FlapjackError::WriteAckTimeout);
+            }
+        }
+        #[cfg(not(feature = "s3-snapshots"))]
+        let _ = (tenant, index, generation);
+        Ok(())
+    }
+
+    pub(crate) fn admission_epoch_error(
         tenant_id: &str,
         error: publication::PublicationEpochAdmissionError,
     ) -> FlapjackError {
@@ -1057,5 +1210,105 @@ mod completion_tests {
             .await
             .unwrap_err();
         assert!(matches!(error, FlapjackError::InvalidDocument(_)));
+    }
+}
+
+#[cfg(all(test, feature = "s3-snapshots"))]
+mod ha_replay_restart_tests {
+    use super::*;
+    use crate::index::oplog::OpLogEntry;
+
+    #[tokio::test]
+    async fn slice2_replay_waits_for_pre_admission_backpressure_without_duplicating_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(root.path()));
+        manager.create_tenant("docs").unwrap();
+        let pause = crate::index::write_queue::backpressure::hold_non_improving_pause_for_test(
+            root.path(),
+            "docs",
+        )
+        .unwrap();
+        let entry = OpLogEntry {
+            seq: 1,
+            timestamp_ms: 1000,
+            node_id: "original-writer".into(),
+            tenant_id: "docs".into(),
+            op_type: "upsert".into(),
+            payload: serde_json::json!({"objectID":"one","body":{"_id":"one","marker":"replayed"}}),
+        };
+        let replay = {
+            let manager = Arc::clone(&manager);
+            let entry = entry.clone();
+            tokio::spawn(async move { manager.replay_ha_entries("docs", &[entry]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let waited = !replay.is_finished();
+        assert!(manager.get_document("docs", "one").unwrap().is_none());
+        drop(pause);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), replay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            waited,
+            "HA replay must wait for temporary pre-admission pressure: {result:?}"
+        );
+        result.unwrap();
+        manager.replay_ha_entries("docs", &[entry]).await.unwrap();
+        assert_eq!(
+            manager
+                .get_existing_oplog("docs")
+                .unwrap()
+                .unwrap()
+                .current_seq(),
+            1
+        );
+        assert_eq!(
+            manager
+                .get_document("docs", "one")
+                .unwrap()
+                .unwrap()
+                .to_json()["marker"],
+            "replayed"
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slice2_replay_skips_committed_prefix_after_mid_object_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let first = OpLogEntry {
+            seq: 1,
+            timestamp_ms: 1000,
+            node_id: "original-writer".into(),
+            tenant_id: "docs".into(),
+            op_type: "upsert".into(),
+            payload: serde_json::json!({"objectID":"same","body":{"_id":"same","marker":"first"}}),
+        };
+        let mut second = first.clone();
+        second.seq = 2;
+        second.timestamp_ms = 1001;
+        second.payload["body"]["marker"] = serde_json::json!("second");
+        // A crash can leave the first task committed before the whole object's
+        // cursor was saved. Reopening must finish that same object, not renumber it.
+        manager
+            .replay_ha_entries("docs", std::slice::from_ref(&first))
+            .await
+            .unwrap();
+        manager
+            .replay_ha_entries("docs", &[first, second])
+            .await
+            .unwrap();
+        let sequence = manager
+            .get_existing_oplog("docs")
+            .unwrap()
+            .unwrap()
+            .current_seq();
+        let document = manager.get_document("docs", "same").unwrap().unwrap();
+        manager.graceful_shutdown().await;
+        assert_eq!(sequence, 2, "a committed prefix was applied a second time");
+        assert_eq!(document.to_json()["marker"], "second");
     }
 }

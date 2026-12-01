@@ -5788,14 +5788,14 @@ fn compare_ranking_sort_value_missing_sorts_below_all_present() {
 /// TODO: Document compare_ranking_sort_value_cross_type_ordering_is_deterministic.
 #[test]
 fn compare_ranking_sort_value_cross_type_ordering_is_deterministic() {
-    // Integer < Float < Text (when comparing across types)
+    // Numeric types compare by magnitude; text follows numbers.
     assert_eq!(
         compare_ranking_sort_value(
             &RankingSortValue::Integer(100),
             &RankingSortValue::Float(1.0)
         ),
-        Ordering::Less,
-        "Integer sorts before Float in cross-type comparison"
+        Ordering::Greater,
+        "100 sorts after 1.0 regardless of the numeric representation"
     );
     assert_eq!(
         compare_ranking_sort_value(
@@ -8780,6 +8780,9 @@ async fn recall_grouped_attributes_tie_before_custom_ranking() {
 #[serial_test::serial]
 async fn review_ha_reopen_after_quiesce_uses_single_load_owner() {
     let server = wiremock::MockServer::start().await;
+    crate::index::ha_log::tests::mock_empty_listing(&server).await;
+    let _access = TestEnvVarGuard::set("AWS_ACCESS_KEY_ID", "local-test");
+    let _secret = TestEnvVarGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
     let _env = [
         ("FLAPJACK_HA_S3_LOG", "1"),
         ("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"docs":"reader-owner"}"#),
@@ -8885,10 +8888,14 @@ async fn revision_ha_reopen_replays_only_uncommitted_suffix() {
 
 #[cfg(feature = "s3-snapshots")]
 async fn revision_ha_reopen_case(tail: bool) {
+    let server = wiremock::MockServer::start().await;
+    crate::index::ha_log::tests::mock_empty_listing(&server).await;
+    let _access = TestEnvVarGuard::set("AWS_ACCESS_KEY_ID", "local-test");
+    let _secret = TestEnvVarGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
     let _flag = TestEnvVarGuard::set("FLAPJACK_HA_S3_LOG", "1");
     let _bucket = TestEnvVarGuard::set("FLAPJACK_S3_BUCKET", "local-test");
     let _region = TestEnvVarGuard::set("FLAPJACK_S3_REGION", "us-east-1");
-    let _endpoint = TestEnvVarGuard::set("FLAPJACK_S3_ENDPOINT", "http://127.0.0.1:1");
+    let _endpoint = TestEnvVarGuard::set("FLAPJACK_S3_ENDPOINT", &server.uri());
     let _identities =
         TestEnvVarGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"other":"identity"}"#);
     let root = tempfile::tempdir().unwrap();

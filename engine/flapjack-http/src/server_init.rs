@@ -448,9 +448,12 @@ async fn initialize_s3(
     manager: &Arc<IndexManager>,
     mutation_fence: &pause_registry::GlobalMutationFence,
 ) -> Result<(Option<flapjack::index::s3::S3Config>, Option<u64>), std::io::Error> {
-    if let Some(config) =
+    if let Some(mut config) =
         flapjack::index::ha_log::HaLogConfig::from_env().map_err(std::io::Error::other)?
     {
+        config
+            .prepare_registrations(data_dir)
+            .map_err(std::io::Error::other)?;
         flapjack::index::snapshot::cleanup_ha_work_files(data_dir)
             .map_err(std::io::Error::other)?;
         crate::ha_log::reject_replica_configuration(manager).map_err(std::io::Error::other)?;

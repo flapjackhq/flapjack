@@ -322,16 +322,11 @@ pub(super) fn execute_search_query(
     let effective_params = &prepared.effective_params;
 
     // Empty-query browse defaults to a stable objectID-descending order, but only
-    // when settings define no customRanking: the ranking formula's custom criterion
-    // must decide the order whenever it exists (Algolia parity — sort-dropdown
-    // replica indexes are browsed with an empty query).
-    let has_custom_ranking = resolved
-        .settings
-        .as_ref()
-        .and_then(|s| s.custom_ranking.as_ref())
-        .is_some_and(|cr| !cr.is_empty());
+    // when settings define neither custom ranking nor an attribute modifier.
+    // Configured formulas also order empty-query replica browsing.
+    let has_configured_sorting = GlobalRankingPlan::enabled(resolved.settings.as_deref());
     let default_sort_owned =
-        if sort.is_none() && query_text.trim().is_empty() && !has_custom_ranking {
+        if sort.is_none() && query_text.trim().is_empty() && !has_configured_sorting {
             Some(Sort::ByField {
                 field: "objectID".to_string(),
                 order: crate::types::SortOrder::Desc,
@@ -565,6 +560,18 @@ fn sort_with_stage2_ranking(
         return;
     }
 
+    sort_results_with_stage2_ranking(
+        all_results,
+        ranking_context(resolved, preprocessed, prepared, opts),
+    );
+}
+
+fn ranking_context<'a>(
+    resolved: &'a ResolvedSearch,
+    preprocessed: &'a PreprocessedQuery,
+    prepared: &'a PreparedSearchFilters,
+    opts: &'a SearchOptions<'_>,
+) -> Stage2RankingContext<'a> {
     let SearchOptions {
         all_query_words_optional,
         relevancy_strictness,
@@ -573,35 +580,32 @@ fn sort_with_stage2_ranking(
         ranking_plural_map,
         ..
     } = *opts;
-    sort_results_with_stage2_ranking(
-        all_results,
-        Stage2RankingContext {
-            query_text: &prepared.parsed_query,
-            searchable_paths: &prepared.searchable_paths,
-            settings: resolved.settings.as_deref(),
-            synonym_store: ranking_synonym_store.or(prepared.synonym_store.as_deref()),
-            plural_map: ranking_plural_map.or(preprocessed.plural_map.as_ref()),
-            query_type: preprocessed.query_type.as_str(),
-            optional_filter_groups: prepared.effective_params.optional_filter_specs.as_deref(),
-            sum_or_filters_scores: prepared.effective_params.sum_or_filters_scores,
-            exact_on_single_word_query: &prepared.effective_params.exact_on_single_word_query,
-            disable_exact_on_attributes: &prepared.effective_params.disable_exact_on_attributes,
-            custom_normalization: &preprocessed.custom_normalization,
-            keep_diacritics_on_characters: resolved
-                .settings
-                .as_ref()
-                .map(|settings| settings.keep_diacritics_on_characters.as_str())
-                .unwrap_or(""),
-            camel_case_attributes: resolved
-                .settings
-                .as_ref()
-                .map(|settings| settings.camel_case_attributes.as_slice())
-                .unwrap_or(&[]),
-            all_query_words_optional,
-            relevancy_strictness,
-            min_proximity,
-        },
-    );
+    Stage2RankingContext {
+        query_text: &prepared.parsed_query,
+        searchable_paths: &prepared.searchable_paths,
+        settings: resolved.settings.as_deref(),
+        synonym_store: ranking_synonym_store.or(prepared.synonym_store.as_deref()),
+        plural_map: ranking_plural_map.or(preprocessed.plural_map.as_ref()),
+        query_type: preprocessed.query_type.as_str(),
+        optional_filter_groups: prepared.effective_params.optional_filter_specs.as_deref(),
+        sum_or_filters_scores: prepared.effective_params.sum_or_filters_scores,
+        exact_on_single_word_query: &prepared.effective_params.exact_on_single_word_query,
+        disable_exact_on_attributes: &prepared.effective_params.disable_exact_on_attributes,
+        custom_normalization: &preprocessed.custom_normalization,
+        keep_diacritics_on_characters: resolved
+            .settings
+            .as_ref()
+            .map(|settings| settings.keep_diacritics_on_characters.as_str())
+            .unwrap_or(""),
+        camel_case_attributes: resolved
+            .settings
+            .as_ref()
+            .map(|settings| settings.camel_case_attributes.as_slice())
+            .unwrap_or(&[]),
+        all_query_words_optional,
+        relevancy_strictness,
+        min_proximity,
+    }
 }
 
 /// TODO: Document apply_rule_effects.

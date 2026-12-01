@@ -187,6 +187,8 @@ mod publication_startup;
 mod publication_startup_tests;
 mod query;
 mod ranking;
+pub(crate) use ranking::{FastRankingComputer, RankingColumnsCache};
+pub(crate) use ranking::{GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode};
 mod recovery;
 mod search;
 mod search_phases;
@@ -195,6 +197,8 @@ pub(crate) mod tokenization;
 #[cfg(feature = "vector-search")]
 mod vector;
 mod write;
+#[cfg(feature = "s3-snapshots")]
+pub(crate) use write::HaReplayTask;
 
 // Re-export sub-module items for use within the manager module
 use query::*;

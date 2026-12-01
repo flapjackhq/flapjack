@@ -27,6 +27,11 @@ impl QueryExecutor {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<ScoredDocument>, usize)> {
+        if let Some(plan) = self.ranking_plan() {
+            let (documents, total, _) =
+                self.execute_global_ranking(searcher, query, plan, (limit, offset), None)?;
+            return Ok((documents, total));
+        }
         let prelim_limit = if self
             .settings
             .as_ref()
@@ -132,7 +137,7 @@ impl QueryExecutor {
                                             SortValue::Integer(i)
                                         }
                                         tantivy::schema::document::ReferenceValueLeaf::U64(u) => {
-                                            SortValue::Integer(u as i64)
+                                            SortValue::Unsigned(u)
                                         }
                                         tantivy::schema::document::ReferenceValueLeaf::F64(f) => {
                                             SortValue::Float(f)

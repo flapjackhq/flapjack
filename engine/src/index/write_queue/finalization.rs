@@ -507,9 +507,16 @@ fn truncate_committed_oplog(
     oplog: &crate::index::oplog::OpLog,
     committed_seq: u64,
 ) -> crate::error::Result<()> {
-    // Slice 1 has no cleanup protocol. Never retire an unuploaded committed row
-    // (or the exact task evidence an HTTP waiter still needs).
+    // HA computes a ceiling from the verified snapshot and uploaded source
+    // sequence. The commit boundary supplies the last independent safety bound.
     if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1") {
+        #[cfg(feature = "s3-snapshots")]
+        {
+            let through = committed_seq.min(oplog.ha_trim_limit());
+            if through > 0 {
+                oplog.truncate_before(through.saturating_add(1))?;
+            }
+        }
         return Ok(());
     }
     let retention = oplog_retention();

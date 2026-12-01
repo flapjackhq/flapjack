@@ -7,9 +7,9 @@
 
 use axum::http::Method;
 
-pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 31;
+pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 35;
 pub(crate) const PEER_ALLOWED_ROUTE_COUNT: usize = 8;
-pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 23;
+pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 27;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InternalRouteTier {
@@ -26,7 +26,7 @@ pub(crate) struct InternalRouteRow {
     /// Axum pattern strings, so dynamic routes need substituted specimens.
     pub(crate) specimen_path: &'static str,
     pub(crate) tier: InternalRouteTier,
-    /// Marks the three administrative mutations called out by the stage's
+    /// Marks the administrative mutations called out by the stage's
     /// high-risk refusal contract without maintaining a second specimen list.
     pub(crate) high_risk_mutation: bool,
     pub(crate) rationale: &'static str,
@@ -178,6 +178,38 @@ pub(crate) const INTERNAL_ROUTE_CONTRACT: &[InternalRouteRow] = &[
         tier: InternalRouteTier::AdminOnly,
         high_risk_mutation: false,
         rationale: "per-index storage inventory; operator surface",
+    },
+    InternalRouteRow {
+        method: Method::GET,
+        mounted_pattern: "/internal/ha/status",
+        specimen_path: "/internal/ha/status",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: false,
+        rationale: "operator-only HA applied position and role",
+    },
+    InternalRouteRow {
+        method: Method::POST,
+        mounted_pattern: "/internal/ha/promote",
+        specimen_path: "/internal/ha/promote",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: true,
+        rationale: "operator-only permanent promotion intent",
+    },
+    InternalRouteRow {
+        method: Method::POST,
+        mounted_pattern: "/internal/ha/indexes",
+        specimen_path: "/internal/ha/indexes",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: true,
+        rationale: "registers durable HA membership and starts local recovery",
+    },
+    InternalRouteRow {
+        method: Method::DELETE,
+        mounted_pattern: "/internal/ha/indexes",
+        specimen_path: "/internal/ha/indexes",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: true,
+        rationale: "removes this engine copy after probing writer ownership",
     },
     InternalRouteRow {
         method: Method::GET,

@@ -321,6 +321,7 @@ pub struct Index {
     converter: Arc<DocumentConverter>,
     budget: Arc<MemoryBudget>,
     searchable_paths_cache: std::sync::RwLock<Option<Vec<String>>>,
+    ranking_columns: Arc<manager::RankingColumnsCache>,
 }
 
 impl Index {
@@ -658,6 +659,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
 
@@ -689,6 +691,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
 
@@ -768,6 +771,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
 
@@ -797,6 +801,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
 

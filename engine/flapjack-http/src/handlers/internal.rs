@@ -135,14 +135,27 @@ pub(crate) struct ReleaseInventoryEntry {
     pub document_count: u64,
 }
 
-/// Load every durable tenant after the listener closes and before the final
-/// queue drain. This prevents a cold, currently-unloaded tenant from silently
-/// disappearing from the post-drain release inventory.
-pub(crate) fn prepare_release_inventory(manager: &IndexManager) -> Result<(), String> {
-    let index_ids =
+fn physical_release_inventory_names(manager: &IndexManager) -> Result<Vec<String>, String> {
+    let names =
         crate::tenant_dirs::visible_tenant_dir_names(&manager.base_path).map_err(|error| {
             format!("release inventory could not enumerate durable tenants: {error}")
         })?;
+    let mut physical = Vec::new();
+    for name in names {
+        let virtual_replica = super::replicas::is_registered_virtual_replica(manager, &name)
+            .map_err(|error| format!("release inventory could not classify {name}: {error}"))?;
+        if !virtual_replica {
+            physical.push(name);
+        }
+    }
+    Ok(physical)
+}
+
+/// Load every durable physical tenant after the listener closes and before the final
+/// queue drain. This prevents a cold, currently-unloaded tenant from silently
+/// disappearing from the post-drain release inventory.
+pub(crate) fn prepare_release_inventory(manager: &IndexManager) -> Result<(), String> {
+    let index_ids = physical_release_inventory_names(manager)?;
     for index_id in index_ids {
         manager
             .get_or_load(&index_id)
@@ -154,10 +167,7 @@ pub(crate) fn prepare_release_inventory(manager: &IndexManager) -> Result<(), St
 pub(crate) fn canonical_release_inventory(
     manager: &IndexManager,
 ) -> Result<Vec<ReleaseInventoryEntry>, String> {
-    let mut durable_index_ids = crate::tenant_dirs::visible_tenant_dir_names(&manager.base_path)
-        .map_err(|error| {
-            format!("release inventory could not enumerate durable tenants: {error}")
-        })?;
+    let mut durable_index_ids = physical_release_inventory_names(manager)?;
     durable_index_ids.sort();
     let mut index_ids = manager.loaded_tenant_ids();
     index_ids.sort();
@@ -1491,24 +1501,13 @@ pub async fn internal_snapshot(
     // A replica catching up from these bytes must not inherit a mid-commit
     // generation, so this takes the same quiesce and the same blocking byte seam as
     // every other snapshot producer. The guard is held across the read.
-    let _quiesce = state
-        .manager
-        .quiesce_tenant(&tenant_id.to_string())
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                "[REPL {}] failed to quiesce before internal snapshot: {}",
-                tenant_id,
-                error
-            );
-            HandlerError::from(error)
-        })?;
-
-    state
-        .manager
-        .checkpoint_ha_snapshot(&tenant_id)
-        .await
-        .map_err(HandlerError::from)?;
+    let (ha_guard, _ordinary_guard) = if let Some(log) = state.manager.ha_log() {
+        let (_, guard) = log.snapshot_boundary(&state.manager, &tenant_id).await?;
+        (Some(guard), None)
+    } else {
+        let guard = state.manager.quiesce_tenant(&tenant_id).await?;
+        (None, Some(guard))
+    };
     let through_seq = if release_transfer.is_some() {
         state
             .manager
@@ -1525,6 +1524,7 @@ pub async fn internal_snapshot(
     };
     let export_tenant_id = tenant_id.clone();
     let bytes = tokio::task::spawn_blocking(move || {
+        let _ha_guard = ha_guard;
         crate::snapshot_byte_ops::export_snapshot_bytes(&tenant_path, &export_tenant_id)
     })
     .await

@@ -178,7 +178,7 @@ class ReviewProof(Proof):
                 **{key: ordered[math.ceil(fraction*len(ordered))-1] for key,fraction in
                    [('p50_ms',.5),('p95_ms',.95),('p99_ms',.99),('max_ms',1)]}}
             engine.close()
-        result['label'] = self.store.label('release') + '; batch size 1; singleton document batches; 20 warmups then 300 samples'
+        result['label'] = self.store.label('release') + '; admin authentication; batch size 1; singleton document batches; 20 warmups then 300 samples'
         self.measurements['single_write_latency'] = result
 
     def test_review_clean_create_skips_read_uncertain_outcomes_read(self):
@@ -186,7 +186,8 @@ class ReviewProof(Proof):
         engine = self.engine(proxy=proxy, io_timeout=1500)
         startup_reads=len(proxy.reads)
         self.assertEqual(self.batch(engine,[{'objectID':'normal','marker':'normal'}])[0],200)
-        self.assertEqual(len(proxy.reads)-startup_reads,0)
+        clean=proxy.puts[-1]
+        self.assertFalse(any(row['path']==clean['path'] and row['time']>=clean['time'] for row in proxy.reads[startup_reads:]))
         for mode in ('precondition_reply', 'drop_reply', 'timeout_reply'):
             proxy.mode = mode
             proxy.read_reached.clear()
@@ -202,7 +203,8 @@ class ReviewProof(Proof):
                     proxy.read_release.set()
                 self.assertEqual(future.result()[0],200)
                 confirmed_at=time.monotonic()
-                self.assertTrue(any(row['time']<confirmed_at for row in proxy.reads[before:]))
+                created=proxy.puts[-1]
+                self.assertTrue(any(row['path']==created['path'] and created['time']<=row['time']<confirmed_at for row in proxy.reads[before:]))
         proxy.mode = 'normal'
         self.restore_equals_primary(engine)
 
@@ -211,8 +213,20 @@ class ReviewProof(Proof):
         engine = self.engine(proxy=proxy, extra_env={'FLAPJACK_REQUEST_TIMEOUT_SECS':'1'})
         self.assertEqual(self.batch(engine, [{'objectID':'snapshot', 'marker':'data'}])[0],200)
         proxy.mode = 'snapshot_delay'
+        started = time.monotonic()
         snapshot = api(engine.base, '/1/indexes/docs/snapshot', 'POST', {})
+        elapsed = time.monotonic()-started
         self.assertGreater(snapshot['write_quiesce_ms'],0)
+        self.assertGreater(elapsed, 1, 'snapshot did not outlive the ordinary HTTP timeout')
+        self.measurements['snapshot_timeout_and_refusal_window'] = {
+            'ordinary_http_timeout_seconds': 1,
+            'snapshot_timeout_seconds': 1800,
+            'elapsed_seconds': elapsed,
+            'write_refusal_window_seconds': snapshot['write_quiesce_ms']/1000,
+            'snapshot_export_seconds': snapshot['snapshot_export_ms']/1000,
+            'snapshot_upload_seconds': snapshot['snapshot_upload_ms']/1000,
+            'status': 200,
+        }
         proxy.mode = 'normal'
         self.restore_equals_primary(engine)
 

@@ -168,6 +168,16 @@ impl super::SearchRequest {
     /// TODO: Document SearchRequest.apply_ranking_param.
     fn apply_ranking_param(&mut self, key: &str, value: &str) -> bool {
         match key {
+            "sort" => {
+                self.sort = Some(
+                    serde_json::from_str::<Vec<String>>(value).unwrap_or_else(|_| {
+                        value
+                            .split(',')
+                            .map(|part| part.trim().to_string())
+                            .collect()
+                    }),
+                );
+            }
             "queryType" => {
                 self.query_type_prefix = Some(value.to_string());
             }
