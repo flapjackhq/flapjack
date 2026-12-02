@@ -193,15 +193,8 @@ async fn min_proximity_changes_ranking_order() {
     let body_3 = body_json(res_min_prox_3).await;
     let ids_3 = hit_ids(&body_3);
     assert_eq!(ids_3.len(), 3, "should return all 3 hits");
-    assert_eq!(ids_3[0], "aaa_close", "at minProximity=3, aaa_close and bbb_medium tie on proximity (both clamped to 3), aaa wins alphabetically");
-    assert_eq!(
-        ids_3[1], "bbb_medium",
-        "at minProximity=3, bbb_medium ties with aaa_close on proximity"
-    );
-    assert_eq!(
-        ids_3[2], "ccc_far",
-        "at minProximity=3, ccc_far has raw dist 4 > 3, ranks last"
-    );
+    // Captured Algolia order: the clamped tie uses final index order, not ID ascending.
+    assert_eq!(ids_3, vec!["bbb_medium", "aaa_close", "ccc_far"]);
 }
 
 /// Verify that attribute order takes precedence over proximity when attributeCriteriaComputedByMinProximity is false.
@@ -459,16 +452,9 @@ async fn searchable_attributes_unordered_preserves_attribute_weight() {
     );
 }
 
-/// Test that unordered() disables word-position penalty (proximity ranking)
-///
-/// Algolia semantics: unordered(attr) means:
-/// 1. Attribute weight is preserved (tested above)
-/// 2. Word-position/proximity penalty is NOT applied
-///
-/// This means that in an unordered field, "hello world" query should rank
-/// "hello ... world" and "world ... hello" equally (no position penalty).
+/// Algolia unordered(title) disables the attribute-position criterion, not proximity.
 #[tokio::test]
-async fn searchable_attributes_unordered_disables_position_penalty() {
+async fn searchable_attributes_unordered_preserves_inter_term_proximity() {
     let tmp = TempDir::new().unwrap();
     let state = make_basic_search_state(&tmp);
 
@@ -483,7 +469,7 @@ async fn searchable_attributes_unordered_disables_position_penalty() {
         }),
     );
 
-    // Index with unordered title - word position should NOT matter
+    // Unordered title still compares inter-term proximity.
     let unordered_index = "unordered_position_idx";
     state.manager.create_tenant(unordered_index).unwrap();
     save_raw_settings_json(
@@ -494,23 +480,18 @@ async fn searchable_attributes_unordered_disables_position_penalty() {
         }),
     );
 
-    // IDs are intentionally opposite expected ordered ranking so this test can
-    // detect whether proximity scoring is active:
-    // - zzz_good_proximity: adjacent query terms (distance 1), later objectID
-    // - aaa_poor_proximity: separated query terms (distance 2), earlier objectID
-    //
-    // Ordered mode should rank zzz_good_proximity first.
-    // Unordered mode should disable proximity scoring and fall back to tie-break order.
+    // The worse-proximity record wins an ID-descending tie, so the order proves
+    // proximity remains active in both settings. Captured against real Algolia.
     let docs = vec![
         Document {
-            id: "aaa_poor_proximity".to_string(),
+            id: "zzz_poor_proximity".to_string(),
             fields: HashMap::from([(
                 "title".to_string(),
                 FieldValue::Text("hello alpha world".to_string()),
             )]),
         },
         Document {
-            id: "zzz_good_proximity".to_string(),
+            id: "aaa_good_proximity".to_string(),
             fields: HashMap::from([(
                 "title".to_string(),
                 FieldValue::Text("hello world alpha".to_string()),
@@ -531,7 +512,7 @@ async fn searchable_attributes_unordered_disables_position_penalty() {
 
     let app = search_router(state.clone());
 
-    // Ordered mode should prefer better proximity even with later objectID.
+    // Ordered mode prefers closer query terms.
     let ordered_res = post_search(
         &app,
         ordered_index,
@@ -544,11 +525,11 @@ async fn searchable_attributes_unordered_disables_position_penalty() {
     let ordered_ids = hit_ids(&ordered_body);
     assert_eq!(ordered_ids.len(), 2, "should return both docs");
     assert_eq!(
-        ordered_ids[0], "zzz_good_proximity",
+        ordered_ids[0], "aaa_good_proximity",
         "ordered: better proximity should outrank poorer proximity"
     );
 
-    // Unordered mode should disable proximity scoring and use tie-break order.
+    // Unordered mode must preserve the same proximity order.
     let unordered_res = post_search(
         &app,
         unordered_index,
@@ -561,8 +542,9 @@ async fn searchable_attributes_unordered_disables_position_penalty() {
     let unordered_ids = hit_ids(&unordered_body);
     assert_eq!(unordered_ids.len(), 2, "should return both docs");
     assert_eq!(
-        unordered_ids[0], "aaa_poor_proximity",
-        "unordered: proximity signal should be removed so tie-break order applies"
+        unordered_ids,
+        vec!["aaa_good_proximity", "zzz_poor_proximity"],
+        "unordered: inter-term proximity remains a ranking criterion"
     );
 }
 

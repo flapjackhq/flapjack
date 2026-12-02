@@ -3,17 +3,17 @@ use super::super::source_snapshot::source_item_hash;
 use super::super::source_snapshot::{
     SourceSnapshotResource, SourceSnapshotSchemaViolation, SourceSnapshotSchemaViolationKind,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::handlers::migration) struct TranslationReport {
     pub(in crate::handlers::migration) entries: Vec<TranslationReportEntry>,
     pub(in crate::handlers::migration) summary: TranslationReportSummary,
     pub(in crate::handlers::migration) report_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::handlers::migration) struct TranslationReportSummary {
     pub(in crate::handlers::migration) total_entries: usize,
     pub(in crate::handlers::migration) hard_rejections: usize,
@@ -21,7 +21,7 @@ pub(in crate::handlers::migration) struct TranslationReportSummary {
     pub(in crate::handlers::migration) scope_gaps: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::handlers::migration) struct TranslationReportEntry {
     pub(in crate::handlers::migration) severity: ReportSeverity,
     pub(in crate::handlers::migration) code: ReportCode,
@@ -31,14 +31,14 @@ pub(in crate::handlers::migration) struct TranslationReportEntry {
     pub(in crate::handlers::migration) json_path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, Deserialize)]
 pub(in crate::handlers::migration) enum ReportSeverity {
     ScopeGap,
     Warning,
     HardRejection,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, Deserialize)]
 pub(in crate::handlers::migration) enum ReportResource {
     Analytics,
     ApiKeys,
@@ -52,7 +52,7 @@ pub(in crate::handlers::migration) enum ReportResource {
 }
 
 /// Stable machine-readable classification for migration translation outcomes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ToSchema, Deserialize)]
 pub(in crate::handlers::migration) enum ReportCode {
     ProductNotMigrated,
     PersistedNoBehaviorSetting,

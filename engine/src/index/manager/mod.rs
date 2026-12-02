@@ -134,6 +134,7 @@ pub fn validate_index_name(name: &str) -> Result<()> {
 /// # }
 /// ```
 pub struct IndexManager {
+    self_weak: std::sync::Weak<IndexManager>,
     pub base_path: PathBuf,
     #[cfg(feature = "s3-snapshots")]
     pub(crate) ha_log: OnceLock<Arc<crate::index::ha_log::HaLog>>,
@@ -192,6 +193,7 @@ pub(crate) use ranking::{GlobalRankingCollector, GlobalRankingPlan, RankingColle
 mod recovery;
 mod search;
 mod search_phases;
+pub mod settings_tasks;
 pub(crate) mod task_retention;
 pub(crate) mod tokenization;
 #[cfg(feature = "vector-search")]
@@ -239,6 +241,7 @@ impl IndexManager {
             let tasks = Arc::new(DashMap::new());
             let task_retention = Arc::new(TaskRetention::new());
             IndexManager {
+                self_weak: weak.clone(),
                 base_path: base_path.as_ref().to_path_buf(),
                 #[cfg(feature = "s3-snapshots")]
                 ha_log: OnceLock::new(),
@@ -660,11 +663,6 @@ impl IndexManager {
                 (tid, bytes)
             })
             .collect()
-    }
-
-    pub fn make_noop_task(&self, index_name: &str) -> Result<TaskInfo> {
-        let task = self.reserve_noop_task(index_name)?;
-        Ok(self.commit_reserved_noop_task(index_name, task))
     }
 
     /// Reserve the real task identity before an atomic publication journal is

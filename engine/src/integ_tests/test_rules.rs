@@ -120,7 +120,7 @@ async fn test_rule_with_expired_validity() {
         crate::types::Document::from_json(&json!({"_id": "1", "name": "Gaming Laptop"})).unwrap(),
         crate::types::Document::from_json(&json!({"_id": "2", "name": "Office Laptop"})).unwrap(),
         crate::types::Document::from_json(
-            &json!({"_id": "promoted-item", "name": "Budget Laptop"}),
+            &json!({"_id": "promoted-item", "name": "Sponsored offer"}),
         )
         .unwrap(),
     ];
@@ -133,6 +133,7 @@ async fn test_rule_with_expired_validity() {
         result.documents[0].document.id != "promoted-item",
         "Expired rule should not apply"
     );
+    assert!(result.applied_rules.is_empty());
 }
 
 #[tokio::test]
@@ -170,8 +171,10 @@ async fn test_context_based_rule() {
 
     let docs = vec![
         crate::types::Document::from_json(&json!({"_id": "1", "name": "Gaming Laptop"})).unwrap(),
-        crate::types::Document::from_json(&json!({"_id": "mobile-item", "name": "Budget Laptop"}))
-            .unwrap(),
+        crate::types::Document::from_json(
+            &json!({"_id": "mobile-item", "name": "Sponsored offer"}),
+        )
+        .unwrap(),
     ];
     manager.add_documents_sync(&index_name, docs).await.unwrap();
 
@@ -182,6 +185,21 @@ async fn test_context_based_rule() {
         result.documents[0].document.id != "mobile-item",
         "Rule should not apply without context"
     );
+    assert!(result.applied_rules.is_empty());
+    let contexts = vec!["mobile".to_string()];
+    let active = manager
+        .search_with_options(
+            &index_name,
+            "laptop",
+            &SearchOptions {
+                rule_contexts: Some(&contexts),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(active.documents[0].document.id, "mobile-item");
+    assert_eq!(active.applied_rules, vec!["context-rule"]);
 }
 
 #[tokio::test]

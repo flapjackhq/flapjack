@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::replicas::{
-    has_physical_index_data, reject_writes_to_virtual_replica, standard_replicas_for_primary,
+    clear_removed_replica_primary_links, has_physical_index_data, reject_writes_to_virtual_replica,
+    standard_replicas_for_primary,
 };
 use super::AppState;
 use crate::dto::{CreateIndexRequest, CreateIndexResponse, DeleteIndexResponse};
@@ -162,7 +163,28 @@ pub async fn delete_index(
     State(state): State<Arc<AppState>>,
     Path(index_name): Path<String>,
 ) -> Result<Json<DeleteIndexResponse>, FlapjackError> {
-    match state.manager.delete_tenant(&index_name).await {
+    // Serialize deletion with queued topology changes. Read the replica list
+    // inside that owner, after any earlier population has published its links.
+    let worker = state.clone();
+    let index = index_name.clone();
+    let (completed, completion) = tokio::sync::oneshot::channel();
+    let task = state
+        .manager
+        .enqueue_index_operation(&index_name, async move {
+            let result = async {
+                let replicas = standard_replicas_for_primary(&worker, &index)?;
+                worker.manager.delete_tenant(&index).await?;
+                clear_removed_replica_primary_links(&worker, &index, Some(&replicas), &[])
+            }
+            .await;
+            let error = result.as_ref().err().map(ToString::to_string);
+            let _ = completed.send(result);
+            error.map_or(Ok(()), |error| Err(FlapjackError::Io(error)))
+        })?;
+    let result = completion
+        .await
+        .map_err(|_| FlapjackError::Io("index deletion worker stopped".into()))?;
+    match result {
         Ok(()) => {
             let audit_index_name = AuditIndexName::from_validated(&index_name);
             emit_admin_action(
@@ -186,7 +208,6 @@ pub async fn delete_index(
             return Err(error);
         }
     }
-    let task = state.manager.make_noop_task(&index_name)?;
     Ok(Json(DeleteIndexResponse {
         task_id: task.numeric_id,
         deleted_at: chrono::Utc::now().to_rfc3339(),

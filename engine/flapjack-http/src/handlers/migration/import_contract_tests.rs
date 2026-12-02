@@ -4276,6 +4276,7 @@ async fn async_migration_resume_status_is_positive_only_for_interrupted_export()
     ] {
         let terminal =
             serde_json::to_value(AsyncMigrationStatusResponse::from(MigrationPhaseRecord {
+                failure_diagnostics: Vec::new(),
                 disposition: MigrationDisposition::Failed,
                 terminal_at: Some(chrono::Utc::now()),
                 ..read_migration_phase_at(&state.manager.base_path, job_uuid)

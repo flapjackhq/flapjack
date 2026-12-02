@@ -2397,7 +2397,7 @@ async fn replication_ack_settings_only_batch_is_mutation_effective() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn replication_ack_settings_faceting_rebuild_rejection_is_not_acknowledged() {
+async fn replication_ack_settings_faceting_rebuild_preserves_legacy_large_document() {
     let _env_lock = ENV_MUTEX.lock().expect("env mutex should lock");
     let _document_limit = EnvVarRestoreGuard::set("FLAPJACK_MAX_DOC_MB", "1");
     let tmp = TempDir::new().unwrap();
@@ -2433,19 +2433,42 @@ async fn replication_ack_settings_faceting_rebuild_rejection_is_not_acknowledged
         serde_json::to_value(settings).unwrap(),
     );
 
-    let error = apply_ops_to_state(&state, tenant_id, &[op])
-        .await
-        .expect_err("a rejected faceting rebuild task must prevent settings acknowledgement");
-
-    assert!(
-        error.contains("settings faceting rebuild failed: Invalid document: Document size")
-            && error.contains("exceeds max 1048576 bytes"),
-        "{error}"
-    );
+    let ack = apply_ops_to_state(&state, tenant_id, &[op]).await.unwrap();
+    assert_eq!(ack, 92, "settings ACK follows the complete durable rebuild");
     let tasks = state.manager.tenant_tasks_snapshot_for_test(tenant_id);
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].status, flapjack::types::TaskStatus::Succeeded);
-    assert_eq!(tasks[0].rejected_count, 1);
+    assert_eq!(tasks[0].rejected_count, 0);
+    let mut stored = state
+        .manager
+        .get_document(tenant_id, "existing-doc")
+        .unwrap()
+        .unwrap();
+    stored.fields.remove("objectID");
+    assert_eq!(
+        stored.to_json(),
+        existing_document.to_json(),
+        "maintenance must retain the original record"
+    );
+    let facets = [FacetRequest {
+        field: "category".into(),
+        path: "/category".into(),
+        value_query: None,
+    }];
+    let result = state
+        .manager
+        .search_with_options(
+            tenant_id,
+            "",
+            &SearchOptions {
+                facets: Some(&facets),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result.total, 1);
+    assert_eq!(result.facets["category"][0].count, 1);
+    assert_eq!(result.facets["category"][0].path, "space");
 }
 
 #[tokio::test]
@@ -4774,6 +4797,7 @@ async fn replicated_move_position_before_response_loss_skips_retry_effect() {
 
 fn pull_only_replication_router(state: std::sync::Arc<AppState>) -> Router {
     Router::new()
+        .route("/1/task/:taskID", get(crate::handlers::tasks::get_task))
         .route(
             "/1/indexes/:indexName/settings",
             post(crate::handlers::settings::set_settings),
@@ -4864,6 +4888,30 @@ async fn assert_primary_mutation_succeeds(
         "durable primary mutation {uri} returned {}",
         response.status()
     );
+    let body = crate::test_helpers::body_json(response).await;
+    if let Some(task) = body["taskID"].as_i64() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/1/task/{task}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                if crate::test_helpers::body_json(response).await["status"] == "published" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("primary task must be durable before pulling its oplog");
+    }
 }
 
 async fn seed_pull_only_search_documents(primary: &AppState, tenant_id: &str) {

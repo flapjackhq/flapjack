@@ -41,7 +41,7 @@ pub async fn get_task(
 ) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
     let task = state.manager.get_task(&task_id)?;
     trace_delete_term_observation(&task);
-    Ok(Json(map_task_status_to_algolia(&task.status)))
+    Ok(Json(map_task_status_to_algolia(&task.status)?))
 }
 
 /// Get task status for a specific index
@@ -86,7 +86,7 @@ pub async fn get_task_for_index(
     }
 
     trace_delete_term_observation(&task);
-    Ok(Json(map_task_status_to_algolia(&task.status)))
+    Ok(Json(map_task_status_to_algolia(&task.status)?))
 }
 
 fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {
@@ -100,18 +100,20 @@ fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {
     observation
 }
 
-fn map_task_status_to_algolia(task_status: &TaskStatus) -> AlgoliaTaskResponse {
-    match task_status {
+fn map_task_status_to_algolia(
+    task_status: &TaskStatus,
+) -> Result<AlgoliaTaskResponse, FlapjackError> {
+    Ok(match task_status {
         TaskStatus::Enqueued | TaskStatus::Processing => AlgoliaTaskResponse {
             status: "notPublished".to_string(),
             pending_task: true,
         },
-        // Failed tasks are terminal and should not keep waitTask() polling forever.
-        TaskStatus::Succeeded | TaskStatus::Failed(_) => AlgoliaTaskResponse {
+        TaskStatus::Failed(message) => return Err(FlapjackError::Io(message.clone())),
+        TaskStatus::Succeeded => AlgoliaTaskResponse {
             status: "published".to_string(),
             pending_task: false,
         },
-    }
+    })
 }
 
 #[cfg(test)]
@@ -120,24 +122,32 @@ mod tests {
 
     #[test]
     fn maps_enqueued_and_processing_to_pending_not_published() {
-        let enqueued = map_task_status_to_algolia(&TaskStatus::Enqueued);
+        let enqueued = map_task_status_to_algolia(&TaskStatus::Enqueued).unwrap();
         assert_eq!(enqueued.status, "notPublished");
         assert!(enqueued.pending_task);
 
-        let processing = map_task_status_to_algolia(&TaskStatus::Processing);
+        let processing = map_task_status_to_algolia(&TaskStatus::Processing).unwrap();
         assert_eq!(processing.status, "notPublished");
         assert!(processing.pending_task);
     }
 
     #[test]
-    fn maps_terminal_states_to_published_and_not_pending() {
-        let succeeded = map_task_status_to_algolia(&TaskStatus::Succeeded);
+    fn maps_success_to_published_and_failure_to_error() {
+        let succeeded = map_task_status_to_algolia(&TaskStatus::Succeeded).unwrap();
         assert_eq!(succeeded.status, "published");
         assert!(!succeeded.pending_task);
 
         let failed = map_task_status_to_algolia(&TaskStatus::Failed("boom".to_string()));
-        assert_eq!(failed.status, "published");
-        assert!(!failed.pending_task);
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn failed_background_task_never_reports_published() {
+        let failed = map_task_status_to_algolia(&TaskStatus::Failed("rebuild failed".into()));
+        assert_eq!(
+            failed.unwrap_err().status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

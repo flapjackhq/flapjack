@@ -194,6 +194,7 @@ pub(in crate::index::manager) fn field_value_matches_optional_filter_value(
     expected: &str,
 ) -> bool {
     match value {
+        FieldValue::Null => false,
         FieldValue::Bool(b) => expected
             .parse::<bool>()
             .map(|parsed| parsed == *b)
@@ -233,28 +234,25 @@ pub(in crate::index::manager) fn compute_optional_filter_score(
     groups: &[Vec<(String, String, f32)>],
     sum_mode: bool,
 ) -> f32 {
-    if groups.is_empty() {
-        return 0.0;
-    }
+    sum_matching_optional_scores(groups, sum_mode, |(field, value, score)| {
+        doc_matches_optional_filter_spec(document, field, value).then_some(*score)
+    })
+}
 
+pub(super) fn sum_matching_optional_scores<T>(
+    groups: &[Vec<T>],
+    sum_mode: bool,
+    matching_score: impl Fn(&T) -> Option<f32>,
+) -> f32 {
     if sum_mode {
-        return groups
-            .iter()
-            .flat_map(|group| group.iter())
-            .filter_map(|(field, value, score)| {
-                doc_matches_optional_filter_spec(document, field, value).then_some(*score)
-            })
-            .sum();
+        return groups.iter().flatten().filter_map(matching_score).sum();
     }
-
     groups
         .iter()
         .map(|group| {
             group
                 .iter()
-                .filter_map(|(field, value, score)| {
-                    doc_matches_optional_filter_spec(document, field, value).then_some(*score)
-                })
+                .filter_map(&matching_score)
                 .reduce(f32::max)
                 .unwrap_or(0.0)
         })

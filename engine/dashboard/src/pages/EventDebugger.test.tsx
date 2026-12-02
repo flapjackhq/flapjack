@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { EventDebugger } from './EventDebugger'
 
@@ -16,7 +15,7 @@ function wrapper({ children }: { children: React.ReactNode }) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return (
     <QueryClientProvider client={qc}>
-      <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={['/events']}>
+      <MemoryRouter initialEntries={['/events']}>
         <Routes>
           <Route path="/events" element={children} />
         </Routes>

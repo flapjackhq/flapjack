@@ -71,7 +71,8 @@ impl RecoveryOriginProofs {
             }
             WriteAction::UpsertNoLwwUpdate(_)
             | WriteAction::DeleteNoLwwUpdate(_)
-            | WriteAction::Compact => None,
+            | WriteAction::Compact
+            | WriteAction::RebuildFacets(_) => None,
         }
     }
 }
@@ -102,7 +103,7 @@ fn recovery_action_matches(
                 && effect_digest
                     == Some(crate::index::oplog::delete_effect_digest(action_object_id))
         }
-        WriteAction::Compact => false,
+        WriteAction::Compact | WriteAction::RebuildFacets(_) => false,
     }
 }
 

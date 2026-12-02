@@ -1321,6 +1321,7 @@ fn search_personalization_recommend_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/1/indexes/:indexName/query", post(search))
         .route("/1/indexes/:indexName/settings", post(set_settings))
+        .route("/1/task/:taskID", get(crate::handlers::tasks::get_task))
         .route(
             "/1/strategies/personalization",
             post(set_personalization_strategy),
@@ -1382,7 +1383,8 @@ async fn post_batch_search(app: &Router, body: Value) -> axum::http::Response<Bo
 }
 
 async fn post_json_uri(app: &Router, uri: &str, body: Value) -> axum::http::Response<Body> {
-    app.clone()
+    let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1392,7 +1394,36 @@ async fn post_json_uri(app: &Router, uri: &str, body: Value) -> axum::http::Resp
                 .unwrap(),
         )
         .await
-        .unwrap()
+        .unwrap();
+    if !uri.ends_with("/settings") || !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let task = body["taskID"].as_i64().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/1/task/{task}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            if body_json(response).await["status"] == "published" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settings must finish before search assertions");
+    axum::http::Response::from_parts(parts, Body::from(bytes))
 }
 
 /// Send a POST recommendations request to the router and return the status code with parsed JSON body.
@@ -1656,7 +1687,8 @@ fn with_re_ranking_disabled(mut params: serde_json::Value) -> serde_json::Value 
     params
 }
 
-/// Create a TempDir, router, analytics collector, and two-product index configured for personalization tests.
+/// Equal text relevance and opposing organic/affinity order keep boost tests meaningful.
+/// The captured Algolia control orders zz_adidas-1 before nike-1.
 async fn setup_personalization_search_fixture() -> (TempDir, Router, Arc<AnalyticsCollector>, String)
 {
     let tmp = TempDir::new().unwrap();
@@ -1672,7 +1704,7 @@ async fn setup_personalization_search_fixture() -> (TempDir, Router, Arc<Analyti
         .add_documents_sync(
             index_name,
             vec![
-                make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+                make_brand_doc("zz_adidas-1", "running shoe", "Adidas"),
                 make_brand_doc("nike-1", "running shoe", "Nike"),
             ],
         )
@@ -1726,7 +1758,12 @@ async fn configure_nike_profile(
     for _ in 0..4 {
         collector.record_insight(make_click_event(user_token, index_name, "nike-1", now_ms));
     }
-    collector.record_insight(make_click_event(user_token, index_name, "adidas-1", now_ms));
+    collector.record_insight(make_click_event(
+        user_token,
+        index_name,
+        "zz_adidas-1",
+        now_ms,
+    ));
     collector.flush_all();
 
     let profile_resp = get_search(app, &format!("/1/profiles/personalization/{user_token}")).await;
@@ -1770,7 +1807,7 @@ async fn search_personalization_applies_on_virtual_replica_using_primary_events(
     assert_eq!(baseline_virtual_resp.status(), StatusCode::OK);
     let baseline_virtual = body_json(baseline_virtual_resp).await;
     assert_eq!(
-        baseline_virtual["hits"][0]["objectID"], "adidas-1",
+        baseline_virtual["hits"][0]["objectID"], "zz_adidas-1",
         "without personalization, virtual replica should keep natural ranking"
     );
 
@@ -1809,7 +1846,7 @@ async fn search_personalization_disabled_keeps_natural_rank() {
     .await;
     assert_eq!(default_resp.status(), StatusCode::OK);
     let default_body = body_json(default_resp).await;
-    assert_eq!(default_body["hits"][0]["objectID"], "adidas-1");
+    assert_eq!(default_body["hits"][0]["objectID"], "zz_adidas-1");
 
     let disabled_resp = post_search(
         &app,
@@ -1824,7 +1861,7 @@ async fn search_personalization_disabled_keeps_natural_rank() {
     assert_eq!(disabled_resp.status(), StatusCode::OK);
     let disabled_body = body_json(disabled_resp).await;
     assert_eq!(
-        disabled_body["hits"][0]["objectID"], "adidas-1",
+        disabled_body["hits"][0]["objectID"], "zz_adidas-1",
         "explicitly disabling personalization must keep natural ranking"
     );
 }
@@ -1863,7 +1900,7 @@ async fn search_personalization_filters_override_profile_affinity() {
     assert_eq!(filters_override_resp.status(), StatusCode::OK);
     let filters_override_body = body_json(filters_override_resp).await;
     assert_eq!(
-        filters_override_body["hits"][0]["objectID"], "adidas-1",
+        filters_override_body["hits"][0]["objectID"], "zz_adidas-1",
         "personalizationFilters must override profile affinities"
     );
 }
@@ -1893,7 +1930,7 @@ async fn search_personalization_filters_apply_without_user_token() {
         post_search(&app, &index_name, json!({ "query": "running shoe" }), None).await;
     assert_eq!(baseline_resp.status(), StatusCode::OK);
     let baseline_body = body_json(baseline_resp).await;
-    assert_eq!(baseline_body["hits"][0]["objectID"], "adidas-1");
+    assert_eq!(baseline_body["hits"][0]["objectID"], "zz_adidas-1");
 
     let filters_resp = post_search(
         &app,
@@ -1948,7 +1985,7 @@ async fn search_personalization_filters_invalid_still_override_profile_affinity(
     assert_eq!(filters_override_resp.status(), StatusCode::OK);
     let filters_override_body = body_json(filters_override_resp).await;
     assert_eq!(
-        filters_override_body["hits"][0]["objectID"], "adidas-1",
+        filters_override_body["hits"][0]["objectID"], "zz_adidas-1",
         "presence of personalizationFilters must bypass profile fallback, even if filters are invalid"
     );
 }
@@ -1980,7 +2017,7 @@ async fn search_personalization_index_setting_false_overrides_query_flag() {
     assert_eq!(personalized_resp.status(), StatusCode::OK);
     let personalized_body = body_json(personalized_resp).await;
     assert_eq!(
-        personalized_body["hits"][0]["objectID"], "adidas-1",
+        personalized_body["hits"][0]["objectID"], "zz_adidas-1",
         "index-level enablePersonalization=false must disable personalization"
     );
 }
@@ -2037,7 +2074,7 @@ async fn search_personalization_index_setting_toggle_controls_boost() {
     assert_eq!(disabled_resp.status(), StatusCode::OK);
     let disabled_body = body_json(disabled_resp).await;
     assert_eq!(
-        disabled_body["hits"][0]["objectID"], "adidas-1",
+        disabled_body["hits"][0]["objectID"], "zz_adidas-1",
         "after toggling to false, personalization boost must stop"
     );
 }
@@ -2060,7 +2097,7 @@ async fn search_personalization_applies_before_pagination_windowing() {
     .await;
     assert_eq!(baseline_resp.status(), StatusCode::OK);
     let baseline_body = body_json(baseline_resp).await;
-    assert_eq!(baseline_body["hits"][0]["objectID"], "adidas-1");
+    assert_eq!(baseline_body["hits"][0]["objectID"], "zz_adidas-1");
 
     let personalized_resp = post_search(
         &app,
@@ -2249,7 +2286,7 @@ async fn stage6_personalization_lifecycle_d2() {
     assert_eq!(baseline_resp.status(), StatusCode::OK);
     let baseline = body_json(baseline_resp).await;
     assert_eq!(
-        baseline["hits"][0]["objectID"], "adidas-1",
+        baseline["hits"][0]["objectID"], "zz_adidas-1",
         "without personalization Adidas should rank first"
     );
 
@@ -2684,7 +2721,7 @@ async fn enable_re_ranking_sentinel_promotes_clicked_doc() {
         &tmp,
         index_name,
         vec![
-            make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+            make_brand_doc("zz_adidas-1", "running shoe", "Adidas"),
             make_brand_doc("nike-1", "running shoe", "Nike"),
         ],
         None,
@@ -2696,7 +2733,7 @@ async fn enable_re_ranking_sentinel_promotes_clicked_doc() {
     collector.record_insight(make_click_event(
         "user-rerank",
         index_name,
-        "adidas-1",
+        "zz_adidas-1",
         now_ms,
     ));
     collector.flush_all();
@@ -2715,7 +2752,7 @@ async fn enable_re_ranking_sentinel_promotes_clicked_doc() {
     let baseline_body = body_json(baseline_resp).await;
     assert_eq!(
         baseline_body["hits"][0]["objectID"].as_str(),
-        Some("adidas-1"),
+        Some("zz_adidas-1"),
         "baseline ranking should remain text-first before reranking signal is applied"
     );
 
@@ -2747,7 +2784,7 @@ async fn enable_re_ranking_current_thread_runtime_does_not_panic() {
         &tmp,
         index_name,
         vec![
-            make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+            make_brand_doc("zz_adidas-1", "running shoe", "Adidas"),
             make_brand_doc("nike-1", "running shoe", "Nike"),
         ],
         None,
@@ -2780,7 +2817,7 @@ async fn re_ranking_apply_filter_reranks_only_matching_subset() {
         &tmp,
         index_name,
         vec![
-            make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+            make_brand_doc("zz_adidas-1", "running shoe", "Adidas"),
             make_brand_doc("nike-1", "running shoe", "Nike"),
             make_brand_doc("nike-2", "running shoe blue", "Nike"),
             make_brand_doc("puma-1", "running shoe green", "Puma"),
@@ -2812,7 +2849,7 @@ async fn re_ranking_apply_filter_reranks_only_matching_subset() {
     assert_eq!(ids[0], "nike-2");
     assert_eq!(ids[1], "nike-1");
     assert!(
-        ids.iter().position(|id| id == "adidas-1").unwrap()
+        ids.iter().position(|id| id == "zz_adidas-1").unwrap()
             < ids.iter().position(|id| id == "puma-1").unwrap(),
         "non-matching subset should keep original ordering"
     );
@@ -2827,7 +2864,7 @@ async fn enable_re_ranking_uses_index_setting_when_query_param_absent() {
         &tmp,
         index_name,
         vec![
-            make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+            make_brand_doc("zz_adidas-1", "running shoe", "Adidas"),
             make_brand_doc("nike-1", "running shoe", "Nike"),
         ],
         Some(flapjack::index::settings::IndexSettings {
@@ -2856,7 +2893,7 @@ async fn enable_re_ranking_query_param_overrides_index_setting() {
         &tmp,
         index_name,
         vec![
-            make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+            make_brand_doc("zz_adidas-1", "running shoe", "Adidas"),
             make_brand_doc("nike-1", "running shoe", "Nike"),
         ],
         Some(flapjack::index::settings::IndexSettings {
@@ -2882,7 +2919,7 @@ async fn enable_re_ranking_query_param_overrides_index_setting() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
-    assert_eq!(body["hits"][0]["objectID"].as_str(), Some("adidas-1"));
+    assert_eq!(body["hits"][0]["objectID"].as_str(), Some("zz_adidas-1"));
 }
 
 /// Assert that relevancyStrictness filtering occurs before re-ranking, preventing ineligible documents from being promoted.
@@ -2894,7 +2931,9 @@ async fn relevancy_strictness_stacks_before_reranking() {
         &tmp,
         index_name,
         vec![
-            make_brand_doc("adidas-1", "running shoe red limited", "Adidas"),
+            // Keep a higher BM25 score as well as the winning organic formula tie.
+            // At strictness=100 CTR cannot beat this; strictness=0 must flip it.
+            make_brand_doc("zz_adidas-1", "running shoe running shoe", "Adidas"),
             make_brand_doc("nike-1", "running shoe", "Nike"),
         ],
         None,
@@ -2920,7 +2959,7 @@ async fn relevancy_strictness_stacks_before_reranking() {
     let baseline_body = body_json(baseline_resp).await;
     assert_eq!(
         baseline_body["hits"][0]["objectID"].as_str(),
-        Some("adidas-1")
+        Some("zz_adidas-1")
     );
 
     let reranked_resp = post_search(
@@ -2938,7 +2977,7 @@ async fn relevancy_strictness_stacks_before_reranking() {
     let reranked_body = body_json(reranked_resp).await;
     assert_eq!(
         reranked_body["hits"][0]["objectID"].as_str(),
-        Some("adidas-1")
+        Some("zz_adidas-1")
     );
 
     let ctr_dominant_resp = post_search(

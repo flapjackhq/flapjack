@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { useIndexes } from '@/hooks/useIndexes'
 
@@ -24,7 +23,7 @@ describe('Sidebar', () => {
     } as any)
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={['/overview']}>
+      <MemoryRouter initialEntries={['/overview']}>
         <Sidebar />
       </MemoryRouter>
     )

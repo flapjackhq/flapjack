@@ -1,0 +1,290 @@
+{
+  "capturedOn": "2026-12-02",
+  "client": "algoliasearch 5.49.2",
+  "documentation": "https://www.algolia.com/doc/api-reference/api-parameters/replicas",
+  "records": [
+    {
+      "objectID": "old-a",
+      "title": "apple",
+      "price": 4.5
+    },
+    {
+      "objectID": "old-b",
+      "title": "pear",
+      "price": 2
+    }
+  ],
+  "cases": [
+    {
+      "label": "link-task",
+      "returnedTaskID": true
+    },
+    {
+      "label": "after-link-primary",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        }
+      ],
+      "settings": {
+        "replicas": [
+          "one",
+          "two",
+          "existing"
+        ],
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "after-link-one",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        }
+      ],
+      "settings": {
+        "primary": "primary",
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "after-link-two",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        }
+      ],
+      "settings": {
+        "primary": "primary",
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "after-link-existing",
+      "hits": [
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        },
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        }
+      ],
+      "settings": {
+        "primary": "primary",
+        "searchableAttributes": [
+          "price"
+        ],
+        "customRanking": [
+          "desc(price)"
+        ],
+        "attributesForFaceting": null
+      }
+    },
+    {
+      "label": "detached-retains-old-records",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        }
+      ],
+      "settings": {
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "attached-receives-future-records",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        },
+        {
+          "title": "later",
+          "price": 3,
+          "objectID": "later"
+        }
+      ],
+      "settings": {
+        "primary": "primary",
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "virtual-link",
+      "error": {
+        "name": "ApiError",
+        "status": 403,
+        "message": "Virtual replicas are not enabled on this plan"
+      }
+    },
+    {
+      "label": "after-primary-delete-one",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        }
+      ],
+      "settings": {
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "after-primary-delete-two",
+      "hits": [
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        },
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        },
+        {
+          "title": "later",
+          "price": 3,
+          "objectID": "later"
+        }
+      ],
+      "settings": {
+        "searchableAttributes": [
+          "title"
+        ],
+        "customRanking": null,
+        "attributesForFaceting": [
+          "title"
+        ]
+      }
+    },
+    {
+      "label": "after-primary-delete-existing",
+      "hits": [
+        {
+          "title": "apple",
+          "price": 4.5,
+          "objectID": "old-a"
+        },
+        {
+          "title": "later",
+          "price": 3,
+          "objectID": "later"
+        },
+        {
+          "title": "pear",
+          "price": 2,
+          "objectID": "old-b"
+        }
+      ],
+      "settings": {
+        "searchableAttributes": [
+          "price"
+        ],
+        "customRanking": [
+          "desc(price)"
+        ],
+        "attributesForFaceting": null
+      }
+    },
+    {
+      "label": "virtual-after-primary-delete",
+      "status": 404
+    },
+    {
+      "label": "attach-other-primary-replica",
+      "error": {
+        "status": 400,
+        "message": "A replica index is already replica of another index"
+      }
+    },
+    {
+      "label": "attach-index-owning-replicas",
+      "error": {
+        "status": 400,
+        "message": "A replica index is already a primary"
+      }
+    }
+  ],
+  "cleanupVerified": true
+}

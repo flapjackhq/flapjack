@@ -62,6 +62,7 @@ impl QueryExecutor {
                             self.search_bounded(searcher, query.as_ref(), &(Count, collector))?;
                         (total, selected, PreparedFacetCounts::default())
                     };
+                computer.check_errors()?;
                 self.observe_phase(QueryPhase::Collect, start);
                 self.set_matched_docs(total);
                 self.set_candidates_collected(total);
