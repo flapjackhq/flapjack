@@ -272,6 +272,7 @@ impl super::IndexManager {
                 let vector_ctx = VectorWriteContext::new();
                 let (queue, handle, cancellation, worker_completion) =
                     create_write_queue(WriteQueueContext {
+                        manager: self.self_weak.clone(),
                         tenant_id: tenant_id.to_string(),
                         index: Arc::clone(index),
                         tasks: Arc::clone(&self.tasks),
@@ -617,6 +618,22 @@ impl super::IndexManager {
             vec![WriteAction::Compact],
             WriteAdmissionMode::Live,
         )
+    }
+
+    /// Durable, ordered local index maintenance; logical settings replication
+    /// remains with the settings mutation's existing oplog owner.
+    pub fn rebuild_facets(&self, tenant: &str, settings: IndexSettings) -> Result<TaskInfo> {
+        let index = self.get_or_load(tenant)?;
+        self.admit_write_actions(
+            tenant,
+            &index,
+            vec![WriteAction::RebuildFacets(Box::new(settings))],
+            WriteAdmissionMode::Durable,
+        )
+    }
+
+    pub async fn wait_for_facet_rebuild(&self, task_id: &str) -> Result<()> {
+        self.await_task_terminal(task_id, None).await
     }
 
     /// TODO: Document IndexManager.admit_write_actions.

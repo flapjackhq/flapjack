@@ -3,7 +3,6 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import api from '@/lib/api';
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture';
 import { Migrate } from './Migrate';
 import type { AsyncMigrationStatusResponse, MigrationPreviewResponse } from './migrateHelpers';
 
@@ -70,7 +69,7 @@ function renderMigrate() {
 
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Migrate />
       </MemoryRouter>
     </QueryClientProvider>,

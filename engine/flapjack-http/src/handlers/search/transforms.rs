@@ -46,10 +46,16 @@ pub(super) fn apply_reranking_and_transforms(
         search_phase_witness,
     } = context;
 
+    // Vector fusion can introduce hits outside the keyword query. Keep its
+    // existing geographic eligibility guard after fusion.
+    if params.is_hybrid_active {
+        result.geo = None;
+    }
+
     apply_ctr_reranking(state, req, params, result, effective_index, is_interleaving);
 
     if let Some(groups) = params.optional_filter_groups.as_ref() {
-        if !is_interleaving && !params.is_hybrid_active {
+        if !is_interleaving && !params.is_hybrid_active && result.geo.is_none() {
             result.documents = rerank_documents_by_optional_filters(
                 std::mem::take(&mut result.documents),
                 groups,
@@ -236,6 +242,17 @@ fn apply_geo_filtering(
     geo_params: &flapjack::query::geo::GeoParams,
 ) -> (GeoDistanceMap, Option<u64>) {
     let mut geo_distances: GeoDistanceMap = HashMap::new();
+    if let Some(geo) = &result.geo {
+        for hit in &result.documents {
+            let points = extract_all_geolocs(hit.document.fields.get("_geoloc"));
+            if let Some((lat, lng)) = best_geoloc_for_filter(&points, &geo.params) {
+                if let Some(distance) = geo.params.distance_from_center(lat, lng) {
+                    geo_distances.insert(hit.document.id.clone(), (distance, lat, lng));
+                }
+            }
+        }
+        return (geo_distances, geo.automatic_radius);
+    }
     let mut automatic_radius: Option<u64> = None;
 
     if !geo_params.has_geo_filter() {
@@ -280,6 +297,7 @@ fn apply_geo_filtering(
         exhaustive_rules_match: result.exhaustive_rules_match,
         query_after_removal: result.query_after_removal.clone(),
         rendering_content: result.rendering_content.clone(),
+        geo: None,
         effective_around_lat_lng: result.effective_around_lat_lng.clone(),
         effective_around_radius: result.effective_around_radius.clone(),
     };

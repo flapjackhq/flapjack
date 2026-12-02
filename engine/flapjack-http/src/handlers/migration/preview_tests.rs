@@ -422,9 +422,10 @@ fn meilisearch_preview_translation_preserves_native_synonym_stable_id() {
     assert_eq!(
         serde_json::to_value(&translated.bundle.synonyms[0]).unwrap(),
         json!({
-            "type": "synonym",
+            "type": "onewaysynonym",
             "objectID": stable_id,
-            "synonyms": ["url", "https://search.example/synonym", "address"]
+            "input": "url",
+            "synonyms": ["https://search.example/synonym", "address"]
         })
     );
 }

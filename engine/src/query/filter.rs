@@ -170,6 +170,9 @@ impl FilterCompiler {
 
     fn format_value(&self, value: &crate::types::FieldValue) -> Result<String> {
         match value {
+            crate::types::FieldValue::Null => Err(crate::error::FlapjackError::InvalidQuery(
+                "Null values cannot be used in filters directly".to_string(),
+            )),
             crate::types::FieldValue::Object(_) => Err(crate::error::FlapjackError::InvalidQuery(
                 "Object values cannot be used in filters directly".to_string(),
             )),

@@ -290,6 +290,7 @@ fn setup_write_queue_with_index_and_overrides(
         Arc::new(admission::WriteAdmissionStore::open(tmp.path(), tenant_id).unwrap());
 
     let (tx, handle, _cancellation, _completion) = create_write_queue(WriteQueueContext {
+        manager: std::sync::Weak::new(),
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
@@ -337,6 +338,7 @@ fn setup_write_queue_with_oplog_and_overrides(
     );
 
     let (tx, handle, _cancellation, _completion) = create_write_queue(WriteQueueContext {
+        manager: std::sync::Weak::new(),
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
@@ -5095,6 +5097,7 @@ fn startup_replay_closes_measured_writer_lifecycle() {
     tasks.insert(record.numeric_id.to_string(), record.task_info());
     let tenant_metrics = writer_lifecycle::WriteQueueTenantMetrics::for_queue(&tenant_id);
     let ctx = WriteQueueContext {
+        manager: std::sync::Weak::new(),
         tenant_id: tenant_id.clone(),
         index,
         tasks: Arc::clone(&tasks),
@@ -5190,6 +5193,7 @@ async fn test_create_write_queue_with_vector_indices() {
         Arc::new(admission::WriteAdmissionStore::open(tmp.path(), tenant_id).unwrap());
 
     let (tx, handle, _cancellation, _completion) = create_write_queue(WriteQueueContext {
+        manager: std::sync::Weak::new(),
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),

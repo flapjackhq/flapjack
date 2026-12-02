@@ -7942,6 +7942,13 @@
           "disposition": {
             "$ref": "#/components/schemas/AsyncMigrationDisposition"
           },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MigrateWarning"
+            },
+            "description": "Up to 100 typed migration errors on failed terminal jobs.\nOnly public structural JSON paths are retained; source-defined keys are omitted."
+          },
           "exportProgress": {
             "oneOf": [
               {

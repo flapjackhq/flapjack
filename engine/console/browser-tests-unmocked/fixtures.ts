@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import type { APIRequestContext, AriaRole, Locator, Page } from '@playwright/test';
+import type { APIRequestContext, APIResponse, AriaRole, Locator, Page } from '@playwright/test';
 import { expect } from '@playwright/test';
 import { requireOwnedTestBackend } from './local_backend';
 
@@ -22,6 +22,22 @@ export type CapturedSearchExchange = {
   responseOk: boolean;
   responseQueryId: unknown;
 };
+
+async function waitForPublication(
+  request: APIRequestContext,
+  name: string,
+  admission: APIResponse
+): Promise<void> {
+  const { taskID } = (await admission.json()) as { taskID: number };
+  expect(Number.isSafeInteger(taskID), 'fixture admission must identify its task').toBeTruthy();
+  await expect.poll(async () => {
+    const task = await request.get(`/1/indexes/${encodeURIComponent(name)}/task/${taskID}`, {
+      headers: API_HEADERS,
+    });
+    expect(task.ok(), 'fixture task must succeed').toBeTruthy();
+    return ((await task.json()) as { status: string }).status;
+  }, { timeout: 5_000 }).toBe('published');
+}
 
 export async function captureNextSearchExchange(
   page: Page,
@@ -75,6 +91,7 @@ export async function seedIndex(request: APIRequestContext, projectName: string)
     },
   });
   expect(response.ok(), 'fixture must seed the real engine').toBeTruthy();
+  await waitForPublication(request, name, response);
 
   const settings = await request.put(`/1/indexes/${name}/settings`, {
     headers: API_HEADERS,
@@ -91,6 +108,7 @@ export async function seedIndex(request: APIRequestContext, projectName: string)
     },
   });
   expect(settings.ok(), 'fixture must configure one query-capable embedder').toBeTruthy();
+  await waitForPublication(request, name, settings);
 
   let exact: SeededIndex | undefined;
   await expect
@@ -121,6 +139,7 @@ export async function removeQueryEmbedders(
     data: { embedders: {} },
   });
   expect(response.ok(), 'fixture must remove the exact test embedder').toBeTruthy();
+  await waitForPublication(request, name, response);
 
   const readback = await request.get(`/1/indexes/${name}/settings`, { headers: API_HEADERS });
   expect(readback.ok(), 'fixture must read back cleared settings').toBeTruthy();

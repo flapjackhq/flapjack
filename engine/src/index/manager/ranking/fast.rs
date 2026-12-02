@@ -1,4 +1,6 @@
 //! Column-backed keys for Tantivy's bounded top-K collector.
+use super::complex_text::{ComplexText, TextMetrics, MAX_TERMS};
+use super::fast_filters::{descending_score_rank, OptionalColumns};
 use super::fast_text::{TextColumn, TextRank};
 use super::prepared::RankingColumns;
 use super::*;
@@ -18,6 +20,9 @@ enum Part {
     Typo,
     Attribute,
     Exact,
+    Proximity,
+    Words,
+    Filters,
     Static { column: usize, ascending: bool },
 }
 
@@ -25,6 +30,8 @@ enum Part {
 struct PreparedSegment {
     columns: Arc<RankingColumns>,
     text: Vec<TextColumn>,
+    complex: Option<Arc<ComplexText>>,
+    filters: Option<Arc<OptionalColumns>>,
 }
 
 #[derive(Clone)]
@@ -32,27 +39,22 @@ pub(crate) struct FastRankingComputer {
     plan: Arc<GlobalRankingPlan>,
     parts: Arc<Vec<Part>>,
     segments: Arc<HashMap<SegmentId, PreparedSegment>>,
-    needs_text: bool,
+    converter: Arc<DocumentConverter>,
+    schema: Schema,
+    errors: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl FastRankingComputer {
     pub(crate) fn prepare(
         plan: Arc<GlobalRankingPlan>,
         searcher: &Searcher,
-        converter: &DocumentConverter,
+        converter: &Arc<DocumentConverter>,
         schema: &Schema,
     ) -> tantivy::Result<Option<Self>> {
         let Some(cache) = &plan.column_cache else {
             return Ok(None);
         };
-        if plan.strictness != 100
-            || plan.query_terms.len() > 1
-            || (!plan.query_terms.is_empty() && plan.all_query_words_optional)
-            || plan
-                .optional_filter_groups
-                .as_ref()
-                .is_some_and(|groups| !groups.is_empty())
-        {
+        if plan.geo.is_some() || plan.strictness != 100 || plan.query_terms.len() > MAX_TERMS {
             return Ok(None);
         }
         let fields: Vec<_> = plan
@@ -74,19 +76,41 @@ impl FastRankingComputer {
         if parts.len() >= KEY_WIDTH {
             return Ok(None);
         }
-        let needs_text = parts
-            .iter()
-            .any(|part| !matches!(part, Part::Static { .. }));
+        let needs_text = parts.iter().any(|part| {
+            matches!(
+                part,
+                Part::Typo | Part::Attribute | Part::Exact | Part::Proximity | Part::Words
+            )
+        });
+        let needs_filters = parts.iter().any(|part| matches!(part, Part::Filters));
+        // This limits temporary dictionary summaries, never matching records.
+        // Oversized/unsupported formulas keep the complete exact collector.
+        let mut budget = 32 * 1024 * 1024;
         let mut text = Vec::new();
         for reader in searcher.segment_readers() {
-            if needs_text {
-                let Some(columns) = plan.prepare_text_columns(reader)? else {
+            let basic =
+                if needs_text && plan.query_terms.len() == 1 && !plan.all_query_words_optional {
+                    plan.prepare_text_columns(reader)?
+                } else {
+                    None
+                };
+            let complex = if needs_text && basic.is_none() {
+                let Some(columns) = ComplexText::prepare(&plan, reader, &mut budget)? else {
                     return Ok(None);
                 };
-                text.push(columns);
+                Some(Arc::new(columns))
             } else {
-                text.push(Vec::new());
-            }
+                None
+            };
+            let filters = if needs_filters {
+                let Some(columns) = OptionalColumns::prepare(&plan, reader, &mut budget)? else {
+                    return Ok(None);
+                };
+                Some(Arc::new(columns))
+            } else {
+                None
+            };
+            text.push((basic.unwrap_or_default(), complex, filters));
         }
         let Some(columns) =
             cache.prepare(&fields, searcher.segment_readers(), converter, schema)?
@@ -98,20 +122,42 @@ impl FastRankingComputer {
             .iter()
             .zip(columns)
             .zip(text)
-            .map(|((reader, columns), text)| {
-                (reader.segment_id(), PreparedSegment { columns, text })
+            .map(|((reader, columns), (text, complex, filters))| {
+                (
+                    reader.segment_id(),
+                    PreparedSegment {
+                        columns,
+                        text,
+                        complex,
+                        filters,
+                    },
+                )
             })
             .collect();
         Ok(Some(Self {
             plan,
             parts: Arc::new(parts),
             segments: Arc::new(segments),
-            needs_text,
+            converter: Arc::clone(converter),
+            schema: schema.clone(),
+            errors: Arc::new(std::sync::Mutex::new(None)),
         }))
     }
 
     pub(crate) fn is_static(&self) -> bool {
-        !self.needs_text
+        self.parts
+            .iter()
+            .all(|part| matches!(part, Part::Static { .. }))
+    }
+
+    pub(crate) fn check_errors(&self) -> tantivy::Result<()> {
+        let error = self.errors.lock().map_err(|_| {
+            tantivy::TantivyError::InvalidArgument("ranking fallback error lock poisoned".into())
+        })?;
+        if let Some(error) = error.as_ref() {
+            return Err(tantivy::TantivyError::InvalidArgument(error.clone()));
+        }
+        Ok(())
     }
 
     /// Every record participates in the cached static order. Alive bits are
@@ -178,6 +224,22 @@ fn compile_parts(plan: &GlobalRankingPlan, fields: &[String]) -> Vec<Part> {
                 parts.push(Part::Attribute)
             }
             RankingCriterion::Exact if !plan.query_terms.is_empty() => parts.push(Part::Exact),
+            RankingCriterion::Proximity if plan.query_terms.len() > 1 => {
+                parts.push(Part::Proximity)
+            }
+            RankingCriterion::Words
+                if !plan.query_terms.is_empty() && plan.all_query_words_optional =>
+            {
+                parts.push(Part::Words)
+            }
+            RankingCriterion::Filters
+                if plan
+                    .optional_filter_groups
+                    .as_ref()
+                    .is_some_and(|groups| !groups.is_empty()) =>
+            {
+                parts.push(Part::Filters)
+            }
             _ => {}
         }
     }
@@ -240,6 +302,74 @@ pub(crate) struct FastRankingSegment {
     plan: Arc<GlobalRankingPlan>,
     parts: Arc<Vec<Part>>,
     prepared: PreparedSegment,
+    converter: Arc<DocumentConverter>,
+    schema: Schema,
+    store: Option<tantivy::store::StoreReader>,
+    errors: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl FastRankingSegment {
+    fn metrics(&self, doc: DocId, score: Score) -> tantivy::Result<(TextMetrics, f32)> {
+        let metrics = if let Some(complex) = &self.prepared.complex {
+            complex.rank(doc, &self.plan)
+        } else {
+            let mut text = TextRank::default();
+            for column in &self.prepared.text {
+                let part = column.rank(doc);
+                text.typo = text.typo.min(part.typo);
+                text.attribute = text.attribute.min(part.attribute);
+                text.exact |= part.exact;
+                text.fallback |= part.fallback;
+                text.non_empty |= part.non_empty;
+            }
+            TextMetrics {
+                typo: text.typo,
+                attribute: self
+                    .plan
+                    .attribute_configs
+                    .get(text.attribute)
+                    .copied()
+                    .flatten()
+                    .map(|(rank, _)| rank as u32)
+                    .unwrap_or(u32::MAX),
+                exact: u8::from(!text.exact && text.fallback),
+                nonempty: text.non_empty,
+                ..Default::default()
+            }
+        };
+        if self.prepared.complex.is_some() && !metrics.nonempty {
+            // A broadened query can match a row with no configured text. Its
+            // canonical all-field fallback is rare and must remain exact.
+            let store = self.store.as_ref().ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument("sparse ranking store missing".into())
+            })?;
+            let stored: tantivy::TantivyDocument = store.get(doc)?;
+            let document = self
+                .converter
+                .from_tantivy(stored, &self.schema, String::new())
+                .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
+            let ranked = self.plan.key(ScoredDocument { document, score });
+            return Ok((
+                TextMetrics {
+                    typo: ranked.typo_bucket,
+                    proximity: ranked.proximity_bucket,
+                    attribute: ranked.best_attribute_index as u32,
+                    exact: ranked.exact_vs_prefix,
+                    words: ranked.words_matched as u32,
+                    nonempty: false,
+                },
+                ranked.optional_filter_score,
+            ));
+        }
+        Ok((
+            metrics,
+            self.prepared
+                .filters
+                .as_ref()
+                .map(|filters| filters.score(doc))
+                .unwrap_or(0.0),
+        ))
+    }
 }
 
 impl SegmentSortKeyComputer for FastRankingSegment {
@@ -248,28 +378,36 @@ impl SegmentSortKeyComputer for FastRankingSegment {
     type SegmentComparator = NaturalComparator;
 
     #[inline]
-    fn segment_sort_key(&mut self, doc: DocId, _score: Score) -> LocalRankKey {
-        let mut text = TextRank::default();
-        for column in &self.prepared.text {
-            let part = column.rank(doc);
-            text.typo = text.typo.min(part.typo);
-            text.attribute = text.attribute.min(part.attribute);
-            text.exact |= part.exact;
-            text.fallback |= part.fallback;
-        }
+    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> LocalRankKey {
+        let (text, filter_score) = match self.metrics(doc, score) {
+            Ok(metrics) => metrics,
+            Err(error) => {
+                // Sort callbacks cannot return Result. Fail the whole query
+                // after collection, never silently omit or return this row.
+                if let Ok(mut errors) = self.errors.lock() {
+                    errors.get_or_insert_with(|| error.to_string());
+                }
+                (
+                    TextMetrics {
+                        typo: 3,
+                        proximity: 255,
+                        attribute: u32::MAX,
+                        exact: 1,
+                        ..Default::default()
+                    },
+                    0.0,
+                )
+            }
+        };
         let mut ranks = [0; KEY_WIDTH];
         for (index, part) in self.parts.iter().enumerate() {
             ranks[index] = match *part {
                 Part::Typo => u32::from(text.typo),
-                Part::Attribute => self
-                    .plan
-                    .attribute_configs
-                    .get(text.attribute)
-                    .copied()
-                    .flatten()
-                    .map(|(rank, _)| rank as u32)
-                    .unwrap_or(u32::MAX),
-                Part::Exact => u32::from(!text.exact && text.fallback),
+                Part::Attribute => text.attribute,
+                Part::Exact => u32::from(text.exact),
+                Part::Proximity => u32::from(text.proximity),
+                Part::Words => u32::MAX - text.words,
+                Part::Filters => descending_score_rank(filter_score),
                 Part::Static { column, ascending } => {
                     self.prepared.columns.columns[column].rank(doc, ascending)
                 }
@@ -312,6 +450,14 @@ impl SortKeyComputer for FastRankingComputer {
             plan: Arc::clone(&self.plan),
             parts: Arc::clone(&self.parts),
             prepared: prepared.clone(),
+            converter: Arc::clone(&self.converter),
+            schema: self.schema.clone(),
+            store: if prepared.complex.is_some() {
+                Some(reader.get_store_reader(8)?)
+            } else {
+                None
+            },
+            errors: Arc::clone(&self.errors),
         })
     }
 }

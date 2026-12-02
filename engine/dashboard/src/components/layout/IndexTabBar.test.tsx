@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { IndexTabBar } from './IndexTabBar'
 
 vi.mock('@/hooks/useSettings', () => ({
@@ -17,7 +16,7 @@ import { useHealthDetail } from '@/hooks/useSystemStatus'
 
 function renderTabBar(path: string) {
   return render(
-    <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={[path]}>
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/index/:indexName/*" element={<IndexTabBar indexName="products" />} />
       </Routes>

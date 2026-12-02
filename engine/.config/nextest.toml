@@ -28,3 +28,10 @@ default-filter = "binary(test_smoke)"
 default-filter = "all()"
 # Integration tests also discover this sibling binary by its conventional path.
 archive.include = [{ path = "debug/flapjack", relative-to = "target", on-missing = "error" }]
+
+# These fixtures own worker pools or native child processes and assert strict
+# wall-clock deadlines. Reserve the runner while they execute, as for the
+# single-worker liveness specimen above; do not relax deadlines or assertions.
+[[profile.ci.overrides]]
+filter = 'binary(crash_durability_test) | test(analytics::query::concurrency_tests::) | test(index::ha_log::roles::tests::)'
+threads-required = "num-test-threads"

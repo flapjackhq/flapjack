@@ -25,6 +25,7 @@ mod bounded_tests;
 mod facet_collector;
 mod facets;
 mod field_sort_collector;
+mod geo;
 mod metrics;
 #[cfg(test)]
 mod metrics_tests;
@@ -102,6 +103,7 @@ pub struct QueryExecutor {
     pub(crate) filter_compiler: FilterCompiler,
     pub(crate) tantivy_schema: tantivy::schema::Schema,
     pub(crate) settings: SettingsRef,
+    pub(crate) geo: Option<crate::query::geo::GeoParams>,
     pub(crate) global_ranking: Option<Arc<crate::index::manager::GlobalRankingPlan>>,
     pub(crate) json_search_field: tantivy::schema::Field,
     pub(crate) searchable_paths: Vec<String>,
@@ -125,6 +127,7 @@ impl QueryExecutor {
             tantivy_schema: schema,
             settings: None,
             global_ranking: None,
+            geo: None,
             json_search_field,
             searchable_paths: vec![],
             unordered_paths: HashSet::new(),
@@ -469,6 +472,7 @@ impl QueryExecutor {
             exhaustive_rules_match: true,
             query_after_removal: None,
             rendering_content: None,
+            geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
         }

@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { Experiments } from './Experiments';
 
 vi.mock('@/hooks/useExperiments', () => ({
@@ -78,7 +77,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -94,7 +93,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -111,7 +110,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -129,7 +128,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -146,7 +145,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -163,7 +162,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -180,7 +179,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -201,7 +200,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -217,7 +216,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -234,7 +233,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -259,7 +258,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -283,7 +282,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );
@@ -298,7 +297,7 @@ describe('Experiments', () => {
     } as any);
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Experiments />
       </MemoryRouter>
     );

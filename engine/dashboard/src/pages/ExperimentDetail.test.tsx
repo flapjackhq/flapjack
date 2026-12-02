@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { ExperimentDetail } from './ExperimentDetail';
 
 const mockMutateAsync = vi.fn();
@@ -32,7 +31,7 @@ import { useExperimentResults, useExperiment } from '@/hooks/useExperiments';
 
 function renderWithRoute(experimentId: string) {
   return render(
-    <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={[`/experiments/${experimentId}`]}>
+    <MemoryRouter initialEntries={[`/experiments/${experimentId}`]}>
       <Routes>
         <Route path="/experiments/:experimentId" element={<ExperimentDetail />} />
       </Routes>

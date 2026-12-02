@@ -60,7 +60,37 @@ impl super::IndexManager {
         } else {
             None
         };
+        let facet_requests = opts.facets.map(|requests| {
+            let allowed = resolved
+                .settings
+                .as_ref()
+                .map(|settings| settings.facet_set());
+            if requests.iter().any(|request| request.field == "*") {
+                allowed
+                    .into_iter()
+                    .flatten()
+                    .map(|field| crate::types::FacetRequest {
+                        path: format!("/{field}"),
+                        field,
+                        value_query: None,
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                requests
+                    .iter()
+                    .filter(|request| {
+                        allowed
+                            .as_ref()
+                            .is_none_or(|fields| fields.contains(&request.field))
+                    })
+                    .cloned()
+                    .collect()
+            }
+        });
         let pinned = SearchOptions {
+            facets: facet_requests
+                .as_deref()
+                .filter(|requests| !requests.is_empty()),
             dictionary_snapshot: opts.dictionary_snapshot.or(captured.as_ref()),
             ..*opts
         };

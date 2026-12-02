@@ -2063,7 +2063,7 @@ async fn test_two_node_copy_index_scoped_rules_replicates() {
 /// Move from node-a must rename index on node-b within 2 seconds.
 #[tokio::test]
 async fn test_two_node_move_index_replicates() {
-    let (addr_a, addr_b, _tmp_a, _tmp_b) = common::spawn_replication_pair("node-a", "node-b").await;
+    let (addr_a, addr_b, tmp_a, tmp_b) = common::spawn_replication_pair("node-a", "node-b").await;
     let client = reqwest::Client::new();
 
     // Missing-source move should be a harmless no-op on the peer apply path.
@@ -2113,17 +2113,53 @@ async fn test_two_node_move_index_replicates() {
         .unwrap();
     common::wait_for_response_task(&client, &addr_a, move_resp).await;
 
+    let started = std::time::Instant::now();
+    let mut transitions = Vec::new();
+    let mut previous = None;
     for _ in 0..200 {
-        let (_dst_status, dst_hits, _dst_body) = query_index(&client, &addr_b, "dst_idx", "").await;
-        let (src_status, src_hits, _src_body) = query_index(&client, &addr_b, "src_idx", "").await;
+        let (dst_status, dst_hits, dst_body) = query_index(&client, &addr_b, "dst_idx", "").await;
+        let (src_status, src_hits, src_body) = query_index(&client, &addr_b, "src_idx", "").await;
+        let observed = (dst_status.as_u16(), dst_hits, src_status.as_u16(), src_hits);
+        if previous != Some(observed) {
+            transitions.push(serde_json::json!({
+                "elapsed_ms": started.elapsed().as_millis(),
+                "destination": {"status":observed.0,"hits":observed.1,"error":dst_body.get("message")},
+                "source": {"status":observed.2,"hits":observed.3,"error":src_body.get("message")}
+            }));
+            previous = Some(observed);
+        }
         let src_removed = src_status == reqwest::StatusCode::NOT_FOUND || src_hits == 0;
         if dst_hits >= 5 && src_removed {
+            eprintln!("move replication transitions: {transitions:?}");
             return;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     }
+    // Failure-only receipts run after the unchanged convergence gate. Never
+    // extend its deadline or turn a later successful query into a passing test.
+    let mut nodes = Vec::new();
+    for (address, root) in [(&addr_a, tmp_a.path()), (&addr_b, tmp_b.path())] {
+        let peer = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            let response = client
+                .get(format!("http://{address}/internal/cluster/status"))
+                .send()
+                .await
+                .ok()?;
+            response.json::<Value>().await.ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        let indexes = ["src_idx", "dst_idx"].map(|name| serde_json::json!({
+            "index":name,
+            "meta_exists":root.join(name).join("meta.json").is_file(),
+            "committed_seq":std::fs::read_to_string(root.join(name).join("committed_seq")).ok(),
+            "epoch":std::fs::read_to_string(root.join(".publication").join(name).join("epoch")).ok()
+        }));
+        nodes.push(serde_json::json!({"address":address,"peer_status":peer,"indexes":indexes}));
+    }
     panic!(
-        "Move did not replicate to node-b within 2s (expected dst_idx>=5 hits and src_idx removed)"
+        "Move did not replicate to node-b within 2s (expected dst_idx>=5 hits and src_idx removed); transitions={transitions:?}; nodes={nodes:?}"
     );
 }
 

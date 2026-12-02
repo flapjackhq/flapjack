@@ -265,6 +265,9 @@ pub(crate) struct MigrationPhaseRecord {
     // cancelled, and non-import (privacy-scrub) jobs leave this `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_outcome: Option<MigrationImportOutcome>,
+    // Typed translation locators only; never raw source/parser/log messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_diagnostics: Vec<MigrationImportWarning>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1043,6 +1046,7 @@ impl SpoolStore {
     fn initial_migration_phase_record(&self, job_uuid: Uuid) -> MigrationPhaseRecord {
         let now = self.now();
         MigrationPhaseRecord {
+            failure_diagnostics: Vec::new(),
             job_uuid,
             phase: MigrationPhase::Submitted,
             disposition: MigrationDisposition::Running,
@@ -1302,7 +1306,12 @@ impl SpoolStore {
         job_uuid: Uuid,
         import_outcome: Option<MigrationImportOutcome>,
     ) -> SpoolResult<MigrationPhaseRecord> {
-        self.settle_migration(job_uuid, MigrationDisposition::Succeeded, import_outcome)
+        self.settle_migration(
+            job_uuid,
+            MigrationDisposition::Succeeded,
+            import_outcome,
+            Vec::new(),
+        )
     }
 
     pub(crate) fn record_import_outcome(
@@ -1326,11 +1335,19 @@ impl SpoolStore {
     }
 
     pub(crate) fn fail_migration(&self, job_uuid: Uuid) -> SpoolResult<MigrationPhaseRecord> {
-        self.settle_migration(job_uuid, MigrationDisposition::Failed, None)
+        self.fail_migration_with_diagnostics(job_uuid, Vec::new())
     }
 
     pub(crate) fn cancel_migration(&self, job_uuid: Uuid) -> SpoolResult<MigrationPhaseRecord> {
-        self.settle_migration(job_uuid, MigrationDisposition::Cancelled, None)
+        self.settle_migration(job_uuid, MigrationDisposition::Cancelled, None, Vec::new())
+    }
+
+    pub(crate) fn fail_migration_with_diagnostics(
+        &self,
+        job_uuid: Uuid,
+        diagnostics: Vec<MigrationImportWarning>,
+    ) -> SpoolResult<MigrationPhaseRecord> {
+        self.settle_migration(job_uuid, MigrationDisposition::Failed, None, diagnostics)
     }
 
     /// TODO: Document SpoolStore.settle_migration.
@@ -1339,6 +1356,7 @@ impl SpoolStore {
         job_uuid: Uuid,
         disposition: MigrationDisposition,
         import_outcome: Option<MigrationImportOutcome>,
+        diagnostics: Vec<MigrationImportWarning>,
     ) -> SpoolResult<MigrationPhaseRecord> {
         let _root_lock = self.lock_root()?;
         let _job_lock = self.lock_job(job_uuid)?;
@@ -1360,6 +1378,11 @@ impl SpoolStore {
         }
         let now = self.now();
         record.disposition = disposition;
+        record.failure_diagnostics = if disposition == MigrationDisposition::Failed {
+            diagnostics
+        } else {
+            Vec::new()
+        };
         if disposition == MigrationDisposition::Cancelled {
             record.cancel_requested = true;
         }

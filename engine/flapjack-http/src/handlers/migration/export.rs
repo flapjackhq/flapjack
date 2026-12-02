@@ -1,5 +1,4 @@
 //! Stub summary for engine/flapjack-http/src/handlers/migration/export.rs.
-
 use super::algolia_client::{should_retry, AlgoliaClientError, AlgoliaErrorKind};
 use super::source_reader::{
     admit_source_provider, collect_quiescent_source_snapshot, read_source_snapshot,
@@ -339,11 +338,43 @@ fn settle_fresh_export(
     let settlement = match error {
         ExportError::Cancelled => settle_cancelled_fresh_migration(store, job_uuid),
         ExportError::Interrupted => Ok(()),
-        _ => fail_fresh_migration(store, job_uuid),
+        ExportError::Source(ref source) => {
+            let diagnostics = vec![source_failure_diagnostic(source.kind())];
+            tracing::error!(%job_uuid, diagnostics = ?diagnostics, "Migration export failed");
+            store
+                .fail_migration_with_diagnostics(job_uuid, diagnostics)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
+        ExportError::Spool(_) => fail_fresh_migration(store, job_uuid),
     };
     match settlement {
         Ok(()) => Err(error),
         Err(settlement_error) => Err(settlement_error),
+    }
+}
+
+fn source_failure_diagnostic(kind: AlgoliaErrorKind) -> super::spool::MigrationImportWarning {
+    let message = match kind {
+        AlgoliaErrorKind::Validation => "Migration source configuration is invalid.",
+        AlgoliaErrorKind::Timeout => "Migration source request timed out.",
+        AlgoliaErrorKind::Transport => "Migration source could not be contacted.",
+        AlgoliaErrorKind::RateLimit => "Migration source rate limit was reached.",
+        AlgoliaErrorKind::Upstream => "Migration source rejected or failed the request.",
+        AlgoliaErrorKind::Server => "Migration source server failed the request.",
+        AlgoliaErrorKind::Decode => "Migration source response could not be decoded.",
+        AlgoliaErrorKind::Schema => "Migration source response has an unsupported schema.",
+        AlgoliaErrorKind::Redirect => "Migration source redirect was refused.",
+        AlgoliaErrorKind::Progress => "Migration source export did not advance.",
+        AlgoliaErrorKind::Limit => "Migration source export exceeded a supported limit.",
+    };
+    super::spool::MigrationImportWarning {
+        code: format!("MigrationSource.{kind:?}"),
+        message: message.into(),
+        resource: "Source".into(),
+        page_index: None,
+        item_index: None,
+        json_path: "$".into(),
     }
 }
 

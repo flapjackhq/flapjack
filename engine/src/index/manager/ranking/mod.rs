@@ -1,7 +1,9 @@
 mod collector;
 mod comparison;
+mod complex_text;
 mod criteria;
 mod fast;
+mod fast_filters;
 mod fast_text;
 mod prepared;
 pub(crate) use fast::FastRankingComputer;
@@ -18,6 +20,7 @@ use crate::index::settings::{configured_searchable_attributes, resolve_searchabl
 use crate::index::DEFAULT_RELEVANCY_STRICTNESS;
 
 pub(super) struct RankedDoc {
+    geo_distance: u64,
     typo_bucket: u8,
     proximity_bucket: u8,
     exact_vs_prefix: u8,
@@ -45,7 +48,7 @@ fn compare_ranking_formula(
     for criterion in ranking_criteria {
         let comparison = match criterion {
             RankingCriterion::Typo => a.typo_bucket.cmp(&b.typo_bucket),
-            RankingCriterion::Geo => Ordering::Equal,
+            RankingCriterion::Geo => a.geo_distance.cmp(&b.geo_distance),
             RankingCriterion::Words => {
                 if all_query_words_optional {
                     b.words_matched.cmp(&a.words_matched)
@@ -108,7 +111,7 @@ pub(super) fn compute_proximity_score(
     tokens_by_path: &[(usize, Vec<String>)],
     prefix_eligible: &[bool],
     min_proximity: u32,
-    unordered_path_indexes: &HashSet<usize>,
+    _unordered_path_indexes: &HashSet<usize>,
 ) -> u32 {
     if query_terms.len() <= 1 {
         return 0;
@@ -123,21 +126,15 @@ pub(super) fn compute_proximity_score(
         let a_is_prefix = prefix_eligible.get(pair_idx).copied().unwrap_or(false);
         let mut best_pair_distance: u32 = u32::MAX;
 
-        for (path_idx, tokens) in tokens_by_path {
+        for (_, tokens) in tokens_by_path {
             let positions_a = find_term_positions(tokens, term_a.as_str(), a_is_prefix);
             let positions_b = find_term_positions(tokens, term_b.as_str(), b_is_prefix);
             let pair_distance = min_distance_sorted(&positions_a, &positions_b);
             if pair_distance == u32::MAX {
                 continue;
             }
-            if unordered_path_indexes.contains(path_idx) {
-                // `unordered(attr)` removes positional penalty for this attribute.
-                // As soon as both terms are present, this path contributes the neutral
-                // minimum-proximity distance regardless of actual word positions.
-                best_pair_distance = best_pair_distance.min(min_proximity);
-            } else {
-                best_pair_distance = best_pair_distance.min(pair_distance);
-            }
+            // unordered affects attribute-position ranking, not proximity.
+            best_pair_distance = best_pair_distance.min(pair_distance);
 
             if best_pair_distance == min_proximity {
                 break; // Can't do better across attributes either
@@ -160,6 +157,7 @@ pub(super) fn compute_proximity_score(
 
 /// Prepared once per search; shared by every segment's bounded collector.
 pub(crate) struct GlobalRankingPlan {
+    geo: Option<crate::query::geo::GeoParams>,
     query_terms: Vec<String>,
     ranking_criteria: Vec<RankingCriterion>,
     attribute_criterion_enabled: bool,
@@ -269,6 +267,7 @@ impl GlobalRankingPlan {
         );
 
         Self {
+            geo: None,
             column_cache: None,
             query_terms,
             ranking_criteria,
@@ -323,6 +322,11 @@ impl GlobalRankingPlan {
             relevancy_strictness: None,
             min_proximity: None,
         })
+    }
+
+    pub(crate) fn with_geo(mut self, geo: Option<crate::query::geo::GeoParams>) -> Self {
+        self.geo = geo;
+        self
     }
 
     fn key(&self, doc: ScoredDocument) -> RankedDoc {
@@ -447,7 +451,28 @@ impl GlobalRankingPlan {
             })
             .collect();
         let doc_len_tokens = doc_tokens.len().max(1);
+        let geo_distance = self
+            .geo
+            .as_ref()
+            .and_then(|params| {
+                let points =
+                    crate::query::geo::extract_all_geolocs(doc.document.fields.get("_geoloc"));
+                let (lat, lng) = crate::query::geo::best_geoloc_for_filter(&points, params)?;
+                params.distance_from_center(lat, lng).map(|distance| {
+                    if params.around_precision.fixed.is_none()
+                        && params.around_precision.ranges.is_empty()
+                    {
+                        // Positive f64 bits preserve the existing unbucketed
+                        // distance order, including sub-meter differences.
+                        distance.to_bits()
+                    } else {
+                        params.around_precision.bucket_distance(distance)
+                    }
+                })
+            })
+            .unwrap_or(0);
         RankedDoc {
+            geo_distance,
             typo_bucket,
             proximity_bucket,
             exact_vs_prefix,

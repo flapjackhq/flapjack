@@ -1,0 +1,247 @@
+{
+  "client": "algoliasearch",
+  "cases": [
+    {
+      "label": "save",
+      "input": {
+        "objectID": "saved",
+        "nil": null,
+        "nested": {
+          "nil": null,
+          "deep": {
+            "nil": null
+          }
+        },
+        "values": [
+          "a",
+          null,
+          "b",
+          null
+        ],
+        "only": [
+          null,
+          null
+        ],
+        "mixed": [
+          null,
+          {
+            "nil": null
+          },
+          [
+            null,
+            1
+          ]
+        ],
+        "empty": {},
+        "array": []
+      },
+      "actual": {
+        "nil": null,
+        "nested": {
+          "nil": null,
+          "deep": {
+            "nil": null
+          }
+        },
+        "values": [
+          "a",
+          null,
+          "b",
+          null
+        ],
+        "only": [
+          null,
+          null
+        ],
+        "mixed": [
+          null,
+          {
+            "nil": null
+          },
+          [
+            null,
+            1
+          ]
+        ],
+        "empty": {},
+        "array": [],
+        "objectID": "saved"
+      }
+    },
+    {
+      "label": "partial-replace",
+      "input": {
+        "objectID": "saved",
+        "nil": "now-string",
+        "nested": {
+          "replacement": null
+        },
+        "values": [
+          null,
+          "c",
+          null
+        ],
+        "only": [
+          null,
+          null
+        ],
+        "mixed": [
+          null,
+          {
+            "nil": null
+          },
+          [
+            null,
+            1
+          ]
+        ],
+        "empty": {},
+        "array": [],
+        "other": null
+      },
+      "actual": {
+        "nil": "now-string",
+        "nested": {
+          "replacement": null
+        },
+        "values": [
+          null,
+          "c",
+          null
+        ],
+        "only": [
+          null,
+          null
+        ],
+        "mixed": [
+          null,
+          {
+            "nil": null
+          },
+          [
+            null,
+            1
+          ]
+        ],
+        "empty": {},
+        "array": [],
+        "other": null,
+        "objectID": "saved"
+      }
+    },
+    {
+      "label": "batch-fold",
+      "input": {
+        "objectID": "batch",
+        "nil": null,
+        "values": [
+          null,
+          1
+        ],
+        "nested": {
+          "nil": null
+        }
+      },
+      "actual": {
+        "nil": null,
+        "values": [
+          null,
+          1
+        ],
+        "nested": {
+          "nil": null
+        },
+        "objectID": "batch"
+      }
+    },
+    {
+      "label": "partial-create",
+      "input": {
+        "objectID": "created",
+        "nil": null,
+        "values": [
+          null
+        ]
+      },
+      "actual": {
+        "nil": null,
+        "values": [
+          null
+        ],
+        "objectID": "created"
+      }
+    }
+  ],
+  "atomic": [
+    {
+      "operation": "Add",
+      "input": {
+        "objectID": "atomic",
+        "values": {
+          "_operation": "Add",
+          "value": null
+        }
+      },
+      "actual": {
+        "values": [
+          "a",
+          null,
+          null
+        ],
+        "objectID": "atomic"
+      }
+    },
+    {
+      "operation": "AddUnique",
+      "input": {
+        "objectID": "atomic",
+        "values": {
+          "_operation": "AddUnique",
+          "value": null
+        }
+      },
+      "actual": {
+        "values": [
+          "a",
+          null,
+          null
+        ],
+        "objectID": "atomic"
+      }
+    },
+    {
+      "operation": "AddUnique",
+      "input": {
+        "objectID": "atomic",
+        "values": {
+          "_operation": "AddUnique",
+          "value": null
+        }
+      },
+      "actual": {
+        "values": [
+          "a",
+          null,
+          null
+        ],
+        "objectID": "atomic"
+      }
+    },
+    {
+      "operation": "Remove",
+      "input": {
+        "objectID": "atomic",
+        "values": {
+          "_operation": "Remove",
+          "value": null
+        }
+      },
+      "actual": {
+        "values": [
+          "a"
+        ],
+        "objectID": "atomic"
+      }
+    }
+  ]
+}

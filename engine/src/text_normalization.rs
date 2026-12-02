@@ -17,6 +17,11 @@ pub(crate) fn normalize_for_search(
     keep_diacritics_on_characters: &str,
     custom_normalization: &[(char, String)],
 ) -> String {
+    // ASCII has no diacritics or compatibility decompositions. Avoid allocating
+    // a Unicode decomposition buffer per character in complete-match ranking.
+    if text.is_ascii() && custom_normalization.is_empty() {
+        return text.to_ascii_lowercase();
+    }
     let keep: Vec<char> = keep_diacritics_on_characters
         .chars()
         .flat_map(|c| c.to_lowercase())
@@ -214,5 +219,25 @@ mod tests {
         // Empty custom normalization preserves existing behavior
         let custom: Vec<(char, String)> = vec![];
         assert_eq!(normalize_for_search("København", "", &custom), "kobenhavn");
+    }
+}
+
+#[cfg(test)]
+mod ascii_ranking_tests {
+    use super::normalize_for_search;
+
+    #[test]
+    fn ascii_fast_path_matches_unicode_normalization_for_every_ascii_character() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        for keep in ["", "AaZz", "é"] {
+            // A leading combining mark forces the generic path and normalizes
+            // away, leaving the same input to the existing Unicode algorithm.
+            let generic = normalize_for_search(&format!("\u{301}{ascii}"), keep, &[]);
+            assert_eq!(normalize_for_search(&ascii, keep, &[]), generic);
+        }
+        assert_eq!(
+            normalize_for_search("ASCII A", "", &[('a', "ø".into())]),
+            "øscii ø"
+        );
     }
 }
