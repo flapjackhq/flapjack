@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::replicas::{
-    has_physical_index_data, reject_writes_to_virtual_replica, standard_replicas_for_primary,
+    clear_removed_replica_primary_links, has_physical_index_data, reject_writes_to_virtual_replica,
+    standard_replicas_for_primary,
 };
 use super::AppState;
 use crate::dto::{CreateIndexRequest, CreateIndexResponse, DeleteIndexResponse};
@@ -162,7 +163,28 @@ pub async fn delete_index(
     State(state): State<Arc<AppState>>,
     Path(index_name): Path<String>,
 ) -> Result<Json<DeleteIndexResponse>, FlapjackError> {
-    match state.manager.delete_tenant(&index_name).await {
+    // Serialize deletion with queued topology changes. Read the replica list
+    // inside that owner, after any earlier population has published its links.
+    let worker = state.clone();
+    let index = index_name.clone();
+    let (completed, completion) = tokio::sync::oneshot::channel();
+    let task = state
+        .manager
+        .enqueue_index_operation(&index_name, async move {
+            let result = async {
+                let replicas = standard_replicas_for_primary(&worker, &index)?;
+                worker.manager.delete_tenant(&index).await?;
+                clear_removed_replica_primary_links(&worker, &index, Some(&replicas), &[])
+            }
+            .await;
+            let error = result.as_ref().err().map(ToString::to_string);
+            let _ = completed.send(result);
+            error.map_or(Ok(()), |error| Err(FlapjackError::Io(error)))
+        })?;
+    let result = completion
+        .await
+        .map_err(|_| FlapjackError::Io("index deletion worker stopped".into()))?;
+    match result {
         Ok(()) => {
             let audit_index_name = AuditIndexName::from_validated(&index_name);
             emit_admin_action(
@@ -186,7 +208,6 @@ pub async fn delete_index(
             return Err(error);
         }
     }
-    let task = state.manager.make_noop_task(&index_name)?;
     Ok(Json(DeleteIndexResponse {
         task_id: task.numeric_id,
         deleted_at: chrono::Utc::now().to_rfc3339(),
@@ -396,7 +417,7 @@ pub async fn clear_index(
 
 /// Clear all documents from an index and its standard replicas, recording the operation in the oplog.
 ///
-/// Rejects writes to virtual replicas, preserves settings and relevance configuration
+/// Rejects writes to virtual replicas, preserves index-level configuration and resources
 /// for each cleared index, and returns the task ID of the resulting no-op task.
 ///
 /// # Errors
@@ -427,50 +448,12 @@ pub(crate) async fn clear_index_impl(
     Ok(task.numeric_id)
 }
 
-/// Delete and recreate a single index while preserving its `settings.json` and `relevance.json` files.
-///
-/// Waits for the write queue to drain via `delete_tenant` to avoid race conditions,
-/// then restores the saved configuration into the fresh index directory.
-///
-/// # Errors
-///
-/// Returns an error if the index name is invalid, the tenant cannot be deleted or
-/// recreated, or filesystem I/O fails.
+/// Clear record data through the manager, retaining every index resource.
 async fn clear_single_index_preserving_settings(
     state: &Arc<AppState>,
-    index_name: &String,
+    index_name: &str,
 ) -> Result<(), FlapjackError> {
-    flapjack::index::manager::validate_index_name(index_name)?;
-    let index_path = state.manager.base_path.join(index_name);
-    let settings_path = index_path.join("settings.json");
-    let relevance_path = index_path.join("relevance.json");
-
-    // Preserve settings and relevance config before clearing
-    let settings = if settings_path.exists() {
-        Some(std::fs::read(&settings_path)?)
-    } else {
-        None
-    };
-    let relevance = if relevance_path.exists() {
-        Some(std::fs::read(&relevance_path)?)
-    } else {
-        None
-    };
-
-    // Use delete_tenant (which awaits the write queue) instead of
-    // unload + remove_dir_all to avoid race conditions.
-    state.manager.delete_tenant(index_name).await?;
-    state.manager.create_tenant(index_name)?;
-
-    // Restore settings and relevance config
-    if let Some(data) = settings {
-        flapjack::index::atomic_write_file(&settings_path, &data)?;
-    }
-    if let Some(data) = relevance {
-        flapjack::index::atomic_write_file(&relevance_path, &data)?;
-    }
-
-    Ok(())
+    state.manager.clear_index_documents(index_name).await
 }
 
 /// Compact an index (merge segments and reclaim disk space)

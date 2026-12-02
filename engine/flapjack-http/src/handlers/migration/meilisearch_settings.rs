@@ -31,6 +31,7 @@ pub(super) fn normalize_meilisearch_settings(
     ];
     let normalized: Result<Value, MeilisearchSettingsError> = (|| {
         reject_unknown_fields(source)?;
+        validate_word_position(source)?;
         let mut normalized = Map::new();
         copy_string_array(
             source,
@@ -86,7 +87,7 @@ pub(super) fn normalize_meilisearch_settings(
 }
 
 fn reject_unknown_fields(source: &Map<String, Value>) -> Result<(), MeilisearchSettingsError> {
-    const KNOWN_FIELDS: [&str; 20] = [
+    const KNOWN_FIELDS: [&str; 21] = [
         "dictionary",
         "displayedAttributes",
         "distinctAttribute",
@@ -107,12 +108,31 @@ fn reject_unknown_fields(source: &Map<String, Value>) -> Result<(), MeilisearchS
         "stopWords",
         "synonyms",
         "typoTolerance",
+        "wordPosition",
     ];
     if let Some(unknown) = source
         .keys()
         .find(|field| !KNOWN_FIELDS.contains(&field.as_str()))
     {
         return Err(settings_error(&format!("$.{unknown}")));
+    }
+    Ok(())
+}
+
+// Meilisearch 1.58 returns this enabled default on every fresh index.
+// Disabling it also changes exactness, which has no proven translation here.
+fn validate_word_position(source: &Map<String, Value>) -> Result<(), MeilisearchSettingsError> {
+    let Some(value) = source.get("wordPosition") else {
+        return Ok(());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| settings_error("$.wordPosition"))?;
+    if let Some(unknown) = object.keys().find(|key| key.as_str() != "enabled") {
+        return Err(settings_error(&format!("$.wordPosition.{unknown}")));
+    }
+    if object.get("enabled") != Some(&Value::Bool(true)) {
+        return Err(settings_error("$.wordPosition.enabled"));
     }
     Ok(())
 }
@@ -621,5 +641,46 @@ fn settings_error(path: &str) -> MeilisearchSettingsError {
     MeilisearchSettingsError {
         json_path: path.to_string(),
         warnings: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod word_position_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn word_position_default_is_strictly_validated() {
+        for value in [json!({}), json!({"wordPosition":{"enabled":true}})] {
+            assert!(normalize_meilisearch_settings(&value).is_ok());
+        }
+        for (value, path) in [
+            (json!({"wordPosition":null}), "$.wordPosition"),
+            (json!({"wordPosition":{}}), "$.wordPosition.enabled"),
+            (
+                json!({"wordPosition":{"enabled":false}}),
+                "$.wordPosition.enabled",
+            ),
+            (
+                json!({"wordPosition":{"enabled":"true"}}),
+                "$.wordPosition.enabled",
+            ),
+            (
+                json!({"wordPosition":{"enabled":true,"surprise":1}}),
+                "$.wordPosition.surprise",
+            ),
+            (
+                json!({"wordPosition":{"enabled":true},"surprise":1}),
+                "$.surprise",
+            ),
+        ] {
+            assert_eq!(
+                normalize_meilisearch_settings(&value)
+                    .err()
+                    .unwrap()
+                    .json_path,
+                path
+            );
+        }
     }
 }

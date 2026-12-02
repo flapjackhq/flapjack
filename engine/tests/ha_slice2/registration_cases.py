@@ -432,7 +432,7 @@ class RegistrationCases:
 
     def test_snapshot_duty_moves_between_running_engines(self):
         a_proxy, b_proxy = self.proxy(), self.proxy()
-        settings = {'FLAPJACK_SNAPSHOT_INTERVAL': '1'}
+        settings = {'FLAPJACK_SNAPSHOT_INTERVAL': '1', 'FLAPJACK_HA_SNAPSHOT_MAX_AGE_SECS': '1'}
         writer = self.engine('writer', proxy=a_proxy, extra_env=settings)
         follower = self.engine('follower', proxy=b_proxy, promote=False, extra_env=settings)
         self.assertEqual(self.batch(writer, [{'objectID': 'kept', 'marker': 'accepted'}])[0], 200)
@@ -448,6 +448,7 @@ class RegistrationCases:
         time.sleep(2)
         self.assertEqual([uploads(a_proxy), uploads(b_proxy)], quiet)
         self.assertEqual(self.register(writer, self.registration_body(snapshots=True))[0], 202)
+        self.assertEqual(self.batch(writer, [{'objectID': 'writer-duty', 'marker': 'new'}])[0], 200)
         deadline = time.monotonic()+15
         while uploads(a_proxy)==quiet[0]:
             self.assertLess(time.monotonic(), deadline, 'writer snapshot duty never started')
@@ -457,6 +458,8 @@ class RegistrationCases:
         time.sleep(2)
         stopped = uploads(a_proxy)
         self.assertEqual(self.register(follower, self.registration_body(snapshots=True))[0], 202)
+        self.assertEqual(self.batch(writer, [{'objectID': 'follower-duty', 'marker': 'new'}])[0], 200)
+        self.wait_document(follower, 'follower-duty', {'marker': 'new'})
         deadline = time.monotonic()+15
         searches = 0
         while uploads(b_proxy)==quiet[1]:
@@ -473,7 +476,8 @@ class RegistrationCases:
     def test_runtime_snapshot_flag_works_with_zero_legacy_interval(self):
         proxy = self.proxy()
         engine = self.engine(proxy=proxy, promote=False, extra_env={
-            'FLAPJACK_HA_INDEX_IDENTITIES': None, 'FLAPJACK_SNAPSHOT_INTERVAL': '0'})
+            'FLAPJACK_HA_INDEX_IDENTITIES': None, 'FLAPJACK_SNAPSHOT_INTERVAL': '0',
+            'FLAPJACK_HA_SNAPSHOT_MAX_AGE_SECS': '1'})
         started = time.monotonic()
         self.assertEqual(self.register(engine, self.registration_body(snapshots=True))[0], 202)
         self.wait_registered(engine)

@@ -61,6 +61,19 @@ impl HaLogConfig {
         relative_prefix: &str,
         relative_after: Option<&str>,
     ) -> Result<Vec<String>> {
+        Ok(self
+            .list_objects_after(relative_prefix, relative_after)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
+
+    pub(super) async fn list_objects_after(
+        &self,
+        relative_prefix: &str,
+        relative_after: Option<&str>,
+    ) -> Result<Vec<(String, u64)>> {
         let bucket = self.bucket()?;
         let prefix = self.scoped_key(relative_prefix);
         let start_after = relative_after.map(|key| self.scoped_key(key));
@@ -115,7 +128,7 @@ impl HaLogConfig {
                         .ok_or_else(|| invalid("LIST escaped namespace"))?
                         .to_owned()
                 };
-                keys.push(key);
+                keys.push((key, object.size));
             }
             if !page.is_truncated {
                 break;

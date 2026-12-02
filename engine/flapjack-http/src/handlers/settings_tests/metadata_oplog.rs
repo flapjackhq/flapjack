@@ -156,16 +156,8 @@ async fn assert_metadata_oplog_fault_response(
     let prior_seq = oplog.current_seq();
     let watermark_path = temp_dir.path().join(tenant_id).join("committed_seq");
     let prior_watermark = std::fs::read(&watermark_path).unwrap();
-    let publication_baseline_seq = if matches!(route, MetadataOplogRoute::ClearIndex) {
-        0
-    } else {
-        prior_seq
-    };
-    let publication_baseline_watermark = if matches!(route, MetadataOplogRoute::ClearIndex) {
-        b"0".to_vec()
-    } else {
-        prior_watermark
-    };
+    // Clear retains index resources and history. An append failure must retain
+    // the exact prior watermark, just as for every other metadata mutation.
 
     let response = match fault {
         MetadataOplogFault::BeforeRowSync => {
@@ -184,33 +176,18 @@ async fn assert_metadata_oplog_fault_response(
 
     assert!(!response.status().is_success());
     assert_metadata_resource_effect(&state, temp_dir.path(), tenant_id, route);
-    assert_eq!(
-        std::fs::read(&watermark_path).unwrap(),
-        publication_baseline_watermark
-    );
+    assert_eq!(std::fs::read(&watermark_path).unwrap(), prior_watermark);
     let reopened_manager = flapjack::IndexManager::new(temp_dir.path());
     let reopened_oplog = reopened_manager.get_or_create_oplog(tenant_id).unwrap();
     match fault {
         MetadataOplogFault::BeforeRowSync => {
-            assert_eq!(reopened_oplog.current_seq(), publication_baseline_seq);
-            assert!(reopened_oplog
-                .read_since(publication_baseline_seq)
-                .unwrap()
-                .is_empty());
+            assert_eq!(reopened_oplog.current_seq(), prior_seq);
+            assert!(reopened_oplog.read_since(prior_seq).unwrap().is_empty());
         }
         MetadataOplogFault::BeforeWatermark => {
-            assert_eq!(reopened_oplog.current_seq(), publication_baseline_seq + 1);
-            assert_eq!(
-                reopened_oplog
-                    .read_since(publication_baseline_seq)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert_eq!(
-                reopened_oplog.committed_seq().unwrap(),
-                Some(publication_baseline_seq)
-            );
+            assert_eq!(reopened_oplog.current_seq(), prior_seq + 1);
+            assert_eq!(reopened_oplog.read_since(prior_seq).unwrap().len(), 1);
+            assert_eq!(reopened_oplog.committed_seq().unwrap(), Some(prior_seq));
         }
     }
 }

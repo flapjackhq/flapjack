@@ -200,6 +200,20 @@ export async function waitForSettings(client, indexName, predicate, maxWaitMs = 
   return null;
 }
 
+/** Wait for the admitted task, retaining the caller's bounded readiness window. */
+export async function waitForTaskPublication(client, indexName, taskID, maxWaitMs = 5000) {
+  if (taskID === undefined || taskID === null) throw new Error('Missing taskID in admission response');
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const { status } = await client.getTask({ indexName, taskID });
+    if (Date.now() >= deadline) break;
+    if (status === 'published') return;
+    if (status !== 'notPublished') throw new Error(`Unexpected task status: ${status}`);
+    await sleep(Math.min(25, deadline - Date.now()));
+  }
+  throw new Error(`Task ${taskID} publication deadline exceeded (${maxWaitMs}ms)`);
+}
+
 /**
  * Wait until an index reaches at least `minHits` total documents.
  * Throws on timeout.
@@ -287,6 +301,8 @@ export function bindClientHelpers(client) {
       waitForSearch(client, indexName, params, predicate, maxWaitMs),
     waitForSettings: (indexName, predicate, maxWaitMs) =>
       waitForSettings(client, indexName, predicate, maxWaitMs),
+    waitForTaskPublication: (indexName, taskID, maxWaitMs) =>
+      waitForTaskPublication(client, indexName, taskID, maxWaitMs),
     waitForMinHits: (indexName, minHits, maxWaitMs) =>
       waitForMinHits(client, indexName, minHits, maxWaitMs),
     waitForObject: (indexName, objectID, predicate, maxWaitMs) =>

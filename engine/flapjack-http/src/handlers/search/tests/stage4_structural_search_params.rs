@@ -464,8 +464,8 @@ async fn search_similar_query_overrides_query_param() {
     let ids = hit_ids(&body);
     assert_eq!(
         ids,
-        vec!["doc_0".to_string(), "doc_1".to_string()],
-        "similarQuery should override query and use OR/Should logic"
+        vec!["doc_1".to_string(), "doc_0".to_string()],
+        "similarQuery should use OR/Should matching with exact builtin ranking"
     );
 }
 

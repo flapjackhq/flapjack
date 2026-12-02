@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture';
 import { Chat } from './Chat';
 
 vi.mock('@/hooks/useSettings', () => ({
@@ -55,7 +54,7 @@ function mockHealth(vectorSearch = true, isLoading = false) {
 
 function renderChat() {
   return render(
-    <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={['/index/products/chat']}>
+    <MemoryRouter initialEntries={['/index/products/chat']}>
       <Routes>
         <Route path="/index/:indexName/chat" element={<Chat />} />
       </Routes>

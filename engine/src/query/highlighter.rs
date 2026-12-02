@@ -231,6 +231,14 @@ fn collect_fuzzy_matches(
 }
 
 impl Highlighter {
+    fn has_highlightable_value(value: &FieldValue) -> bool {
+        match value {
+            FieldValue::Null => false,
+            FieldValue::Array(values) => values.iter().any(Self::has_highlightable_value),
+            FieldValue::Object(values) => values.values().any(Self::has_highlightable_value),
+            _ => true,
+        }
+    }
     pub fn new(pre_tag: String, post_tag: String) -> Self {
         Self {
             pre_tag,
@@ -254,7 +262,7 @@ impl Highlighter {
         let mut result = HashMap::new();
 
         for (field_name, field_value) in &doc.fields {
-            if field_name == "objectID" {
+            if field_name == "objectID" || !Self::has_highlightable_value(field_value) {
                 continue;
             }
             // Algolia highlights ALL attributes with query words, not just
@@ -282,6 +290,7 @@ impl Highlighter {
             FieldValue::Array(items) => {
                 let results: Vec<HighlightResult> = items
                     .iter()
+                    .filter(|item| Self::has_highlightable_value(item))
                     .map(|item| match item {
                         FieldValue::Text(s) => self.highlight_text(s, query_words),
                         _ => self.no_match(self.field_value_to_string(item)),
@@ -292,6 +301,9 @@ impl Highlighter {
             FieldValue::Object(map) => {
                 let mut obj_result = HashMap::new();
                 for (k, v) in map {
+                    if !Self::has_highlightable_value(v) {
+                        continue;
+                    }
                     let nested_path = format!("{}.{}", field_path, k);
                     obj_result.insert(
                         k.clone(),
@@ -433,7 +445,7 @@ impl Highlighter {
             if *attr == "*" {
                 // Snippet all text fields
                 for (field_name, field_value) in &doc.fields {
-                    if field_name == "objectID" {
+                    if field_name == "objectID" || !Self::has_highlightable_value(field_value) {
                         continue;
                     }
                     result.insert(
@@ -441,7 +453,11 @@ impl Highlighter {
                         self.snippet_field_value(field_value, query_words, *word_count),
                     );
                 }
-            } else if let Some(field_value) = doc.fields.get(*attr) {
+            } else if let Some(field_value) = doc
+                .fields
+                .get(*attr)
+                .filter(|v| Self::has_highlightable_value(v))
+            {
                 result.insert(
                     attr.to_string(),
                     self.snippet_field_value(field_value, query_words, *word_count),
@@ -466,6 +482,7 @@ impl Highlighter {
             FieldValue::Array(items) => {
                 let results: Vec<SnippetResult> = items
                     .iter()
+                    .filter(|item| Self::has_highlightable_value(item))
                     .map(|item| match item {
                         FieldValue::Text(s) => self.snippet_text(s, query_words, word_count),
                         _ => SnippetResult {
@@ -479,6 +496,9 @@ impl Highlighter {
             FieldValue::Object(map) => {
                 let mut obj_result = HashMap::new();
                 for (k, v) in map {
+                    if !Self::has_highlightable_value(v) {
+                        continue;
+                    }
                     obj_result.insert(
                         k.clone(),
                         self.snippet_field_value(v, query_words, word_count),
@@ -582,6 +602,7 @@ impl Highlighter {
 
     fn field_value_to_string(&self, value: &FieldValue) -> String {
         match value {
+            FieldValue::Null => "null".to_string(),
             FieldValue::Bool(b) => b.to_string(),
             FieldValue::Text(s) => s.clone(),
             FieldValue::Integer(i) => i.to_string(),
@@ -631,6 +652,24 @@ pub fn extract_query_words(query_text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nulls_are_record_content_but_not_highlight_or_snippet_values() {
+        let doc = Document::from_json(&serde_json::json!({"objectID":"nulls","nil":null,"nested":{"nil":null},"only":[null],"values":["a",null,"b"]})).unwrap();
+        let highlighter = Highlighter::new("<em>".into(), "</em>".into());
+        let words = vec!["a".to_string()];
+        let highlighted =
+            serde_json::to_value(highlighter.highlight_document(&doc, &words)).unwrap();
+        assert!(highlighted.get("nil").is_none());
+        assert!(highlighted.get("nested").is_none());
+        assert!(highlighted.get("only").is_none());
+        assert_eq!(highlighted["values"].as_array().unwrap().len(), 2);
+        let snippets =
+            serde_json::to_value(highlighter.snippet_document(&doc, &words, &[("*", 10)])).unwrap();
+        assert!(snippets.get("nil").is_none());
+        assert!(snippets.get("nested").is_none());
+        assert!(snippets.get("only").is_none());
+        assert_eq!(snippets["values"].as_array().unwrap().len(), 2);
+    }
     use super::*;
 
     fn h() -> Highlighter {

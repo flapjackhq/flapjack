@@ -2,7 +2,6 @@ import type { ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { BrowserRouter, MemoryRouter } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from './test/routerFuture'
 import App from './App'
 
 interface MockWrapperProps {
@@ -11,7 +10,7 @@ interface MockWrapperProps {
 
 function renderApp(initialEntry: string) {
   render(
-    <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={[initialEntry]}>
+    <MemoryRouter initialEntries={[initialEntry]}>
       <App />
     </MemoryRouter>
   )
@@ -83,7 +82,7 @@ function renderDashboardRoute(path: string) {
   window.history.replaceState({}, '', path)
 
   render(
-    <BrowserRouter basename="/dashboard" future={TEST_ROUTER_FUTURE}>
+    <BrowserRouter basename="/dashboard">
       <App />
     </BrowserRouter>,
   )

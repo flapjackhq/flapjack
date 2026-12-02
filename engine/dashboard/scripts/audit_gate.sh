@@ -44,29 +44,9 @@ try {
   const severityRank = new Map(severities.map((severity, index) => [severity, index]));
   // This is the live exception owner. Package binding prevents an accepted
   // GHSA from masking a malformed audit entry for an unrelated dependency.
-  const acceptedModerateAdvisories = new Map([
-    ["GHSA-wrjc-x8rr-h8h6", {
-      packageName: "react-router",
-      rationale: "The maintained React Router v6 line has no fixed release.",
-      reachability: "The navigation APIs exist, but no attacker-supplied path reaches them; destinations are hard-coded or URL-encoded same-dashboard paths.",
-      upgradeConstraint: "Upstream patches react-router in 7.18.0; npm recommends the semver-major react-router-dom 7.18.2 migration.",
-      removalTrigger: "Remove after migration to React Router >=7.18.0, or when a compatible v6 release is outside the affected range and the audit is clean.",
-    }],
-    ["GHSA-337j-9hxr-rhxg", {
-      packageName: "react-router",
-      rationale: "The maintained React Router v6 line has no fixed release.",
-      reachability: "Unreachable: upstream excludes declarative BrowserRouter mode, and the dashboard has no SSR hydration or deserializeErrors().",
-      upgradeConstraint: "Upstream patches react-router in 7.18.0; npm recommends the semver-major react-router-dom 7.18.2 migration.",
-      removalTrigger: "Remove after migration to React Router >=7.18.0, or when a compatible v6 release is outside the affected range and the audit is clean.",
-    }],
-    ["GHSA-jjmj-jmhj-qwj2", {
-      packageName: "react-router-dom",
-      rationale: "No fixed React Router v6 package is currently published.",
-      reachability: "The application has no open redirect accepting an attacker-supplied target, which upstream names as the exploit precondition.",
-      upgradeConstraint: "Upstream lists no patched react-router-dom v6; npm recommends the semver-major 7.18.2 migration.",
-      removalTrigger: "Remove when a patched v6 release beyond 6.30.4 is published and audits clean, or after migration to React Router >=7.18.0.",
-    }],
-  ]);
+  // The v7 migration removed every former v6 exception. No moderate advisory
+  // is accepted by the current production dependency policy.
+  const acceptedModerateAdvisories = new Map();
   const requiredDispositionFields = [
     "packageName",
     "rationale",

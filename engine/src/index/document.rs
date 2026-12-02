@@ -418,7 +418,7 @@ fn is_decompound_attr_path(
 
 /// Convert a Tantivy `OwnedValue::Object` into a flat field map.
 ///
-/// Null values inside the object are silently skipped.
+/// Nulls, empty containers, and array positions are preserved.
 ///
 /// # Returns
 ///
@@ -448,28 +448,19 @@ fn owned_value_to_fields(
 
 /// Convert a single Tantivy `OwnedValue` into a `FieldValue`.
 ///
-/// Returns `None` for `Null`, unrecognized variants, and nonempty arrays or objects
-/// reduced to empty by recursive filtering. Explicit empty arrays are preserved as
+/// Returns `None` for unrecognized variants. Nulls and empty containers are
 /// customer content. `U64` values are cast to `i64`.
 fn owned_to_field_value(value: &OwnedValue) -> Option<FieldValue> {
     match value {
-        OwnedValue::Null => None,
+        OwnedValue::Null => Some(FieldValue::Null),
         OwnedValue::Str(s) => Some(FieldValue::Text(s.clone())),
         OwnedValue::I64(i) => Some(FieldValue::Integer(*i)),
         OwnedValue::U64(u) => Some(FieldValue::Integer(*u as i64)),
         OwnedValue::F64(f) => Some(FieldValue::Float(*f)),
         OwnedValue::Bool(b) => Some(FieldValue::Bool(*b)),
         OwnedValue::Array(arr) => {
-            // This conversion owner treats an explicit customer `[]` as content.
-            if arr.is_empty() {
-                return Some(FieldValue::Array(Vec::new()));
-            }
             let items: Vec<FieldValue> = arr.iter().filter_map(owned_to_field_value).collect();
-            if items.is_empty() {
-                None
-            } else {
-                Some(FieldValue::Array(items))
-            }
+            Some(FieldValue::Array(items))
         }
         OwnedValue::Object(pairs) => {
             let mut map = std::collections::HashMap::new();
@@ -478,11 +469,7 @@ fn owned_to_field_value(value: &OwnedValue) -> Option<FieldValue> {
                     map.insert(k.clone(), fv);
                 }
             }
-            if map.is_empty() {
-                None
-            } else {
-                Some(FieldValue::Object(map))
-            }
+            Some(FieldValue::Object(map))
         }
         _ => None,
     }
@@ -576,16 +563,15 @@ fn extract_geoloc(value: &Value) -> Option<(f64, f64)> {
 
 /// Partition a JSON value into a search component and a filter component.
 ///
-/// Strings appear in both. Numbers and booleans appear only in the filter component. Arrays of strings are joined with spaces for search while the original array is kept for filtering. Null values are dropped from both. Objects are recursed into, with null-valued keys omitted.
+/// Strings appear in both. Numbers, booleans and nulls appear only in the stored
+/// filter component. Arrays of strings are joined with spaces for search while
+/// the original array is kept for filtering. Objects are recursed into.
 fn split_by_type(value: &Value) -> (Value, Value) {
     match value {
         Value::Object(map) => {
             let mut search = Map::new();
             let mut filter = Map::new();
             for (k, v) in map {
-                if v.is_null() {
-                    continue;
-                }
                 let (s, f) = split_by_type(v);
                 if !s.is_null() {
                     search.insert(k.clone(), s);
@@ -619,11 +605,44 @@ mod tests {
     use std::collections::HashMap;
     use tantivy::schema::OwnedValue;
 
+    #[test]
+    fn json_nulls_survive_document_and_stored_field_roundtrip() {
+        let value = json!({"_id":"nulls","nil":null,"nested":{"nil":null},"values":["a",null,"b"],"only":[null,null]});
+        let document = Document::from_json(&value).unwrap();
+        assert_eq!(
+            document.to_json(),
+            value,
+            "JSON admission must preserve nulls"
+        );
+        let serialized = serde_json::to_vec(&document).unwrap();
+        let restored: Document = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(
+            restored.to_json(),
+            value,
+            "document payloads must preserve nulls"
+        );
+        let (_, stored) = split_by_type(&value);
+        assert_eq!(stored, value, "stored filter JSON must preserve nulls");
+        let owned = json_value_to_owned(&stored).unwrap();
+        let decoded = Document {
+            id: "nulls".into(),
+            fields: owned_value_to_fields(&owned).unwrap(),
+        };
+        assert_eq!(
+            decoded.to_json(),
+            value,
+            "stored decoding must preserve nulls"
+        );
+    }
+
     // ── owned_to_field_value ──────────────────────────────────────────────
 
     #[test]
-    fn owned_null_returns_none() {
-        assert!(owned_to_field_value(&OwnedValue::Null).is_none());
+    fn owned_null_preserves_customer_content() {
+        assert_eq!(
+            owned_to_field_value(&OwnedValue::Null),
+            Some(FieldValue::Null)
+        );
     }
 
     #[test]
@@ -682,9 +701,12 @@ mod tests {
     }
 
     #[test]
-    fn owned_array_with_only_nulls_returns_none() {
+    fn owned_array_with_only_nulls_preserves_customer_content() {
         let arr = OwnedValue::Array(vec![OwnedValue::Null, OwnedValue::Null]);
-        assert!(owned_to_field_value(&arr).is_none());
+        assert_eq!(
+            owned_to_field_value(&arr),
+            Some(FieldValue::Array(vec![FieldValue::Null, FieldValue::Null]))
+        );
     }
 
     #[test]
@@ -703,9 +725,12 @@ mod tests {
     }
 
     #[test]
-    fn owned_empty_object_returns_none() {
+    fn owned_empty_object_preserves_customer_content() {
         let obj = OwnedValue::Object(vec![]);
-        assert!(owned_to_field_value(&obj).is_none());
+        assert_eq!(
+            owned_to_field_value(&obj),
+            Some(FieldValue::Object(HashMap::new()))
+        );
     }
 
     // ── owned_value_to_fields ────────────────────────────────────────────
@@ -731,14 +756,15 @@ mod tests {
     }
 
     #[test]
-    fn owned_value_to_fields_skips_null() {
+    fn owned_value_to_fields_preserves_null() {
         let obj = OwnedValue::Object(vec![
             ("a".to_string(), OwnedValue::Str("ok".to_string())),
             ("b".to_string(), OwnedValue::Null),
         ]);
         let fields = owned_value_to_fields(&obj).unwrap();
-        assert_eq!(fields.len(), 1);
+        assert_eq!(fields.len(), 2);
         assert!(fields.contains_key("a"));
+        assert_eq!(fields.get("b"), Some(&FieldValue::Null));
     }
 
     // ── fields_to_json roundtrip ─────────────────────────────────────────
@@ -949,12 +975,12 @@ mod tests {
     }
 
     #[test]
-    fn split_object_skips_null_fields() {
+    fn split_object_preserves_null_fields_only_in_storage() {
         let v = json!({"title": "Laptop", "removed": null});
         let (s, f) = split_by_type(&v);
         let search_obj = s.as_object().unwrap();
         let filter_obj = f.as_object().unwrap();
         assert!(search_obj.get("removed").is_none());
-        assert!(filter_obj.get("removed").is_none());
+        assert_eq!(filter_obj.get("removed"), Some(&Value::Null));
     }
 }

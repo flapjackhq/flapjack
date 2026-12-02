@@ -34,7 +34,7 @@ pub(crate) fn standard_replicas_for_primary(
         .unwrap_or_default())
 }
 
-pub(crate) fn has_physical_index_data(state: &Arc<AppState>, index_name: &str) -> bool {
+pub(crate) fn has_physical_index_data(state: &AppState, index_name: &str) -> bool {
     if validate_index_name(index_name).is_err() {
         return false;
     }
@@ -46,7 +46,7 @@ pub(crate) fn has_physical_index_data(state: &Arc<AppState>, index_name: &str) -
         .exists()
 }
 
-pub(crate) fn is_virtual_settings_only_index(state: &Arc<AppState>, index_name: &str) -> bool {
+pub(crate) fn is_virtual_settings_only_index(state: &AppState, index_name: &str) -> bool {
     let Some(settings) = state.manager.get_settings(index_name) else {
         return false;
     };

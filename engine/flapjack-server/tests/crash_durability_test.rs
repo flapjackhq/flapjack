@@ -155,6 +155,7 @@ struct AdmissionRecordSample {
 struct PendingRawRequest {
     object_id: String,
     handle: thread::JoinHandle<Result<HttpResponse, String>>,
+    observation: Arc<Mutex<Option<String>>>,
 }
 
 fn batch_payload(object_id: &str, token: &str) -> String {
@@ -193,12 +194,34 @@ fn spawn_raw_batch_request(
     let index_name = index_name.to_string();
     let token = token.to_string();
     let object_id_for_thread = object_id.clone();
+    let observation = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&observation);
     let handle = thread::spawn(move || {
         let path = format!("/1/indexes/{index_name}/batch");
         let body = batch_payload(&object_id_for_thread, &token);
-        http_request_with_read_timeout(&bind_addr, "POST", &path, &[], Some(&body), read_timeout)
+        let response = http_request_with_read_timeout(
+            &bind_addr,
+            "POST",
+            &path,
+            &[],
+            Some(&body),
+            read_timeout,
+        );
+        *observed.lock().unwrap() = Some(match &response {
+            Ok(response) => format!(
+                "HTTP {}: {}",
+                response.status,
+                response.body.chars().take(256).collect::<String>()
+            ),
+            Err(error) => error.chars().take(256).collect(),
+        });
+        response
     });
-    PendingRawRequest { object_id, handle }
+    PendingRawRequest {
+        object_id,
+        handle,
+        observation,
+    }
 }
 
 fn read_admission_records(data_root: &Path, index_name: &str) -> Vec<AdmissionRecordSample> {
@@ -1049,12 +1072,25 @@ fn admitted_in_flight_batch_replays_after_served_crash_restart() {
 
     // Sample every submitted request before killing the process: a partial
     // sample lets another admission arrive between sampling and the crash.
-    let records = wait_for_admission_record_count(
-        tmp.root(),
-        index_name,
-        requests.len(),
-        Duration::from_secs(3),
-    );
+    let records = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_admission_record_count(
+            tmp.root(),
+            index_name,
+            requests.len(),
+            Duration::from_secs(3),
+        )
+    }))
+    .unwrap_or_else(|failure| {
+        for request in &requests {
+            eprintln!(
+                "admission request {}: finished={}, outcome={:?}",
+                request.object_id,
+                request.handle.is_finished(),
+                request.observation.lock().unwrap()
+            );
+        }
+        std::panic::resume_unwind(failure)
+    });
     let sampled_records = records
         .into_iter()
         .filter(|record| {

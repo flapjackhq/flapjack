@@ -288,6 +288,10 @@ where
             return Ok(Vec::new());
         }
     };
+    let settings_tasks = state
+        .manager
+        .prepare_settings_task_recovery()
+        .map_err(|error| format!("pre-serve settings task preparation failed: {error}"))?;
     let reports = state
         .manager
         .repair_publications_before_serve()
@@ -297,6 +301,9 @@ where
         .recover_async_jobs_before_serve(&reports)
         .await
         .map_err(|error| format!("pre-serve async migration recovery failed: {error}"))?;
+    crate::handlers::settings::recover_settings_tasks(state, settings_tasks)
+        .await
+        .map_err(|error| format!("pre-serve settings task recovery failed: {error}"))?;
     catchup.await?;
     Ok(reports)
 }

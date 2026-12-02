@@ -208,7 +208,7 @@ async fn synonym_variant_membership_does_not_double_count_a_promoted_match() {
 }
 
 #[tokio::test]
-async fn disjoint_variant_hides_preserve_the_original_count_aggregation_basis() {
+async fn disjoint_variant_hides_have_exact_counts_independent_of_window() {
     let docs = ["laptop", "notebook"]
         .into_iter()
         .flat_map(|word| (0..80).map(move |i| json!({"_id":format!("{word}-{i}"),"name":word})))
@@ -242,9 +242,8 @@ async fn disjoint_variant_hides_preserve_the_original_count_aggregation_basis() 
     .unwrap();
     let narrow = manager.search(&index, "laptop", None, None, 1).unwrap();
     assert_eq!(narrow.documents.len(), 1);
-    // The existing truncated-variants count is max(per-variant totals), not
-    // an exact union. Adjust each 80 by its own 50 hides, never 80 minus 100.
-    assert_eq!(narrow.total, 30);
+    // Count the complete union after hides, independent of the retained window.
+    assert_eq!(narrow.total, 60);
     let wide = manager.search(&index, "laptop", None, None, 1000).unwrap();
     assert_eq!(wide.documents.len(), 60);
     assert_eq!(wide.total, 60);

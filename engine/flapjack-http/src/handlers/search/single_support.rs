@@ -53,46 +53,22 @@ pub(super) fn resolve_search_sort(req: &SearchRequest) -> Result<Option<Sort>> {
     })
 }
 
-/// Builds the facet request list from the search request's `facets` param, expanding
-/// `["*"]` to all configured facets and filtering against the index's allowed facet set.
+/// Keep the original selector until core search pins its reader and settings.
 pub(super) fn build_facet_requests(
     req: &SearchRequest,
-    loaded_settings: Option<&IndexSettings>,
+    _loaded_settings: Option<&IndexSettings>,
 ) -> Option<Vec<FacetRequest>> {
-    let facets = req.facets.as_ref()?;
-    let allowed_facets = loaded_settings.map(IndexSettings::facet_set);
-
-    let effective_facets: Vec<String> = if facets.iter().any(|facet| facet == "*") {
-        allowed_facets
-            .as_ref()
-            .map(|allowed| allowed.iter().cloned().collect())
-            .unwrap_or_default()
-    } else {
-        facets
-            .iter()
-            .filter(|facet| {
-                allowed_facets
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(facet.as_str()))
-            })
-            .cloned()
-            .collect()
-    };
-
-    let facet_requests: Vec<FacetRequest> = effective_facets
-        .into_iter()
+    let requests = req
+        .facets
+        .as_ref()?
+        .iter()
         .map(|field| FacetRequest {
-            path: format!("/{}", field),
-            field,
+            field: field.clone(),
+            path: format!("/{field}"),
             value_query: None,
         })
-        .collect();
-
-    if facet_requests.is_empty() {
-        None
-    } else {
-        Some(facet_requests)
-    }
+        .collect::<Vec<_>>();
+    (!requests.is_empty()).then_some(requests)
 }
 
 /// Resolves the distinct deduplication count from the request or index settings.
@@ -136,18 +112,11 @@ pub(super) fn resolve_search_window(
             .saturating_add(hits_per_page)
             .saturating_add(PERSONALIZATION_RERANK_BUFFER);
         (limit.max(hits_per_page), 0)
-    } else if has_geo_filter {
-        (
-            (hits_per_page + req.pagination_offset())
-                .saturating_mul(10)
-                .max(1000),
-            0,
-        )
     } else {
         (hits_per_page, req.pagination_offset())
     };
 
-    if has_optional_filters && offset > 0 {
+    if has_optional_filters && offset > 0 && !has_geo_filter {
         limit = limit.saturating_add(offset);
         offset = 0;
     }
@@ -262,4 +231,62 @@ fn apply_similar_query_override_updates_query_defaults() {
         req.remove_stop_words,
         Some(flapjack::query::stopwords::RemoveStopWordsValue::All)
     );
+}
+
+#[tokio::test]
+async fn wildcard_facets_resolve_with_the_reader_settings_snapshot() {
+    use flapjack::index::SearchOptions;
+    use flapjack::types::Document;
+    use serde_json::json;
+    let temp = tempfile::TempDir::new().unwrap();
+    let manager = flapjack::IndexManager::new(temp.path());
+    manager.create_tenant("snapshot").unwrap();
+    let old = IndexSettings {
+        attributes_for_faceting: vec!["old".into()],
+        ..Default::default()
+    };
+    old.save(temp.path().join("snapshot/settings.json"))
+        .unwrap();
+    manager.invalidate_settings_cache("snapshot");
+    let doc = Document::from_json(&json!({"objectID":"kept","old":"all","group":"new"})).unwrap();
+    manager
+        .add_documents_sync("snapshot", vec![doc.clone()])
+        .await
+        .unwrap();
+    let request = SearchRequest {
+        facets: Some(vec!["*".into()]),
+        ..Default::default()
+    };
+    // Pause a real request between HTTP parameter preparation and core execution.
+    let prepared = build_facet_requests(&request, Some(&old));
+    let new = IndexSettings {
+        attributes_for_faceting: vec!["group".into()],
+        ..old
+    };
+    let rebuild = manager.rebuild_facets("snapshot", new).unwrap();
+    manager.wait_for_facet_rebuild(&rebuild.id).await.unwrap();
+    manager
+        .add_documents_sync("snapshot", vec![doc])
+        .await
+        .unwrap();
+    let result = manager
+        .search_with_options(
+            "snapshot",
+            "",
+            &SearchOptions {
+                facets: prepared.as_deref(),
+                limit: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result.total, 1);
+    let facets = result.facets;
+    assert_eq!(facets.len(), 1);
+    let group = facets
+        .get("group")
+        .expect("wildcard must expand from the executed settings snapshot");
+    assert_eq!(group.len(), 1);
+    assert_eq!(group[0].path, "new");
+    assert_eq!(group[0].count, 1);
 }

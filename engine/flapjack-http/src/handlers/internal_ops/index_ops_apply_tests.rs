@@ -1,5 +1,34 @@
 use super::*;
 
+#[tokio::test]
+async fn replicated_clear_preserves_every_index_resource() {
+    let tmp = TempDir::new().unwrap();
+    let manager = IndexManager::new(tmp.path());
+    let tenant = "replicated-clear-resources";
+    seed_document(&manager, tenant, "old", "cobalt").await;
+    let path = tmp.path().join(tenant).join("future-resource.json");
+    std::fs::write(&path, b"{\"keep\":true}").unwrap();
+    let mut positions = load_tenant_positions(&manager, tenant).unwrap();
+    let clear = clear_op(4, 2_000, "node-a", tenant);
+    apply_replicated_index_op(&manager, tenant, &mut positions, &clear)
+        .await
+        .unwrap();
+    assert_eq!(manager.tenant_doc_count(tenant), Some(0));
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"keep\":true}");
+    seed_document(&manager, tenant, "after", "new").await;
+    manager.graceful_shutdown().await;
+    drop(manager);
+    let manager = IndexManager::new(tmp.path());
+    let mut positions = load_tenant_positions(&manager, tenant).unwrap();
+    apply_replicated_index_op(&manager, tenant, &mut positions, &clear)
+        .await
+        .unwrap();
+    assert!(document_exists(&manager, tenant, "after"));
+    assert!(!document_exists(&manager, tenant, "old"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"keep\":true}");
+    manager.graceful_shutdown().await;
+}
+
 fn index_op(
     seq: u64,
     timestamp_ms: u64,

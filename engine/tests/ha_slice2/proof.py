@@ -13,6 +13,7 @@ from move_back_cases import MoveBackCases
 from end_check_cases import EndCheckCases
 from registration_cases import RegistrationCases
 from promotion_cases import PromotionCases
+from snapshot_policy_cases import SnapshotPolicyCases
 from step1_probe import api, request
 
 
@@ -20,7 +21,7 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
     safety_stop = None
     preserved_cases = []
 

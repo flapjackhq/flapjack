@@ -160,6 +160,7 @@ pub const DEFAULT_RELEVANCY_STRICTNESS: u32 = 100;
 #[derive(Clone, Copy)]
 pub struct SearchOptions<'a> {
     // Core controls
+    pub geo: Option<&'a crate::query::geo::GeoParams>,
     pub filter: Option<&'a crate::types::Filter>,
     pub sort: Option<&'a crate::types::Sort>,
     pub limit: usize,
@@ -241,6 +242,7 @@ impl<'a> Default for SearchOptions<'a> {
     /// TODO: Document SearchOptions.default.
     fn default() -> Self {
         SearchOptions {
+            geo: None,
             filter: None,
             sort: None,
             limit: 20,
@@ -321,6 +323,7 @@ pub struct Index {
     converter: Arc<DocumentConverter>,
     budget: Arc<MemoryBudget>,
     searchable_paths_cache: std::sync::RwLock<Option<Vec<String>>>,
+    pub(crate) settings_snapshot_lock: std::sync::RwLock<()>,
     ranking_columns: Arc<manager::RankingColumnsCache>,
 }
 
@@ -659,6 +662,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
@@ -691,6 +695,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
@@ -771,6 +776,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }
@@ -801,6 +807,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
     }

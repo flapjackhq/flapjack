@@ -9,15 +9,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::instrument::WithSubscriber;
 
 pub(in crate::handlers) mod payload_merge;
 mod replica_forwarding;
+mod replica_population;
+pub(crate) use replica_population::recover_settings_tasks;
 
 use self::payload_merge::{log_embedder_changes, merge_settings_payload};
 use self::replica_forwarding::forward_settings_to_replicas;
 use super::replicas::{
     clear_removed_replica_primary_links, is_virtual_settings_only_index,
-    persist_replica_primary_links, standard_replicas_for_primary,
+    persist_replica_primary_links,
 };
 use super::AppState;
 use crate::error_response::HandlerError;
@@ -28,18 +31,14 @@ use crate::security_audit::{
 use flapjack::index::{
     replica::{validate_replicas, ReplicaEntry},
     settings::{IndexMode, IndexSettings, SemanticSearchSettings},
-    SearchOptions,
 };
 use flapjack::validate_index_name;
-
-const FACET_REINDEX_SCAN_PAGE_SIZE: usize = 1000;
-const FACET_REINDEX_WRITE_BATCH_SIZE: usize = 250;
 
 /// Deserializable payload for the `POST /1/indexes/{indexName}/settings` endpoint.
 ///
 /// All fields are optional; only supplied fields are merged into the existing `IndexSettings`.
 /// Unrecognized keys are captured in `other` via `#[serde(flatten)]` and reported as unsupported.
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SetSettingsRequest {
     #[serde(rename = "attributesForFaceting")]
     pub attributes_for_faceting: Option<Vec<String>>,
@@ -382,98 +381,14 @@ pub(in crate::handlers) fn validate_exact_index_settings(
         .map_err(|error| error.to_string())
 }
 
-/// TODO: Document collect_index_documents.
-fn collect_index_document_ids(
-    state: &AppState,
-    index_name: &str,
-) -> Result<Vec<String>, HandlerError> {
-    let mut object_ids = Vec::new();
-    let mut offset = 0usize;
-
-    loop {
-        let result = state
-            .manager
-            .search_with_options(
-                index_name,
-                "",
-                &SearchOptions {
-                    limit: FACET_REINDEX_SCAN_PAGE_SIZE,
-                    offset,
-                    ..Default::default()
-                },
-            )
-            .map_err(|error| HandlerError::from(error.to_string()))?;
-
-        if result.documents.is_empty() {
-            break;
-        }
-
-        offset += result.documents.len();
-        object_ids.extend(
-            result
-                .documents
-                .into_iter()
-                .map(|scored| scored.document.id),
-        );
-
-        if offset >= result.total {
-            break;
-        }
-    }
-
-    Ok(object_ids)
-}
-
-/// TODO: Document rebuild_documents_for_updated_faceting.
 async fn rebuild_documents_for_updated_faceting(
     state: &AppState,
     index_name: &str,
+    settings: &IndexSettings,
 ) -> Result<(), HandlerError> {
-    // Snapshot object IDs first, then reload documents in bounded batches so a
-    // settings update cannot buffer the full index payload in request memory.
-    let object_ids = collect_index_document_ids(state, index_name)?;
-    if object_ids.is_empty() {
-        return Ok(());
-    }
-
-    for object_id_batch in object_ids.chunks(FACET_REINDEX_WRITE_BATCH_SIZE) {
-        let mut documents = Vec::with_capacity(object_id_batch.len());
-        for object_id in object_id_batch {
-            // A concurrent delete can remove a document after the ID snapshot
-            // but before the rebuild pass; skipping it keeps the rebuild safe.
-            if let Some(document) = state
-                .manager
-                .get_document(index_name, object_id)
-                .map_err(|error| HandlerError::from(error.to_string()))?
-            {
-                documents.push(document);
-            }
-        }
-
-        if documents.is_empty() {
-            continue;
-        }
-
-        let task = state
-            .manager
-            .add_documents_for_replication(index_name, documents)
-            .map_err(|error| HandlerError::from(error.to_string()))?;
-        super::internal_ops::wait_for_durable_replication_task(
-            &state.manager,
-            index_name,
-            "settings faceting rebuild",
-            &task.id,
-        )
-        .await
-        .map_err(HandlerError::from)?;
-    }
-
+    let task = state.manager.rebuild_facets(index_name, settings.clone())?;
+    state.manager.wait_for_facet_rebuild(&task.id).await?;
     Ok(())
-}
-
-pub(in crate::handlers) struct ExactSettingsApplication {
-    pub faceting_reindex_required: bool,
-    pub is_virtual_settings_only: bool,
 }
 
 /// Persist one complete settings snapshot and apply its semantic side effects
@@ -483,7 +398,7 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     index_name: &str,
     settings: &IndexSettings,
     ensure_faceting_on_exact_reapply: bool,
-) -> Result<ExactSettingsApplication, HandlerError> {
+) -> Result<(), HandlerError> {
     let validated_replicas =
         validate_exact_index_settings(index_name, settings).map_err(HandlerError::bad_request)?;
     let index_path = state.manager.base_path.join(index_name);
@@ -519,6 +434,10 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     persist_replica_primary_links(state, index_name, &validated_replicas)
         .map_err(|error| HandlerError::from(error.to_string()))?;
 
+    if faceting_reindex_required && !is_virtual_settings_only {
+        rebuild_documents_for_updated_faceting(state, index_name, settings).await?;
+    }
+
     save_settings(settings, &settings_path)?;
     state.manager.invalidate_settings_cache(index_name);
     state.manager.invalidate_facet_cache(index_name);
@@ -526,14 +445,7 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     #[cfg(feature = "vector-search")]
     state.embedder_store.invalidate(index_name);
 
-    if faceting_reindex_required && !is_virtual_settings_only {
-        rebuild_documents_for_updated_faceting(state, index_name).await?;
-    }
-
-    Ok(ExactSettingsApplication {
-        faceting_reindex_required,
-        is_virtual_settings_only,
-    })
+    Ok(())
 }
 
 /// Parse an optional boolean query parameter, defaulting to `false` when absent.
@@ -561,18 +473,25 @@ struct SettingsMutationPlan {
 }
 
 async fn persist_settings_mutation(
-    state: &Arc<AppState>,
+    state: &AppState,
     index_name: &str,
     settings_path: &Path,
     plan: SettingsMutationPlan,
-) -> Result<(StatusCode, Json<SetSettingsResponse>), HandlerError> {
+) -> Result<(), HandlerError> {
     debug_assert_eq!(
         settings_path,
         settings_file_path(&state.manager.base_path, index_name)
     );
-    let exact_application =
-        apply_exact_index_settings_no_oplog(state, index_name, &plan.settings, false).await?;
+    apply_exact_index_settings_no_oplog(state, index_name, &plan.settings, false).await?;
 
+    finish_settings_mutation(state, index_name, plan).await
+}
+
+async fn finish_settings_mutation(
+    state: &AppState,
+    index_name: &str,
+    plan: SettingsMutationPlan,
+) -> Result<(), HandlerError> {
     if plan.forward_to_replicas {
         forward_settings_to_replicas(
             state,
@@ -580,18 +499,7 @@ async fn persist_settings_mutation(
             plan.attributes_for_faceting_provided,
             plan.query_languages_provided,
         )
-        .map_err(|error| HandlerError::from(error.to_string()))?;
-    }
-
-    if exact_application.faceting_reindex_required
-        && !exact_application.is_virtual_settings_only
-        && plan.forward_to_replicas
-    {
-        for replica_name in standard_replicas_for_primary(state, index_name)
-            .map_err(|error| HandlerError::from(error.to_string()))?
-        {
-            rebuild_documents_for_updated_faceting(state, &replica_name).await?;
-        }
+        .await?;
     }
 
     state
@@ -603,21 +511,76 @@ async fn persist_settings_mutation(
         )
         .await
         .map_err(HandlerError::internal)?;
-    let noop_task = state
-        .manager
-        .make_noop_task(index_name)
-        .map_err(|error| HandlerError::from(error.to_string()))?;
-    let response = SetSettingsResponse {
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        task_id: noop_task.numeric_id,
-        unsupported_params: (!plan.unsupported.is_empty()).then_some(plan.unsupported),
-    };
-    let status = if response.unsupported_params.is_some() {
-        StatusCode::MULTI_STATUS
-    } else {
-        StatusCode::OK
-    };
-    Ok((status, Json(response)))
+    Ok(())
+}
+
+fn settings_mutation_targets(
+    state: &AppState,
+    index: &str,
+    next: &IndexSettings,
+) -> Result<Vec<String>, HandlerError> {
+    let previous = load_settings_or_default(&settings_file_path(&state.manager.base_path, index))?;
+    let mut targets = vec![index.to_owned()];
+    for settings in [&previous, next] {
+        for replica in validate_replicas(index, settings.replicas.as_deref().unwrap_or_default())? {
+            targets.push(replica.name().to_owned());
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
+}
+
+fn background_settings_error(error: HandlerError) -> flapjack::FlapjackError {
+    match error {
+        HandlerError::Core(error) => error,
+        HandlerError::Custom { message, .. } | HandlerError::Coded { message, .. } => {
+            flapjack::FlapjackError::Io(message)
+        }
+    }
+}
+
+fn settings_mutation_plan(
+    state: &AppState,
+    index_name: &str,
+    payload: SetSettingsRequest,
+    forward_to_replicas: bool,
+) -> Result<SettingsMutationPlan, HandlerError> {
+    let index_path = state.manager.base_path.join(index_name);
+    match std::fs::metadata(&index_path) {
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(HandlerError::internal("index path is not a directory"))
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(HandlerError::internal(error))
+        }
+        _ => {}
+    }
+    if payload.relevancy_strictness.is_some() && !is_virtual_settings_only_index(state, index_name)
+    {
+        return Err(HandlerError::bad_request(
+            "relevancyStrictness can only be set on virtual replica indices",
+        ));
+    }
+    let unsupported = unsupported_settings_params(&payload);
+    let attributes_for_faceting_provided = payload.attributes_for_faceting.is_some();
+    let query_languages_provided = payload.query_languages.is_some();
+    let mut settings =
+        load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))?;
+    let previous = settings.clone();
+    merge_settings_payload(&mut settings, payload, index_name)
+        .map_err(|(status, message)| HandlerError::Custom { status, message })?;
+    settings.restore_redacted_response_secrets(&previous);
+    let replicas =
+        validate_exact_index_settings(index_name, &settings).map_err(HandlerError::bad_request)?;
+    replica_population::validate_standard_replica_ownership(state, index_name, &replicas)?;
+    Ok(SettingsMutationPlan {
+        settings,
+        unsupported,
+        forward_to_replicas,
+        attributes_for_faceting_provided,
+        query_languages_provided,
+    })
 }
 
 /// Update the settings for the specified index.
@@ -644,55 +607,89 @@ pub async fn set_settings(
     Json(payload): Json<SetSettingsRequest>,
 ) -> Result<impl IntoResponse, HandlerError> {
     let changed_fields = settings_changed_fields(&payload);
-    let is_virtual_settings_only = is_virtual_settings_only_index(&state, &index_name);
-    if payload.relevancy_strictness.is_some() && !is_virtual_settings_only {
-        return Err(HandlerError::bad_request(
-            "relevancyStrictness can only be set on virtual replica indices".to_string(),
-        ));
-    }
-
-    let forward_to_replicas = parse_bool_query_param(&query_params, "forwardToReplicas")?;
-    let settings_path = settings_file_path(&state.manager.base_path, &index_name);
-    let unsupported = unsupported_settings_params(&payload);
-    let attributes_for_faceting_provided = payload.attributes_for_faceting.is_some();
-    let query_languages_provided = payload.query_languages.is_some();
-    let mut settings = load_settings_or_default(&settings_path)?;
-    let previous_settings = settings.clone();
-    let old_embedders = settings.embedders.clone();
-
-    let _validated_replicas = merge_settings_payload(&mut settings, payload, &index_name)
-        .map_err(|(status, message)| HandlerError::Custom { status, message })?;
-    let audit_target = Target::index_settings(&AuditIndexName::from_validated(&index_name));
-    settings.restore_redacted_response_secrets(&previous_settings);
-    settings
-        .validate_embedders()
-        .map_err(HandlerError::bad_request)?;
-    log_embedder_changes(&old_embedders, &settings);
-    let mutation_result = persist_settings_mutation(
-        &state,
-        &index_name,
-        &settings_path,
-        SettingsMutationPlan {
-            settings,
-            unsupported,
-            forward_to_replicas,
-            attributes_for_faceting_provided,
-            query_languages_provided,
-        },
-    )
-    .await;
-    let outcome = if mutation_result.is_ok() {
-        Outcome::Success
-    } else {
-        Outcome::Failure
+    let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
+    let plan = settings_mutation_plan(&state, &index_name, payload.clone(), forward)?;
+    // Link creation and removal also affect replicas when forwarding is off.
+    let targets = settings_mutation_targets(&state, &index_name, &plan.settings)?;
+    let epochs = targets
+        .into_iter()
+        .map(|name| {
+            state
+                .manager
+                .observe_index_epoch(&name)
+                .map(|epoch| (name, epoch))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let unsupported = plan.unsupported.clone();
+    let recoverable = payload.replicas.as_ref().is_some_and(|entries| {
+        !flapjack::index::replica::standard_replica_names(entries).is_empty()
+    });
+    let intent = replica_population::SettingsMutationIntent {
+        index: index_name.clone(),
+        payload,
+        forward,
+        epochs,
     };
-    emit_set_settings_action(
-        Actor::admin_api_key(),
-        audit_target,
-        outcome,
-        changed_fields,
-        None,
-    );
+    let durable_intent = serde_json::to_value(&intent).map_err(HandlerError::internal)?;
+    let worker_state = Arc::clone(&state);
+    let audit_target = Target::index_settings(&AuditIndexName::from_validated(&index_name));
+    let worker_audit_target = audit_target.clone();
+    let worker_changed_fields = changed_fields.clone();
+    let operation = move |copy_task| {
+        async move {
+            let result =
+                replica_population::execute_settings_mutation(&worker_state, intent, copy_task)
+                    .await;
+            emit_set_settings_action(
+                Actor::admin_api_key(),
+                worker_audit_target,
+                if result.is_ok() {
+                    Outcome::Success
+                } else {
+                    Outcome::Failure
+                },
+                worker_changed_fields,
+                None,
+            );
+            result
+        }
+        .with_current_subscriber()
+    };
+    let admitted = if recoverable {
+        state
+            .manager
+            .enqueue_recoverable_settings_operation(&index_name, durable_intent, |id| {
+                operation(Some(id))
+            })
+    } else {
+        state
+            .manager
+            .enqueue_index_operation(&index_name, operation(None))
+    };
+    let mutation_result = admitted
+        .map(|task| {
+            let response = SetSettingsResponse {
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                task_id: task.numeric_id,
+                unsupported_params: (!unsupported.is_empty()).then_some(unsupported),
+            };
+            let status = if response.unsupported_params.is_some() {
+                StatusCode::MULTI_STATUS
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(response))
+        })
+        .map_err(HandlerError::from);
+    if mutation_result.is_err() {
+        emit_set_settings_action(
+            Actor::admin_api_key(),
+            audit_target,
+            Outcome::Failure,
+            changed_fields,
+            None,
+        );
+    }
     mutation_result
 }
 

@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Overview } from './Overview'
 
@@ -82,7 +81,7 @@ function createWrapper() {
 
   return ({ children }: { children: React.ReactNode }) => (
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>{children}</MemoryRouter>
+      <MemoryRouter>{children}</MemoryRouter>
     </QueryClientProvider>
   )
 }
@@ -102,7 +101,7 @@ function createRoutedWrapper() {
 
   return ({ children }: { children: React.ReactNode }) => (
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={['/overview']}>
+      <MemoryRouter initialEntries={['/overview']}>
         <Routes>
           <Route path="/overview" element={children} />
           <Route path="/index/:indexName" element={<IndexRouteProbe />} />

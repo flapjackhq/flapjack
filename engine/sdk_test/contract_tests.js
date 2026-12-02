@@ -1,3 +1,4 @@
+import { assertClearPreservesResources } from './lib/clear-resources.js';
 import { createFlapjackClient, FLAPJACK_ADMIN_KEY, FLAPJACK_URL } from './lib/flapjack-client.js';
 import {
   createTestRunner,
@@ -14,7 +15,14 @@ const {
   waitForObject,
   waitForIndexMissing,
   cleanupIndexes,
+  waitForTaskPublication,
 } = bindClientHelpers(client);
+
+async function setSettingsAndWait(params) {
+  const result = await client.setSettings(params);
+  await waitForTaskPublication(params.indexName, result.taskID);
+  return result;
+}
 
 async function cleanup() {
   await cleanupIndexes([TEST_INDEX, BROWSE_TEST_INDEX]);
@@ -48,6 +56,15 @@ test('saveObject preserves body objectID and replaces the same record', async ()
     const saved = await client.saveObject({ indexName, body: { name: 'auto' } });
     const retry = await client.saveObject({ indexName, body: { name: 'auto' } });
     if (!saved.objectID || saved.objectID !== retry.objectID) throw new Error('ID-less retry must retain a stable generated ID');
+  } finally {
+    await cleanupIndexes([indexName]);
+  }
+});
+
+test('clearObjects preserves rules, synonyms and settings', async () => {
+  const indexName = `${TEST_INDEX}_clear_resources`;
+  try {
+    await assertClearPreservesResources(client, indexName, waitForTaskPublication);
   } finally {
     await cleanupIndexes([indexName]);
   }
@@ -226,7 +243,7 @@ test('POST /1/indexes/{indexName}/query - text search', async () => {
 });
 
 test('POST /1/indexes/{indexName}/query - filters', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       attributesForFaceting: ['category']
@@ -323,7 +340,7 @@ test('facetFilters negate values and preserve escaped minus signs', async () => 
 });
 
 test('POST /1/indexes/{indexName}/query - facets', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       attributesForFaceting: ['category']
@@ -516,7 +533,7 @@ test('GET /1/indexes - list indices', async () => {
 });
 
 test('POST /1/indexes/{indexName}/settings - set settings', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       attributesForFaceting: ['brand', 'category'],
@@ -541,7 +558,7 @@ test('GET /1/indexes/{indexName}/settings - get settings', async () => {
 });
 
 test('POST /1/indexes/{indexName}/facets/{facetName}/query - facet search', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       attributesForFaceting: ['searchable(brand)']
@@ -588,7 +605,7 @@ test('POST /1/indexes/{indexName}/facets/{facetName}/query - facet search', asyn
 // =========================================================================
 
 test('PUT/GET settings - numericAttributesForFiltering round-trip', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       numericAttributesForFiltering: ['price', 'rating']
@@ -611,7 +628,7 @@ test('PUT/GET settings - numericAttributesForFiltering round-trip', async () => 
 });
 
 test('PUT/GET settings - searchableAttributes with unordered() round-trip', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       searchableAttributes: ['unordered(name)', 'brand', 'unordered(description)']
@@ -630,7 +647,7 @@ test('PUT/GET settings - searchableAttributes with unordered() round-trip', asyn
   }
 
   // Restore
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       searchableAttributes: ['name', 'description']
@@ -639,7 +656,7 @@ test('PUT/GET settings - searchableAttributes with unordered() round-trip', asyn
 });
 
 test('PUT/GET settings - allowCompressionOfIntegerArray round-trip', async () => {
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       allowCompressionOfIntegerArray: true
@@ -652,7 +669,7 @@ test('PUT/GET settings - allowCompressionOfIntegerArray round-trip', async () =>
   }
 
   // Set to false and verify
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       allowCompressionOfIntegerArray: false
@@ -787,7 +804,7 @@ test('camelCase oneWaySynonym accepts the classic client body and stays directed
 
 test('Search response - InstantSearch-compatible shape (hits, facets, pagination, highlighting)', async () => {
   // Ensure we have data and faceting configured
-  await client.setSettings({
+  await setSettingsAndWait({
     indexName: TEST_INDEX,
     indexSettings: {
       attributesForFaceting: ['brand', 'category'],

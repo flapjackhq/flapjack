@@ -2095,9 +2095,10 @@ fn accepted_meilisearch_spool_preserves_and_translates_native_synonym_payload() 
     assert_eq!(
         serde_json::to_value(&translated.bundle.synonyms[0]).unwrap(),
         json!({
-            "type": "synonym",
+            "type": "onewaysynonym",
             "objectID": stable_id,
-            "synonyms": ["url", "https://search.example/synonym", "address"]
+            "input": "url",
+            "synonyms": ["https://search.example/synonym", "address"]
         })
     );
 }
@@ -2220,8 +2221,8 @@ fn orphan_synonym_stable_id_sidecar_without_value_pages_is_manifest_corrupt() {
 #[test]
 fn accepted_meilisearch_spool_translates_synonym_with_no_alternatives() {
     // Meilisearch accepts an input mapped to an empty alternatives list, and the
-    // translated Algolia synonym is then the input word alone. Capture and replay
-    // must keep that provider behavior instead of rejecting the payload.
+    // translated one-way synonym is a no-op. Capture and replay must preserve
+    // that provider behavior instead of rejecting the payload.
     let stable_id = "meilisearch:synonym:saw";
     let native_payload = json!({ "saw": [] });
     let source_record =
@@ -2258,9 +2259,10 @@ fn accepted_meilisearch_spool_translates_synonym_with_no_alternatives() {
     assert_eq!(
         serde_json::to_value(&translated.bundle.synonyms[0]).unwrap(),
         json!({
-            "type": "synonym",
+            "type": "onewaysynonym",
             "objectID": stable_id,
-            "synonyms": ["saw"]
+            "input": "saw",
+            "synonyms": []
         })
     );
 }

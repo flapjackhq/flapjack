@@ -206,3 +206,130 @@ async fn algolia_replica_modifiers_without_custom_ranking() {
 async fn algolia_replica_modifiers_multiple_fields() {
     assert_phase("standard_multiple_fields", false).await;
 }
+
+async fn assert_geo_builtin_reference(label: &str, density_policy: bool) {
+    let reference: Value =
+        serde_json::from_str(include_str!("algolia_geo_builtin_reference.json")).unwrap();
+    let phase = reference["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"] == label)
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let state = make_basic_search_state(&tmp);
+    let settings = serde_json::from_value(phase["settings"].clone()).unwrap();
+    let name = "geo-builtin-reference";
+    state.manager.create_tenant(name).unwrap();
+    save_index_settings(&state, name, &settings);
+    let documents = (0..2401).map(|i| {
+        let row = if label.starts_with("geo") {
+            json!({"objectID":format!("g{i:04}"), "title":if label == "geo_typo" && i>=1200 {"anchro"} else {"anchor"}, "bucket":if i%2==0 {"even"} else {"odd"},
+                "_geoloc":{"lat":if i<1200 {20.0+i as f64*0.001} else {(2401-i) as f64*0.001},"lng":0}})
+        } else {
+            json!({"objectID":format!("b{i:04}"),"title":if i<2200 {"quiet".to_string()} else {format!("anchor {}", "padding ".repeat(100))},
+                "description":if i<2200 {"anchor"} else {"quiet"},"bucket":if i%2==0 {"even"} else {"odd"}})
+        };
+        Document::from_json(&row).unwrap()
+    }).collect();
+    state
+        .manager
+        .add_documents_sync(name, documents)
+        .await
+        .unwrap();
+    let app = search_router(state);
+    for case in phase["cases"].as_array().unwrap() {
+        let automatic = matches!(case["label"].as_str(), Some("automatic" | "minimum_radius"));
+        if automatic != density_policy {
+            continue;
+        }
+        // Automatic-radius parity is tracked separately at flapjack-uxjg.
+        // Preserve the existing density policy, evaluated over all matches.
+        let total = if density_policy {
+            json!(if case["label"] == "minimum_radius" {
+                1201
+            } else {
+                1000
+            })
+        } else {
+            case["total"].clone()
+        };
+        let response = post_search(&app, name, case["searchParams"].clone(), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["nbHits"], total, "{label}/{} count", case["label"]);
+        let expected: Vec<String> = serde_json::from_value(case["ids"].clone()).unwrap();
+        assert_eq!(hit_ids(&body), expected, "{label}/{} order", case["label"]);
+        if density_policy {
+            let (even, odd, radius) = if case["label"] == "minimum_radius" {
+                (601, 600, "150000")
+            } else {
+                (500, 500, "111194")
+            };
+            assert_eq!(body["facets"], json!({"bucket":{"even":even,"odd":odd}}));
+            assert_eq!(body["automaticRadius"], radius);
+        } else if let Some(facets) = case.get("facets") {
+            assert_eq!(&body["facets"], facets, "{label}/{} facets", case["label"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn algolia_global_ranking_geo_before_retention() {
+    assert_geo_builtin_reference("geo", false).await;
+}
+#[tokio::test]
+async fn algolia_global_ranking_builtin_before_retention() {
+    assert_geo_builtin_reference("builtin", false).await;
+}
+
+#[tokio::test]
+async fn geo_density_policy_counts_and_facets_all_matches() {
+    assert_geo_builtin_reference("geo", true).await;
+}
+
+#[tokio::test]
+async fn algolia_global_ranking_geo_preserves_typo_priority() {
+    assert_geo_builtin_reference("geo_typo", false).await;
+}
+
+#[tokio::test]
+async fn algolia_builtin_controls_keep_exact_formula_order() {
+    let reference: Value =
+        serde_json::from_str(include_str!("algolia_builtin_controls.json")).unwrap();
+    for phase in reference["phases"].as_array().unwrap() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_basic_search_state(&tmp);
+        let name = "builtin-control";
+        state.manager.create_tenant(name).unwrap();
+        let settings = serde_json::from_value(phase["settings"].clone()).unwrap();
+        save_index_settings(&state, name, &settings);
+        state
+            .manager
+            .add_documents_sync(
+                name,
+                phase["documents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| Document::from_json(d).unwrap())
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let app = search_router(state);
+        for case in phase["cases"].as_array().unwrap() {
+            let response = post_search(&app, name, case["searchParams"].clone(), None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response).await;
+            assert_eq!(body["nbHits"], case["total"]);
+            assert_eq!(
+                json!(hit_ids(&body)),
+                case["ids"],
+                "{}/{}",
+                phase["label"],
+                case["label"]
+            );
+        }
+    }
+}

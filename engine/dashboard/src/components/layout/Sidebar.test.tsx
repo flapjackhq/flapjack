@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture';
 import { Sidebar } from './Sidebar';
 
 vi.mock('@/hooks/useIndexes', () => ({
@@ -33,7 +32,7 @@ describe('Sidebar', () => {
     } as unknown as ReturnType<typeof useIndexes>);
 
     render(
-      <MemoryRouter initialEntries={['/overview']} future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter initialEntries={['/overview']}>
         <Sidebar />
       </MemoryRouter>,
     );
@@ -90,7 +89,7 @@ describe('Sidebar', () => {
     } as unknown as ReturnType<typeof useIndexes>);
 
     render(
-      <MemoryRouter initialEntries={['/index/idx-1']} future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter initialEntries={['/index/idx-1']}>
         <Sidebar />
       </MemoryRouter>,
     );
@@ -106,7 +105,7 @@ describe('Sidebar', () => {
     } as unknown as ReturnType<typeof useIndexes>);
 
     render(
-      <MemoryRouter initialEntries={['/']} future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter initialEntries={['/']}>
         <Sidebar />
       </MemoryRouter>,
     );
@@ -122,7 +121,7 @@ describe('Sidebar', () => {
     } as unknown as ReturnType<typeof useIndexes>);
 
     render(
-      <MemoryRouter initialEntries={['/overview/']} future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter initialEntries={['/overview/']}>
         <Sidebar />
       </MemoryRouter>,
     );
@@ -138,7 +137,7 @@ describe('Sidebar', () => {
     } as unknown as ReturnType<typeof useIndexes>);
 
     render(
-      <MemoryRouter initialEntries={['/index/idx-10/settings']} future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter initialEntries={['/index/idx-10/settings']}>
         <Sidebar />
       </MemoryRouter>,
     );
@@ -156,7 +155,7 @@ describe('Sidebar', () => {
     } as unknown as ReturnType<typeof useIndexes>);
 
     render(
-      <MemoryRouter initialEntries={['/overview']} future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter initialEntries={['/overview']}>
         <Sidebar onClose={onClose} />
       </MemoryRouter>,
     );

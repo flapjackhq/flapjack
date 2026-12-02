@@ -160,7 +160,7 @@ class ProtocolCases:
         writer=self.engine()
         self.assertEqual(self.batch(writer,[{'objectID':'scheduled','marker':'accepted'}])[0],200)
         follower=self.engine('scheduled-follower',promote=False,
-            extra_env={'FLAPJACK_SNAPSHOT_INTERVAL':'1'})
+            extra_env={'FLAPJACK_SNAPSHOT_INTERVAL':'1', 'FLAPJACK_HA_SNAPSHOT_MAX_AGE_SECS':'1'})
         deadline=time.monotonic()+20
         notes=[]
         while time.monotonic()<deadline:

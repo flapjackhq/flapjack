@@ -11,6 +11,7 @@ use tower::ServiceExt;
 
 fn settings_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/1/task/:task_id", get(crate::handlers::tasks::get_task))
         .route(
             "/1/indexes/:indexName/settings",
             get(get_settings).post(set_settings),
@@ -23,6 +24,44 @@ async fn post_settings(app: &Router, body: &str) -> axum::http::Response<Body> {
 }
 
 async fn post_json(app: &Router, uri: &str, body: &str) -> axum::http::Response<Body> {
+    let response = post_json_unsettled(app, uri, body).await;
+    if !uri.contains("/settings") || !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    if let Some(task) = body["taskID"].as_i64() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/1/task/{task}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if status["status"] == "published" {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("settings task must finish before checking its effects");
+    }
+    axum::http::Response::from_parts(parts, Body::from(bytes))
+}
+
+async fn post_json_unsettled(app: &Router, uri: &str, body: &str) -> axum::http::Response<Body> {
     app.clone()
         .oneshot(
             Request::builder()
@@ -513,7 +552,7 @@ async fn test_set_settings_reindexes_existing_documents_for_facets_across_batche
     let index_name = "facet_reindex_batches_idx";
 
     state.manager.create_tenant(index_name).unwrap();
-    let docs = (0..1001)
+    let docs = (0..4097)
         .map(|i| flapjack::Document {
             id: format!("{i}"),
             fields: HashMap::from([
@@ -548,8 +587,8 @@ async fn test_set_settings_reindexes_existing_documents_for_facets_across_batche
     )
     .await;
 
-    assert_eq!(search["nbHits"], 1001);
-    assert_eq!(search["facets"]["tags"]["breakfast"], 1001);
+    assert_eq!(search["nbHits"], 4097);
+    assert_eq!(search["facets"]["tags"]["breakfast"], 4097);
 }
 
 /// Verify that embedder configuration is persisted to `settings.json` on disk.
@@ -1046,6 +1085,7 @@ fn replica_sync_router(state: Arc<AppState>) -> Router {
     use axum::routing::{get, post};
     crate::router::app_id_layer(
         Router::new()
+            .route("/1/task/:task_id", get(crate::handlers::tasks::get_task))
             .route(
                 "/1/indexes/:indexName/settings",
                 get(get_settings).post(set_settings),
@@ -1074,10 +1114,404 @@ fn replica_sync_router(state: Arc<AppState>) -> Router {
             )
             .route(
                 "/1/indexes/:indexName",
-                post(crate::handlers::objects::add_record_auto_id),
+                post(crate::handlers::objects::add_record_auto_id)
+                    .delete(crate::handlers::indices::delete_index),
             )
             .with_state(state),
     )
+}
+
+/// Algolia replaces existing destination records, preserves its settings, and
+/// publishes the primary task only after every newly linked replica is complete.
+#[tokio::test]
+async fn linking_populated_standard_replicas_copies_records_and_preserves_settings() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(state.clone());
+    let control: serde_json::Value = serde_json::from_str(include_str!(
+        "settings_tests/algolia_replica_lifecycle.json"
+    ))
+    .unwrap();
+    let records = control["records"].as_array().unwrap();
+    for (index, objects) in [
+        ("source", records.clone()),
+        (
+            "existing",
+            vec![serde_json::json!({"objectID":"foreign","title":"removed"})],
+        ),
+    ] {
+        let requests = objects
+            .into_iter()
+            .map(|body| serde_json::json!({"action":"addObject","body":body}))
+            .collect::<Vec<_>>();
+        let response = post_json(
+            &app,
+            &format!("/1/indexes/{index}/batch"),
+            &serde_json::json!({"requests":requests}).to_string(),
+        )
+        .await;
+        assert!(response.status().is_success());
+    }
+    post_settings_for(
+        &app,
+        "source",
+        r#"{"searchableAttributes":["title"],"attributesForFaceting":["title"]}"#,
+    )
+    .await;
+    post_settings_for(&app, "existing", r#"{"customRanking":["desc(price)"],"searchableAttributes":["price"],"attributesForFaceting":["title"]}"#).await;
+    post_settings_for(
+        &app,
+        "source",
+        r#"{"replicas":["fresh","second","existing"]}"#,
+    )
+    .await;
+    for replica in ["fresh", "second", "existing"] {
+        let result = post_json(
+            &app,
+            &format!("/1/indexes/{replica}/query"),
+            r#"{"query":"","facets":["title"]}"#,
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(result.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            result["nbHits"], 2,
+            "{replica} must have the source records when the task publishes"
+        );
+        let actual = result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["objectID"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = records
+            .iter()
+            .map(|record| record["objectID"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected, "destination records must be replaced");
+        let settings = get_settings_json_for(&app, replica).await;
+        assert_eq!(settings["primary"], "source");
+        if replica == "existing" {
+            let captured = control["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["label"] == "after-link-existing")
+                .unwrap();
+            assert_eq!(
+                result["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| &hit["objectID"])
+                    .collect::<Vec<_>>(),
+                captured["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| &hit["objectID"])
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                settings["customRanking"],
+                serde_json::json!(["desc(price)"])
+            );
+            assert_eq!(
+                settings["searchableAttributes"],
+                serde_json::json!(["price"])
+            );
+            assert_eq!(result["facets"]["title"]["apple"], 1);
+        } else {
+            assert_eq!(
+                settings["searchableAttributes"],
+                serde_json::json!(["title"])
+            );
+        }
+    }
+    state.manager.drain_all_write_queues().await.unwrap();
+}
+
+#[tokio::test]
+async fn populated_replica_unlink_and_primary_deletion_leave_independent_indexes() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(state.clone());
+    put_object_for(&app, "parent", "old", r#"{"title":"old"}"#).await;
+    post_settings_for(&app, "parent", r#"{"replicas":["detached","retained"]}"#).await;
+    post_settings_for(&app, "parent", r#"{"replicas":["retained"]}"#).await;
+    put_object_for(&app, "parent", "later", r#"{"title":"later"}"#).await;
+    assert_eq!(
+        get_object_from(&app, "detached", "old").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_object_from(&app, "detached", "later").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/1/indexes/parent")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for replica in ["detached", "retained"] {
+        assert_eq!(
+            get_object_from(&app, replica, "old").await.status(),
+            StatusCode::OK
+        );
+        assert!(get_settings_json_for(&app, replica)
+            .await
+            .get("primary")
+            .is_none());
+    }
+    assert_eq!(
+        get_object_from(&app, "retained", "later").await.status(),
+        StatusCode::OK
+    );
+    state.manager.drain_all_write_queues().await.unwrap();
+}
+
+/// Drop the runtime after records reach private staging but before publication,
+/// then use the actual startup recovery entry point with the same task ID.
+#[test]
+fn replica_population_restart_keeps_primary_searchable_and_never_exposes_staging() {
+    let tmp = TempDir::new().unwrap();
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let task = first.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        let app = replica_sync_router(state.clone());
+        let requests = (0..513).map(|i| serde_json::json!({"action":"addObject", "body":{"objectID":format!("r-{i}"),"title":"apple","group":i%2}})).collect::<Vec<_>>();
+        let seed = post_json(&app, "/1/indexes/parent/batch", &serde_json::json!({"requests":requests}).to_string()).await;
+        assert!(seed.status().is_success());
+        put_object_for(&app, "child", "foreign", r#"{"title":"old"}"#).await;
+        post_settings_for(&app, "child", r#"{"attributesForFaceting":["group"]}"#).await;
+        let pause = state.manager.pause_replica_population_for_test();
+        let task = accepted_settings_task(&app, "parent", r#"{"replicas":["child","second"]}"#).await;
+        tokio::time::timeout(Duration::from_secs(10), pause.reached()).await.unwrap();
+        let primary = post_search_json(&app, "parent", serde_json::json!({"query":"apple"})).await;
+        assert_eq!(primary["nbHits"], 513);
+        let child = post_search_json(&app, "child", serde_json::json!({"query":""})).await;
+        assert_eq!(child["nbHits"], 1, "the old destination remains published until replacement is complete");
+        assert_eq!(child["hits"][0]["objectID"], "foreign");
+        assert_ne!(state.manager.get_task(&task.to_string()).unwrap().status, flapjack::TaskStatus::Succeeded);
+        // Runtime shutdown cancels the settings future, without its completion
+        // checkpoint: exactly the process-loss boundary recovery must handle.
+        task
+    });
+    first.shutdown_timeout(Duration::from_secs(1));
+    let second = runtime();
+    second.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        state.manager.resume_replica_population_for_test();
+        let reports = crate::server::run_pre_serve_barrier(&state).await.unwrap();
+        assert!(reports.iter().all(|report| report.disposition != flapjack::index::manager::publication::PublicationTargetDisposition::Unavailable), "{reports:?}");
+        assert_eq!(
+            state.manager.get_task(&task.to_string()).unwrap().status,
+            flapjack::TaskStatus::Succeeded
+        );
+        let app = replica_sync_router(state.clone());
+        for name in ["parent", "child", "second"] {
+            let result = post_search_json(
+                &app,
+                name,
+                serde_json::json!({"query":"apple","hitsPerPage":1000,"facets":["group"]}),
+            )
+            .await;
+            assert_eq!(result["nbHits"], 513, "{name}");
+            let actual = result["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["objectID"].as_str().unwrap().to_string())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(actual, (0..513).map(|i| format!("r-{i}")).collect());
+            if name == "child" {
+                assert_eq!(
+                    result["facets"]["group"],
+                    serde_json::json!({"0":257,"1":256})
+                );
+            }
+        }
+        let response = put_object_for(&app, "parent", "later", r#"{"title":"apple"}"#).await;
+        assert!(response.status().is_success());
+        state.manager.drain_all_write_queues().await.unwrap();
+    });
+    second.shutdown_timeout(Duration::from_secs(1));
+    let third = runtime();
+    third.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        let reports = crate::server::run_pre_serve_barrier(&state).await.unwrap();
+        assert!(reports.iter().all(|report| report.disposition != flapjack::index::manager::publication::PublicationTargetDisposition::Unavailable), "{reports:?}");
+        assert_eq!(
+            state.manager.get_task(&task.to_string()).unwrap().status,
+            flapjack::TaskStatus::Succeeded
+        );
+        let app = replica_sync_router(state.clone());
+        for name in ["parent", "child", "second"] {
+            let result = post_search_json(&app, name, serde_json::json!({"query":"apple"})).await;
+            assert_eq!(
+                result["nbHits"], 514,
+                "{name} must remain mutable after publication and restart"
+            );
+        }
+    });
+}
+
+#[test]
+fn queued_replica_link_cannot_resurrect_an_erased_source_after_restart() {
+    let tmp = TempDir::new().unwrap();
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let task = first.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        let app = replica_sync_router(state.clone());
+        put_object_for(&app, "erased_source", "old", r#"{"title":"private"}"#).await;
+        state
+            .manager
+            .enqueue_index_operation("blocker", std::future::pending())
+            .unwrap();
+        let task =
+            accepted_settings_task(&app, "erased_source", r#"{"replicas":["never_created"]}"#)
+                .await;
+        state
+            .manager
+            .delete_tenant(&"erased_source".to_string())
+            .await
+            .unwrap();
+        task
+    });
+    first.shutdown_timeout(Duration::from_secs(1));
+    let second = runtime();
+    second.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        crate::server::run_pre_serve_barrier(&state).await.unwrap();
+        assert!(matches!(
+            state.manager.get_task(&task.to_string()).unwrap().status,
+            flapjack::TaskStatus::Failed(_)
+        ));
+        assert!(!tmp.path().join("erased_source").exists());
+        assert!(!tmp.path().join("never_created").exists());
+        let retained = state.manager.prepare_settings_task_recovery().unwrap();
+        assert!(
+            retained
+                .iter()
+                .find(|record| record.task.numeric_id.to_string() == task)
+                .unwrap()
+                .intent
+                .is_null(),
+            "terminal status must not retain erased settings payloads"
+        );
+    });
+}
+
+/// Reject an owned destination before a background task can overwrite records.
+#[tokio::test]
+async fn linking_a_replica_of_another_primary_is_rejected_before_a_task() {
+    assert_owned_replica_destination_rejected("owned", "attach-other-primary-replica").await;
+}
+
+#[tokio::test]
+async fn ha_startup_refuses_pending_standard_replica_intent_before_replay() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(state.clone());
+    put_object_for(&app, "parent", "one", r#"{"title":"one"}"#).await;
+    state
+        .manager
+        .enqueue_index_operation("blocker", std::future::pending())
+        .unwrap();
+    let task = accepted_settings_task(&app, "parent", r#"{"replicas":["child"]}"#).await;
+    assert!(get_settings_json_for(&app, "parent")
+        .await
+        .get("replicas")
+        .is_none());
+    let error = crate::ha_log::reject_replica_configuration(&state.manager)
+        .expect_err("HA startup must reject accepted replica intents before they can mutate data");
+    assert!(error.to_string().contains("HA slice 1"));
+    assert!(error.to_string().contains("replica"));
+    assert_eq!(
+        state.manager.get_task(&task).unwrap().status,
+        flapjack::TaskStatus::Enqueued
+    );
+    assert!(!tmp.path().join("child").exists());
+    state.manager.drain_all_write_queues().await.unwrap();
+}
+
+#[tokio::test]
+async fn linking_an_existing_primary_is_rejected_before_a_task() {
+    assert_owned_replica_destination_rejected("destination", "attach-index-owning-replicas").await;
+}
+
+async fn assert_owned_replica_destination_rejected(destination: &str, control_label: &str) {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(state.clone());
+    for index in ["source", "owner", "destination"] {
+        put_object_for(&app, index, "kept", r#"{"title":"kept"}"#).await;
+    }
+    post_settings_for(&app, "owner", r#"{"replicas":["owned"]}"#).await;
+    post_settings_for(&app, "destination", r#"{"replicas":["descendant"]}"#).await;
+    let before = state.manager.tenant_tasks_snapshot_for_test("source").len();
+    let response = post_json_unsettled(
+        &app,
+        "/1/indexes/source/settings",
+        &serde_json::json!({"replicas":[destination]}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let controls: serde_json::Value = serde_json::from_str(include_str!(
+        "settings_tests/algolia_replica_lifecycle.json"
+    ))
+    .unwrap();
+    let captured = controls["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["label"] == control_label)
+        .unwrap();
+    assert_eq!(body["message"], captured["error"]["message"]);
+    assert!(body.get("taskID").is_none());
+    assert_eq!(
+        state.manager.tenant_tasks_snapshot_for_test("source").len(),
+        before
+    );
+    assert_eq!(
+        get_object_from(&app, destination, "kept").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_settings_json_for(&app, "owned").await["primary"],
+        "owner"
+    );
+    state.manager.drain_all_write_queues().await.unwrap();
 }
 
 /// POST /1/indexes/{idx}/settings with a custom index name
@@ -1086,17 +1520,7 @@ async fn post_settings_for(
     index_name: &str,
     body: &str,
 ) -> axum::http::Response<Body> {
-    app.clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/1/indexes/{}/settings", index_name))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    post_json(app, &format!("/1/indexes/{index_name}/settings"), body).await
 }
 
 /// Issue a `GET /1/indexes/{index_name}/settings` request and deserialize the response body.
@@ -2010,6 +2434,7 @@ fn replica_sync_router_with_synonyms_rules(state: Arc<AppState>) -> Router {
     use axum::routing::{get, post};
     crate::router::app_id_layer(
         Router::new()
+            .route("/1/task/:task_id", get(crate::handlers::tasks::get_task))
             .route(
                 "/1/indexes/:indexName/settings",
                 get(get_settings).post(set_settings),
@@ -2072,17 +2497,7 @@ async fn post_settings_for_with_forward(
     } else {
         format!("/1/indexes/{}/settings", index_name)
     };
-    app.clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(&uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    post_json(app, &uri, body).await
 }
 
 /// POST a synonyms batch to the named index, optionally appending `?forwardToReplicas=true`.
@@ -2354,6 +2769,7 @@ async fn test_a7_list_indices_shows_replica_metadata() {
     let state = TestStateBuilder::new(&tmp).build_shared();
     let app = crate::router::app_id_layer(
         Router::new()
+            .route("/1/task/:task_id", get(crate::handlers::tasks::get_task))
             .route(
                 "/1/indexes/:indexName/settings",
                 axum::routing::get(get_settings).post(set_settings),
@@ -2862,4 +3278,467 @@ async fn test_rules_batch_rejects_invalid_clear_existing_boolean_value() {
     .await;
 
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn populated_replica_shared_settings_preserve_all_records_and_sort() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    let primary = "settings_primary";
+    let replica = "settings_replica";
+    assert_eq!(
+        post_settings_for(&app, primary, r#"{"replicas":["settings_replica"]}"#)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let docs = (0..4001)
+        .map(|i| flapjack::Document {
+            id: format!("record-{i:04}"),
+            fields: HashMap::from([
+                (
+                    "title".into(),
+                    flapjack::FieldValue::Text("settings control".into()),
+                ),
+                (
+                    "group".into(),
+                    flapjack::FieldValue::Text(if i % 2 == 0 { "even" } else { "odd" }.into()),
+                ),
+                ("rank".into(), flapjack::FieldValue::Integer(i)),
+            ]),
+        })
+        .collect::<Vec<_>>();
+    for index in [primary, replica] {
+        state
+            .manager
+            .add_documents_sync(index, docs.clone())
+            .await
+            .unwrap();
+    }
+    let before = state
+        .manager
+        .tenant_tasks_snapshot_for_test(replica)
+        .into_iter()
+        .map(|task| task.numeric_id)
+        .collect::<std::collections::HashSet<_>>();
+    let response = post_settings_for(&app, replica, r#"{"searchableAttributes":["title"],"attributesForFaceting":["group"],"ranking":["desc(rank)","typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":["desc(rank)"]}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // The captured default-client failure came from seventeen forced commits
+    // for this sub-MiB fixture. Bound the work without a CI wall-clock assertion.
+    let rewrites = state
+        .manager
+        .tenant_tasks_snapshot_for_test(replica)
+        .into_iter()
+        .filter(|task| !before.contains(&task.numeric_id) && task.received_documents > 0)
+        .collect::<Vec<_>>();
+    assert!(
+        rewrites.len() <= 2,
+        "small settings copy must not force a commit per 250 records"
+    );
+    assert_eq!(
+        rewrites
+            .iter()
+            .map(|task| task.received_documents)
+            .sum::<usize>(),
+        4001
+    );
+
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let task = state
+        .manager
+        .get_task(&body["taskID"].as_i64().unwrap().to_string())
+        .unwrap();
+    assert_eq!(task.status, flapjack::types::TaskStatus::Succeeded);
+    let search = post_search_json(
+        &app,
+        replica,
+        serde_json::json!({"query":"settings","facets":["group"],"hitsPerPage":10}),
+    )
+    .await;
+    assert_eq!(search["nbHits"], 4001);
+    assert_eq!(
+        search["facets"]["group"],
+        serde_json::json!({"even":2001,"odd":2000})
+    );
+    let ids = search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["objectID"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        (3991..4001)
+            .rev()
+            .map(|i| format!("record-{i:04}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(state.manager.tenant_doc_count(primary), Some(4001));
+    assert_eq!(
+        state
+            .manager
+            .get_settings(replica)
+            .unwrap()
+            .primary
+            .as_deref(),
+        Some(primary)
+    );
+}
+
+#[tokio::test]
+async fn facet_reindex_streams_large_records_through_one_commit() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    let index = "bounded_facet_reindex";
+    state.manager.create_tenant(index).unwrap();
+    let docs = (0..40)
+        .map(|i| flapjack::Document {
+            id: format!("record-{i:04}"),
+            fields: HashMap::from([
+                ("group".into(), flapjack::FieldValue::Text("all".into())),
+                (
+                    "payload".into(),
+                    flapjack::FieldValue::Text("z".repeat(32768)),
+                ),
+            ]),
+        })
+        .collect::<Vec<_>>();
+    state.manager.add_documents_sync(index, docs).await.unwrap();
+    let before = state
+        .manager
+        .tenant_tasks_snapshot_for_test(index)
+        .into_iter()
+        .map(|t| t.numeric_id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        post_settings_for(&app, index, r#"{"attributesForFaceting":["group"]}"#)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let tasks = state
+        .manager
+        .tenant_tasks_snapshot_for_test(index)
+        .into_iter()
+        .filter(|t| !before.contains(&t.numeric_id) && t.received_documents > 0)
+        .collect::<Vec<_>>();
+    assert!(!tasks.is_empty());
+    assert_eq!(
+        tasks.iter().map(|t| t.received_documents).sum::<usize>(),
+        40
+    );
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the complete streamed rebuild uses one durable commit"
+    );
+    assert_eq!(tasks[0].indexed_documents, 40);
+    assert_eq!(tasks[0].status, flapjack::types::TaskStatus::Succeeded);
+    let search = post_search_json(
+        &app,
+        index,
+        serde_json::json!({"query":"","facets":["group"],"hitsPerPage":0}),
+    )
+    .await;
+    assert_eq!(search["facets"]["group"]["all"], 40);
+}
+
+#[tokio::test]
+async fn facet_reindex_streams_oversized_legacy_record_intact() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    let index = "legacy_facet_batch";
+    state.manager.create_tenant(index).unwrap();
+    let payload = "z".repeat(1024 * 1024 + 1);
+    let docs = ["large", "small"]
+        .into_iter()
+        .map(|id| flapjack::Document {
+            id: id.into(),
+            fields: HashMap::from([
+                ("group".into(), flapjack::FieldValue::Text("legacy".into())),
+                (
+                    "payload".into(),
+                    flapjack::FieldValue::Text(if id == "large" {
+                        payload.clone()
+                    } else {
+                        "small".into()
+                    }),
+                ),
+            ]),
+        })
+        .collect();
+    state.manager.add_documents_sync(index, docs).await.unwrap();
+    let before = state
+        .manager
+        .tenant_tasks_snapshot_for_test(index)
+        .into_iter()
+        .map(|t| t.numeric_id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        post_settings_for(&app, index, r#"{"attributesForFaceting":["group"]}"#)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let tasks = state
+        .manager
+        .tenant_tasks_snapshot_for_test(index)
+        .into_iter()
+        .filter(|t| !before.contains(&t.numeric_id) && t.received_documents > 0)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "legacy records are streamed through one complete commit"
+    );
+    assert!(tasks.iter().all(|t| t.received_documents == 2
+        && t.indexed_documents == 2
+        && t.status == flapjack::types::TaskStatus::Succeeded));
+    let actual = state.manager.get_document(index, "large").unwrap().unwrap();
+    assert_eq!(actual.to_json()["payload"], payload);
+    let search = post_search_json(
+        &app,
+        index,
+        serde_json::json!({"query":"","facets":["group"],"hitsPerPage":0}),
+    )
+    .await;
+    assert_eq!(search["facets"]["group"]["legacy"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_settings_returns_pending_before_slow_durable_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    state.manager.create_tenant("async_facets").unwrap();
+    state
+        .manager
+        .add_documents_sync(
+            "async_facets",
+            vec![flapjack::Document {
+                id: "kept".into(),
+                fields: HashMap::from([(
+                    "group".into(),
+                    flapjack::FieldValue::Text("even".into()),
+                )]),
+            }],
+        )
+        .await
+        .unwrap();
+    let _delay =
+        crate::test_helpers::with_env_var("FLAPJACK_WRITE_QUEUE_TEST_COMMIT_DELAY_MS", "1000");
+    let response = tokio::time::timeout(
+        Duration::from_millis(300),
+        post_json_unsettled(
+            &app,
+            "/1/indexes/async_facets/settings",
+            r#"{"attributesForFaceting":["group"]}"#,
+        ),
+    )
+    .await
+    .expect("settings admission must not await the facet rebuild commit");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let task_id = body["taskID"].as_i64().unwrap().to_string();
+    assert!(matches!(
+        state.manager.get_task(&task_id).unwrap().status,
+        flapjack::types::TaskStatus::Enqueued | flapjack::types::TaskStatus::Processing
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.manager.wait_for_write_durable(&task_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let search = post_search_json(
+        &app,
+        "async_facets",
+        serde_json::json!({"facets":["group"]}),
+    )
+    .await;
+    assert_eq!(search["nbHits"], 1);
+    assert_eq!(search["facets"]["group"], serde_json::json!({"even":1}));
+}
+
+async fn accepted_settings_task(app: &Router, index: &str, payload: &str) -> String {
+    let response = post_json_unsettled(app, &format!("/1/indexes/{index}/settings"), payload).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    body["taskID"].as_i64().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_settings_keeps_complete_search_snapshot_and_orders_concurrent_write() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(state.clone());
+    post_settings_for(&app, "coherent", r#"{"attributesForFaceting":["old"]}"#).await;
+    let document = |group: &str| flapjack::Document {
+        id: "kept".into(),
+        fields: HashMap::from([
+            ("old".into(), flapjack::FieldValue::Text("all".into())),
+            ("group".into(), flapjack::FieldValue::Text(group.into())),
+        ]),
+    };
+    state
+        .manager
+        .add_documents_sync("coherent", vec![document("before")])
+        .await
+        .unwrap();
+    let _delay =
+        crate::test_helpers::with_env_var("FLAPJACK_WRITE_QUEUE_TEST_COMMIT_DELAY_MS", "1000");
+    let task =
+        accepted_settings_task(&app, "coherent", r#"{"attributesForFaceting":["group"]}"#).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if state
+                .manager
+                .tenant_tasks_snapshot_for_test("coherent")
+                .iter()
+                .any(|t| {
+                    t.received_documents > 0 && t.status == flapjack::types::TaskStatus::Processing
+                })
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let during = post_search_json(&app, "coherent", serde_json::json!({"facets":["*"]})).await;
+    assert_eq!(during["nbHits"], 1);
+    assert_eq!(during["facets"], serde_json::json!({"old":{"all":1}}));
+    let update = state
+        .manager
+        .add_documents_for_replication("coherent", vec![document("after")])
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        state.manager.wait_for_facet_rebuild(&task).await.unwrap();
+        state
+            .manager
+            .wait_for_write_durable(&update.id)
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let after = post_search_json(&app, "coherent", serde_json::json!({"facets":["*"]})).await;
+    assert_eq!(after["nbHits"], 1);
+    assert_eq!(after["facets"], serde_json::json!({"group":{"after":1}}));
+}
+
+#[tokio::test]
+async fn queued_settings_compose_and_cannot_resurrect_an_erased_generation() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(state.clone());
+    state.manager.create_tenant("erased").unwrap();
+    state.manager.create_tenant("composed").unwrap();
+    state.manager.create_tenant("erased_replica").unwrap();
+    state.manager.create_tenant("replica_root").unwrap();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let gate = state
+        .manager
+        .enqueue_index_operation("gate", async move {
+            held.await.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let erased =
+        accepted_settings_task(&app, "erased", r#"{"attributesForFaceting":["group"]}"#).await;
+    let replica_task =
+        accepted_settings_task(&app, "replica_root", r#"{"replicas":["erased_replica"]}"#).await;
+    let first =
+        accepted_settings_task(&app, "composed", r#"{"attributesForFaceting":["group"]}"#).await;
+    let second =
+        accepted_settings_task(&app, "composed", r#"{"customRanking":["desc(rank)"]}"#).await;
+    state.manager.delete_tenant(&"erased".into()).await.unwrap();
+    state
+        .manager
+        .delete_tenant(&"erased_replica".into())
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        state
+            .manager
+            .wait_for_facet_rebuild(&gate.id)
+            .await
+            .unwrap();
+        assert!(state.manager.wait_for_facet_rebuild(&erased).await.is_err());
+        assert!(state
+            .manager
+            .wait_for_facet_rebuild(&replica_task)
+            .await
+            .is_err());
+        state.manager.wait_for_facet_rebuild(&first).await.unwrap();
+        state.manager.wait_for_facet_rebuild(&second).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(!tmp.path().join("erased").exists());
+    assert!(!tmp.path().join("erased_replica").exists());
+    let settings = get_settings_json_for(&app, "composed").await;
+    assert_eq!(
+        settings["attributesForFaceting"],
+        serde_json::json!(["group"])
+    );
+    assert_eq!(settings["customRanking"], serde_json::json!(["desc(rank)"]));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/1/task/{erased}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn virtual_facets_follow_the_active_primary_snapshot_without_forwarding() {
+    let temp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&temp).build_shared();
+    let app = replica_sync_router(state.clone());
+    let response = post_settings_for_with_forward(
+        &app,
+        "facet_root",
+        r#"{"replicas":["virtual(facet_view)"],"attributesForFaceting":["old"]}"#,
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let doc = flapjack::Document::from_json(
+        &serde_json::json!({"objectID":"kept","old":"all","group":"new"}),
+    )
+    .unwrap();
+    state
+        .manager
+        .add_documents_sync("facet_root", vec![doc.clone()])
+        .await
+        .unwrap();
+    post_settings_for(&app, "facet_root", r#"{"attributesForFaceting":["group"]}"#).await;
+    state
+        .manager
+        .add_documents_sync("facet_root", vec![doc])
+        .await
+        .unwrap();
+    let result = post_search_json(&app, "facet_view", serde_json::json!({"facets":["*"]})).await;
+    assert_eq!(result["nbHits"], 1);
+    assert_eq!(result["facets"], serde_json::json!({"group":{"new":1}}));
 }

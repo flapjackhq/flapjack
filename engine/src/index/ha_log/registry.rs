@@ -69,6 +69,12 @@ impl IndexRegistration {
 pub(super) struct StoredRegistration {
     pub configuration: IndexRegistration,
     pub generation: String,
+    #[serde(default = "registration_time")]
+    pub registered_at_ms: i64,
+}
+
+fn registration_time() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -156,6 +162,7 @@ impl HaLogConfig {
                     tenant.clone(),
                     StoredRegistration {
                         generation: uuid::Uuid::new_v4().to_string(),
+                        registered_at_ms: registration_time(),
                         configuration: IndexRegistration {
                             tenant_id: tenant.clone(),
                             identity: identity.clone(),
@@ -275,6 +282,7 @@ impl HaLog {
                         StoredRegistration {
                             configuration: upload.registration.read().unwrap().clone(),
                             generation: upload.generation.to_string(),
+                            registered_at_ms: upload.registered_at_ms.load(Ordering::Relaxed),
                         },
                     )
                 })
@@ -320,6 +328,7 @@ impl HaLog {
             ));
         }
         let generation = uuid::Uuid::new_v4();
+        let registered_at_ms = registration_time();
         let mut registry = self.registry_snapshot();
         registry.suppressed_bootstrap.remove(&request.tenant_id);
         registry.indexes.insert(
@@ -327,10 +336,14 @@ impl HaLog {
             StoredRegistration {
                 configuration: request.clone(),
                 generation: generation.to_string(),
+                registered_at_ms,
             },
         );
         registry.save(&manager.base_path)?;
         let upload = Arc::new(IndexUpload::new(&self.config, request.clone(), generation));
+        upload
+            .registered_at_ms
+            .store(registered_at_ms, Ordering::Relaxed);
         self.suppressed_bootstrap
             .lock()
             .unwrap()

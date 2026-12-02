@@ -100,6 +100,22 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
 /// Settings mutations are already refused by scope_guard. Also reject persisted
 /// configurations before serving, including those recovered from a snapshot.
 pub(crate) fn reject_replica_configuration(manager: &IndexManager) -> Result<()> {
+    let unsupported = |name: &str| {
+        FlapjackError::InvalidDocument(format!(
+            "HA slice 1 does not support replica configuration on index {name}"
+        ))
+    };
+    // A flag-off linking request may have been acknowledged but not published
+    // when the server stopped. Refuse before restore/replay can create replicas
+    // beneath an HA instance that has already passed its startup policy.
+    for record in manager.settings_task_records()? {
+        if matches!(
+            record.task.status,
+            flapjack::TaskStatus::Enqueued | flapjack::TaskStatus::Processing
+        ) {
+            return Err(unsupported(&record.tenant));
+        }
+    }
     for entry in std::fs::read_dir(&manager.base_path)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -116,9 +132,7 @@ pub(crate) fn reject_replica_configuration(manager: &IndexManager) -> Result<()>
         }
         let settings = flapjack::index::settings::IndexSettings::load(path)?;
         if settings.primary.is_some() || settings.replicas.as_ref().is_some_and(|r| !r.is_empty()) {
-            return Err(FlapjackError::InvalidDocument(format!(
-                "HA slice 1 does not support replica configuration on index {name}"
-            )));
+            return Err(unsupported(name));
         }
     }
     Ok(())
@@ -158,6 +172,33 @@ pub(crate) async fn restore_registered_index(
 }
 
 async fn restore_one_index(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    identity: &str,
+    generation: Option<(&HaLog, &HaIndexContext, HaIndexWorkGuard)>,
+) -> Result<()> {
+    for attempt in 0..3 {
+        match restore_one_attempt(manager, config, tenant, identity, generation.clone()).await {
+            Err(FlapjackError::S3(error))
+                if attempt < 2
+                    && (error.contains("snapshot file GET HTTP 404")
+                        || error.contains("listed snapshot note disappeared")
+                        || error.contains("file GET body:")) =>
+            {
+                tracing::warn!(
+                    tenant,
+                    attempt,
+                    "snapshot disappeared during restore; selecting newest note again"
+                );
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+async fn restore_one_attempt(
     manager: &Arc<IndexManager>,
     config: &HaLogConfig,
     tenant: &str,
@@ -457,9 +498,19 @@ pub(crate) async fn snapshot_context_to_s3(
     config
         .create(&format!("{key}.json"), &serde_json::to_vec(&note)?)
         .await?;
+    let published_key = format!("{key}.json");
+    let published = config
+        .get(&published_key)
+        .await?
+        .ok_or_else(|| invalid("published snapshot note read-back missing"))?;
+    if published != serde_json::to_vec(&note)? {
+        return Err(invalid("published snapshot note read-back differs"));
+    }
     log.snapshot_published_context(manager, context, note.clone())
         .await?;
-    // Only sealed local segments are trimmed; S3 objects are never deleted here.
+    config
+        .retain_two_snapshots(tenant, &registration.identity)
+        .await?;
     Ok(
         serde_json::json!({"status": "uploaded", "key": key, "size_bytes": size, "upload_mode": config.snapshot_upload_mode(size), "log_number": note.cursor.slot, "source_seq": note.cursor.source_seq, "floor": 0, "write_quiesce_ms": write_quiesce_ms, "snapshot_export_ms": snapshot_export_ms, "snapshot_upload_ms": snapshot_upload_ms}),
     )

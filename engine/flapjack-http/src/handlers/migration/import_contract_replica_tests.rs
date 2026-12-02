@@ -704,6 +704,17 @@ async fn reposting_primary_replicas_recreates_missing_sidecar_as_virtual_only() 
         "re-posting the primary replicas list must succeed"
     );
 
+    let response = recovery.ok().unwrap().into_response();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    state
+        .manager
+        .wait_for_facet_rebuild(&body["taskID"].as_i64().unwrap().to_string())
+        .await
+        .unwrap();
+
     let recovered =
         IndexSettings::load(sidecar_settings_path(&state, "replica_blocked").as_path()).unwrap();
     assert_eq!(

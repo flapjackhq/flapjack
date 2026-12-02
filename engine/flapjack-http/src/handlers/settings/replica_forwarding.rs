@@ -1,18 +1,16 @@
 //! Stub summary for replica_forwarding.rs.
-use std::sync::Arc;
-
 use super::settings_file_path;
 use super::AppState;
 use flapjack::index::settings::IndexSettings;
 
 /// Forward the current settings from a primary index to all its configured replicas.
 /// Preserves each replica's `primary` field (system-managed) while merging forwarded settings.
-pub(super) fn forward_settings_to_replicas(
-    state: &Arc<AppState>,
+pub(super) async fn forward_settings_to_replicas(
+    state: &AppState,
     primary_settings: &IndexSettings,
     attributes_for_faceting_provided: bool,
     query_languages_provided: bool,
-) -> Result<(), flapjack::error::FlapjackError> {
+) -> Result<(), crate::error_response::HandlerError> {
     use flapjack::index::replica::parse_replica_entry;
 
     let Some(replicas) = &primary_settings.replicas else {
@@ -27,6 +25,7 @@ pub(super) fn forward_settings_to_replicas(
         }
 
         let mut replica_settings = IndexSettings::load(&settings_path)?;
+        let previous = replica_settings.clone();
         let preserved_primary = replica_settings.primary.clone();
         let preserved_replicas = replica_settings.replicas.clone();
 
@@ -40,6 +39,14 @@ pub(super) fn forward_settings_to_replicas(
         replica_settings.primary = preserved_primary;
         replica_settings.replicas = preserved_replicas;
 
+        if super::faceting_configuration_changed(&previous, &replica_settings)
+            && settings_path
+                .parent()
+                .is_some_and(|dir| dir.join("meta.json").exists())
+        {
+            super::rebuild_documents_for_updated_faceting(state, &replica_name, &replica_settings)
+                .await?;
+        }
         replica_settings.save(&settings_path)?;
         state.manager.invalidate_settings_cache(&replica_name);
         state.manager.invalidate_facet_cache(&replica_name);

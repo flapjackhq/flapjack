@@ -1,0 +1,59 @@
+{
+  "client": "algoliasearch 5.49.2",
+  "captured": "2026-12-01",
+  "phases": [
+    {"label": "min", "settings": {"searchableAttributes":["title"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"aaa_close","title":"red shoes x x x"},{"objectID":"bbb_medium","title":"red x shoes x x"},{"objectID":"ccc_far","title":"red x x x shoes"}],
+     "cases": [
+       {"label":"one","searchParams":{"query":"red shoes","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true,"minProximity":1},"ids":["aaa_close","bbb_medium","ccc_far"],"total":3},
+       {"label":"three","searchParams":{"query":"red shoes","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true,"minProximity":3},"ids":["bbb_medium","aaa_close","ccc_far"],"total":3}
+     ]},
+    {"label": "ordered", "settings": {"searchableAttributes":["title"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"aaa_poor_proximity","title":"hello alpha world"},{"objectID":"zzz_good_proximity","title":"hello world alpha"}],
+     "cases": [
+       {"label":"query","searchParams":{"query":"hello world","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["zzz_good_proximity","aaa_poor_proximity"],"total":2}
+     ]},
+    {"label": "unordered", "settings": {"searchableAttributes":["unordered(title)"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"aaa_poor_proximity","title":"hello alpha world"},{"objectID":"zzz_good_proximity","title":"hello world alpha"}],
+     "cases": [
+       {"label":"query","searchParams":{"query":"hello world","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["zzz_good_proximity","aaa_poor_proximity"],"total":2}
+     ]},
+    {"label": "personal_original", "settings": {"searchableAttributes":null,"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"adidas-1","title":"running shoe red limited","brand":"Adidas"},{"objectID":"nike-1","title":"running shoe","brand":"Nike"}],
+     "cases": [
+       {"label":"baseline","searchParams":{"query":"running shoe","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["nike-1","adidas-1"],"total":2}
+     ]},
+    {"label": "personal_opposed", "settings": {"searchableAttributes":null,"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"nike-1","title":"running shoe","brand":"Nike"},{"objectID":"zz_adidas-1","title":"running shoe","brand":"Adidas"}],
+     "cases": [
+       {"label":"baseline","searchParams":{"query":"running shoe","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["zz_adidas-1","nike-1"],"total":2}
+     ]},
+    {"label": "tie", "settings": {"searchableAttributes":null,"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"z_early","brand":"target","popularity":10},{"objectID":"a_late","title":"target","popularity":90}],
+     "cases": [
+       {"label":"default","searchParams":{"query":"target","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["z_early","a_late"],"total":2}
+     ]},
+    {"label": "wallet", "settings": {"searchableAttributes":["title"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixNone"},
+     "documents": [{"objectID":"simple","title":"Leather Wallet"},{"objectID":"featured","title":"Premium Wallet Collection Wallet Gift Set"}],
+     "cases": [
+       {"label":"query","searchParams":{"query":"wallet","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["simple","featured"],"total":2}
+     ]},
+    {"label": "unordered_opposed", "settings": {"searchableAttributes":["unordered(title)"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":null,"queryType":"prefixLast"},
+     "documents": [{"objectID":"zzz_poor_proximity","title":"hello alpha world"},{"objectID":"aaa_good_proximity","title":"hello world alpha"}],
+     "cases": [
+       {"label":"query","searchParams":{"query":"hello world","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["aaa_good_proximity","zzz_poor_proximity"],"total":2}
+     ]},
+    {"label": "grouped_gap", "settings": {"searchableAttributes":["title,alternate_title"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":["desc(popularity)"],"queryType":"prefixLast"},
+     "documents": [{"objectID":"favorite","alternate_title":"target alpha gap beta","popularity":90},{"objectID":"other","title":"target alpha beta","popularity":10}],
+     "cases": [
+       {"label":"single","searchParams":{"query":"target","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["favorite","other"],"total":2},
+       {"label":"multi","searchParams":{"query":"alpha beta","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["other","favorite"],"total":2}
+     ]},
+    {"label": "grouped_offset", "settings": {"searchableAttributes":["title,alternate_title"],"ranking":["typo","geo","words","filters","proximity","attribute","exact","custom"],"customRanking":["desc(popularity)"],"queryType":"prefixLast"},
+     "documents": [{"objectID":"favorite","alternate_title":"padding target alpha beta","popularity":90},{"objectID":"other","title":"target alpha beta","popularity":10}],
+     "cases": [
+       {"label":"single","searchParams":{"query":"target","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["favorite","other"],"total":2},
+       {"label":"multi","searchParams":{"query":"alpha beta","hitsPerPage":20,"attributesToHighlight":[],"getRankingInfo":true},"ids":["favorite","other"],"total":2}
+     ]}
+  ]
+}

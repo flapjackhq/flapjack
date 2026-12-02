@@ -1,5 +1,6 @@
 //! Stub summary for engine/src/index/manager/lifecycle.rs.
 use super::recovery::{RecoveryDocumentContext, RecoverySeqWindow};
+mod replica_population;
 use super::*;
 use crate::index::oplog::{read_committed_seq, write_committed_seq, OpLog, OpLogEntry, OPLOG_DIR};
 use crate::index::version_store::{VersionStore, VersionStoreError, VERSION_STORE_DIR};
@@ -314,6 +315,42 @@ impl super::IndexManager {
             collector.activate_index(tenant_id);
         }
 
+        Ok(())
+    }
+
+    /// Durably clear record data without replacing the index's resource tree.
+    /// The existing admission fence drains the persistent writer before opening
+    /// a maintenance writer. Rules, synonyms, metadata and future resources stay
+    /// in place, as do the replication history and its clear-boundary evidence.
+    pub async fn clear_index_documents(&self, tenant_id: &str) -> Result<()> {
+        validate_index_name(tenant_id)?;
+        self.create_tenant(tenant_id)?;
+        let tenant = tenant_id.to_string();
+        let target = PublicationTarget::new(tenant_id)?;
+        let quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
+        self.clear_tenant_runtime_state(&tenant);
+        let path = self.base_path.join(tenant_id);
+        let index = Arc::new(Index::open(&path)?);
+        // Settle a cold tenant's durable tail before deleting its records;
+        // otherwise reopening after clear could replay older writes into it.
+        self.recover_from_oplog(tenant_id, &index, &path)?;
+        let mut writer = index.writer()?;
+        writer.delete_all_documents()?;
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        // Vector files are record data, not index configuration. The quiesce
+        // guard also retires the in-memory vector view before reopening writes.
+        let vectors = path.join(crate::index::write_queue::PERSISTED_VECTORS_DIR);
+        match std::fs::remove_dir_all(vectors) {
+            Ok(()) => crate::index::utils::sync_directory(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        drop(index);
+        drop(quiesce);
+        // Reopen through the normal load owner so counts, readers and the next
+        // write queue share the committed empty snapshot and saved tokenizers.
+        self.get_or_load(tenant_id)?;
         Ok(())
     }
 
