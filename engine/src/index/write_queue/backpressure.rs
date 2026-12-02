@@ -350,7 +350,14 @@ fn update_state(
     if state.observations.len() == BACKPRESSURE_WINDOW_SIZE
         && all_samples_above_selected_ceiling(&state.observations)
     {
-        let improving = samples_are_strictly_improving(&state.observations);
+        // A log merge policy has several size tiers. New commits can
+        // replenish segment count even while old segments are being merged.
+        let improving = samples_are_strictly_improving(&state.observations)
+            || state
+                .observations
+                .iter()
+                .zip(state.observations.iter().skip(1))
+                .any(|(previous, current)| sample_pair_has_completed_merge(previous, current));
         if !improving {
             let reason = "segment ceiling persisted without improvement across the bounded window"
                 .to_string();
@@ -439,6 +446,42 @@ fn samples_are_strictly_improving(samples: &VecDeque<ObservationSample>) -> bool
         .iter()
         .zip(samples.iter().skip(1))
         .all(|(previous, current)| sample_pair_is_improving(previous, current))
+}
+
+fn sample_pair_has_completed_merge(
+    previous: &ObservationSample,
+    current: &ObservationSample,
+) -> bool {
+    let (
+        ObservationSample::Determinate {
+            live_docs: previous_docs,
+            per_segment_doc_counts: previous,
+            ..
+        },
+        ObservationSample::Determinate {
+            live_docs: current_docs,
+            per_segment_doc_counts: current,
+            ..
+        },
+    ) = (previous, current)
+    else {
+        return false;
+    };
+    if current_docs < previous_docs {
+        return false;
+    }
+    let retired_docs = previous
+        .iter()
+        .filter(|(id, _)| !current.contains_key(*id))
+        .fold(0u64, |total, (_, docs)| total.saturating_add(*docs));
+    let replacement_docs = current
+        .iter()
+        .filter(|(id, _)| !previous.contains_key(*id))
+        .fold(0u64, |total, (_, docs)| total.saturating_add(*docs));
+    // Existing committed segment IDs disappeared and replacement segments hold
+    // at least their live documents. Pure accumulation and repeated snapshots
+    // provide no such progress, and remain subject to the original pause rule.
+    retired_docs > 0 && replacement_docs >= retired_docs
 }
 
 fn sample_pair_is_improving(previous: &ObservationSample, current: &ObservationSample) -> bool {

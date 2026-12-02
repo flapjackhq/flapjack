@@ -2,7 +2,6 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture';
 import { Header } from './Header';
 import { Layout } from './Layout';
 
@@ -53,7 +52,7 @@ vi.mock('./DevModePanel', () => ({
 describe('Header', () => {
   function renderHeader(onMenuToggle = vi.fn()) {
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE}>
+      <MemoryRouter>
         <Header onMenuToggle={onMenuToggle} />
       </MemoryRouter>,
     );
@@ -63,7 +62,7 @@ describe('Header', () => {
 
   function renderLayout() {
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={['/overview']}>
+      <MemoryRouter initialEntries={['/overview']}>
         <Routes>
           <Route element={<Layout />}>
             <Route path="/overview" element={<div data-testid="mock-route">Overview</div>} />

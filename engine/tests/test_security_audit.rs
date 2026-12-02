@@ -2673,8 +2673,35 @@ async fn a09_set_settings_post_save_failure_does_not_emit_success_audit() {
     };
 
     let status = response.status();
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    let _body = common::body_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = common::body_json(response).await;
+    let task = common::extract_task_id(&body);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(authed_request(
+                    Method::GET,
+                    &format!("/1/task/{task}"),
+                    ADMIN_KEY,
+                    None,
+                ))
+                .await
+                .unwrap();
+            if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = common::body_json(response).await;
+            assert_ne!(
+                body["status"], "published",
+                "failed settings must never publish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background settings failure must surface");
     assert!(
         tmp.path().join(index_name).join("settings.json").exists(),
         "fixture must reach the post-save failure seam before returning {status}"

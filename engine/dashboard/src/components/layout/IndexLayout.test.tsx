@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { IndexLayout } from './IndexLayout'
 
 vi.mock('@/hooks/useSettings', () => ({
@@ -53,7 +52,7 @@ describe('IndexLayout', () => {
     const user = userEvent.setup()
 
     render(
-      <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={['/index/products']}>
+      <MemoryRouter initialEntries={['/index/products']}>
         <Routes>
           <Route path="/index/:indexName" element={<IndexLayout />}>
             <Route index element={<BrowseChild />} />

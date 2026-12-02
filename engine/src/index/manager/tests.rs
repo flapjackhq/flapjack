@@ -5886,18 +5886,13 @@ fn str_prefix_by_chars_handles_unicode_boundaries() {
 }
 
 #[test]
-fn classify_match_distinguishes_exact_prefix_and_fuzzy() {
-    let (dist, is_prefix) = classify_match("red", "red");
-    assert_eq!(dist, 0);
-    assert!(!is_prefix, "identical strings are exact, not prefix");
-
-    let (dist, is_prefix) = classify_match("red", "redwood");
-    assert_eq!(dist, 0);
-    assert!(is_prefix, "candidate starting with query is a prefix match");
-
-    let (dist, is_prefix) = classify_match("red", "rod");
-    assert!(dist > 0);
-    assert!(!is_prefix, "edit-distance match is not prefix");
+fn typo_distance_distinguishes_exact_prefix_and_fuzzy() {
+    assert_eq!(typo_distance_strict("red", "red", false), 0);
+    assert_eq!(typo_distance_strict("red", "redwood", true), 0);
+    assert_eq!(typo_distance_strict("red", "redwood", false), 4);
+    assert_eq!(typo_distance_strict("red", "rod", true), 1);
+    assert_eq!(typo_distance_strict("日本", "日本語", true), 0);
+    assert_eq!(typo_distance_strict("", "red", true), usize::MAX);
 }
 
 /// TODO: Document find_term_positions_exact_vs_prefix_mode.
@@ -8695,7 +8690,11 @@ async fn recall_default_attribute_criterion_is_disabled_in_final_ranking() {
                     .iter()
                     .map(|d| d.document.id.as_str())
                     .collect::<Vec<_>>(),
-                ["a_late", "z_early"],
+                if settings.custom_ranking.is_some() {
+                    ["a_late", "z_early"]
+                } else {
+                    ["z_early", "a_late"]
+                },
                 "default ranking after write {generation}"
             );
             manager
@@ -8741,9 +8740,16 @@ async fn recall_grouped_attributes_tie_before_custom_ranking() {
         .save(tmp.path().join("restricted/settings.json"))
         .unwrap();
     manager.invalidate_settings_cache("restricted");
+    // Same inter-term proximity, different absolute position. The second path
+    // must win via custom ranking because both paths have equal attribute rank.
     for (id, path, text, popularity) in [
-        ("favorite", "title", "target alpha gap beta", 90),
-        ("other", "alternate_title", "target alpha beta", 10),
+        (
+            "favorite",
+            "alternate_title",
+            "padding target alpha beta",
+            90,
+        ),
+        ("other", "title", "target alpha beta", 10),
     ] {
         manager
             .add_documents_sync(
@@ -8770,7 +8776,7 @@ async fn recall_grouped_attributes_tie_before_custom_ranking() {
                 .map(|d| d.document.id.as_str())
                 .collect::<Vec<_>>(),
             ["favorite", "other"],
-            "grouped attributes must tie, including position: {query}"
+            "grouped attributes ignore absolute position, preserving custom ties: {query}"
         );
     }
 }
@@ -8956,4 +8962,161 @@ async fn revision_ha_reopen_case(tail: bool) {
     } else {
         assert_eq!(parsed, 0, "reopen parsed committed history");
     }
+}
+
+#[test]
+fn ascii_ranking_tokens_match_the_generic_unicode_path() {
+    let ascii: String = (0..=127).map(char::from).collect();
+    for keep in ["", "AaZz", "é"] {
+        assert_eq!(
+            tokenize_for_typo_bucket(&ascii, keep, &[]),
+            tokenize_for_typo_bucket(&format!("\u{301}{ascii}"), keep, &[])
+        );
+    }
+    assert_eq!(
+        tokenize_for_typo_bucket("CAT", "", &[('c', "a b".into())]),
+        vec!["a", "bat"]
+    );
+}
+
+#[tokio::test]
+async fn facet_rebuild_replays_durable_intent_after_restart() {
+    let temp = TempDir::new().unwrap();
+    let tenant = "facet_replay";
+    let manager = IndexManager::new(temp.path());
+    manager.create_tenant(tenant).unwrap();
+    let mut doc = write_queue_test_document("kept", "facet restart");
+    doc.fields
+        .insert("group".into(), FieldValue::Text("all".into()));
+    manager
+        .add_documents_sync(tenant, vec![doc.clone()])
+        .await
+        .unwrap();
+    let stored_before = manager
+        .get_document(tenant, "kept")
+        .unwrap()
+        .unwrap()
+        .to_json();
+    let quiesce = manager.quiesce_tenant(&tenant.to_owned()).await.unwrap();
+    drop(quiesce);
+    drop(manager);
+    let requested = IndexSettings {
+        attributes_for_faceting: vec!["group".into()],
+        ..Default::default()
+    };
+    WriteAdmissionStore::open(temp.path(), tenant)
+        .unwrap()
+        .append_record(WriteAdmissionRecord::new(
+            write_admission_ticket(tenant),
+            format!("task_{tenant}_rebuild"),
+            42,
+            1,
+            vec![WriteAction::RebuildFacets(Box::new(requested))],
+        ))
+        .unwrap();
+    let restarted = IndexManager::new(temp.path());
+    assert_eq!(
+        restarted
+            .get_document(tenant, "kept")
+            .unwrap()
+            .unwrap()
+            .to_json(),
+        stored_before
+    );
+    assert_eq!(
+        restarted
+            .get_settings(tenant)
+            .unwrap()
+            .attributes_for_faceting,
+        vec!["group"]
+    );
+    assert_eq!(
+        restarted.get_task("42").unwrap().status,
+        TaskStatus::Succeeded
+    );
+    assert_eq!(tenant_admission_record_count(temp.path(), tenant), 0);
+}
+
+#[tokio::test]
+async fn facet_rebuild_commit_failure_keeps_old_snapshot_and_fails_task() {
+    let temp = TempDir::new().unwrap();
+    let tenant = "facet_commit_failure";
+    let manager = IndexManager::new(temp.path());
+    manager.create_tenant(tenant).unwrap();
+    let doc = write_queue_test_document("kept", "unchanged");
+    manager
+        .add_documents_sync(tenant, vec![doc.clone()])
+        .await
+        .unwrap();
+    let stored_before = manager
+        .get_document(tenant, "kept")
+        .unwrap()
+        .unwrap()
+        .to_json();
+    let _fault = crate::index::write_queue::fail_next_commit_for_test(tenant);
+    let task = manager
+        .rebuild_facets(
+            tenant,
+            IndexSettings {
+                attributes_for_faceting: vec!["title".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.wait_for_facet_rebuild(&task.id)
+    )
+    .await
+    .unwrap()
+    .is_err());
+    assert!(matches!(
+        manager.get_task(&task.id).unwrap().status,
+        TaskStatus::Failed(_)
+    ));
+    assert!(manager
+        .get_settings(tenant)
+        .unwrap()
+        .attributes_for_faceting
+        .is_empty());
+    assert_eq!(
+        manager
+            .get_document(tenant, "kept")
+            .unwrap()
+            .unwrap()
+            .to_json(),
+        stored_before
+    );
+    assert_eq!(tenant_admission_record_count(temp.path(), tenant), 1);
+}
+
+#[tokio::test]
+async fn clear_invalidates_preclear_write_admission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = IndexManager::new(tmp.path());
+    let tenant = "clear-stale-admission";
+    manager.create_tenant(tenant).unwrap();
+    let target = publication::PublicationTarget::new(tenant).unwrap();
+    let before = publication::capture_publication_epoch(tmp.path(), &target).unwrap();
+    manager.clear_index_documents(tenant).await.unwrap();
+    let stale = publication::try_validate_publication_epoch_admission(tmp.path(), &target, before);
+    assert!(
+        matches!(
+            stale,
+            Err(publication::PublicationEpochAdmissionError::Stale { .. })
+        ),
+        "a writer that captured the old reader must not be admitted after clear"
+    );
+    manager
+        .add_documents_sync(
+            tenant,
+            vec![Document::from_json(
+                &serde_json::json!({"objectID":"fresh","name":"new admission"}),
+            )
+            .unwrap()],
+        )
+        .await
+        .unwrap();
+    assert!(manager.get_document(tenant, "fresh").unwrap().is_some());
+    manager.graceful_shutdown().await;
 }

@@ -1,10 +1,14 @@
-//! Background task queue that serializes long-running index operations (currently export) via a bounded mpsc channel, tracking each task's lifecycle in a shared `DashMap`.
+//! Background task queue that serializes long-running index operations via a bounded mpsc channel, tracking each task's lifecycle in a shared `DashMap`.
 use crate::error::Result;
+use crate::index::manager::settings_tasks::SettingsTaskRecord;
 use crate::index::manager::task_retention::TaskRetention;
 use crate::index::manager::MAX_TASKS_PER_TENANT;
 use crate::types::{TaskInfo, TaskStatus, TenantId};
 use dashmap::DashMap;
+use futures::FutureExt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use tokio::sync::mpsc;
 
@@ -15,6 +19,11 @@ pub struct TaskQueue {
 }
 
 pub enum TaskCommand {
+    IndexOperation {
+        task_id: String,
+        operation: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+        checkpoint: Option<PathBuf>,
+    },
     Export {
         task_id: String,
         tenant_id: TenantId,
@@ -23,6 +32,51 @@ pub enum TaskCommand {
 }
 
 impl TaskQueue {
+    pub(crate) fn enqueue_operation(
+        &self,
+        task: TaskInfo,
+        tenant_id: &str,
+        operation: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<()> {
+        let permit = self
+            .sender
+            .try_reserve()
+            .map_err(|_| crate::FlapjackError::QueueFull)?;
+        let task_id = task.id.clone();
+        self.task_retention
+            .insert(&self.tasks, tenant_id, task, MAX_TASKS_PER_TENANT);
+        permit.send(TaskCommand::IndexOperation {
+            task_id,
+            operation: Box::pin(operation),
+            checkpoint: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn enqueue_recoverable_operation(
+        &self,
+        record: SettingsTaskRecord,
+        base: &std::path::Path,
+        operation: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<()> {
+        let permit = self
+            .sender
+            .try_reserve()
+            .map_err(|_| crate::FlapjackError::QueueFull)?;
+        record.save(base)?;
+        self.task_retention.insert(
+            &self.tasks,
+            &record.tenant,
+            record.task.clone(),
+            MAX_TASKS_PER_TENANT,
+        );
+        permit.send(TaskCommand::IndexOperation {
+            task_id: record.task.id.clone(),
+            operation: Box::pin(operation),
+            checkpoint: Some(record.path(base)),
+        });
+        Ok(())
+    }
     pub(crate) fn new(
         manager: Weak<crate::IndexManager>,
         tasks: Arc<DashMap<String, TaskInfo>>,
@@ -93,8 +147,8 @@ fn update_export_status(tasks: &DashMap<String, TaskInfo>, task_id: &str, status
 ///
 /// Runs as a long-lived tokio task. On each received `TaskCommand` the weak
 /// `IndexManager` reference is upgraded; if the manager has been dropped the
-/// task status is marked as failed and the loop exits. Currently all commands
-/// are `Export` variants and are forwarded to `process_export`.
+/// task status is marked as failed and the loop exits. Index operations run their owned future on the same bounded queue; exports
+/// are forwarded to `process_export`.
 ///
 /// # Arguments
 ///
@@ -107,10 +161,35 @@ async fn process_tasks(
     manager_weak: Weak<crate::IndexManager>,
 ) {
     while let Some(cmd) = rx.recv().await {
+        if let TaskCommand::IndexOperation {
+            task_id,
+            operation,
+            checkpoint,
+        } = cmd
+        {
+            update_export_status(&tasks, &task_id, TaskStatus::Processing);
+            let result = std::panic::AssertUnwindSafe(operation).catch_unwind().await;
+            let mut status = match result {
+                Ok(Ok(())) => TaskStatus::Succeeded,
+                Ok(Err(error)) => TaskStatus::Failed(error.to_string()),
+                Err(_) => TaskStatus::Failed("background index operation panicked".into()),
+            };
+            if let Some(path) = checkpoint {
+                if let Err(error) = SettingsTaskRecord::checkpoint_status(&path, status.clone()) {
+                    status = TaskStatus::Failed(format!(
+                        "settings completion checkpoint failed: {error}"
+                    ));
+                }
+            }
+            update_export_status(&tasks, &task_id, status);
+            continue;
+        }
         let manager = match manager_weak.upgrade() {
             Some(m) => m,
             None => {
-                let TaskCommand::Export { task_id, .. } = cmd;
+                let TaskCommand::Export { task_id, .. } = cmd else {
+                    unreachable!()
+                };
                 update_export_status(
                     &tasks,
                     &task_id,
@@ -124,7 +203,10 @@ async fn process_tasks(
             task_id,
             tenant_id,
             dest_path,
-        } = cmd;
+        } = cmd
+        else {
+            unreachable!()
+        };
         process_export(task_id, tenant_id, dest_path, manager, tasks.clone()).await;
     }
 }

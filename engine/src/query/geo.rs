@@ -105,7 +105,7 @@ impl AroundPrecisionConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GeoParams {
     pub around: Option<GeoPoint>,
     pub around_radius: Option<AroundRadius>,
@@ -121,7 +121,32 @@ pub enum AroundRadius {
     All,
 }
 
+/// Geometry used before collection, including the resolved automatic radius.
+#[derive(Debug, Clone)]
+pub struct GeoSearchInfo {
+    pub params: GeoParams,
+    pub automatic_radius: Option<u64>,
+}
+
 impl GeoParams {
+    pub fn with_rule_overrides(
+        mut self,
+        center: Option<&str>,
+        radius: Option<&serde_json::Value>,
+    ) -> Self {
+        if let Some(center) = center.and_then(parse_around_lat_lng) {
+            self.around = Some(center);
+            self.bounding_boxes.clear();
+            self.polygons.clear();
+        }
+        if let Some(radius) = radius.and_then(parse_around_radius) {
+            if self.around.is_some() {
+                self.around_radius = Some(radius);
+            }
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.around.is_none() && self.bounding_boxes.is_empty() && self.polygons.is_empty()
     }

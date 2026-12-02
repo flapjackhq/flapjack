@@ -27,6 +27,9 @@ impl IndexUpload {
             config,
             registration: std::sync::RwLock::new(registration),
             generation,
+            registered_at_ms: std::sync::atomic::AtomicI64::new(
+                chrono::Utc::now().timestamp_millis(),
+            ),
             ready: std::sync::atomic::AtomicBool::new(false),
             stopped: std::sync::atomic::AtomicBool::new(false),
             workers: std::sync::Mutex::new(Vec::new()),
@@ -296,10 +299,11 @@ pub(super) async fn start(
     for (name, stored) in registry.indexes {
         let generation =
             uuid::Uuid::parse_str(&stored.generation).map_err(|e| invalid(e.to_string()))?;
-        indexes.insert(
-            name,
-            Arc::new(IndexUpload::new(&config, stored.configuration, generation)),
-        );
+        let upload = IndexUpload::new(&config, stored.configuration, generation);
+        upload
+            .registered_at_ms
+            .store(stored.registered_at_ms, Ordering::Relaxed);
+        indexes.insert(name, Arc::new(upload));
     }
     let log = Arc::new(HaLog {
         config,

@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { IndexLayout } from '@/components/layout/IndexLayout'
 import { useSettings } from '@/hooks/useSettings'
 
@@ -21,7 +20,7 @@ import { useSettings } from '@/hooks/useSettings'
 
 function renderIndexLayout(initialPath: string) {
   return render(
-    <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={[initialPath]}>
+    <MemoryRouter initialEntries={[initialPath]}>
       <Routes>
         <Route path="/index/:indexName" element={<IndexLayout />}>
           <Route index element={<div>Browse page</div>} />

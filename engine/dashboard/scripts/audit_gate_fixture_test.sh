@@ -131,7 +131,7 @@ assert_fake_audit unresolved_low_cycle 1 'unresolved via chain for low-a'
 write_audit_json all_accepted <<'JSON'
 {"auditReportVersion":2,"vulnerabilities":{"react-router":{"name":"react-router","severity":"moderate","via":[{"source":1,"url":"https://github.com/advisories/GHSA-wrjc-x8rr-h8h6","severity":"moderate"},{"source":2,"url":"https://github.com/advisories/GHSA-337j-9hxr-rhxg","severity":"moderate"}]},"react-router-dom":{"name":"react-router-dom","severity":"moderate","via":[{"source":3,"url":"https://github.com/advisories/GHSA-jjmj-jmhj-qwj2","severity":"moderate"}]}},"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":2,"high":0,"critical":0,"total":2}}}
 JSON
-assert_fake_audit all_accepted 0 'Accepted moderate advisories: GHSA-337j-9hxr-rhxg, GHSA-jjmj-jmhj-qwj2, GHSA-wrjc-x8rr-h8h6' 1
+assert_fake_audit all_accepted 1 'Unrecognized moderate advisories: GHSA-337j-9hxr-rhxg, GHSA-jjmj-jmhj-qwj2, GHSA-wrjc-x8rr-h8h6' 1
 
 write_audit_json accepted_with_hidden_high <<'JSON'
 {"auditReportVersion":2,"vulnerabilities":{"react-router":{"name":"react-router","severity":"moderate","via":[{"source":1,"url":"https://github.com/advisories/GHSA-wrjc-x8rr-h8h6","severity":"moderate"},{"source":8,"url":"https://example.invalid/high","severity":"high"}]}},"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":1,"high":0,"critical":0,"total":1}}}
@@ -166,7 +166,7 @@ assert_fake_audit valid_low 0 'low=1 moderate=0 high=0 critical=0 total=1' 1
 write_audit_json accepted_wrong_package <<'JSON'
 {"auditReportVersion":2,"vulnerabilities":{"wrong-package":{"name":"wrong-package","severity":"moderate","via":[{"source":4,"url":"https://github.com/advisories/GHSA-wrjc-x8rr-h8h6","severity":"moderate"}]}},"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":1,"high":0,"critical":0,"total":1}}}
 JSON
-assert_fake_audit accepted_wrong_package 1 'expected=react-router actual=wrong-package'
+assert_fake_audit accepted_wrong_package 1 'Unrecognized moderate advisories: GHSA-wrjc-x8rr-h8h6'
 
 write_audit_json new_moderate <<'JSON'
 {"auditReportVersion":2,"vulnerabilities":{"new-package":{"name":"new-package","severity":"moderate","via":[{"source":5,"url":"https://github.com/advisories/GHSA-new1-new2-new3","severity":"moderate"}]}},"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":1,"high":0,"critical":0,"total":1}}}
@@ -176,7 +176,7 @@ assert_fake_audit new_moderate 1 'Unrecognized moderate advisories: GHSA-new1-ne
 write_audit_json indirect_chain <<'JSON'
 {"auditReportVersion":2,"vulnerabilities":{"dashboard-wrapper":{"name":"dashboard-wrapper","severity":"moderate","via":["react-router"]},"react-router":{"name":"react-router","severity":"moderate","via":[{"source":6,"url":"https://github.com/advisories/GHSA-wrjc-x8rr-h8h6","severity":"moderate"}]}},"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":2,"high":0,"critical":0,"total":2}}}
 JSON
-assert_fake_audit indirect_chain 0 'Accepted moderate advisories: GHSA-wrjc-x8rr-h8h6' 1
+assert_fake_audit indirect_chain 1 'Unrecognized moderate advisories: GHSA-wrjc-x8rr-h8h6' 1
 
 write_audit_json understated_indirect_chain <<'JSON'
 {"auditReportVersion":2,"vulnerabilities":{"low-wrapper":{"name":"low-wrapper","severity":"low","via":["moderate-leaf"]},"moderate-leaf":{"name":"moderate-leaf","severity":"moderate","via":[{"source":13,"url":"https://github.com/advisories/GHSA-new1-new2-new3","severity":"moderate"}]}},"metadata":{"vulnerabilities":{"info":0,"low":1,"moderate":1,"high":0,"critical":0,"total":2}}}

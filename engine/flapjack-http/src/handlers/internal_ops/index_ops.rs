@@ -580,69 +580,15 @@ async fn apply_clear_index_op(
         )
     })?;
 
-    let index_path = manager.base_path.join(index_name);
-    let settings_path = index_path.join("settings.json");
-    let relevance_path = index_path.join("relevance.json");
-
-    let settings = if settings_path.exists() {
-        Some(std::fs::read(&settings_path).map_err(|error| {
-            format!(
-                "[REPL {}] clear_index seq {} failed to read settings for {}: {}",
-                tenant_id, op_entry.seq, index_name, error
-            )
-        })?)
-    } else {
-        None
-    };
-    let relevance = if relevance_path.exists() {
-        Some(std::fs::read(&relevance_path).map_err(|error| {
-            format!(
-                "[REPL {}] clear_index seq {} failed to read relevance for {}: {}",
-                tenant_id, op_entry.seq, index_name, error
-            )
-        })?)
-    } else {
-        None
-    };
-
     manager
-        .delete_tenant(&index_name.to_string())
+        .clear_index_documents(index_name)
         .await
         .map_err(|error| {
             format!(
-                "[REPL {}] clear_index seq {} delete_tenant failed for {}: {}",
+                "[REPL {}] clear_index seq {} failed for {}: {}",
                 tenant_id, op_entry.seq, index_name, error
             )
-        })?;
-
-    manager.create_tenant(index_name).map_err(|error| {
-        format!(
-            "[REPL {}] clear_index seq {} create_tenant failed for {}: {}",
-            tenant_id, op_entry.seq, index_name, error
-        )
-    })?;
-
-    if let Some(data) = settings {
-        flapjack::index::atomic_write_file(&settings_path, &data).map_err(|error| {
-            format!(
-                "[REPL {}] clear_index seq {} failed to restore settings for {}: {}",
-                tenant_id, op_entry.seq, index_name, error
-            )
-        })?;
-        manager.invalidate_settings_cache(index_name);
-        manager.invalidate_facet_cache(index_name);
-    }
-
-    if let Some(data) = relevance {
-        flapjack::index::atomic_write_file(&relevance_path, &data).map_err(|error| {
-            format!(
-                "[REPL {}] clear_index seq {} failed to restore relevance for {}: {}",
-                tenant_id, op_entry.seq, index_name, error
-            )
-        })?;
-    }
-
-    Ok(())
+        })
 }
 
 #[cfg(test)]

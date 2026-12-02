@@ -1,0 +1,80 @@
+{
+  "displayedAttributes": [
+    "movie_id",
+    "title",
+    "overview",
+    "genres",
+    "year",
+    "catalog_order"
+  ],
+  "searchableAttributes": [
+    "title",
+    "overview"
+  ],
+  "filterableAttributes": [
+    "genres",
+    "year"
+  ],
+  "sortableAttributes": [
+    "catalog_order",
+    "year"
+  ],
+  "rankingRules": [
+    "words",
+    "typo",
+    "proximity",
+    "attributeRank",
+    "sort",
+    "wordPosition",
+    "exactness"
+  ],
+  "stopWords": [
+    "a",
+    "an",
+    "the"
+  ],
+  "nonSeparatorTokens": [
+    "&"
+  ],
+  "separatorTokens": [
+    "-"
+  ],
+  "dictionary": [],
+  "synonyms": {
+    "automobile": [
+      "car"
+    ],
+    "spacecraft": [
+      "spaceship"
+    ]
+  },
+  "distinctAttribute": "movie_id",
+  "proximityPrecision": "byWord",
+  "typoTolerance": {
+    "enabled": true,
+    "minWordSizeForTypos": {
+      "oneTypo": 5,
+      "twoTypos": 9
+    },
+    "disableOnWords": [],
+    "disableOnAttributes": [],
+    "disableOnNumbers": false
+  },
+  "wordPosition": {
+    "enabled": true
+  },
+  "faceting": {
+    "maxValuesPerFacet": 20,
+    "sortFacetValuesBy": {
+      "*": "alpha"
+    }
+  },
+  "pagination": {
+    "maxTotalHits": 5000
+  },
+  "embedders": {},
+  "searchCutoffMs": null,
+  "localizedAttributes": null,
+  "facetSearch": true,
+  "prefixSearch": "indexingTime"
+}

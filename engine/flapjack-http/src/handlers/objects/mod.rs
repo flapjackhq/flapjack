@@ -590,22 +590,7 @@ async fn run_add_documents(
     let fields = doc_map
         .into_iter()
         .filter_map(|(key, value)| {
-            let field_value = match value {
-                serde_json::Value::String(s) => Some(FieldValue::Text(s)),
-                serde_json::Value::Number(n) => n
-                    .as_i64()
-                    .map(FieldValue::Integer)
-                    .or_else(|| n.as_f64().map(FieldValue::Float)),
-                serde_json::Value::Array(arr) => {
-                    if arr.len() == 1 {
-                        arr[0].as_str().map(|s| FieldValue::Facet(s.to_string()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            field_value.map(|v| (key, v))
+            flapjack::types::json_value_to_field_value(&value).map(|v| (key, v))
         })
         .collect();
 

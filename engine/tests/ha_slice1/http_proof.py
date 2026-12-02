@@ -40,6 +40,7 @@ class Proxy:
         self.takeovers = []
         self.before_log_put = None
         self.before_log_get = None
+        self.truncate_snapshot_downloads = 0
         self.events = []
         self.data_root = None
         self.original = None
@@ -146,6 +147,18 @@ class Proxy:
                     if self.command == "GET" and self.path.split("?",1)[0].endswith(".tar.gz"):
                         proxy.download_reached.set()
                         proxy.download_release.wait(120)
+                    if self.command == "GET" and self.path.split("?",1)[0].endswith(".tar.gz") and proxy.truncate_snapshot_downloads:
+                        proxy.truncate_snapshot_downloads -= 1
+                        cut = max(1, len(data)//2)
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data[:cut])
+                        self.wfile.flush()
+                        self.close_connection = True
+                        if transfer is not None:
+                            transfer.update({"response_bytes": cut, "truncated": True})
+                        return
                     if self.command == "GET" and "/log/" in self.path:
                         with proxy.lock:
                             proxy.reads.append({"path": self.path, "status": status, "time": time.monotonic()})

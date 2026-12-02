@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { Home } from 'lucide-react'
 import { SidebarSection } from '@/components/layout/SidebarSection'
 
@@ -11,7 +10,7 @@ const items = [
 
 function renderSidebarSection() {
   return render(
-    <MemoryRouter future={TEST_ROUTER_FUTURE}>
+    <MemoryRouter>
       <SidebarSection
         sectionId="developer"
         heading="Developer"

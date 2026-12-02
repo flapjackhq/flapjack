@@ -7,7 +7,6 @@ import {
   Route,
   Routes,
 } from 'react-router-dom'
-import { TEST_ROUTER_FUTURE } from '@/test/routerFuture'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { IndexLayout } from '@/components/layout/IndexLayout'
 import api from '@/lib/api'
@@ -74,7 +73,7 @@ function renderRecommendationsInMemoryRouter(
   path = DEFAULT_RECOMMENDATIONS_PATH,
 ) {
   return renderRecommendationsRoutes(
-    <MemoryRouter future={TEST_ROUTER_FUTURE} initialEntries={[path]}>
+    <MemoryRouter initialEntries={[path]}>
       {buildRecommendationsRoutes()}
     </MemoryRouter>,
   )
@@ -86,7 +85,7 @@ function renderRecommendationsInBrowserRouter(
   window.history.replaceState({}, '', path)
 
   return renderRecommendationsRoutes(
-    <BrowserRouter future={TEST_ROUTER_FUTURE}>
+    <BrowserRouter>
       {buildRecommendationsRoutes()}
     </BrowserRouter>,
   )

@@ -1355,6 +1355,7 @@ fn fail_migration_clears_pre_recorded_import_outcome() {
 #[test]
 fn legacy_phase_record_without_import_outcome_field_reads_as_none() {
     let record = MigrationPhaseRecord {
+        failure_diagnostics: Vec::new(),
         job_uuid: fixed_job_uuid(),
         phase: MigrationPhase::Activating,
         disposition: MigrationDisposition::Succeeded,
@@ -1406,6 +1407,7 @@ fn read_migration_phase_reconciles_stale_progress_from_manifest() {
     // Simulate a crash between the manifest counter write and the phase progress
     // refresh: force the durable phase record back to an under-reporting snapshot.
     let stale = MigrationPhaseRecord {
+        failure_diagnostics: Vec::new(),
         job_uuid,
         phase: MigrationPhase::Exporting,
         disposition: MigrationDisposition::Running,

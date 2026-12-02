@@ -5,6 +5,133 @@ use tempfile::TempDir;
 use tokio::time::{timeout, Duration};
 
 #[tokio::test]
+async fn clear_before_first_read_after_restart_removes_unreplayed_records() {
+    use flapjack::index::oplog::{OpLog, OpLogOperation};
+    let tmp = TempDir::new().unwrap();
+    let tenant = "clear-unreplayed-tail".to_string();
+    {
+        let manager = flapjack::IndexManager::new(tmp.path());
+        manager.create_tenant(&tenant).unwrap();
+        let log = OpLog::open(&tmp.path().join(&tenant).join("oplog"), &tenant, "source").unwrap();
+        log.append_operations_for_task("pending-write", vec![OpLogOperation::local(
+            "upsert", serde_json::json!({"objectID":"pending", "body":{"objectID":"pending","name":"older write"}}),
+        )]).unwrap();
+        assert_eq!(log.read_since(0).unwrap().len(), 1);
+    }
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    clear_index_impl(&state, &tenant).await.unwrap();
+    assert_eq!(state.manager.tenant_doc_count(&tenant), Some(0));
+    assert!(state
+        .manager
+        .get_document(&tenant, "pending")
+        .unwrap()
+        .is_none());
+    state.manager.graceful_shutdown().await;
+    drop(state);
+    let manager = flapjack::IndexManager::new(tmp.path());
+    assert!(manager.get_document(&tenant, "pending").unwrap().is_none());
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn clear_preserves_every_index_resource_and_survives_restart() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let tenant = "clear-all-resources".to_string();
+    state.manager.create_tenant(&tenant).unwrap();
+    state
+        .manager
+        .add_documents_sync(
+            &tenant,
+            vec![flapjack::types::Document::from_json(
+                &serde_json::json!({"objectID":"old","name":"cobalt"}),
+            )
+            .unwrap()],
+        )
+        .await
+        .unwrap();
+    let replica = "clear-all-resources-replica";
+    state.manager.create_tenant(replica).unwrap();
+    state
+        .manager
+        .add_documents_sync(
+            replica,
+            vec![flapjack::Document::from_json(
+                &serde_json::json!({"objectID":"old","name":"replica"}),
+            )
+            .unwrap()],
+        )
+        .await
+        .unwrap();
+    let primary_settings = flapjack::index::settings::IndexSettings {
+        replicas: Some(vec![replica.into()]),
+        ..Default::default()
+    };
+    primary_settings
+        .save(tmp.path().join(&tenant).join("settings.json"))
+        .unwrap();
+    let replica_resource = tmp.path().join(replica).join("future-resource.json");
+    std::fs::write(&replica_resource, b"replica configuration").unwrap();
+    #[cfg(feature = "vector-search")]
+    {
+        let mut vectors =
+            flapjack::vector::index::VectorIndex::new(3, flapjack::vector::MetricKind::Cos)
+                .unwrap();
+        vectors.add("old", &[1.0, 0.0, 0.0]).unwrap();
+        vectors
+            .save(&tmp.path().join(&tenant).join("vectors"))
+            .unwrap();
+        state.manager.set_vector_index(&tenant, vectors);
+    }
+    let root = tmp.path().join(&tenant);
+    let resources = [
+        "settings.json",
+        "rules.json",
+        "synonyms.json",
+        "relevance.json",
+        "future-resource.json",
+        "recommend_rules/model.json",
+    ];
+    let mut saved = Vec::new();
+    for (n, name) in resources.into_iter().enumerate() {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if name != "settings.json" {
+            std::fs::write(&path, format!("{{\"resource\":{n}}}")).unwrap();
+        }
+        saved.push((name, std::fs::read(path).unwrap()));
+    }
+    clear_index_impl(&state, &tenant).await.unwrap();
+    assert_eq!(state.manager.tenant_doc_count(&tenant), Some(0));
+    assert_eq!(state.manager.tenant_doc_count(replica), Some(0));
+    assert_eq!(
+        std::fs::read(&replica_resource).unwrap(),
+        b"replica configuration"
+    );
+    assert!(
+        !root.join("vectors").exists(),
+        "cleared record vectors must not survive on disk"
+    );
+    #[cfg(feature = "vector-search")]
+    assert!(state.manager.get_vector_index(&tenant).is_none());
+    for (name, bytes) in &saved {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), *bytes, "{name}");
+    }
+    state.manager.graceful_shutdown().await;
+    drop(state);
+    let manager = flapjack::IndexManager::new(tmp.path());
+    assert!(manager.get_document(&tenant, "old").unwrap().is_none());
+    for (name, bytes) in &saved {
+        assert_eq!(
+            std::fs::read(root.join(name)).unwrap(),
+            *bytes,
+            "{name} after restart"
+        );
+    }
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test]
 async fn metadata_oplog_lifecycle_replacement_waits_for_append_readback() {
     let tmp = TempDir::new().unwrap();
     let state = TestStateBuilder::new(&tmp).build_shared();

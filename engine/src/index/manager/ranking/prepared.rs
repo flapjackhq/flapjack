@@ -174,7 +174,8 @@ fn text_bytes(value: &RankingSortValue) -> usize {
 }
 
 type StaticOrder = Vec<(usize, bool)>;
-type PreparedOrder = Option<(StaticOrder, Arc<Vec<DocId>>)>;
+const MAX_STATIC_ORDERS: usize = 4;
+type PreparedOrder = VecDeque<(StaticOrder, Arc<Vec<DocId>>)>;
 
 pub(super) struct RankingColumns {
     pub(super) columns: Vec<RankingColumn>,
@@ -238,13 +239,13 @@ impl RankingColumns {
             + ids.capacity() * size_of::<String>()
             + ids.iter().map(String::capacity).sum::<usize>()
             + id_ranks.capacity() * size_of::<u32>()
-            + count * size_of::<DocId>();
+            + MAX_STATIC_ORDERS * count * size_of::<DocId>();
         Ok(Some(Self {
             columns,
             ids,
             id_ranks,
             bytes,
-            ordered: Mutex::new(None),
+            ordered: Mutex::new(VecDeque::new()),
         }))
     }
 
@@ -253,10 +254,11 @@ impl RankingColumns {
         fields: &[(usize, bool)],
     ) -> tantivy::Result<Arc<Vec<DocId>>> {
         let mut cached = self.ordered.lock().map_err(|_| poisoned())?;
-        if let Some((key, order)) = cached.as_ref() {
-            if key == fields {
-                return Ok(Arc::clone(order));
-            }
+        if let Some(position) = cached.iter().position(|(key, _)| key == fields) {
+            let entry = cached.remove(position).unwrap();
+            let order = Arc::clone(&entry.1);
+            cached.push_back(entry);
+            return Ok(order);
         }
         let mut order: Vec<_> = (0..self.ids.len() as u32).collect();
         order.sort_unstable_by(|a, b| {
@@ -273,7 +275,10 @@ impl RankingColumns {
                 .then(a.cmp(b))
         });
         let order = Arc::new(order);
-        *cached = Some((fields.to_vec(), Arc::clone(&order)));
+        if cached.len() == MAX_STATIC_ORDERS {
+            cached.pop_front();
+        }
+        cached.push_back((fields.to_vec(), Arc::clone(&order)));
         Ok(order)
     }
 }

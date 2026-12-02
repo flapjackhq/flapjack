@@ -56,6 +56,7 @@ fn assert_import_outcome_fields_absent(body: &serde_json::Value) {
 fn async_migration_status_response_wire_contract_has_no_overall_progress() {
     let job_uuid = Uuid::parse_str("01890f8e-8b28-78e8-b542-8cfdcb2d4f24").unwrap();
     let record = MigrationPhaseRecord {
+        failure_diagnostics: Vec::new(),
         job_uuid,
         phase: MigrationPhase::Exporting,
         disposition: MigrationDisposition::Running,
@@ -99,6 +100,7 @@ fn async_migration_status_response_wire_contract_has_no_overall_progress() {
 fn async_running_status_hides_pre_recorded_import_outcome() {
     let job_uuid = Uuid::parse_str("01890f8e-8b28-78e8-b542-8cfdcb2d4f24").unwrap();
     let record = MigrationPhaseRecord {
+        failure_diagnostics: Vec::new(),
         job_uuid,
         phase: MigrationPhase::Activating,
         disposition: MigrationDisposition::Running,
@@ -138,6 +140,7 @@ fn async_migration_status_response_serializes_cancelled_terminal_disposition() {
     let job_uuid = Uuid::parse_str("01890f8e-8b28-78e8-b542-8cfdcb2d4f24").unwrap();
     let terminal_at = Utc.with_ymd_and_hms(2026, 7, 15, 12, 2, 0).unwrap();
     let record = MigrationPhaseRecord {
+        failure_diagnostics: Vec::new(),
         job_uuid,
         phase: MigrationPhase::Staging,
         disposition: MigrationDisposition::Cancelled,
@@ -1923,9 +1926,11 @@ async fn local_provider_changed_source_after_export_blocks_publication() {
             publication_before,
             "{provider_name} source drift must leave target, publication, and quarantine namespaces absent"
         );
+        assert_eq!(terminal["errors"][0]["code"], "MigrationSource.Progress");
+        assert_eq!(terminal["errors"][0]["resource"], "Source");
         assert!(
-            logs.contents().contains("Source changed during export"),
-            "{provider_name} source drift must retain the shared scrubbed error in captured logs"
+            logs.contents().contains("MigrationSource.Progress"),
+            "{provider_name} source drift must retain its safe classification in captured logs"
         );
     }
 }
@@ -3341,3 +3346,6 @@ where
         })
     }
 }
+
+#[path = "async_status_tests/meilisearch_compat_tests.rs"]
+mod meilisearch_compat;

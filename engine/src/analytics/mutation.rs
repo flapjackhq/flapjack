@@ -66,6 +66,11 @@ pub(super) async fn begin_index_read(
     config: &AnalyticsConfig,
     index_name: &str,
 ) -> Result<IndexReadGuard, String> {
+    #[cfg(test)]
+    super::query::run_analytics_read_stage_hook(
+        super::query::AnalyticsReadStage::SnapshotAdmissionRequested,
+        index_name,
+    );
     let config = config.clone();
     let index_name = index_name.to_string();
     tokio::task::spawn_blocking(move || begin_index_read_blocking(&config, &index_name))
@@ -91,7 +96,13 @@ fn begin_index_read_blocking(
     }
     counts.active_readers += 1;
     drop(counts);
-    Ok(IndexReadGuard { state })
+    let guard = IndexReadGuard { state };
+    #[cfg(test)]
+    super::query::run_analytics_read_stage_hook(
+        super::query::AnalyticsReadStage::SnapshotAdmitted,
+        index_name,
+    );
+    Ok(guard)
 }
 
 pub(super) fn clear_index(config: &AnalyticsConfig, index_name: &str) -> Result<u64, String> {
@@ -326,6 +337,20 @@ pub(super) fn waiting_writers(config: &AnalyticsConfig, index_name: &str) -> usi
     let state = operation_state(index_root).unwrap();
     let counts = state.counts.lock().unwrap();
     counts.waiting_writers
+}
+
+#[cfg(test)]
+pub(super) fn operation_counts_for_test(
+    config: &AnalyticsConfig,
+    index_name: &str,
+) -> (usize, usize, bool) {
+    let state = operation_state(config.target_artifact_paths(index_name).index_root).unwrap();
+    let counts = state.counts.lock().unwrap();
+    (
+        counts.active_readers,
+        counts.waiting_writers,
+        counts.writer_active,
+    )
 }
 
 #[cfg(test)]

@@ -450,8 +450,19 @@ async fn backup_ha_tenant_to_s3(manager: &Arc<flapjack::IndexManager>, tenant: &
     let Some(context) = manager.ha_log().and_then(|log| log.index_context(tenant)) else {
         return;
     };
-    if !context.registration().snapshots {
-        return;
+    tracing::debug!(tenant, "HA scheduled snapshot policy check");
+    match manager
+        .ha_log()
+        .unwrap()
+        .scheduled_snapshot_due(&context)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(tenant, %error, "HA snapshot policy check failed");
+            return;
+        }
     }
     if let Err(error) = crate::ha_log::snapshot_context_to_s3(manager, &context).await {
         tracing::error!(tenant, %error, "HA scheduled snapshot failed");

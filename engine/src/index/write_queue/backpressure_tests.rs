@@ -934,3 +934,87 @@ async fn backpressure_pauses_every_write_queue_entrypoint_before_task_allocation
         "paused entry points must not allocate task records"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn completed_merges_keep_steady_writes_admitted_above_segment_ceiling() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tenant_id = "steady_merge_progress";
+    let manager = crate::index::manager::IndexManager::new(tmp.path());
+    manager.create_tenant(tenant_id).unwrap();
+    // Like the million-record control: the same settled sample can repeat,
+    // then merges retire old segments while singleton commits add new ones.
+    for (generation, segments) in [(0, 17), (0, 17), (1, 19)] {
+        let mut observation = backpressure::segment_observation_for_test(segments, 20_000, 1);
+        observation.per_segment_doc_counts = (0..segments)
+            .map(|i| (format!("{:032x}", i + generation * 100), 100))
+            .collect();
+        observation.live_segment_ids = observation.per_segment_doc_counts.keys().cloned().collect();
+        observation.live_docs = segments as u64 * 100;
+        record_stage_6_observation(&tmp, tenant_id, Ok(observation));
+    }
+    assert!(
+        !backpressure::tenant_is_paused_for_test(tmp.path(), tenant_id),
+        "completed merges must count as progress even when writes replenish segment count"
+    );
+    add_stage_6_documents_and_wait_for_test(
+        &manager, tenant_id, vec![text_document("valid_write", "title", "steady merge progress")],
+    ).await.unwrap();
+    assert!(manager.get_document(tenant_id, "valid_write").unwrap().is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn new_segments_without_retirement_still_pause_admission() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tenant_id = "steady_no_merge_progress";
+    let manager = crate::index::manager::IndexManager::new(tmp.path());
+    manager.create_tenant(tenant_id).unwrap();
+    for segments in [17, 18, 19] {
+        record_stage_6_observation(&tmp, tenant_id, Ok(
+            backpressure::segment_observation_for_test(segments, 20_000, 0),
+        ));
+    }
+    assert_stage_6_backpressure_error(manager.add_documents(
+        tenant_id, vec![text_document("blocked", "title", "merge stalled")],
+    ));
+    assert!(manager.tenant_tasks_snapshot_for_test(tenant_id).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn segment_retirement_with_missing_documents_is_not_merge_progress() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tenant_id = "retirement_missing_documents";
+    let manager = crate::index::manager::IndexManager::new(tmp.path());
+    manager.create_tenant(tenant_id).unwrap();
+    for generation in [0, 0, 1] {
+        let mut observation = backpressure::segment_observation_for_test(17, 20_000, 0);
+        observation.per_segment_doc_counts = (0..17)
+            .map(|i| (format!("{:032x}", i + generation * 100), if generation == 0 {100} else {1}))
+            .collect();
+        observation.live_segment_ids = observation.per_segment_doc_counts.keys().cloned().collect();
+        observation.live_docs = observation.per_segment_doc_counts.values().sum();
+        record_stage_6_observation(&tmp, tenant_id, Ok(observation));
+    }
+    assert_stage_6_backpressure_error(manager.add_documents(
+        tenant_id, vec![text_document("blocked", "title", "missing documents")],
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn segment_retirement_without_preserved_documents_is_not_merge_progress() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tenant_id = "retired_without_replacement";
+    let manager = crate::index::manager::IndexManager::new(tmp.path());
+    manager.create_tenant(tenant_id).unwrap();
+    for generation in [0, 0, 1] {
+        let mut observation = backpressure::segment_observation_for_test(17, 20_000, 0);
+        observation.per_segment_doc_counts = (0..17)
+            .map(|i| (format!("{:032x}", i + generation * 100), if generation == 0 {100} else {1}))
+            .collect();
+        observation.live_segment_ids = observation.per_segment_doc_counts.keys().cloned().collect();
+        observation.live_docs = observation.per_segment_doc_counts.values().sum();
+        record_stage_6_observation(&tmp, tenant_id, Ok(observation));
+    }
+    assert_stage_6_backpressure_error(manager.add_documents(
+        tenant_id, vec![text_document("blocked", "title", "retirement is not a complete merge")],
+    ));
+}

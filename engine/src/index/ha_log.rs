@@ -28,6 +28,7 @@ mod registry;
 mod replay;
 mod roles;
 mod runtime;
+mod snapshot_policy;
 mod traffic;
 pub use rebuild::{finish_rebuild, quarantine_marked_indexes};
 pub use registry::{HaIndexContext, IndexRegistration, RegistrationOutcome};
@@ -57,6 +58,7 @@ pub struct HaLogConfig {
     pub ack_timeout: Duration,
     pub io_timeout: Duration,
     pub snapshot_timeout: Duration,
+    snapshot_policy: snapshot_policy::Policy,
     pool: Arc<std::sync::OnceLock<s3::Bucket>>,
     pub poll_interval: Duration,
     traffic: Arc<traffic::Traffic>,
@@ -109,6 +111,7 @@ impl HaLogConfig {
             ack_timeout: duration("FLAPJACK_HA_ACK_TIMEOUT_MS", 10_000)?,
             io_timeout: duration("FLAPJACK_HA_IO_TIMEOUT_MS", 3_000)?,
             snapshot_timeout: duration("FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS", 1_800_000)?,
+            snapshot_policy: snapshot_policy::Policy::from_env()?,
             pool: Arc::new(std::sync::OnceLock::new()),
             poll_interval: duration("FLAPJACK_HA_POLL_INTERVAL_MS", 2_000)?,
             traffic: Arc::new(traffic::Traffic::default()),
@@ -673,6 +676,7 @@ struct IndexUpload {
     config: HaLogConfig,
     registration: std::sync::RwLock<IndexRegistration>,
     generation: uuid::Uuid,
+    registered_at_ms: std::sync::atomic::AtomicI64,
     ready: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
     workers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -1550,6 +1554,7 @@ pub(crate) mod tests {
             ack_timeout: Duration::from_millis(100),
             io_timeout: Duration::from_millis(50),
             snapshot_timeout: Duration::from_secs(2),
+            snapshot_policy: snapshot_policy::Policy::default(),
             pool: Arc::new(std::sync::OnceLock::new()),
             poll_interval: Duration::from_secs(2),
             traffic: Arc::new(traffic::Traffic::default()),
@@ -1960,6 +1965,9 @@ pub(crate) mod tests {
                 snapshots: false,
             }),
             generation: uuid::Uuid::new_v4(),
+            registered_at_ms: std::sync::atomic::AtomicI64::new(
+                chrono::Utc::now().timestamp_millis(),
+            ),
             ready: std::sync::atomic::AtomicBool::new(true),
             stopped: std::sync::atomic::AtomicBool::new(false),
             workers: std::sync::Mutex::new(Vec::new()),

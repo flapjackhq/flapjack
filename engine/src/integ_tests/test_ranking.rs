@@ -1032,19 +1032,10 @@ async fn test_typo_tier_one_typo_beats_two_typos() {
     );
 }
 
-/// BM25 tuning test (A0a): relevance-path scores should be adjusted from Tantivy's
-/// default `b=0.75` toward short-field behavior (`b=0.4`).
-///
-/// We compare:
-/// - relevance path (`sort = None`): stage-2 ranking applies BM25 tuning
-/// - explicit field sort path (`sort = ByField`): stage-2 ranking is bypassed,
-///   leaving raw Tantivy scores untouched.
-///
-/// For the same matching docs:
-/// - short doc score should be reduced by tuning (penalize short-doc bias)
-/// - longer doc score should be increased by tuning
+/// Complete formula ranking keeps raw response scores. BM25 length tuning
+/// belongs to the legacy stage-2 scorer and cannot break ties in the formula.
 #[tokio::test]
-async fn test_bm25_short_field_length_correction() {
+async fn builtin_relevance_keeps_raw_scores_and_uses_formula_order() {
     let temp = TempDir::new().unwrap();
     let manager = IndexManager::new(temp.path());
     manager.create_tenant("test").unwrap();
@@ -1058,11 +1049,8 @@ async fn test_bm25_short_field_length_correction() {
         .save(temp.path().join("test/settings.json"))
         .unwrap();
 
-    // "simple" has tf=1 for "wallet" in a 2-word title (gets short-doc BM25 bonus).
-    // "featured" has tf=2 for "wallet" in a 6-word title (higher relevance but
-    // heavily penalized by length normalization at b=0.75).
-    // This pair is intentionally chosen so b=0.75 prefers "simple", while
-    // b=0.4 should prefer "featured".
+    // Different term frequencies and field lengths must not reorder records
+    // after all configured criteria tie. Real Algolia returns simple, featured.
     let docs = vec![
         json!({"_id": "simple", "title": "Leather Wallet"}),
         json!({"_id": "featured", "title": "Premium Wallet Collection Wallet Gift Set"}),
@@ -1116,20 +1104,9 @@ async fn test_bm25_short_field_length_correction() {
         .unwrap()
         .score;
 
-    // Relevance path must apply score tuning relative to raw Tantivy scores.
-    assert!(
-        relevance_simple < raw_simple,
-        "short-doc score should be reduced by BM25 length normalization tuning"
-    );
-    assert!(
-        relevance_featured > raw_featured,
-        "longer-doc score should be increased by BM25 length normalization tuning"
-    );
-
-    assert_eq!(
-        ids[0], "featured",
-        "Doc with higher tf for query term must rank above shorter doc after BM25 length correction"
-    );
+    assert_eq!(relevance_simple, raw_simple);
+    assert_eq!(relevance_featured, raw_featured);
+    assert_eq!(ids, vec!["simple", "featured"]);
 }
 
 // ============================================================

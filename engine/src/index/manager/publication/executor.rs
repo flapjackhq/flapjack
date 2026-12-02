@@ -120,6 +120,16 @@ impl PreStagedPublication {
             super::SNAPSHOT_TRANSACTION_PREFIX,
             uuid::Uuid::new_v4().simple()
         ))?;
+        Self::prepare_with_transaction_id(base, target, transaction_id)
+    }
+
+    /// Allow a replayable settings task to record ownership before allocating
+    /// its staging namespace. Activation and repair retain their usual owner.
+    pub(crate) fn prepare_with_transaction_id(
+        base: &Path,
+        target: PublicationTarget,
+        transaction_id: PublicationTransactionId,
+    ) -> Result<Self> {
         let generation = PublicationGenerationEvidence::new(format!(
             "{}{}",
             super::SNAPSHOT_TRANSACTION_PREFIX,

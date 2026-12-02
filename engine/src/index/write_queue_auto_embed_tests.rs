@@ -64,6 +64,7 @@ fn setup_write_queue_core(
         Arc::new(admission::WriteAdmissionStore::open(tmp.path(), tenant_id).unwrap());
 
     let (tx, handle, _cancellation, _completion) = create_write_queue(WriteQueueContext {
+        manager: std::sync::Weak::new(),
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
@@ -805,6 +806,7 @@ async fn test_vectors_field_stripped_from_tantivy() {
         Arc::new(admission::WriteAdmissionStore::open(tmp.path(), tenant_id).unwrap());
 
     let (tx, handle, _cancellation, _completion) = create_write_queue(WriteQueueContext {
+        manager: std::sync::Weak::new(),
         tenant_id: tenant_id.to_string(),
         index: Arc::clone(&index),
         tasks: Arc::clone(&tasks),

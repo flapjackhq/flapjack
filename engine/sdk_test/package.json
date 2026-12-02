@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node test.js",
-    "test:contract": "node contract_tests.js && node algolia_migrant_recall.js",
+    "test:contract": "node --test tests/task_publication_test.mjs && node contract_tests.js && node algolia_migrant_recall.js",
     "test:stage5": "node stage5_algolia_compat.js",
     "test:algolia_compat_broader": "node algolia_compat_broader.js",
     "test:compat": "node full_compat_tests.js",

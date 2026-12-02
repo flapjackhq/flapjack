@@ -48,11 +48,28 @@ impl super::IndexManager {
         settings_override: Option<&IndexSettings>,
     ) -> Result<ResolvedSearch> {
         let index = self.get_or_load(tenant_id)?;
+        let snapshot = index
+            .settings_snapshot_lock
+            .read()
+            .map_err(|_| FlapjackError::Io("settings snapshot lock poisoned".into()))?;
+        let settings = settings_override
+            .map(|s| {
+                let mut settings = s.clone();
+                // Faceting is an indexing setting shared with the physical
+                // primary. A virtual sidecar may lag a background rebuild.
+                if s.primary.as_deref() == Some(tenant_id) {
+                    if let Some(primary) = self.get_settings(tenant_id) {
+                        settings.attributes_for_faceting = primary.attributes_for_faceting.clone();
+                    }
+                }
+                Arc::new(settings)
+            })
+            .or_else(|| self.get_settings(tenant_id));
+        // New settings are exposed only after their complete reader reload.
+        // Capture settings first so a search cannot pair new facets with an old reader.
         let reader = index.reader();
         let searcher = reader.searcher();
-        let settings = settings_override
-            .map(|s| Arc::new(s.clone()))
-            .or_else(|| self.get_settings(tenant_id));
+        drop(snapshot);
         if let Some(ref s) = settings {
             tracing::debug!("[SEARCH] Loaded settings query_type={}", s.query_type);
         }
@@ -320,20 +337,28 @@ pub(super) fn execute_search_query(
     } = *opts;
 
     let effective_params = &prepared.effective_params;
+    let geo = opts.geo.cloned().unwrap_or_default().with_rule_overrides(
+        effective_params.around_lat_lng.as_deref(),
+        effective_params.around_radius.as_ref(),
+    );
+    let geo = geo.has_geo_filter().then_some(geo);
 
     // Empty-query browse defaults to a stable objectID-descending order, but only
     // when settings define neither custom ranking nor an attribute modifier.
     // Configured formulas also order empty-query replica browsing.
     let has_configured_sorting = GlobalRankingPlan::enabled(resolved.settings.as_deref());
-    let default_sort_owned =
-        if sort.is_none() && query_text.trim().is_empty() && !has_configured_sorting {
-            Some(Sort::ByField {
-                field: "objectID".to_string(),
-                order: crate::types::SortOrder::Desc,
-            })
-        } else {
-            None
-        };
+    let default_sort_owned = if sort.is_none()
+        && geo.is_none()
+        && query_text.trim().is_empty()
+        && !has_configured_sorting
+    {
+        Some(Sort::ByField {
+            field: "objectID".to_string(),
+            order: crate::types::SortOrder::Desc,
+        })
+    } else {
+        None
+    };
     let effective_sort: Option<&Sort> = sort.or(default_sort_owned.as_ref());
     let parser = build_search_parser(resolved, preprocessed, prepared, opts);
     let (facet_cache_key, facet_result) =
@@ -341,7 +366,10 @@ pub(super) fn execute_search_query(
 
     let effective_around_lat_lng = effective_params.around_lat_lng.clone();
     let effective_around_radius = effective_params.around_radius.clone();
-    if effective_params.limit == 0 && !count_ordinary_rule_effects(resolved, prepared, distinct) {
+    if effective_params.limit == 0
+        && geo.is_none()
+        && !count_ordinary_rule_effects(resolved, prepared, distinct)
+    {
         return execute_zero_limit_search(
             manager,
             resolved,
@@ -369,6 +397,7 @@ pub(super) fn execute_search_query(
         &parser,
         RankedSearchContext {
             opts,
+            geo: geo.as_ref(),
             effective_sort,
             facets,
             distinct,
@@ -385,6 +414,7 @@ pub(super) fn execute_search_query(
         prepared,
         ranked_search.ruled_result,
         ranked_search.facet_result,
+        ranked_search.geo,
         effective_around_lat_lng,
         effective_around_radius,
     ))
@@ -396,6 +426,11 @@ struct RuleEffectsResult {
     user_data: Vec<serde_json::Value>,
     applied_rules: Vec<String>,
     rendering_content: Option<serde_json::Value>,
+}
+
+struct RuleEffectsContext<'a> {
+    counts: Option<RuleCountContext<'a>>,
+    geo: Option<&'a crate::query::geo::GeoSearchInfo>,
 }
 
 /// TODO: Document lookup_cached_facets.
@@ -410,7 +445,7 @@ fn lookup_cached_facets(
         return (None, None);
     };
 
-    if !facet_cache_supports_options(opts) {
+    if opts.geo.is_some_and(|geo| geo.has_geo_filter()) || !facet_cache_supports_options(opts) {
         return (None, None);
     };
 
@@ -491,6 +526,7 @@ fn facet_cache_filter_identity(
 
 fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
     let SearchOptions {
+        geo: _,
         filter: _,
         sort: _,
         limit: _,
@@ -616,8 +652,12 @@ fn apply_rule_effects(
     prepared: &PreparedSearchFilters,
     query_text: &str,
     max_values_per_facet: Option<usize>,
-    count_context: Option<RuleCountContext<'_>>,
+    context: RuleEffectsContext<'_>,
 ) -> Result<RuleEffectsResult> {
+    let RuleEffectsContext {
+        counts: count_context,
+        geo,
+    } = context;
     let Some(effects) = prepared.rule_effects.as_ref() else {
         return Ok(RuleEffectsResult {
             documents: all_results,
@@ -647,13 +687,19 @@ fn apply_rule_effects(
         .with_settings(resolved.settings.clone())
         .with_query(query_text.to_string())
         .with_max_values_per_facet(max_values_per_facet);
-    let documents = executor.apply_rules_to_results(
+    let mut documents = executor.apply_rules_to_results(
         &resolved.searcher,
         all_results,
         effects,
         prepared.effective_params.filter.as_ref(),
     )?;
 
+    if let Some(geo) = geo {
+        documents.retain(|doc| {
+            let points = crate::query::geo::extract_all_geolocs(doc.document.fields.get("_geoloc"));
+            crate::query::geo::best_geoloc_for_filter(&points, &geo.params).is_some()
+        });
+    }
     let total = match (count_context, original_ids) {
         (Some(context), Some(original_ids)) => {
             context.adjusted_total(&original_ids, &documents, effects)
@@ -690,16 +736,12 @@ fn count_ordinary_rule_effects(
 /// TODO: Document finalize_search_result.
 fn finalize_search_result(
     prepared: &PreparedSearchFilters,
-    mut ruled_result: RuleEffectsResult,
+    ruled_result: RuleEffectsResult,
     facet_result: Option<FacetResultCache>,
+    geo: Option<crate::query::geo::GeoSearchInfo>,
     effective_around_lat_lng: Option<String>,
     effective_around_radius: Option<serde_json::Value>,
 ) -> SearchResult {
-    apply_rule_geo_filter(
-        &mut ruled_result,
-        effective_around_lat_lng.as_deref(),
-        effective_around_radius.as_ref(),
-    );
     let ruled_count = ruled_result.documents.len();
     let start = prepared.effective_params.offset.min(ruled_count);
     let end = (start + prepared.effective_params.limit).min(ruled_count);
@@ -721,50 +763,10 @@ fn finalize_search_result(
         exhaustive_rules_match: true,
         query_after_removal: None,
         rendering_content: ruled_result.rendering_content,
+        geo,
         effective_around_lat_lng,
         effective_around_radius,
     }
-}
-
-fn apply_rule_geo_filter(
-    ruled_result: &mut RuleEffectsResult,
-    effective_around_lat_lng: Option<&str>,
-    effective_around_radius: Option<&serde_json::Value>,
-) {
-    let Some(around) = effective_around_lat_lng.and_then(crate::query::geo::parse_around_lat_lng)
-    else {
-        return;
-    };
-    let geo_params = crate::query::geo::GeoParams {
-        around: Some(around),
-        around_radius: effective_around_radius.and_then(crate::query::geo::parse_around_radius),
-        bounding_boxes: Vec::new(),
-        polygons: Vec::new(),
-        around_precision: crate::query::geo::AroundPrecisionConfig::default(),
-        minimum_around_radius: None,
-    };
-
-    let mut geo_docs = ruled_result
-        .documents
-        .drain(..)
-        .filter_map(|scored_doc| {
-            let points =
-                crate::query::geo::extract_all_geolocs(scored_doc.document.fields.get("_geoloc"));
-            let (lat, lng) = crate::query::geo::best_geoloc_for_filter(&points, &geo_params)?;
-            let distance = geo_params.distance_from_center(lat, lng);
-            Some((scored_doc, distance))
-        })
-        .collect::<Vec<_>>();
-    geo_docs.sort_by(|(_, left), (_, right)| {
-        left.unwrap_or(f64::MAX)
-            .partial_cmp(&right.unwrap_or(f64::MAX))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    ruled_result.documents = geo_docs
-        .into_iter()
-        .map(|(scored_doc, _)| scored_doc)
-        .collect();
-    ruled_result.total = ruled_result.documents.len();
 }
 
 /// Filter the searchable paths and weights to only include attributes listed in

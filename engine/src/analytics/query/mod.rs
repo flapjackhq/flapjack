@@ -85,7 +85,16 @@ struct AnalyticsSession {
 /// two different filesystem states. Only tests observe these stages; production
 /// builds compile the hook body away.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AnalyticsReadStage {
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum AnalyticsReadStage {
+    #[cfg(test)]
+    SnapshotAdmissionRequested,
+    #[cfg(test)]
+    SnapshotAdmitted,
+    #[cfg(test)]
+    EventsRegistered,
+    #[cfg(test)]
+    ClickEnrichmentComplete,
     /// After a searches-only session holds its snapshot and has registered the
     /// raw table, before the endpoint begins executing its query.
     AfterSearchesRegistration,
@@ -138,7 +147,7 @@ fn set_analytics_read_stage_hook(
 }
 
 #[cfg(test)]
-fn run_analytics_read_stage_hook(stage: AnalyticsReadStage, index_name: &str) {
+pub(super) fn run_analytics_read_stage_hook(stage: AnalyticsReadStage, index_name: &str) {
     let hook = ANALYTICS_READ_STAGE_HOOKS
         .lock()
         .unwrap()
@@ -528,6 +537,8 @@ impl AnalyticsQueryEngine {
         );
         self.register_searches_table(&ctx, index_name).await?;
         self.register_events_table(&ctx, index_name).await?;
+        #[cfg(test)]
+        run_analytics_read_stage_hook(AnalyticsReadStage::EventsRegistered, index_name);
         Ok(AnalyticsSession {
             context: ctx,
             _snapshot: snapshot,

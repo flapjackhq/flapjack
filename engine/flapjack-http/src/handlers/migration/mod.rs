@@ -407,6 +407,10 @@ pub struct AsyncMigrationStatusResponse {
     pub rules_imported: Option<MigrateCount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<MigrateWarning>,
+    /// Up to 100 typed migration errors on failed terminal jobs.
+    /// Only public structural JSON paths are retained; source-defined keys are omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<MigrateWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resumable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -453,6 +457,16 @@ impl From<MigrationPhaseRecord> for AsyncMigrationStatusResponse {
                 ),
                 _ => (None, None, None, None, Vec::new()),
             };
+        let errors =
+            if record.disposition == MigrationDisposition::Failed && record.terminal_at.is_some() {
+                record
+                    .failure_diagnostics
+                    .into_iter()
+                    .map(MigrateWarning::from)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         Self {
             job_id: record.job_uuid,
             phase: record.phase.into(),
@@ -468,6 +482,7 @@ impl From<MigrationPhaseRecord> for AsyncMigrationStatusResponse {
             synonyms_imported,
             rules_imported,
             warnings,
+            errors,
             resumable: None,
             operation: None,
             resume_handle: None,

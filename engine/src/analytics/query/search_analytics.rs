@@ -94,6 +94,11 @@ impl super::AnalyticsQueryEngine {
             let enriched = self
                 .enrich_with_click_data(&ctx, start_ms, end_ms, rows)
                 .await?;
+            #[cfg(test)]
+            run_analytics_read_stage_hook(
+                AnalyticsReadStage::ClickEnrichmentComplete,
+                params.index_name,
+            );
             Ok(serde_json::json!({"searches": enriched}))
         } else {
             Ok(serde_json::json!({"searches": rows}))

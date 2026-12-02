@@ -9,28 +9,11 @@ pub(super) use flapjack::query::geo::{best_geoloc_for_filter, extract_all_geoloc
 /// Applies query-rule-injected geo parameters (`aroundLatLng`, `aroundRadius`) on top
 /// of the request's geo params, clearing bounding box/polygon filters when a rule center is set.
 pub(super) fn apply_rule_geo_overrides(
-    mut geo_params: flapjack::query::geo::GeoParams,
+    geo_params: flapjack::query::geo::GeoParams,
     rule_around_lat_lng: Option<&str>,
     rule_around_radius: Option<&serde_json::Value>,
 ) -> flapjack::query::geo::GeoParams {
-    if let Some(parsed_center) =
-        rule_around_lat_lng.and_then(flapjack::query::geo::parse_around_lat_lng)
-    {
-        // aroundLatLng from rules must take precedence over request geo anchors.
-        geo_params.around = Some(parsed_center);
-        geo_params.bounding_boxes.clear();
-        geo_params.polygons.clear();
-    }
-
-    if let Some(parsed_radius) =
-        rule_around_radius.and_then(flapjack::query::geo::parse_around_radius)
-    {
-        if geo_params.around.is_some() {
-            geo_params.around_radius = Some(parsed_radius);
-        }
-    }
-
-    geo_params
+    geo_params.with_rule_overrides(rule_around_lat_lng, rule_around_radius)
 }
 
 /// Resolve country and region from the client IP using GeoIP lookup.

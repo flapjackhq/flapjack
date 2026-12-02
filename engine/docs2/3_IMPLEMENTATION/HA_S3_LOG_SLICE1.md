@@ -466,3 +466,32 @@ group, its original check time is published only after that prefix commits.
 This lets a busy follower become eligible while retaining the minute cadence;
 a cheap prefetch miss alone still supplies no End evidence. Promotion scans
 never publish that follower evidence while their plan is unapplied.
+
+## Scheduled snapshot thresholds and retention
+
+With HA enabled, scheduled duty exports only when a newer applied log object
+exists and one configured limit is reached:
+
+- `FLAPJACK_HA_SNAPSHOT_MAX_OBJECTS`: more than 5,000 objects by default.
+- `FLAPJACK_HA_SNAPSHOT_MAX_BYTES`: more than 67,108,864 encoded log-object bytes
+  by default (64 MiB).
+- `FLAPJACK_HA_SNAPSHOT_MAX_AGE_SECS`: 21,600 seconds by default (six hours).
+  Age comes from the newest note's immutable key, or this engine's persisted
+  registration time when no note exists. Old local registries initialize that
+  time once on upgrade. Each setting must be a positive integer.
+
+The scheduler interval remains the check cadence, not an unconditional export.
+Manual checkpoints remain available. These settings have no effect with HA off.
+No new field is added to the snapshot note.
+
+After publishing and reading back a note, the engine keeps the two newest notes
+in key order. Only older validated note/archive pairs are deleted. An archive
+with no note may be an upload in flight and is left alone. Interrupted cleanup
+is finished by the next publication; a restore whose selected snapshot vanishes
+reselects the newest note with fresh staging, bounded to three attempts. No log
+object or takeover record is deleted, and newly published floors remain zero.
+
+Snapshot duty uses convergence, not a versioned ownership lease. The Go
+controller corrects duty within its five-second reconciliation interval. Two
+snapshotters may briefly overlap; unique immutable names and conditional creates
+make that harmless. An already-admitted export may finish after duty changes.
