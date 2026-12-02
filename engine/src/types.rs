@@ -73,7 +73,7 @@ impl Document {
     }
 }
 
-/// Convert a JSON value to a FieldValue, recursively processing nested structures while skipping JSON null values.
+/// Convert a JSON value to a FieldValue, preserving nulls and container contents.
 ///
 /// # Arguments
 ///
@@ -81,7 +81,8 @@ impl Document {
 ///
 /// # Returns
 ///
-/// `Some(field_value)` if the value can be converted (boolean, string, number, array, or non-empty object); `None` if the value is JSON null, or becomes empty after recursive filtering. Explicit empty arrays are preserved as customer content. Numeric JSON values are converted to Integer if they fit in i64; otherwise Float.
+/// Numeric JSON values become Integer if they fit in i64, otherwise Float.
+/// Returns None only for a number that cannot be represented as either type.
 pub fn json_value_to_field_value(val: &serde_json::Value) -> Option<FieldValue> {
     match val {
         serde_json::Value::Bool(b) => Some(FieldValue::Bool(*b)),
@@ -94,16 +95,8 @@ pub fn json_value_to_field_value(val: &serde_json::Value) -> Option<FieldValue> 
             }
         }
         serde_json::Value::Array(arr) => {
-            // This conversion owner treats an explicit customer `[]` as content.
-            if arr.is_empty() {
-                return Some(FieldValue::Array(Vec::new()));
-            }
             let items: Vec<FieldValue> = arr.iter().filter_map(json_value_to_field_value).collect();
-            if items.is_empty() {
-                None
-            } else {
-                Some(FieldValue::Array(items))
-            }
+            Some(FieldValue::Array(items))
         }
         serde_json::Value::Object(obj) => {
             let mut nested = std::collections::HashMap::new();
@@ -112,13 +105,9 @@ pub fn json_value_to_field_value(val: &serde_json::Value) -> Option<FieldValue> 
                     nested.insert(k.clone(), field_val);
                 }
             }
-            if nested.is_empty() {
-                None
-            } else {
-                Some(FieldValue::Object(nested))
-            }
+            Some(FieldValue::Object(nested))
         }
-        serde_json::Value::Null => None,
+        serde_json::Value::Null => Some(FieldValue::Null),
     }
 }
 
@@ -133,6 +122,7 @@ pub fn json_value_to_field_value(val: &serde_json::Value) -> Option<FieldValue> 
 /// The equivalent serde_json::Value. Date and Facet values become JSON numbers and strings respectively.
 pub fn field_value_to_json_value(field_value: &FieldValue) -> serde_json::Value {
     match field_value {
+        FieldValue::Null => serde_json::Value::Null,
         FieldValue::Text(s) => serde_json::Value::String(s.clone()),
         FieldValue::Bool(b) => serde_json::Value::Bool(*b),
         FieldValue::Integer(i) => serde_json::json!(i),
@@ -165,6 +155,7 @@ pub enum FieldValue {
     Float(f64),
     Date(i64),
     Facet(String),
+    Null,
 }
 
 impl FieldValue {
@@ -287,6 +278,8 @@ pub struct SearchResult {
     pub query_after_removal: Option<String>,
     /// Rendering content injected by query rules (`consequence.params.renderingContent`).
     pub rendering_content: Option<serde_json::Value>,
+    /// Geographic eligibility and automatic radius resolved before collection.
+    pub geo: Option<crate::query::geo::GeoSearchInfo>,
     /// Effective `aroundLatLng` after applying rule consequences.
     pub effective_around_lat_lng: Option<String>,
     /// Effective `aroundRadius` after applying rule consequences.
@@ -455,12 +448,12 @@ mod tests {
     }
 
     #[test]
-    fn from_json_null_skipped_and_bool_preserved() {
+    fn from_json_null_and_bool_preserved() {
         let json =
             serde_json::json!({"objectID": "1", "active": true, "deleted": null, "name": "ok"});
         let doc = Document::from_json(&json).unwrap();
         assert_eq!(doc.fields.get("active"), Some(&FieldValue::Bool(true)));
-        assert!(!doc.fields.contains_key("deleted"));
+        assert_eq!(doc.fields.get("deleted"), Some(&FieldValue::Null));
         assert!(doc.fields.contains_key("name"));
     }
 
@@ -525,8 +518,19 @@ mod tests {
     }
 
     #[test]
-    fn json_null_returns_none() {
-        assert_eq!(json_value_to_field_value(&serde_json::Value::Null), None);
+    fn json_null_preserves_customer_content() {
+        assert_eq!(
+            json_value_to_field_value(&serde_json::Value::Null),
+            Some(FieldValue::Null)
+        );
+        assert_eq!(
+            serde_json::to_value(FieldValue::Null).unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            serde_json::from_value::<FieldValue>(serde_json::Value::Null).unwrap(),
+            FieldValue::Null
+        );
     }
 
     #[test]
@@ -546,13 +550,19 @@ mod tests {
     }
 
     #[test]
-    fn json_array_with_only_nulls_returns_none() {
-        assert_eq!(json_value_to_field_value(&serde_json::json!([null])), None);
+    fn json_array_with_only_nulls_preserves_customer_content() {
+        assert_eq!(
+            json_value_to_field_value(&serde_json::json!([null])),
+            Some(FieldValue::Array(vec![FieldValue::Null]))
+        );
     }
 
     #[test]
-    fn json_empty_object_returns_none() {
-        assert_eq!(json_value_to_field_value(&serde_json::json!({})), None);
+    fn json_empty_object_preserves_customer_content() {
+        assert_eq!(
+            json_value_to_field_value(&serde_json::json!({})),
+            Some(FieldValue::Object(HashMap::new()))
+        );
     }
 
     // --- field_value_to_json_value ---

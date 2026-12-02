@@ -100,6 +100,22 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
 /// Settings mutations are already refused by scope_guard. Also reject persisted
 /// configurations before serving, including those recovered from a snapshot.
 pub(crate) fn reject_replica_configuration(manager: &IndexManager) -> Result<()> {
+    let unsupported = |name: &str| {
+        FlapjackError::InvalidDocument(format!(
+            "HA slice 1 does not support replica configuration on index {name}"
+        ))
+    };
+    // A flag-off linking request may have been acknowledged but not published
+    // when the server stopped. Refuse before restore/replay can create replicas
+    // beneath an HA instance that has already passed its startup policy.
+    for record in manager.settings_task_records()? {
+        if matches!(
+            record.task.status,
+            flapjack::TaskStatus::Enqueued | flapjack::TaskStatus::Processing
+        ) {
+            return Err(unsupported(&record.tenant));
+        }
+    }
     for entry in std::fs::read_dir(&manager.base_path)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -116,9 +132,7 @@ pub(crate) fn reject_replica_configuration(manager: &IndexManager) -> Result<()>
         }
         let settings = flapjack::index::settings::IndexSettings::load(path)?;
         if settings.primary.is_some() || settings.replicas.as_ref().is_some_and(|r| !r.is_empty()) {
-            return Err(FlapjackError::InvalidDocument(format!(
-                "HA slice 1 does not support replica configuration on index {name}"
-            )));
+            return Err(unsupported(name));
         }
     }
     Ok(())

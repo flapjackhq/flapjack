@@ -10,7 +10,9 @@ pub(crate) mod admission;
 mod admission_tests;
 pub(crate) mod backpressure;
 mod compensation;
+mod facet_rebuild;
 mod finalization;
+use facet_rebuild::rebuild_facets;
 pub(crate) mod segment_observation;
 mod vectors;
 mod writer_lifecycle;
@@ -701,6 +703,7 @@ impl VectorWriteContext {
 /// Shared context for write-queue lifecycle functions.
 #[derive(Clone)]
 pub(crate) struct WriteQueueContext {
+    pub manager: std::sync::Weak<crate::IndexManager>,
     pub tenant_id: String,
     pub index: Arc<crate::index::Index>,
     pub tasks: Arc<dashmap::DashMap<String, TaskInfo>>,
@@ -794,6 +797,7 @@ impl ReplicatedWriteOrigin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WriteAction {
+    RebuildFacets(Box<crate::index::settings::IndexSettings>),
     Add(Document),
     Upsert(Document),
     /// Legacy replicated upsert with no recoverable origin tuple.
@@ -1663,6 +1667,25 @@ async fn handle_received_write_op(
 ) -> crate::error::Result<bool> {
     let tenant_id = &ctx.tenant_id;
     let action_count = op.actions.len();
+    if let Some(WriteAction::RebuildFacets(settings)) = op.actions.first() {
+        let result = async {
+            flush_pending_batch(ctx, writer, pending, cancellation).await?;
+            let active_writer = writer_lifecycle::writer_for_queue(ctx, writer).await?;
+            let result = rebuild_facets(ctx, active_writer, &op.task_id, settings, cancellation);
+            if result.is_err() {
+                let _ = active_writer.rollback();
+            }
+            result?;
+            ctx.admission_store.remove_task(&op.task_id)
+        }
+        .await;
+        if let Err(error) = &result {
+            finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), error);
+        }
+        result?;
+        finalization::mark_compact_task_succeeded(&ctx.tasks, &op.task_id);
+        return Ok(true);
+    }
     let is_compact = matches!(op.actions.first(), Some(WriteAction::Compact));
     tracing::debug!(
         "[WQ {}] received op task={} actions={}{}",
@@ -2192,7 +2215,7 @@ fn prepare_write_actions(
                     DocumentWriteMode::ReplicatedUpsert(Some(origin)),
                 );
             }
-            WriteAction::Compact => {}
+            WriteAction::Compact | WriteAction::RebuildFacets(_) => {}
         }
     }
     Ok(())

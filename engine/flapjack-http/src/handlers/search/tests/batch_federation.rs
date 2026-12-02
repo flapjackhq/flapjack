@@ -241,7 +241,7 @@ async fn batch_search_federation_ignores_per_query_page_and_hits_per_page() {
         .expect("federated response must include top-level hits array");
     assert_eq!(hits.len(), 3);
     assert_eq!(
-        hits[0]["objectID"], "doc_fed_window_alpha_0",
+        hits[0]["objectID"], "doc_fed_window_alpha_2",
         "federation must rank from each query's top hits, not the request's page window"
     );
 }

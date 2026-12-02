@@ -6,7 +6,7 @@ use super::query_execution::{
 };
 use super::{
     apply_rule_effects, count_ordinary_rule_effects, sort_with_stage2_ranking, PreprocessedQuery,
-    ResolvedSearch, RuleCountContext, RuleEffectsResult,
+    ResolvedSearch, RuleCountContext, RuleEffectsContext, RuleEffectsResult,
 };
 use crate::index::FacetCacheKey;
 
@@ -21,6 +21,7 @@ pub(super) struct ZeroLimitSearchContext<'a> {
 
 pub(super) struct RankedSearchContext<'a, 'b> {
     pub opts: &'a SearchOptions<'b>,
+    pub geo: Option<&'a crate::query::geo::GeoParams>,
     pub effective_sort: Option<&'a Sort>,
     pub facets: Option<&'a [crate::types::FacetRequest]>,
     pub distinct: Option<u32>,
@@ -34,6 +35,7 @@ pub(super) struct RankedSearchContext<'a, 'b> {
 
 pub(super) struct RankedSearchOutput {
     pub ruled_result: RuleEffectsResult,
+    pub geo: Option<crate::query::geo::GeoSearchInfo>,
     pub facet_result: Option<FacetResultCache>,
 }
 
@@ -148,6 +150,7 @@ pub(super) fn execute_zero_limit_search(
         exhaustive_rules_match: true,
         query_after_removal: None,
         rendering_content: None,
+        geo: None,
         effective_around_lat_lng: context.effective_around_lat_lng,
         effective_around_radius: context.effective_around_radius,
     })
@@ -226,9 +229,7 @@ pub(super) fn execute_ranked_search(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let global_ranking = if matches!(context.effective_sort, None | Some(Sort::ByRelevance))
-        && GlobalRankingPlan::enabled(resolved.settings.as_deref())
-    {
+    let global_ranking = if matches!(context.effective_sort, None | Some(Sort::ByRelevance)) {
         Some(Arc::new(
             GlobalRankingPlan::new(super::ranking_context(
                 resolved,
@@ -236,16 +237,18 @@ pub(super) fn execute_ranked_search(
                 prepared,
                 context.opts,
             ))
+            .with_geo(context.geo.cloned())
             .with_column_cache(Arc::clone(&resolved.index.ranking_columns)),
         ))
     } else {
         None
     };
-    let (mut all_results, query_counts, facet_result) = execute_expanded_queries(
+    let (mut all_results, query_counts, facet_result, geo) = execute_expanded_queries(
         prepared.expanded_queries.clone(),
         context.facet_result,
         &ExpandedQueryExecutionContext {
             global_ranking: global_ranking.clone(),
+            geo: context.geo.cloned(),
             rule_count_ids: &rule_count_ids,
             manager,
             index: &resolved.index,
@@ -288,13 +291,17 @@ pub(super) fn execute_ranked_search(
         prepared,
         context.query_text,
         context.max_values_per_facet,
-        count_rules.then_some(RuleCountContext {
-            queries: &query_counts,
-            effective_limit: context.effective_limit,
-        }),
+        RuleEffectsContext {
+            geo: geo.as_ref(),
+            counts: count_rules.then_some(RuleCountContext {
+                queries: &query_counts,
+                effective_limit: context.effective_limit,
+            }),
+        },
     )?;
 
     Ok(RankedSearchOutput {
+        geo,
         ruled_result,
         facet_result,
     })

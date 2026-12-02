@@ -7,6 +7,29 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.24] - 2026-12-02
+
+### Fixed
+
+- Preserve JSON null fields, nested nulls, null array positions and empty objects in new writes, partial updates, batches and stored-document reads. Nulls already discarded by older versions cannot be reconstructed.
+- Populate newly linked standard replicas with all existing primary records before their background settings task publishes. Replace existing destination records while retaining destination settings; unlinking or deleting the primary leaves standard replicas as independent indexes. Interrupted standard-replica population resumes with its original task ID.
+- Return a background task promptly for large facet-setting changes, keeping complete old or new search snapshots visible and publishing only after durable rebuilds and replica forwarding finish. Failed tasks return an error instead of reporting publication.
+- Keep steady valid writes admitted while background merges make progress, preserving resource ceilings and stalled-merge guards.
+- Select geographic matches, counts and facets, and builtin-only relevance winners across the complete matching set before candidate retention.
+- Accept current default Meilisearch word-position settings, preserve directional synonyms and retain safe durable import failure diagnostics. Previously imported indexes and old failed jobs are unchanged.
+- Preserve task polling aliases during retention refresh instead of exposing a temporary task-not-found gap.
+
+### Changed
+
+- Speed up exact multiword, optional-boost and sparse-text ranking, and retain four static formula orders within the existing 128 MiB per-index cache budget. Preparation remains lazy on the first eligible query; no sampling is introduced.
+- Bound facet rebuild batches by both record count and bytes to reduce commit overhead.
+- Extend the existing experimental HA startup refusal to pending unsupported standard-replica settings. HA remains off when `FLAPJACK_HA_S3_LOG` is unset. Explicitly configured legacy S3 snapshot backups remain independent.
+
+### Operator notes
+
+- Wait for settings task publication before relying on changed settings or populated replicas. Replica linking temporarily fences writes, which can receive `503 IndexPaused`; primary searches remain available.
+- Existing index files require no format migration. Retained ranking cache memory is additional to index/writer memory, and construction or in-flight query memory can exceed its retained budget.
+
 ## [1.0.23] - 2026-11-30
 
 ### Fixed

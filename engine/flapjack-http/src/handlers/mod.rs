@@ -135,4 +135,7 @@ pub use usage::{usage_global, usage_per_index};
 #[cfg(test)]
 mod wire_format_tests;
 
+#[cfg(test)]
+mod null_preservation_tests;
+
 pub mod dictionary_configuration;

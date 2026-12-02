@@ -34,13 +34,99 @@ fn wait_for_queued_writer(config: &AnalyticsConfig, index_name: &str) {
 
 /// A same-index `clear_analytics` queued from inside a live analytics read, plus
 /// the proof that it actually reached the coordinator's waiting-writer queue.
+#[derive(Clone, Debug)]
+struct QueryProgress {
+    stage: String,
+    elapsed: Duration,
+    counts: (usize, usize, bool),
+}
+
+type QueryProgressLog = Arc<Mutex<Vec<QueryProgress>>>;
+
+fn record_query_progress(
+    log: &QueryProgressLog,
+    started: std::time::Instant,
+    config: &AnalyticsConfig,
+    index_name: &str,
+    stage: impl Into<String>,
+) {
+    let counts = super::super::mutation::operation_counts_for_test(config, index_name);
+    log.lock().unwrap().push(QueryProgress {
+        stage: stage.into(),
+        elapsed: started.elapsed(),
+        counts,
+    });
+}
+
 struct QueuedClear {
     _hook: AnalyticsReadStageHookGuard,
     result: mpsc::Receiver<Result<u64, String>>,
     queued: Arc<AtomicBool>,
+    progress: QueryProgressLog,
 }
 
 impl QueuedClear {
+    fn progress(&self) -> String {
+        self.progress
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|point| {
+                format!(
+                    "{}@{}us readers={} waiting_writers={} writer_active={}",
+                    point.stage,
+                    point.elapsed.as_micros(),
+                    point.counts.0,
+                    point.counts.1,
+                    point.counts.2,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn assert_single_snapshot_progress(&self) {
+        let points = self.progress.lock().unwrap().clone();
+        for stage in ["SnapshotAdmissionRequested", "SnapshotAdmitted"] {
+            assert_eq!(
+                points.iter().filter(|point| point.stage == stage).count(),
+                1,
+                "exactly one read admission; {}",
+                self.progress()
+            );
+        }
+        let queued = points
+            .iter()
+            .position(|point| point.stage == "ClearQueued")
+            .unwrap();
+        let cleared = points
+            .iter()
+            .position(|point| point.stage == "ClearComplete")
+            .unwrap();
+        for stage in [
+            "EventsRegistered",
+            "AfterInitialSearchCollection",
+            "ClickEnrichmentComplete",
+        ] {
+            let position = points
+                .iter()
+                .position(|point| point.stage == stage)
+                .unwrap_or_else(|| panic!("missing {stage}; {}", self.progress()));
+            assert!(
+                queued < position && position < cleared,
+                "query must progress with clear waiting; {}",
+                self.progress()
+            );
+            assert_eq!(
+                points[position].counts,
+                (1, 1, false),
+                "{}",
+                self.progress()
+            );
+        }
+        assert_eq!(points[cleared].counts, (0, 0, false), "{}", self.progress());
+    }
+
     fn removed_entries(&self) -> u64 {
         self.result
             .recv_timeout(Duration::from_secs(2))
@@ -66,6 +152,9 @@ fn queue_clear_at_stage(
     index_name: &str,
     stage: AnalyticsReadStage,
 ) -> QueuedClear {
+    let started = std::time::Instant::now();
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let hook_progress = Arc::clone(&progress);
     let hook_config = config.clone();
     let hook_index_name = index_name.to_string();
     let queued = Arc::new(AtomicBool::new(false));
@@ -75,18 +164,39 @@ fn queue_clear_at_stage(
     let hook = set_analytics_read_stage_hook(
         index_name,
         Arc::new(move |hook_stage| {
+            record_query_progress(
+                &hook_progress,
+                started,
+                &hook_config,
+                &hook_index_name,
+                format!("{hook_stage:?}"),
+            );
             if hook_stage != stage || hook_queued.swap(true, Ordering::SeqCst) {
                 return;
             }
             let thread_config = hook_config.clone();
             let thread_index_name = hook_index_name.clone();
             let result_tx = result_tx.clone();
+            let clear_progress = Arc::clone(&hook_progress);
             std::thread::spawn(move || {
-                result_tx
-                    .send(clear_analytics(&thread_config, &thread_index_name))
-                    .unwrap();
+                let result = clear_analytics(&thread_config, &thread_index_name);
+                record_query_progress(
+                    &clear_progress,
+                    started,
+                    &thread_config,
+                    &thread_index_name,
+                    "ClearComplete",
+                );
+                result_tx.send(result).unwrap();
             });
             wait_for_queued_writer(&hook_config, &hook_index_name);
+            record_query_progress(
+                &hook_progress,
+                started,
+                &hook_config,
+                &hook_index_name,
+                "ClearQueued",
+            );
         }),
     );
 
@@ -94,6 +204,7 @@ fn queue_clear_at_stage(
         _hook: hook,
         result: result_rx,
         queued,
+        progress,
     }
 }
 
@@ -274,10 +385,17 @@ async fn cross_table_top_searches_and_clear_complete_with_one_snapshot() {
     };
     let result = tokio::time::timeout(Duration::from_secs(2), query)
         .await
-        .expect("cross-table query must not deadlock behind queued clear")
+        .unwrap_or_else(|error| {
+            panic!(
+                "cross-table query must not deadlock behind queued clear: {error:?}; {}",
+                queued_clear.progress()
+            )
+        })
         .unwrap();
     assert_eq!(queued_clear.removed_entries(), 2);
     queued_clear.assert_queued_inside_read();
+    queued_clear.assert_single_snapshot_progress();
+    eprintln!("cross-table snapshot progress: {}", queued_clear.progress());
 
     assert_eq!(
         sum_field(&result, "count"),

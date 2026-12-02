@@ -85,11 +85,14 @@ impl QueryExecutor {
         };
         let _phase_guard = self.begin_phase_report(searcher, execution_path);
         let mut matching_rule_ids = std::collections::HashSet::new();
-        let result = (|| {
+        let mut geo_info = None;
+        let mut result = (|| {
             let expanded_query = self.expand_short_query_with_searcher(query, searcher)?;
             let prepare_started_at = std::time::Instant::now();
             let boosted_query = self.apply_optional_boosts(expanded_query, optional_boosts)?;
             let final_query = self.apply_filter(boosted_query, filter)?;
+            let (final_query, info) = self.prepare_geo(searcher, final_query)?;
+            geo_info = info;
             self.observe_phase(QueryPhase::Prepare, prepare_started_at);
             matching_rule_ids = self.matching_rule_ids(searcher, final_query.as_ref(), rule_ids)?;
 
@@ -116,6 +119,7 @@ impl QueryExecutor {
                     exhaustive_rules_match: true,
                     query_after_removal: None,
                     rendering_content: None,
+                    geo: None,
                     effective_around_lat_lng: None,
                     effective_around_radius: None,
                 });
@@ -169,10 +173,12 @@ impl QueryExecutor {
                 exhaustive_rules_match: true,
                 query_after_removal: None,
                 rendering_content: None,
+                geo: None,
                 effective_around_lat_lng: None,
                 effective_around_radius: None,
             })
         })()?;
+        result.geo = geo_info;
         Ok((result, matching_rule_ids))
     }
 
@@ -237,6 +243,7 @@ impl QueryExecutor {
                 exhaustive_rules_match: true,
                 query_after_removal: None,
                 rendering_content: None,
+                geo: None,
                 effective_around_lat_lng: None,
                 effective_around_radius: None,
             });
@@ -334,6 +341,7 @@ impl QueryExecutor {
             exhaustive_rules_match: true,
             query_after_removal: None,
             rendering_content: None,
+            geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
         })

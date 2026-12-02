@@ -101,20 +101,20 @@ pub(in crate::index::manager) fn typo_distance_strict(
         return usize::MAX;
     }
 
+    if allow_prefix && candidate_token.starts_with(query_term) {
+        return 0;
+    }
     let full_distance = strsim::damerau_levenshtein(query_term, candidate_token);
     if candidate_len_chars >= query_len_chars && allow_prefix {
         let prefix = str_prefix_by_chars(candidate_token, query_len_chars);
-        if prefix == query_term {
-            return 0;
-        }
         return full_distance.min(strsim::damerau_levenshtein(query_term, &prefix));
     }
     full_distance
 }
 
 /// Compute a typo-distance bucket for a document by matching query tokens against
-/// document tokens. Uses strict distance (no prefix matching) and sums the best
-/// per-token distances, capped at a configurable maximum.
+/// document tokens, respecting prefix eligibility and configured typo thresholds.
+/// Returns the worst best-match distance, or 3 when a term has no allowed match.
 pub(in crate::index::manager) fn compute_typo_bucket_from_tokens(
     query_terms: &[String],
     doc_tokens: &[String],
@@ -139,11 +139,25 @@ pub(in crate::index::manager) fn compute_typo_bucket_from_tokens(
             min_word_size_for_1_typo,
             min_word_size_for_2_typos,
         );
-        let best = doc_tokens
-            .iter()
-            .map(|token| typo_distance_strict(query_term, token, allow_prefix))
-            .min()
-            .unwrap_or(usize::MAX);
+        if doc_tokens.iter().any(|token| {
+            token == query_term
+                || (allow_prefix && !query_term.is_empty() && token.starts_with(query_term))
+        }) {
+            continue;
+        }
+        let mut best = usize::MAX;
+        for token in doc_tokens {
+            let token_len = token.chars().count();
+            if token_len.abs_diff(term_len) > max_allowed_typos
+                && (!allow_prefix || token_len < term_len)
+            {
+                continue;
+            }
+            best = best.min(typo_distance_strict(query_term, token, allow_prefix));
+            if best == 0 {
+                break; // A perfect match cannot be improved by another token.
+            }
+        }
 
         if best == usize::MAX || best > max_allowed_typos {
             return 3;
@@ -160,38 +174,6 @@ pub(in crate::index::manager) fn compute_typo_bucket_from_tokens(
         1 => 1,
         2 => 2,
         _ => 3,
-    }
-}
-
-/// TODO: Document classify_match.
-pub(in crate::index::manager) fn classify_match(
-    query_term: &str,
-    candidate_token: &str,
-) -> (usize, bool) {
-    if query_term == candidate_token {
-        return (0, false); // exact match
-    }
-
-    let query_len_chars = query_term.chars().count();
-    let candidate_len_chars = candidate_token.chars().count();
-    if query_len_chars == 0 || candidate_len_chars == 0 {
-        return (usize::MAX, false);
-    }
-
-    if candidate_len_chars >= query_len_chars {
-        let prefix = str_prefix_by_chars(candidate_token, query_len_chars);
-        if prefix == query_term {
-            return (0, true); // prefix match — distance 0 but prefix-only
-        }
-        // Not a prefix match — compare full and prefix edit distances
-        let full_distance = strsim::damerau_levenshtein(query_term, candidate_token);
-        let prefix_distance = strsim::damerau_levenshtein(query_term, &prefix);
-        (full_distance.min(prefix_distance), false)
-    } else {
-        (
-            strsim::damerau_levenshtein(query_term, candidate_token),
-            false,
-        )
     }
 }
 
@@ -460,9 +442,9 @@ fn any_fallback_match(
 ) -> bool {
     token_sets.iter().any(|tokens| {
         tokens.iter().any(|token| {
-            single_word_alts
-                .iter()
-                .any(|alternative| token == alternative || classify_match(alternative, token).1)
+            single_word_alts.iter().any(|alternative| {
+                token == alternative || (!alternative.is_empty() && token.starts_with(alternative))
+            })
         }) || multi_word_alts
             .iter()
             .any(|alternative| contains_contiguous_subsequence(tokens, alternative))

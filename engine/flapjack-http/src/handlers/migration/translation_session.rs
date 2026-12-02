@@ -752,13 +752,11 @@ fn translate_meilisearch_synonym(
             return None;
         }
     };
-    let mut words = Vec::with_capacity(synonym.alternatives.len() + 1);
-    words.push(Value::String(synonym.input));
-    words.extend(synonym.alternatives.into_iter().map(Value::String));
     Some(serde_json::json!({
         "objectID": stable_id,
-        "type": "synonym",
-        "synonyms": words,
+        "type": "onewaysynonym",
+        "input": synonym.input,
+        "synonyms": synonym.alternatives,
     }))
 }
 

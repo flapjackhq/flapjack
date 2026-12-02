@@ -287,7 +287,12 @@ class RevisionProof(ReviewProof):
         self.assertEqual(request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})[0],503)
         engine.close()
         engine=self.engine(enabled=False)
-        api(engine.base,'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+        settings=api(engine.base,'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+        deadline=time.monotonic()+30
+        while api(engine.base,f'/1/indexes/docs/task/{settings["taskID"]}')['status']!='published':
+            self.assertLess(time.monotonic(),deadline,'replica settings did not publish')
+            time.sleep(.02)
+        self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['replicas'],['docs_replica'])
         engine.close()
         with self.assertRaisesRegex(RuntimeError,'HA slice 1.*replica'):
             self.engine()

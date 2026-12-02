@@ -93,6 +93,7 @@ pub(super) fn rerank_by_ctr(
 /// True if the field value matches the target, false otherwise.
 pub(super) fn optional_filter_matches_field_value(field_value: &FieldValue, target: &str) -> bool {
     match field_value {
+        FieldValue::Null => false,
         FieldValue::Bool(value) => target
             .parse::<bool>()
             .map(|candidate| candidate == *value)

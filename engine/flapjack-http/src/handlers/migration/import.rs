@@ -15,8 +15,9 @@ use super::spool::{
 };
 use super::translation::{
     translate_accepted_spool_payload, translate_accepted_spool_settings, warning_message,
-    SettingsTranslationOutcome, TranslationOutcome, TranslationReport, TranslationReportEntry,
-    TranslationSessionInstrumentation, TranslationStreamError,
+    ReportResource, ReportSeverity, SettingsTranslationOutcome, TranslationOutcome,
+    TranslationReport, TranslationReportEntry, TranslationSessionInstrumentation,
+    TranslationStreamError,
 };
 use super::{
     algolia_error, migration_cancelled_error, spool_error, AsyncMigrationSourceProvider,
@@ -1178,16 +1179,102 @@ fn cancel_migration(spool: &SpoolStore, job_uuid: Uuid, error: MigrateError) -> 
 }
 
 fn fail_migration(spool: &SpoolStore, job_uuid: Uuid, error: MigrateError) -> MigrateError {
+    let diagnostics = failure_diagnostics(&error);
     tracing::error!(
         %job_uuid,
         status = %error.0,
-        body = %error.1.0,
-        "Algolia migration import failed"
+        diagnostics = ?diagnostics,
+        "Migration import failed"
     );
-    match spool.fail_migration(job_uuid) {
+    match spool.fail_migration_with_diagnostics(job_uuid, diagnostics) {
         Ok(_) => error,
         Err(settlement_error) => spool_error(settlement_error),
     }
+}
+
+// Only decode our existing typed translation report. Arbitrary upstream errors
+// remain generic: their raw message is never copied into durable job state.
+fn failure_diagnostics(error: &MigrateError) -> Vec<MigrationImportWarning> {
+    if error.0 != StatusCode::BAD_REQUEST {
+        return Vec::new();
+    }
+    let Some(report) = error
+        .1
+         .0
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|message| serde_json::from_str::<TranslationReport>(message).ok())
+    else {
+        return Vec::new();
+    };
+    report
+        .entries
+        .into_iter()
+        .filter(|entry| entry.severity == ReportSeverity::HardRejection)
+        .take(100)
+        .map(|entry| MigrationImportWarning {
+            code: report_variant_string(entry.code),
+            message: "Migration source payload could not be translated.".into(),
+            resource: report_variant_string(entry.resource),
+            page_index: entry.page_index,
+            item_index: entry.item_index,
+            json_path: safe_failure_path(&entry),
+        })
+        .collect()
+}
+
+// Typed report paths can still contain source-defined keys (for example a
+// Meilisearch synonym input). Disclose only public schema vocabulary, never
+// those keys. Page/item locators remain available for individual artifacts.
+fn safe_failure_path(entry: &TranslationReportEntry) -> String {
+    if entry.resource == ReportResource::Document && entry.json_path == "$.objectID" {
+        return "$.objectID".into();
+    }
+    if entry.resource == ReportResource::Settings {
+        // This is a disclosure policy, not an additional settings validator.
+        for prefix in [
+            "$.wordPosition.enabled",
+            "$.wordPosition",
+            "$.rankingRules",
+            "$.ranking",
+            "$.customRanking",
+            "$.searchableAttributes",
+            "$.displayedAttributes",
+            "$.attributesToRetrieve",
+            "$.attributesForFaceting",
+            "$.filterableAttributes",
+            "$.sortableAttributes",
+            "$.distinctAttribute",
+            "$.attributeForDistinct",
+            "$.typoTolerance",
+            "$.pagination",
+            "$.faceting",
+            "$.embedders",
+            "$.stopWords",
+            "$.prefixSearch",
+            "$.proximityPrecision",
+            "$.fields",
+            "$.default_sorting_field",
+            "$.enable_nested_fields",
+        ] {
+            if let Some(suffix) = entry.json_path.strip_prefix(prefix) {
+                if suffix.is_empty() || suffix.starts_with('.') {
+                    return prefix.into();
+                }
+                if suffix.starts_with('[') {
+                    let index = suffix
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|i| *i < 32);
+                    return index
+                        .map(|i| format!("{prefix}[{i}]"))
+                        .unwrap_or_else(|| prefix.into());
+                }
+            }
+        }
+    }
+    "$".into()
 }
 
 pub(super) fn export_error(error: ExportError) -> MigrateError {
@@ -1270,5 +1357,75 @@ mod tests {
             "source identity partition I/O failed"
         );
         assert!(!error.1 .0.to_string().contains("secret-spool-path"));
+    }
+}
+
+#[cfg(test)]
+mod failure_diagnostic_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn arbitrary_errors_are_not_persisted_as_diagnostics() {
+        for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
+            assert!(failure_diagnostics(&json_error_parts(
+                status,
+                "https://private-source.example/credential-canary"
+            ))
+            .is_empty());
+        }
+        let unknown_report =
+            rejected_translation(json!({"entries":[{"code":"credential-canary"}]}));
+        assert!(failure_diagnostics(&unknown_report).is_empty());
+    }
+
+    #[test]
+    fn typed_failure_diagnostics_are_bounded_and_drop_report_digest() {
+        let mut entries = vec![
+            json!({"severity":"HardRejection","code":"InvalidObjectId","resource":"Document","page_index":1,"item_index":2,"json_path":"$.objectID"});
+            101
+        ];
+        entries.insert(0, json!({"severity":"Warning","code":"MeilisearchSettingNotMigrated","resource":"Settings","page_index":null,"item_index":null,"json_path":"$.stopWords"}));
+        let error = rejected_translation(
+            json!({"entries":entries,"summary":{"total_entries":102,"hard_rejections":101,"warnings":1,"scope_gaps":0},"report_digest":"private-digest-canary"}),
+        );
+        let diagnostics = failure_diagnostics(&error);
+        assert_eq!(diagnostics.len(), 100);
+        assert!(diagnostics.iter().all(|d| d.code == "InvalidObjectId"
+            && d.resource == "Document"
+            && d.page_index == Some(1)
+            && d.item_index == Some(2)
+            && d.json_path == "$.objectID"));
+        assert!(!serde_json::to_string(&diagnostics)
+            .unwrap()
+            .contains("private-digest-canary"));
+    }
+    #[test]
+    fn failure_diagnostics_redact_source_defined_path_keys() {
+        for (resource, path, expected) in [
+            (
+                "Synonym",
+                "$.https://credential-canary@private.example[0]",
+                "$",
+            ),
+            ("Settings", "$.credential-canary", "$"),
+            (
+                "Settings",
+                "$.wordPosition.credential-canary",
+                "$.wordPosition",
+            ),
+            ("Document", "$.credential-canary", "$"),
+        ] {
+            let error = rejected_translation(
+                json!({"entries":[{"severity":"HardRejection","code":"MalformedSettingsPayload","resource":resource,"page_index":0,"item_index":1,"json_path":path}],"summary":{"total_entries":1,"hard_rejections":1,"warnings":0,"scope_gaps":0},"report_digest":null}),
+            );
+            let diagnostics = failure_diagnostics(&error);
+            assert_eq!(diagnostics[0].json_path, expected);
+            assert_eq!(diagnostics[0].page_index, Some(0));
+            assert_eq!(diagnostics[0].item_index, Some(1));
+            assert!(!serde_json::to_string(&diagnostics)
+                .unwrap()
+                .contains("credential-canary"));
+        }
     }
 }

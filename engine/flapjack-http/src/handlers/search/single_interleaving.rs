@@ -11,7 +11,6 @@ use crate::handlers::replicas::resolve_search_target;
 use crate::handlers::AppState;
 
 use super::experiments::ExperimentContext;
-use super::geo::apply_rule_geo_overrides;
 use super::hybrid::HybridSearchInputs;
 use super::pipeline::{hybrid_fetch_window, PreparedSearchParams};
 use super::single_support::resolve_effective_relevancy_strictness;
@@ -60,6 +59,7 @@ impl SearchInvocation<'_> {
                 &resolved_target.data_index,
                 &self.req.query,
                 &flapjack::index::SearchOptions {
+                    geo: Some(&self.params.geo_params),
                     filter: self.params.filter.as_ref(),
                     sort: self.params.sort.as_ref(),
                     limit,
@@ -174,8 +174,6 @@ pub(super) fn execute_core_search(
         experiment_ctx,
         assignment_query_id,
     )?;
-    let result = rerun_search_for_rule_geo(invocation, effective_index, result, is_interleaving)?;
-
     Ok((result, experiment_ctx, is_interleaving))
 }
 
@@ -280,6 +278,7 @@ fn build_interleaved_result(
         exhaustive_rules_match: control_result.exhaustive_rules_match,
         query_after_removal: control_result.query_after_removal,
         rendering_content: control_result.rendering_content,
+        geo: control_result.geo,
         effective_around_lat_lng: control_result.effective_around_lat_lng,
         effective_around_radius: control_result.effective_around_radius,
     }
@@ -370,35 +369,4 @@ fn run_initial_search(
         experiment_ctx,
         is_interleaving: false,
     })
-}
-
-/// Re-executes the search with a wider fetch window when query rules inject geo
-/// parameters (aroundLatLng/aroundRadius) that were not present in the original request.
-fn rerun_search_for_rule_geo(
-    invocation: SearchInvocation<'_>,
-    effective_index: &str,
-    mut result: SearchResult,
-    is_interleaving: bool,
-) -> Result<SearchResult, FlapjackError> {
-    if invocation.params.pagination_limited_exceeded
-        || is_interleaving
-        || invocation.params.geo_params.has_geo_filter()
-    {
-        return Ok(result);
-    }
-
-    let rule_geo_params = apply_rule_geo_overrides(
-        invocation.params.geo_params.clone(),
-        result.effective_around_lat_lng.as_deref(),
-        result.effective_around_radius.as_ref(),
-    );
-    if !rule_geo_params.has_geo_filter() {
-        return Ok(result);
-    }
-
-    let geo_fetch_limit = (invocation.params.hits_per_page + invocation.req.pagination_offset())
-        .saturating_mul(10)
-        .max(1000);
-    result = invocation.run(effective_index, geo_fetch_limit, 0)?;
-    Ok(result)
 }

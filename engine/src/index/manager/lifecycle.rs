@@ -1,5 +1,6 @@
 //! Stub summary for engine/src/index/manager/lifecycle.rs.
 use super::recovery::{RecoveryDocumentContext, RecoverySeqWindow};
+mod replica_population;
 use super::*;
 use crate::index::oplog::{read_committed_seq, write_committed_seq, OpLog, OpLogEntry, OPLOG_DIR};
 use crate::index::version_store::{VersionStore, VersionStoreError, VERSION_STORE_DIR};

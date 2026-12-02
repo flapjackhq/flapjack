@@ -18,6 +18,33 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def test_replica_startup_fixture_waits_for_published_settings_before_shutdown(self):
+        from revision_proof import RevisionProof
+        case=RevisionProof('test_revision_standard_replicas_refused_at_startup')
+        published=False
+        enabled=SimpleNamespace(base='http://enabled',close=Mock())
+        def close_disabled():
+            self.assertTrue(published,'fixture closed before replica settings published')
+        disabled=SimpleNamespace(base='http://disabled',close=close_disabled)
+        task_reads=[]
+        def api(base,path,method='GET',body=None):
+            nonlocal published
+            self.assertEqual(base,disabled.base)
+            if method=='PUT':
+                self.assertEqual(body,{'replicas':['docs_replica']})
+                return {'taskID':101}
+            if path=='/1/indexes/docs/task/101':
+                task_reads.append(path)
+                published=len(task_reads)==2
+                return {'status':'published' if published else 'notPublished'}
+            self.assertEqual(path,'/1/indexes/docs/settings')
+            return {'replicas':['docs_replica']}
+        with patch.object(case,'engine',side_effect=[enabled,disabled,RuntimeError('HA slice 1 does not support replica')]), \
+             patch.object(case,'batch'), patch('revision_proof.request',return_value=(503,b'',{})), \
+             patch('revision_proof.api',side_effect=api), patch('revision_proof.time.sleep'):
+            case.test_revision_standard_replicas_refused_at_startup()
+        self.assertEqual(len(task_reads),2)
+
     def test_configuration_snapshot_key_file_is_documented_as_refused(self):
         document=(Path(__file__).resolve().parents[2]/'docs2/3_IMPLEMENTATION/HA_S3_LOG_SLICE1.md').read_text()
         configuration=document.split('## Configuration',1)[1].split('\n## ',1)[0]

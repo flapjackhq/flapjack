@@ -9,6 +9,13 @@ pub(super) type FacetResultCache = (
     bool,
 );
 
+pub(super) type ExpandedQueryResults = (
+    Vec<ScoredDocument>,
+    Vec<QueryRuleCount>,
+    Option<FacetResultCache>,
+    Option<crate::query::geo::GeoSearchInfo>,
+);
+
 pub(super) type OptionalFilterGroup = Vec<(String, String, f32)>;
 
 pub(super) struct QueryRuleCount {
@@ -36,6 +43,7 @@ pub(in crate::index::manager) struct PreparedSearchFilters {
 /// settings to avoid threading individual parameters.
 pub(super) struct ExpandedQueryExecutionContext<'a> {
     pub global_ranking: Option<Arc<GlobalRankingPlan>>,
+    pub geo: Option<crate::query::geo::GeoParams>,
     pub rule_count_ids: &'a [String],
     pub manager: &'a super::super::IndexManager,
     pub index: &'a Arc<Index>,
@@ -105,15 +113,12 @@ pub(super) fn execute_expanded_queries(
     mut expanded_queries: Vec<String>,
     mut facet_result: Option<FacetResultCache>,
     context: &ExpandedQueryExecutionContext<'_>,
-) -> Result<(
-    Vec<crate::types::ScoredDocument>,
-    Vec<QueryRuleCount>,
-    Option<FacetResultCache>,
-)> {
+) -> Result<ExpandedQueryResults> {
     if context.global_ranking.is_some() {
         return execute_global_queries(expanded_queries, facet_result, context);
     }
     let mut all_results = Vec::new();
+    let mut geo = None;
     let mut seen_ids = HashSet::new();
     let mut query_totals = Vec::new();
     let mut split_alternatives_generated = false;
@@ -127,6 +132,9 @@ pub(super) fn execute_expanded_queries(
             context,
         )?;
 
+        if query_idx == 0 {
+            geo = result.geo.clone();
+        }
         if query_idx == 0 && facet_result.is_none() && !result.facets.is_empty() {
             maybe_cache_facets(
                 context.manager,
@@ -178,18 +186,14 @@ pub(super) fn execute_expanded_queries(
         }
     }
 
-    Ok((all_results, query_totals, facet_result))
+    Ok((all_results, query_totals, facet_result, geo))
 }
 
 fn execute_global_queries(
     mut variants: Vec<String>,
     mut facets: Option<FacetResultCache>,
     context: &ExpandedQueryExecutionContext<'_>,
-) -> Result<(
-    Vec<ScoredDocument>,
-    Vec<QueryRuleCount>,
-    Option<FacetResultCache>,
-)> {
+) -> Result<ExpandedQueryResults> {
     let execute = |variants: &[String]| -> Result<_> {
         let queries = variants
             .iter()
@@ -202,6 +206,7 @@ fn execute_global_queries(
         let query = tantivy::query::BooleanQuery::union(queries);
         let executor = QueryExecutor::new(context.index.converter(), context.schema.clone())
             .with_global_ranking(context.global_ranking.clone())
+            .with_geo(context.geo.clone())
             .with_settings(context.settings.clone())
             .with_query(context.query_text.to_string())
             .with_max_values_per_facet(context.max_values_per_facet);
@@ -270,6 +275,7 @@ fn execute_global_queries(
             matched_rule_ids: matching,
         }],
         facets,
+        result.geo,
     ))
 }
 
@@ -290,6 +296,7 @@ fn execute_single_expanded_query(
 
     let executor = QueryExecutor::new(context.index.converter(), context.schema.clone())
         .with_global_ranking(context.global_ranking.clone())
+        .with_geo(context.geo.clone())
         .with_settings(context.settings.clone())
         .with_query(expanded_query.to_string())
         .with_max_values_per_facet(context.max_values_per_facet);

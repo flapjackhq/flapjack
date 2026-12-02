@@ -53,6 +53,13 @@ pub(super) fn tokenize_for_typo_bucket(
     keep_diacritics_on_characters: &str,
     custom_normalization: &[(char, String)],
 ) -> Vec<String> {
+    if text.is_ascii() && custom_normalization.is_empty() {
+        return text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+    }
     let text = normalize_for_search(text, keep_diacritics_on_characters, custom_normalization);
     let mut tokens = Vec::new();
     let mut current = String::new();
