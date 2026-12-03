@@ -86,7 +86,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_replica_startup_fixture_waits_for_published_settings_before_shutdown(self):
         from revision_proof import RevisionProof
-        case=RevisionProof('test_revision_standard_replicas_refused_at_startup')
+        case=RevisionProof('test_revision_virtual_replicas_refused_at_startup')
         folder=tempfile.TemporaryDirectory(prefix='ha-replica-fixture-')
         self.addCleanup(folder.cleanup)
         case.root=Path(folder.name)
@@ -100,19 +100,19 @@ class HarnessTests(unittest.TestCase):
             nonlocal published
             self.assertEqual(base,disabled.base)
             if method=='PUT':
-                self.assertEqual(body,{'replicas':['docs_replica']})
+                self.assertEqual(body,{'replicas':['virtual(docs_replica)']})
                 return {'taskID':101}
             if path=='/1/indexes/docs/task/101':
                 task_reads.append(path)
                 published=len(task_reads)==2
                 return {'status':'published' if published else 'notPublished'}
             self.assertEqual(path,'/1/indexes/docs/settings')
-            return {'replicas':['docs_replica']}
-        with patch.object(case,'engine',side_effect=[enabled,disabled,RuntimeError('HA slice 1 does not support replica')]), \
+            return {'replicas':['virtual(docs_replica)']}
+        with patch.object(case,'engine',side_effect=[enabled,disabled,RuntimeError('HA replica: virtual() replicas are unavailable')]), \
              patch.object(case,'batch'), patch('revision_proof.request',return_value=(409,json.dumps({'message':'This operation is not available on a high-availability index'}).encode(),{})) as refused, \
              patch('revision_proof.api',side_effect=api), patch('revision_proof.time.sleep'):
-            case.test_revision_standard_replicas_refused_at_startup()
-        refused.assert_called_once_with(enabled.base+'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+            case.test_revision_virtual_replicas_refused_at_startup()
+        refused.assert_called_once_with(enabled.base+'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         enabled.close.assert_called_once()
         self.assertEqual(len(task_reads),2)
 

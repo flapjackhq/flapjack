@@ -1,4 +1,5 @@
 //! Private admin controls for the experimental, per-index S3 log.
+mod replacement;
 use super::AppState;
 use crate::error_response::HandlerError;
 use axum::{
@@ -6,6 +7,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+pub use replacement::replace;
 use serde::Deserialize;
 use std::sync::Arc;
 

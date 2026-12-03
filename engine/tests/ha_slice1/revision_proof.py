@@ -281,23 +281,23 @@ class RevisionProof(ReviewProof):
             {'action':'deleteObject','body':{'objectID':'same'}}]})
         self.assertEqual(self.contents(engine),{})
 
-    def test_revision_standard_replicas_refused_at_startup(self):
+    def test_revision_virtual_replicas_refused_at_startup(self):
         engine=self.engine()
         self.batch(engine,[{'objectID':'one'}])
-        code, raw, _ = request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+        code, raw, _ = request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         self.assertEqual(code, 409, raw)
         self.assertEqual(json.loads(raw)['message'], 'This operation is not available on a high-availability index')
         self.assertFalse((self.root/'data/docs_replica').exists())
         engine.close()
         engine=self.engine(enabled=False)
-        settings=api(engine.base,'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+        settings=api(engine.base,'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         deadline=time.monotonic()+30
         while api(engine.base,f'/1/indexes/docs/task/{settings["taskID"]}')['status']!='published':
             self.assertLess(time.monotonic(),deadline,'replica settings did not publish')
             time.sleep(.02)
-        self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['replicas'],['docs_replica'])
+        self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['replicas'],['virtual(docs_replica)'])
         engine.close()
-        with self.assertRaisesRegex(RuntimeError,'HA slice 1.*replica'):
+        with self.assertRaisesRegex(RuntimeError,'HA replica'):
             self.engine()
 
     def test_revision_restore_survives_further_restart_and_writes(self):

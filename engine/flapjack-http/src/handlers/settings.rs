@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::instrument::WithSubscriber;
 
+mod ha_views;
 pub(in crate::handlers) mod payload_merge;
 mod replica_forwarding;
 mod replica_population;
@@ -278,6 +279,23 @@ fn load_settings_or_default(settings_path: &Path) -> Result<IndexSettings, Handl
     } else {
         Ok(IndexSettings::default())
     }
+}
+
+/// Public settings reads and mutation preflight share the canonical HA view.
+fn load_request_settings(
+    state: &AppState,
+    index_name: &str,
+) -> Result<IndexSettings, HandlerError> {
+    let settings =
+        load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))?;
+    if state.manager.ha_log().is_some() && settings.primary.is_some() {
+        return state
+            .manager
+            .get_settings(index_name)
+            .map(|settings| settings.as_ref().clone())
+            .ok_or_else(|| HandlerError::not_found("HA replica is detached"));
+    }
+    Ok(settings)
 }
 
 fn unsupported_settings_params(payload: &SetSettingsRequest) -> Vec<String> {
@@ -569,15 +587,22 @@ fn settings_mutation_plan(
     let attributes_for_faceting_provided = payload.attributes_for_faceting.is_some();
     let query_languages_provided = payload.query_languages.is_some();
     let index_languages_provided = payload.index_languages.is_some();
-    let mut settings =
-        load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))?;
+    let mut settings = load_request_settings(state, index_name)?;
     let previous = settings.clone();
     merge_settings_payload(&mut settings, payload, index_name)
         .map_err(|(status, message)| HandlerError::Custom { status, message })?;
     settings.restore_redacted_response_secrets(&previous);
     let replicas =
         validate_exact_index_settings(index_name, &settings).map_err(HandlerError::bad_request)?;
-    replica_population::validate_standard_replica_ownership(state, index_name, &replicas)?;
+    if state.manager.ha_log().is_some() {
+        if settings.primary.is_none() {
+            settings = state
+                .manager
+                .prepare_ha_replica_settings(index_name, settings)?;
+        }
+    } else {
+        replica_population::validate_standard_replica_ownership(state, index_name, &replicas)?;
+    }
     Ok(SettingsMutationPlan {
         settings,
         unsupported,
@@ -612,82 +637,7 @@ pub async fn set_settings(
     Json(payload): Json<SetSettingsRequest>,
 ) -> Result<impl IntoResponse, HandlerError> {
     if state.manager.ha_log().is_some() {
-        crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-        let log = state.manager.ha_log().unwrap();
-        let context = log
-            .index_context(&index_name)
-            .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
-        // Reserve the original registration through validation and queue admission.
-        let _admission = context.pin(&state.manager, log)?;
-        if payload.replicas.is_some()
-            || payload.embedders.is_some()
-            || payload
-                .other
-                .as_ref()
-                .is_some_and(|values| values.contains_key("primary"))
-        {
-            return Err(crate::ha_log::fixed_refusal());
-        }
-        let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
-        let plan = settings_mutation_plan(&state, &index_name, payload.clone(), forward)?;
-        let unsupported = plan.unsupported;
-        let owner = Arc::clone(&state);
-        let name = index_name.clone();
-        let task =
-            state
-                .manager
-                .enqueue_ha_settings_operation(&index_name, move |target| async move {
-                    let task = owner.manager.get_task(&target)?;
-                    owner
-                        .manager
-                        .ha_log()
-                        .ok_or(flapjack::FlapjackError::WriteAckTimeout)?
-                        .task_published(&task)?;
-                    #[cfg(any(test, feature = "fault-injection"))]
-                    settings_handoff_checkpoint(&name).await?;
-                    let (metadata, worker_done) = {
-                        let log = owner
-                            .manager
-                            .ha_log()
-                            .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
-                        // Check the captured generation UNDER the canonical publication pin.
-                        // Old queued work must never bind itself to a replacement identity.
-                        let _admission = context.pin(&owner.manager, log)?;
-                        log.task_published(&owner.manager.get_task(&target)?)?;
-                        crate::ha_log::admit_document_index(&owner.manager, &name)?;
-                        let plan = settings_mutation_plan(&owner, &name, payload, forward)
-                            .map_err(background_settings_error)?;
-                        let worker_done = owner.manager.ha_settings_worker_completion(&name)?;
-                        let metadata = owner.manager.enqueue_ha_settings_metadata(
-                            &name,
-                            serde_json::to_value(plan.settings)?,
-                            &target,
-                        )?;
-                        (metadata, worker_done)
-                    };
-                    #[cfg(any(test, feature = "fault-injection"))]
-                    settings_completion_checkpoint(&name).await?;
-                    owner
-                        .manager
-                        .finish_ha_settings_locally(
-                            &metadata.id,
-                            &target,
-                            worker_done,
-                            Some(&context),
-                        )
-                        .await
-                })?;
-        let response = SetSettingsResponse {
-            task_id: task.numeric_id,
-            updated_at: chrono::Utc::now().to_rfc3339(),
-            unsupported_params: (!unsupported.is_empty()).then_some(unsupported),
-        };
-        let status = if response.unsupported_params.is_some() {
-            StatusCode::MULTI_STATUS
-        } else {
-            StatusCode::OK
-        };
-        return Ok((status, Json(response)));
+        return ha_views::set_settings(state, index_name, query_params, payload).await;
     }
     let changed_fields = settings_changed_fields(&payload);
     let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
@@ -841,9 +791,7 @@ pub async fn get_settings(
     State(state): State<Arc<AppState>>,
     ValidatedIndexName(index_name): ValidatedIndexName,
 ) -> Result<impl IntoResponse, HandlerError> {
-    let settings_path = settings_file_path(&state.manager.base_path, &index_name);
-    let settings = load_settings_or_default(&settings_path)?;
-
+    let settings = load_request_settings(&state, &index_name)?;
     Ok(Json(settings.redacted_for_response()))
 }
 

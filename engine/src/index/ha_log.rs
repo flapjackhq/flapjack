@@ -26,7 +26,10 @@ mod multipart;
 mod promotion;
 mod rebuild;
 mod registry;
+pub mod replace_commit;
+pub mod replace_stage;
 mod replay;
+pub mod replica_views;
 mod retirement;
 mod roles;
 mod runtime;
@@ -355,6 +358,26 @@ impl HaLogConfig {
     }
 
     pub async fn download_file(&self, key: &str, path: &Path) -> Result<u64> {
+        self.download_file_inner(key, path, false)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Hash the exact downloaded chunks without rereading the local archive.
+    pub async fn download_file_hashed(&self, key: &str, path: &Path) -> Result<(u64, String)> {
+        let (bytes, digest) = self.download_file_inner(key, path, true).await?;
+        Ok((
+            bytes,
+            digest.ok_or_else(|| invalid("snapshot digest missing"))?,
+        ))
+    }
+
+    async fn download_file_inner(
+        &self,
+        key: &str,
+        path: &Path,
+        hash: bool,
+    ) -> Result<(u64, Option<String>)> {
         use futures::StreamExt;
         use std::io::Write;
         let bucket = self.bucket()?;
@@ -376,6 +399,7 @@ impl HaLogConfig {
             let mut stream = response.bytes_stream();
             let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
             let mut total = 0u64;
+            let mut digest = hash.then(Sha256::new);
             while let Some(chunk) = stream.next().await {
                 let chunk =
                     chunk.map_err(|e| invalid(format!("file GET body: {}", e.without_url())))?;
@@ -383,11 +407,14 @@ impl HaLogConfig {
                 self.traffic
                     .received
                     .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                if let Some(digest) = digest.as_mut() {
+                    digest.update(&chunk);
+                }
                 file.write_all(&chunk)?;
             }
             file.flush()?;
             file.get_ref().sync_all()?;
-            Ok(total)
+            Ok((total, digest.map(|digest| hex::encode(digest.finalize()))))
         })
         .await
         .map_err(|_| invalid("snapshot file GET deadline"))?
@@ -3519,5 +3546,80 @@ pub(crate) mod tests {
         assert!(task.numeric_id >= request_started);
         assert!(next.get_document("docs", "future").unwrap().is_some());
         next.graceful_shutdown().await;
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_a6_staged_native_index_survives_writes_compaction_and_trim() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let oplog = manager.get_or_create_oplog("docs").unwrap();
+        oplog.set_segment_max_bytes_for_test(1);
+        let mut cfg = config(&server.uri());
+        cfg.ack_timeout = Duration::from_secs(5);
+        cfg.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(cfg).await.unwrap();
+        let log = manager.ha_log().unwrap();
+        assert!(log.promote(&manager, "docs", 1).await.unwrap());
+        manager
+            .add_documents_durable(
+                "docs",
+                vec![
+                    Document::from_json(&serde_json::json!({"objectID":"old","marker":"before"}))
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        let (note, guard) = log.snapshot_boundary(&manager, "docs").await.unwrap();
+        let path = root.path().join("docs");
+        let staged = crate::index::snapshot::stage_ha_snapshot(&path).unwrap();
+        drop(guard);
+        manager
+            .add_documents_durable(
+                "docs",
+                vec![
+                    Document::from_json(&serde_json::json!({"objectID":"old","marker":"after"}))
+                        .unwrap(),
+                    Document::from_json(&serde_json::json!({"objectID":"new","marker":"after"}))
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        manager.compact_index_sync("docs").await.unwrap();
+        assert!(oplog.truncate_before(note.cursor.source_seq + 1).unwrap() > 0);
+        let archive = staged.archive().unwrap();
+        let fresh = root.path().join("restored");
+        std::fs::create_dir(&fresh).unwrap();
+        crate::index::snapshot::import_ha_from_file(archive.path(), &fresh.join("docs")).unwrap();
+        let embedded: SnapshotNote =
+            serde_json::from_slice(&std::fs::read(fresh.join("docs").join(SNAPSHOT_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(embedded.cursor, note.cursor);
+        assert_eq!(
+            crate::index::oplog::read_committed_seq(&fresh.join("docs")),
+            note.cursor.source_seq
+        );
+        let restored = IndexManager::new(&fresh);
+        assert_eq!(
+            restored
+                .get_existing_oplog("docs")
+                .unwrap()
+                .unwrap()
+                .current_seq(),
+            note.cursor.source_seq
+        );
+        let old = restored.get_document("docs", "old").unwrap().unwrap();
+        assert_eq!(
+            old.fields.get("marker").and_then(|value| value.as_text()),
+            Some("before")
+        );
+        assert!(restored.get_document("docs", "new").unwrap().is_none());
+        restored.graceful_shutdown().await;
+        manager.graceful_shutdown().await;
     }
 }

@@ -560,7 +560,7 @@ class Proof(unittest.TestCase):
         for path, method, body in [
             ("/1/indexes/docs", "DELETE", None),
             ("/1/indexes/docs/import", "POST", b"invalid"),
-            ("/1/indexes/docs/settings", "PUT", {"replicas": []}),
+            ("/1/indexes/docs/settings", "PUT", {"replicas": ["virtual(refused)"]}),
             ("/1/indexes/docs/batch", "POST", {"requests": [{"action": "clear"}]}),
         ]:
             code, raw, _ = request(engine.base + path, method, body)

@@ -688,6 +688,7 @@ fn build_internal_routes(
         let admin_internal_routes = if state.manager.ha_log().is_some() {
             admin_internal_routes.merge(
                 Router::new()
+                    .route("/internal/ha/replace", post(handlers::ha_control::replace))
                     .route(
                         "/internal/ha/indexes",
                         post(handlers::ha_control::register_index)

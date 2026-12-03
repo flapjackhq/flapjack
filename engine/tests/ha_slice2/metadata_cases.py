@@ -99,10 +99,10 @@ class MetadataCases:
         proxy.mode='normal'
         self.wait_settings_published(writer,first['taskID'])
 
-    def test_ha_metadata_replica_settings_fixed_refusal(self):
+    def test_ha_metadata_virtual_and_primary_settings_fixed_refusal(self):
         writer=self.engine()
         before=api(writer.base,'/1/indexes/docs/settings')
-        for payload in [{'replicas':[]},{'replicas':['other']},{'primary':'other'}]:
+        for payload in [{'replicas':['virtual(other)']},{'primary':'other'}]:
             code,raw,_=request(writer.base+'/1/indexes/docs/settings','PUT',payload)
             self.assertEqual(code,409,raw)
             self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
@@ -167,7 +167,7 @@ class MetadataCases:
         from step1_probe import request
         import json
         engine=self.engine()
-        for body in [{'replicas':None},{'primary':None},{'embedders':{}},{'embedders':None}]:
+        for body in [{'primary':None},{'embedders':{}},{'embedders':None}]:
             code,raw,_=request(engine.base+'/1/indexes/docs/settings','PUT',body)
             self.assertEqual(code,409,(body,raw))
             self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')

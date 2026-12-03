@@ -148,6 +148,7 @@ impl QueryExecutor {
         (limit, offset): (usize, usize),
         facets: Option<PreparedFacetCollector>,
     ) -> Result<(Vec<ScoredDocument>, usize, PreparedFacetCounts)> {
+        let prepare_started_at = std::time::Instant::now();
         for (name, _) in &fields {
             let path = if name == "objectID" {
                 "_id".to_string()
@@ -166,6 +167,7 @@ impl QueryExecutor {
             window,
             self.tantivy_schema.get_field("_json_filter")?,
         );
+        self.observe_phase(QueryPhase::Prepare, prepare_started_at);
         let collect_started_at = std::time::Instant::now();
         let (total, top_docs, facets) = if let Some(facets) = facets {
             self.search_bounded(searcher, query.as_ref(), &(Count, collector, facets))?

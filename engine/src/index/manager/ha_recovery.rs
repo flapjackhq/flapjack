@@ -62,9 +62,10 @@ impl IndexManager {
             index.reader().reload()?;
             // A kill before this save repeats the rebuild; after it the native
             // commit is already durable. The caller advances committed_seq last.
-            requested.save(&file)?;
-            self.invalidate_settings_cache(tenant);
-            self.invalidate_facet_cache(tenant);
+            // Startup catch-up runs before the manager's HA owner is installed.
+            // Use the canonical publisher here, not a later cold-load hook:
+            // validate names and materialize every view before the watermark.
+            self.apply_ha_replica_settings(tenant, &requested)?;
             index.invalidate_searchable_paths_cache();
         }
         Ok(())

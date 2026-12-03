@@ -9,6 +9,10 @@ import time
 from pathlib import Path
 from revision_proof import RevisionProof
 from protocol_cases import ProtocolCases
+from replica_view_cases import ReplicaViewCases
+from replica_read_cases import ReplicaReadCases
+from replace_stage_cases import ReplaceStageCases
+from replace_commit_cases import ReplaceCommitCases
 from move_back_cases import MoveBackCases
 from end_check_cases import EndCheckCases
 from registration_cases import RegistrationCases
@@ -19,7 +23,10 @@ from metadata_cases import MetadataCases
 from mutation_cases import MutationCases
 from task_cases import TaskCases
 from retirement_cases import RetirementCases
+from snapshot_stage_cases import SnapshotStageCases
+from restore_integrity_cases import RestoreIntegrityCases
 from language_cases import LanguageCases
+from empty_metadata_cases import EmptyMetadataCases
 from step1_probe import api, request
 
 
@@ -27,7 +34,8 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+
     safety_stop = None
     preserved_cases = []
 

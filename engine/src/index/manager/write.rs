@@ -332,13 +332,16 @@ impl super::IndexManager {
         Ok(task)
     }
 
-    /// Observe the exact existing worker without closing its sender or cancelling
-    /// it. Capture this under the publication pin before admitting metadata.
+    /// Ensure and observe the canonical worker without closing its sender or
+    /// cancelling it. Capture under the publication pin before admitting metadata;
+    /// an empty registered index may not have created its lazy worker yet.
     #[cfg(feature = "s3-snapshots")]
     pub fn ha_settings_worker_completion(
         &self,
         tenant: &str,
     ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
+        let index = self.get_or_load(tenant)?;
+        self.get_or_create_write_queue(tenant, &index)?;
         let handle = self
             .write_task_handles
             .get(tenant)

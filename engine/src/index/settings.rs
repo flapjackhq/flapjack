@@ -475,6 +475,15 @@ pub struct IndexSettings {
     #[serde(rename = "replicas", default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<Vec<String>>,
 
+    /// Internal HA view settings. The primary's logged settings are authoritative.
+    #[doc(hidden)]
+    #[serde(
+        rename = "_flapjack_ha_replicas",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ha_replica_settings: Option<std::collections::BTreeMap<String, IndexSettings>>,
+
     /// Read-only: set on replica indexes to point back to the primary.
     #[serde(rename = "primary", default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<String>,
@@ -559,6 +568,7 @@ impl Default for IndexSettings {
             enable_re_ranking: None,
             allow_compression_of_integer_array: None,
             replicas: None,
+            ha_replica_settings: None,
             primary: None,
         }
     }
@@ -717,6 +727,7 @@ impl IndexSettings {
     pub fn redacted_for_response(&self) -> Self {
         let mut clone = self.clone();
         clone.redact_response_secrets();
+        clone.ha_replica_settings = None;
         clone
     }
 

@@ -13,11 +13,15 @@ use std::path::{Component, Path};
 use tar::{Archive, Builder};
 
 mod ha_copy;
+mod ha_stage;
 #[cfg(feature = "s3-snapshots")]
 pub(crate) use ha_copy::gate_for as ha_copy_gate;
 #[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
+pub use ha_copy::ha_snapshot_checkpoint_for_test;
+#[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
 pub use ha_copy::set_ha_copy_hook_for_test;
 pub use ha_copy::with_ha_snapshot_copy;
+pub use ha_stage::{stage_ha_snapshot, HaSnapshotStage};
 
 const SNAPSHOT_KEY_FILE_ENV: &str = "FLAPJACK_SNAPSHOT_KEY_FILE";
 
@@ -52,41 +56,45 @@ fn reject_invalid_snapshot_entry_path(entry_path: &Path) -> Result<()> {
 }
 
 /// TODO: Document validate_archive_entries.
+fn validate_snapshot_entry(entry_path: &Path, entry_type: tar::EntryType) -> Result<()> {
+    reject_invalid_snapshot_entry_path(entry_path)?;
+    let root = entry_path
+        .components()
+        .find_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        });
+    if root.is_some_and(|name| {
+        [
+            crate::dictionaries::persistence::DICTIONARIES_DIR,
+            crate::dictionaries::persistence::APPLICATIONS_DIR,
+            crate::personalization::profile::PERSONALIZATION_DIR,
+        ]
+        .iter()
+        .any(|reserved| name == *reserved)
+    }) {
+        return Err(FlapjackError::InvalidDocument(format!(
+            "index snapshot contains unsupported application/server storage: {}",
+            entry_path.display()
+        )));
+    }
+
+    // Links can pivot writes outside the destination tree at extraction time.
+    // Reject link entries so snapshot imports are fail-closed by default.
+    if entry_type.is_symlink() || entry_type.is_hard_link() {
+        return Err(crate::error::FlapjackError::InvalidDocument(format!(
+            "snapshot archive contains unsupported link entry: {}",
+            entry_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
 fn validate_archive_entries<R: std::io::Read>(archive: &mut Archive<R>) -> Result<()> {
     for entry_result in archive.entries()? {
         let mut entry = entry_result?;
-        let entry_path = entry.path()?.into_owned();
-        reject_invalid_snapshot_entry_path(&entry_path)?;
-        let root = entry_path
-            .components()
-            .find_map(|component| match component {
-                std::path::Component::Normal(name) => Some(name),
-                _ => None,
-            });
-        if root.is_some_and(|name| {
-            [
-                crate::dictionaries::persistence::DICTIONARIES_DIR,
-                crate::dictionaries::persistence::APPLICATIONS_DIR,
-                crate::personalization::profile::PERSONALIZATION_DIR,
-            ]
-            .iter()
-            .any(|reserved| name == *reserved)
-        }) {
-            return Err(FlapjackError::InvalidDocument(format!(
-                "index snapshot contains unsupported application/server storage: {}",
-                entry_path.display()
-            )));
-        }
-
-        // Links can pivot writes outside the destination tree at extraction time.
-        // Reject link entries so snapshot imports are fail-closed by default.
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            return Err(crate::error::FlapjackError::InvalidDocument(format!(
-                "snapshot archive contains unsupported link entry: {}",
-                entry_path.display()
-            )));
-        }
+        validate_snapshot_entry(&entry.path()?, entry.header().entry_type())?;
 
         // Reading only the headers can accept a tar entry whose declared payload
         // was truncated while the source index was changing underneath export.
@@ -326,6 +334,7 @@ pub fn cleanup_ha_work_files(volume: &Path) -> Result<()> {
             ".tmp-ha-export-tree-",
             ".tmp-ha-export-",
             ".tmp-ha-download-",
+            ".tmp-ha-verify-",
             ".tmp-ha-restore-",
         ]
         .iter()
@@ -350,14 +359,10 @@ pub fn cleanup_ha_work_files(volume: &Path) -> Result<()> {
 /// HA-only disk-backed snapshot. The existing whole-message AEAD format cannot
 /// use this bounded-memory API; never silently export plaintext with a key set.
 pub fn export_ha_to_file(index_path: &Path) -> Result<tempfile::NamedTempFile> {
-    validate_ha_encryption_config()?;
-    let volume = index_path
-        .parent()
-        .ok_or_else(|| FlapjackError::Io("index has no data volume".into()))?;
-    let staged = tempfile::Builder::new()
-        .prefix(".tmp-ha-export-tree-")
-        .tempdir_in(volume)?;
-    with_ha_snapshot_copy(index_path, || copy_dir_recursive(index_path, staged.path()))?;
+    stage_ha_snapshot(index_path)?.archive()
+}
+
+fn archive_ha_staged_tree(staged: &Path, volume: &Path) -> Result<tempfile::NamedTempFile> {
     let mut output = tempfile::Builder::new()
         .prefix(".tmp-ha-export-")
         .tempfile_in(volume)?;
@@ -366,7 +371,7 @@ pub fn export_ha_to_file(index_path: &Path) -> Result<tempfile::NamedTempFile> {
         Compression::fast(),
     );
     let mut archive = Builder::new(encoder);
-    archive.append_dir_all(".", staged.path())?;
+    archive.append_dir_all(".", staged)?;
     let mut writer = archive.into_inner()?.finish()?;
     std::io::Write::flush(&mut writer)?;
     drop(writer);
@@ -375,24 +380,70 @@ pub fn export_ha_to_file(index_path: &Path) -> Result<tempfile::NamedTempFile> {
         output.path(),
     )?)));
     validate_archive_entries(&mut archive)?;
+    #[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
+    ha_snapshot_checkpoint_for_test("ARCHIVE")?;
     Ok(output)
 }
 
-/// Validate the entire file before extracting, preserving the traversal/link
-/// guard without buffering the compressed archive or its plaintext in memory.
+/// Validate and extract in one compressed-input pass, publishing only a fully
+/// checked staged tree without buffering the archive or plaintext in memory.
 pub fn import_ha_from_file(source: &Path, destination: &Path) -> Result<()> {
-    let mut file = File::open(source)?;
-    let mut magic = [0; 8];
-    let read = file.read(&mut magic)?;
-    if read == magic.len() && &magic == SNAPSHOT_ENCRYPTION_MAGIC {
+    import_ha_from_reader(File::open(source)?, destination)
+}
+
+fn import_ha_from_reader<R: Read>(source: R, destination: &Path) -> Result<()> {
+    use std::io::BufRead;
+    let mut source = std::io::BufReader::new(source);
+    if source.fill_buf()?.starts_with(SNAPSHOT_ENCRYPTION_MAGIC) {
         return Err(FlapjackError::InvalidDocument("HA streaming cannot read the FJSNAPE1 whole-message encrypted envelope; a chunk-authenticated format is required".into()));
     }
-    let mut archive = Archive::new(GzDecoder::new(std::io::BufReader::new(File::open(source)?)));
-    validate_archive_entries(&mut archive)?;
-    std::fs::create_dir_all(destination)?;
-    Archive::new(GzDecoder::new(std::io::BufReader::new(File::open(source)?)))
-        .unpack(destination)?;
-    sync_ha_tree(destination)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| FlapjackError::Io("restore destination has no parent".into()))?;
+    std::fs::create_dir_all(parent)?;
+    if destination.exists() && std::fs::read_dir(destination)?.next().is_some() {
+        return Err(FlapjackError::Io("restore destination is not empty".into()));
+    }
+    let staged = tempfile::Builder::new()
+        .prefix(".tmp-ha-restore-")
+        .tempdir_in(parent)?;
+    let mut archive = Archive::new(GzDecoder::new(source));
+    let mut directories = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        validate_snapshot_entry(&entry.path()?, entry.header().entry_type())?;
+        if entry.header().entry_type().is_dir() {
+            // Match tar::Archive::unpack: defer restrictive directory metadata
+            // until all children exist, deepest directories first.
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+            directories.push(entry);
+        } else if !entry.unpack_in(staged.path())? {
+            return Err(FlapjackError::InvalidDocument(
+                "snapshot entry escaped restore staging".into(),
+            ));
+        }
+    }
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut directory in directories {
+        if !directory.unpack_in(staged.path())? {
+            return Err(FlapjackError::InvalidDocument(
+                "snapshot directory escaped restore staging".into(),
+            ));
+        }
+    }
+    // Tar stops at its end marker. Finish the gzip stream as well so a missing
+    // trailer or checksum failure cannot publish a partially validated tree.
+    let mut decoder = archive.into_inner();
+    std::io::copy(&mut decoder, &mut std::io::sink())?;
+    // Consume any buffered compressed remainder once; the HTTP caller has
+    // already checked the digest over the complete downloaded object.
+    std::io::copy(&mut decoder.into_inner(), &mut std::io::sink())?;
+    sync_ha_tree(staged.path())?;
+    if destination.exists() {
+        std::fs::remove_dir(destination)?;
+    }
+    std::fs::rename(staged.path(), destination)?;
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -417,6 +468,124 @@ mod tests {
     use crate::index::version_store::{VersionRecord, VersionStore};
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn slice4_a7_bad_gzip_trailer_never_installs_a_partial_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("control"), b"validated payload").unwrap();
+        let archive = export_ha_to_file(&source).unwrap();
+        let mut bytes = fs::read(archive.path()).unwrap();
+        let crc = bytes.len() - 8;
+        bytes[crc] ^= 1;
+        fs::write(archive.path(), bytes).unwrap();
+        let destination = root.path().join("restored");
+        assert!(import_ha_from_file(archive.path(), &destination).is_err());
+        assert!(!destination.exists());
+        assert!(!fs::read_dir(root.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-ha-restore-")));
+    }
+
+    #[test]
+    fn slice4_a7_restore_publishes_into_empty_destination_only() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("control"), b"new").unwrap();
+        let archive = export_ha_to_file(&source).unwrap();
+        let destination = root.path().join("restored");
+        fs::create_dir(&destination).unwrap();
+        import_ha_from_file(archive.path(), &destination).unwrap();
+        assert_eq!(fs::read(destination.join("control")).unwrap(), b"new");
+        fs::write(destination.join("control"), b"existing").unwrap();
+        assert!(import_ha_from_file(archive.path(), &destination).is_err());
+        assert_eq!(fs::read(destination.join("control")).unwrap(), b"existing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slice4_a7_restore_defers_read_only_directory_permissions() {
+        let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut directory = tar::Header::new_gnu();
+        directory.set_entry_type(tar::EntryType::Directory);
+        directory.set_mode(0o555);
+        directory.set_size(0);
+        directory.set_cksum();
+        tar.append_data(&mut directory, "nested", std::io::empty())
+            .unwrap();
+        let payload = b"child survives restrictive parent metadata";
+        let mut file = tar::Header::new_gnu();
+        file.set_mode(0o600);
+        file.set_size(payload.len() as u64);
+        file.set_cksum();
+        tar.append_data(&mut file, "nested/control", payload.as_slice())
+            .unwrap();
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("restored");
+        import_ha_from_reader(std::io::Cursor::new(archive), &destination).unwrap();
+        assert_eq!(
+            fs::read(destination.join("nested/control")).unwrap(),
+            payload
+        );
+        // Restore fixture ownership so TempDir can remove its read-only tree.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            destination.join("nested"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn slice4_a7_extraction_consumes_compressed_source_once() {
+        use std::cell::Cell;
+        use std::io::{Cursor, Seek, SeekFrom};
+        struct Counted<'a> {
+            inner: Cursor<&'a [u8]>,
+            bytes: &'a Cell<usize>,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.inner.read(output)?;
+                self.bytes.set(self.bytes.get() + count);
+                Ok(count)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+        let payload = b"one compressed input pass".repeat(4096);
+        let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        tar.append_data(&mut header, "control", payload.as_slice())
+            .unwrap();
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let bytes = Cell::new(0);
+        let source = Counted {
+            inner: Cursor::new(archive.as_slice()),
+            bytes: &bytes,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("restored");
+        import_ha_from_reader(source, &destination).unwrap();
+        assert_eq!(std::fs::read(destination.join("control")).unwrap(), payload);
+        assert_eq!(
+            bytes.get(),
+            archive.len(),
+            "HA extraction consumed its compressed source more than once"
+        );
+    }
 
     #[test]
     fn revision_file_snapshot_roundtrip_uses_data_volume() {

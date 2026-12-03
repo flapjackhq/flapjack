@@ -20,8 +20,7 @@ impl super::IndexManager {
         // unchanged. This also covers callers without the search snapshot lock.
         #[cfg(feature = "s3-snapshots")]
         if self.ha_log().is_some() {
-            let path = self.tenant_dir_if_valid(tenant_id)?.join(SETTINGS_FILE);
-            return IndexSettings::load(path).ok().map(Arc::new);
+            return self.ha_replica_read_settings(tenant_id).ok()?.map(Arc::new);
         }
         if let Some(cached) = self.settings_cache.get(tenant_id) {
             return Some(Arc::clone(&cached));
@@ -45,7 +44,11 @@ impl super::IndexManager {
         // unchanged. This also covers callers without the search snapshot lock.
         #[cfg(feature = "s3-snapshots")]
         if self.ha_log().is_some() {
-            let path = self.tenant_dir_if_valid(tenant_id)?.join(RULES_FILE);
+            let primary = self
+                .ha_replica_primary(tenant_id)
+                .ok()?
+                .unwrap_or_else(|| tenant_id.to_owned());
+            let path = self.tenant_dir_if_valid(&primary)?.join(RULES_FILE);
             return RuleStore::load(&path).ok().map(Arc::new);
         }
         if let Some(cached) = self.rules_cache.get(tenant_id) {
@@ -70,7 +73,11 @@ impl super::IndexManager {
         // unchanged. This also covers callers without the search snapshot lock.
         #[cfg(feature = "s3-snapshots")]
         if self.ha_log().is_some() {
-            let path = self.tenant_dir_if_valid(tenant_id)?.join(SYNONYMS_FILE);
+            let primary = self
+                .ha_replica_primary(tenant_id)
+                .ok()?
+                .unwrap_or_else(|| tenant_id.to_owned());
+            let path = self.tenant_dir_if_valid(&primary)?.join(SYNONYMS_FILE);
             return SynonymStore::load(path).ok().map(Arc::new);
         }
         if let Some(cached) = self.synonyms_cache.get(tenant_id) {

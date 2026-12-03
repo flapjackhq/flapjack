@@ -224,7 +224,7 @@ READS={
 }
 for provider in ['algolia','meilisearch','typesense']:
  for suffix in ['preview','list-indexes']:READS.add(('POST',f'/1/migrations/{provider}/{suffix}'))
-CONTROL={('POST','/internal/ha/indexes'),('DELETE','/internal/ha/indexes'),('POST','/internal/ha/promote'),('PUT','/internal/application-configuration'),('POST','/1/indexes/:indexName/snapshot')}
+CONTROL={('POST','/internal/ha/indexes'),('DELETE','/internal/ha/indexes'),('POST','/internal/ha/promote'),('POST','/internal/ha/replace'),('PUT','/internal/application-configuration'),('POST','/1/indexes/:indexName/snapshot')}
 LOGGED={('POST','/1/indexes/:indexName'),('POST','/1/indexes/:indexName/batch'),('PUT','/1/indexes/:indexName/:objectID'),('DELETE','/1/indexes/:indexName/:objectID')}
 for method in ['POST','PUT']:LOGGED.update([(method,'/1/indexes/:indexName/settings'),(method,'/1/indexes/:indexName/:objectID/partial')])
 LOGGED.update([('POST','/1/indexes/:indexName/clear'),('POST','/1/indexes/:indexName/deleteByQuery')])

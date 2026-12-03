@@ -246,7 +246,9 @@ pub async fn list_indices(
         let settings = state.manager.get_settings(&name);
         let replicas = settings.as_ref().and_then(|s| s.replicas.clone());
         let primary = settings.as_ref().and_then(|s| s.primary.clone());
-        let is_virtual = primary.is_some() && !has_physical_index_data(&state, &name);
+        let ha_view = state.manager.ha_log().is_some()
+            && matches!(state.manager.ha_replica_primary(&name), Ok(Some(_)));
+        let is_virtual = !ha_view && primary.is_some() && !has_physical_index_data(&state, &name);
 
         // Compute entries and dataSize together from the same searcher.
         // dataSize: Algolia defines this as "bytes in minified format" (logical data).

@@ -81,6 +81,20 @@ pub async fn get_task_for_index(
     State(state): State<Arc<AppState>>,
     Path((index_name, task_id)): Path<(String, String)>,
 ) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+    // A registered primary owns its task namespace independently of its settings
+    // file (including a failed settings task). Only view names need resolution.
+    let index_name = if state
+        .manager
+        .ha_log()
+        .is_some_and(|log| !log.contains_index(&index_name))
+    {
+        state
+            .manager
+            .ha_replica_primary(&index_name)?
+            .unwrap_or(index_name)
+    } else {
+        index_name
+    };
     let full_task_id = if task_id.starts_with("task_") {
         task_id.clone()
     } else {

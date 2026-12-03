@@ -41,7 +41,11 @@ pub(super) async fn apply(
         }
         let path = ctx.base_path.join(&ctx.tenant_id);
         let plan = Plan::prepare(&path, &action.operation, &action.payload)?;
-        if matches!(&plan, Plan::Clear) {
+        if let Plan::Settings(settings) = &plan {
+            manager.prepare_ha_replica_settings(&ctx.tenant_id, settings.as_ref().clone())?;
+        }
+        let duplicate = plan.prior_stage_sequence(&path, action.replay.is_some())?;
+        if matches!(&plan, Plan::Clear | Plan::ReplaceCommit(_)) {
             // Acquire before append: native lock refusal must leave no clear row.
             writer_lifecycle::writer_for_queue(ctx, writer).await?;
         }
@@ -56,10 +60,10 @@ pub(super) async fn apply(
             // Refuse a native lock before append, but apply no native effect yet.
             writer_lifecycle::writer_for_queue(ctx, writer).await?;
         }
-        Ok::<_, crate::FlapjackError>((plan, admission, rebuild_settings))
+        Ok::<_, crate::FlapjackError>((plan, admission, rebuild_settings, duplicate))
     }
     .await;
-    let (plan, _admission, rebuild_settings) = match before {
+    let (plan, _admission, rebuild_settings, duplicate) = match before {
         Ok(value) => value,
         Err(error) => {
             finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
@@ -67,6 +71,12 @@ pub(super) async fn apply(
             return Ok(());
         }
     };
+    if let Some(sequence) = duplicate {
+        // The preceding queued copy has completed its file effect. Its exact
+        // row remains the certificate: this retry never creates a second row.
+        finish_duplicate(ctx, op, sequence)?;
+        return Ok(());
+    }
     let mut payload = action.payload.clone();
     if action.replay.is_none() {
         let number = match &action.client {
@@ -125,6 +135,22 @@ pub(super) async fn apply(
             ctx.index.invalidate_searchable_paths_cache();
             manager.invalidate_facet_cache(&ctx.tenant_id);
             manager.clear_ha_record_vectors(&ctx.tenant_id)?;
+        } else if let Plan::ReplaceCommit(commit) = &plan {
+            let active = writer
+                .as_mut()
+                .ok_or_else(|| crate::FlapjackError::Io("replacement writer missing".into()))?;
+            let settings = load_write_settings(&ctx.base_path, &ctx.tenant_id)?;
+            super::ha_replace::apply(
+                &ctx.index,
+                active,
+                settings.as_ref(),
+                &ctx.tenant_id,
+                &ctx.base_path.join(&ctx.tenant_id),
+                commit,
+                entry.seq,
+            )?;
+            manager.invalidate_facet_cache(&ctx.tenant_id);
+            manager.clear_ha_record_vectors(&ctx.tenant_id)?;
         } else if let Plan::Settings(settings) = &plan {
             if rebuild_settings {
                 let active = writer
@@ -141,13 +167,22 @@ pub(super) async fn apply(
                     let _ = active.rollback();
                     return Err(error);
                 }
+                manager.materialize_ha_replica_views(&ctx.tenant_id, settings)?;
             } else {
                 plan.apply(&manager, &ctx.tenant_id)?;
             }
         } else {
-            plan.apply(&manager, &ctx.tenant_id)?;
+            plan.apply_entry(&manager, &ctx.tenant_id, entry.seq)?;
         }
         receipt.commit_effect()?;
+        if matches!(&plan, Plan::ReplaceCommit(_)) {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::index::ha_log::replace_commit::checkpoint(entry.seq, "after_watermark")?;
+            crate::index::ha_log::replace_commit::cleanup(
+                &ctx.base_path.join(&ctx.tenant_id),
+                entry.seq,
+            )?;
+        }
         ctx.admission_store.remove_task(&op.task_id)?;
         if let Some(client) = &action.client {
             let generation = ctx
@@ -185,6 +220,30 @@ pub(super) async fn apply(
         uncertain(ctx, &manager, op, error);
     }
     result
+}
+
+fn finish_duplicate(
+    ctx: &WriteQueueContext,
+    op: &WriteOp,
+    sequence: u64,
+) -> crate::error::Result<()> {
+    let numeric = ctx
+        .tasks
+        .get(&op.task_id)
+        .ok_or_else(|| crate::FlapjackError::TaskNotFound(op.task_id.clone()))?
+        .numeric_id
+        .to_string();
+    ctx.admission_store.remove_task(&op.task_id)?;
+    for alias in [&op.task_id, &numeric] {
+        ctx.tasks.alter(alias, |_, mut task| {
+            task.committed_oplog_seqs = Some(Arc::from([sequence]));
+            task.status = TaskStatus::Succeeded;
+            task.received_documents = 1;
+            task.indexed_documents = 0;
+            task
+        });
+    }
+    Ok(())
 }
 
 fn uncertain(

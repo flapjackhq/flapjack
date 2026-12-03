@@ -17,6 +17,11 @@ pub(crate) fn standard_replicas_for_primary(
     // Replica settings live under the tenant data tree, so reject invalid names
     // before any filesystem join can escape the configured base path.
     validate_index_name(primary_index_name)?;
+    // HA views share the parent's records. Never mirror into a second admission
+    // or create a physical replica after the primary has already confirmed.
+    if state.manager.ha_log().is_some() {
+        return Ok(Vec::new());
+    }
     let settings_path = state
         .manager
         .base_path

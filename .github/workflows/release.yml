@@ -146,14 +146,8 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
 
-    steps:
+    steps: &release_build_steps
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
@@ -236,6 +230,48 @@ jobs:
             engine/flapjack-${{ matrix.target }}.manifest.json
             engine/flapjack-${{ matrix.target }}.build.json
           compression-level: 0
+
+  build_macos_intel:
+    needs: [validate_release_version, release_predecessors]
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: engine
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    steps: *release_build_steps
+
+  build_macos_arm:
+    needs: [validate_release_version, release_predecessors]
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: engine
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps: *release_build_steps
+
+  build_windows:
+    needs: [validate_release_version, release_predecessors]
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: engine
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    steps: *release_build_steps
 
   engine_compatibility_gate:
     name: Verify exact engine upgrade compatibility (${{ matrix.target }})
@@ -405,7 +441,7 @@ jobs:
           done <"$predecessors_file"
 
   release:
-    # All four are irreversibility gates: build proves the artifacts exist,
+    # All four are irreversibility gates: build proves both Linux artifacts exist,
     # engine_compatibility_gate proves every claimed same-data-dir handoff,
     # ghcr_publish_preflight proves the images will be publishable, and
     # release_ci_status_preflight proves the target's push CI is terminal green
@@ -420,7 +456,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: flapjack-*
+          pattern: flapjack-*-unknown-linux-musl
           merge-multiple: true
 
       - name: Create tag
@@ -490,6 +526,58 @@ jobs:
             flapjack-*.zip.sha256
             flapjack-*.manifest.json
             flapjack-*.build.json
+
+  attach_macos_intel:
+    name: Attach x86_64-apple-darwin
+    needs: [release, build_macos_intel]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET: x86_64-apple-darwin
+    steps: &attach_release_steps
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: flapjack-${{ env.TARGET }}
+      - name: Verify existing release source
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/v${VERSION}"
+          test "$(git rev-parse "FETCH_HEAD^{commit}")" = "$GITHUB_SHA"
+      # The asset-only API preserves notes, title and latest-release selection.
+      # Each target attaches independently without patching release metadata.
+      - name: Attach desktop assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.event.inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "v${VERSION}" --repo "$GITHUB_REPOSITORY" --clobber "flapjack-${TARGET}".*
+
+  attach_macos_arm:
+    name: Attach aarch64-apple-darwin
+    needs: [release, build_macos_arm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET: aarch64-apple-darwin
+    steps: *attach_release_steps
+
+  attach_windows:
+    name: Attach x86_64-pc-windows-msvc
+    needs: [release, build_windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps: *attach_release_steps
 
   docker_prepare:
     name: Docker tag source

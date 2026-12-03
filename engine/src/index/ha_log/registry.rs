@@ -319,6 +319,12 @@ impl HaLog {
     ) -> Result<RegistrationOutcome> {
         request.validate()?;
         let _serial = self.registration_gate.lock().await;
+        let _views = manager.ha_replica_guard()?;
+        if manager.ha_replica_name_claimed(&request.tenant_id)? {
+            return Ok(RegistrationOutcome::Conflict(
+                "name belongs to an HA replica view",
+            ));
+        }
         if self
             .retired_identities
             .lock()

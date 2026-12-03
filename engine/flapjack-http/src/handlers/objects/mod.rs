@@ -1,5 +1,5 @@
 //! Stub summary for engine/flapjack-http/src/handlers/objects/mod.rs.
-mod batch;
+pub(super) mod batch;
 
 use axum::{
     extract::{Path, Query, State},
@@ -74,7 +74,7 @@ pub(super) fn check_record_size_at<T: serde::Serialize>(
 /// Reject the same document-size failure the worker would otherwise record as
 /// a rejected document inside a successful task. Use the loaded core budget,
 /// including for legacy records grown through batch partial updates.
-fn validate_prepared_document(
+pub(super) fn validate_prepared_document(
     state: &AppState,
     index_name: &str,
     document: &Document,
@@ -679,7 +679,7 @@ pub async fn get_object(
     State(state): State<Arc<AppState>>,
     Path((index_name, object_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
-    if is_virtual_settings_only_index(&state, &index_name) {
+    if state.manager.ha_log().is_none() && is_virtual_settings_only_index(&state, &index_name) {
         return Err(FlapjackError::ObjectNotFound);
     }
     let doc = state.manager.get_document(&index_name, &object_id)?;

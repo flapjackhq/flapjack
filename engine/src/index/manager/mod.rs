@@ -138,6 +138,8 @@ pub struct IndexManager {
     pub base_path: PathBuf,
     #[cfg(feature = "s3-snapshots")]
     pub(crate) ha_log: OnceLock<Arc<crate::index::ha_log::HaLog>>,
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) ha_replica_view_gate: OnceLock<std::sync::Mutex<()>>,
     node_id: String,
     pub(crate) loaded: DashMap<TenantId, Arc<Index>>,
     tenant_load_locks: DashMap<TenantId, Arc<std::sync::Mutex<()>>>,
@@ -250,6 +252,8 @@ impl IndexManager {
                 base_path: base_path.as_ref().to_path_buf(),
                 #[cfg(feature = "s3-snapshots")]
                 ha_log: OnceLock::new(),
+                #[cfg(feature = "s3-snapshots")]
+                ha_replica_view_gate: OnceLock::new(),
                 node_id: node_id.into(),
                 loaded: DashMap::new(),
                 tenant_load_locks: DashMap::new(),
@@ -516,6 +520,13 @@ impl IndexManager {
             return Ok(Arc::clone(&index));
         }
 
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_log().is_some() {
+            if let Some(primary) = self.ha_replica_primary(tenant_id)? {
+                return self.get_or_load(&primary);
+            }
+        }
+
         // A missing tenant has no recovery state to serialize. Reject it before
         // allocating a per-name mutex so arbitrary lookup names cannot become
         // permanent registry entries. A concurrent create may make this one
@@ -584,6 +595,10 @@ impl IndexManager {
             }
         };
         self.recover_from_oplog(tenant_id, &index, &path)?;
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_log().is_some() {
+            self.reconcile_ha_replica_views(tenant_id)?;
+        }
         self.publish_loaded_runtime_state_if_unfenced(tenant_id, index)
     }
 

@@ -7,6 +7,8 @@ pub(super) fn is_immediately_committed_op(op_type: &str) -> bool {
     matches!(
         op_type,
         "settings"
+            | "replace_stage"
+            | "replace_commit"
             | "save_synonym"
             | "save_synonyms"
             | "delete_synonym"

@@ -115,6 +115,7 @@ pub struct FacetCacheKey {
     normalized_query: String,
     facet_fields: Vec<String>,
     max_values_per_facet: Option<usize>,
+    reader_generation: Option<tantivy::SearcherGeneration>,
 }
 
 impl FacetCacheKey {
@@ -131,11 +132,21 @@ impl FacetCacheKey {
             normalized_query: normalized_query.into(),
             facet_fields,
             max_values_per_facet: None,
+            reader_generation: None,
         }
     }
 
     pub(crate) fn with_max_values_per_facet(mut self, max_values_per_facet: Option<usize>) -> Self {
         self.max_values_per_facet = max_values_per_facet;
+        self
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn with_reader_generation(
+        mut self,
+        generation: tantivy::SearcherGeneration,
+    ) -> Self {
+        self.reader_generation = Some(generation);
         self
     }
 

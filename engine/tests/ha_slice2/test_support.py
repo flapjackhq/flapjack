@@ -11,6 +11,48 @@ from http_proof import Proxy
 from step1_probe import request
 
 
+class BatchBoundaryTests(unittest.TestCase):
+    def test_slow_200_does_not_end_search_before_actual_503(self):
+        import tempfile
+        from types import SimpleNamespace
+        import batch_limit
+
+        clock = [0.0]
+        engines = []
+
+        def engine(*args, **kwargs):
+            value = Mock()
+            value.base = 'http://local-engine'
+            engines.append(value)
+            return value
+
+        def respond(url, method, body, timeout):
+            count = len(json.loads(body)['requests'])
+            status = 200 if count < 20000 else 503
+            clock[0] += 10.005945 if count == 16384 else count / 2048
+            return status, b'{}', {}
+
+        with tempfile.TemporaryDirectory() as folder:
+            proof = SimpleNamespace(prefix='local/run', identities={}, engine=engine,
+                                    output=Path(folder), measurements={})
+            with patch.object(batch_limit, 'document', side_effect=lambda i, size: {'objectID': str(i)}), \
+                 patch.object(batch_limit, 'request', side_effect=respond), \
+                 patch.object(batch_limit.time, 'perf_counter', side_effect=lambda: clock[0]), \
+                 patch('builtins.print'):
+                result = batch_limit.measure(proof)
+        slow = next(row for row in result['trials'] if row['documents'] == 16384)
+        self.assertEqual(slow['status'], 200)
+        self.assertFalse(slow['confirmed_within_10s'])
+        self.assertTrue(any(row['confirmed_within_10s'] for row in result['trials']))
+        self.assertTrue(any(row['status'] == 503 for row in result['trials']))
+        self.assertEqual(result['search_confirmed_documents'], 19999)
+        self.assertEqual(result['search_refused_documents'], 20000)
+        for value in engines:
+            value.process.kill.assert_called_once()
+            value.process.wait.assert_called_once()
+            value.close.assert_called_once()
+
+
 class MultipartProxyTests(unittest.TestCase):
     def store(self):
         store = S3Store.__new__(S3Store)

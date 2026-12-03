@@ -1579,8 +1579,11 @@ async fn ha_startup_refuses_pending_standard_replica_intent_before_replay() {
         .is_none());
     let error = crate::ha_log::reject_replica_configuration(&state.manager)
         .expect_err("HA startup must reject accepted replica intents before they can mutate data");
-    assert!(error.to_string().contains("HA slice 1"));
-    assert!(error.to_string().contains("replica"));
+    assert!(
+        matches!(&error, flapjack::FlapjackError::InvalidDocument(message)
+            if message == "HA cannot reopen unfinished ordinary settings on index parent"),
+        "{error}"
+    );
     assert_eq!(
         state.manager.get_task(&task).unwrap().status,
         flapjack::TaskStatus::Enqueued

@@ -1,4 +1,4 @@
-"""Observe the local ten-second confirmation boundary; adds no engine policy."""
+"""Observe receipt/refusal and strict client latency separately; no engine policy."""
 import json
 import secrets
 import time
@@ -28,7 +28,11 @@ def measure(proof):
             print('batch boundary: '+json.dumps(row),flush=True)
             if status not in (200,503):
                 raise AssertionError(('boundary blocked by a different policy',status,data[:300]))
-            return confirmed
+            # Client elapsed time also includes HTTP/JSON overhead outside the
+            # engine's acknowledgement timer. A slow 200 is still confirmed;
+            # only a real 503 brackets the refusal boundary. Keep the strict
+            # ten-second observation above without treating it as a status.
+            return status == 200
         finally:
             # A 503 is ambiguous. Stop this isolated probe; never treat its late
             # completion as confirmation inside the deadline or reuse its IDs.
@@ -40,14 +44,15 @@ def measure(proof):
         low, high = high, high*2
         if high > 1048576:
             return {'label':'LOCAL STORE; fresh index per probe; 1 KiB varied records',
-                    'largest_observed_confirmed_batch':low,'boundary_not_found':True,'trials':trials}
+                    'largest_observed_confirmed_batch':max((row['documents'] for row in trials if row['confirmed_within_10s']), default=0),
+                    'boundary_not_found':True,'trials':trials}
     while high-low > 1:
         middle = (low+high)//2
         if trial(middle):
             low=middle
         else:
             high=middle
-    result = {'label':'LOCAL STORE; fresh index per probe; 1 KiB varied records; observed boundary, not a size guarantee',
+    result = {'label':'LOCAL STORE; fresh index per probe; 1 KiB varied records; observed HTTP200/503 boundary, not a size guarantee',
               'largest_observed_confirmed_batch':max(row['documents'] for row in trials if row['confirmed_within_10s']),
               'search_confirmed_documents':low,'search_refused_documents':high,
               'ack_timeout_ms':10000,'trials':trials}

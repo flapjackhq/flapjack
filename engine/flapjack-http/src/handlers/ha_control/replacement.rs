@@ -1,0 +1,118 @@
+//! Private replacement staging shares the ordinary batch record validators.
+use crate::error_response::HandlerError;
+use crate::handlers::{objects, AppState};
+use axum::{extract::State, http::StatusCode, Json};
+use flapjack::index::ha_log::{replace_commit::Commit, replace_stage::Stage};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageRequest {
+    tenant_id: String,
+    id: String,
+    part: u64,
+    records: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitRequest {
+    tenant_id: String,
+    id: String,
+    parts: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ReplaceRequest {
+    Stage(StageRequest),
+    Commit(CommitRequest),
+}
+
+pub async fn replace(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ReplaceRequest>,
+) -> Result<Json<Value>, HandlerError> {
+    let tenant = match &request {
+        ReplaceRequest::Stage(request) => &request.tenant_id,
+        ReplaceRequest::Commit(request) => &request.tenant_id,
+    }
+    .clone();
+    flapjack::validate_index_name(&tenant)?;
+    let log = state
+        .manager
+        .ha_log()
+        .ok_or_else(|| HandlerError::not_found("HA log is disabled"))?;
+    crate::ha_log::admit_document_index(&state.manager, &tenant)?;
+    let context = log
+        .index_context(&tenant)
+        .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
+    let _pin = context.pin(&state.manager, log)?;
+    let (operation, payload) = match request {
+        ReplaceRequest::Stage(request) => {
+            ("replace_stage", prepare_stage(&state, &tenant, request)?)
+        }
+        ReplaceRequest::Commit(request) => (
+            "replace_commit",
+            serde_json::to_value(Commit {
+                id: request.id,
+                parts: request.parts,
+            })?,
+        ),
+    };
+    let task = state
+        .manager
+        .enqueue_ha_metadata(&tenant, operation, payload)?;
+    if let Err(error) = state.manager.wait_for_write_durable(&task.id).await {
+        if flapjack::index::ha_log::replace_stage::is_conflict(&error) {
+            return Err((
+                StatusCode::CONFLICT,
+                "Replacement conflicts with its staged or committed state".to_owned(),
+            )
+                .into());
+        }
+        return Err(error.into());
+    }
+    // A duplicate has no new conditional PUT to discover a takeover. Check the
+    // immutable remote tail before acknowledging this admin operation as well.
+    log.confirm_replacement_tail(&tenant, context.generation())
+        .await
+        .map_err(|_| {
+            HandlerError::from((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Replacement is not confirmed; repeat the identical request".to_owned(),
+            ))
+        })?;
+    Ok(Json(
+        serde_json::json!({"taskID":task.numeric_id,"updatedAt":chrono::Utc::now().to_rfc3339()}),
+    ))
+}
+
+fn prepare_stage(
+    state: &AppState,
+    tenant: &str,
+    request: StageRequest,
+) -> Result<Value, HandlerError> {
+    let mut stage = Stage {
+        id: request.id,
+        part: request.part,
+        records: request.records,
+    };
+    stage.validate_limits()?;
+    let mut prepared = Vec::with_capacity(stage.records.len());
+    for (position, record) in stage.records.into_iter().enumerate() {
+        let mut body: HashMap<String, Value> = serde_json::from_value(record)
+            .map_err(|_| HandlerError::bad_request("Replacement records must be objects"))?;
+        let id = objects::batch::required_object_id(&body, "replace_stage")?.to_owned();
+        objects::check_record_size_at(&body, Some(position), Some(&id))?;
+        body.remove("objectID");
+        body.remove("id");
+        let document = objects::batch::document_from_body(body, id)?;
+        objects::validate_prepared_document(state, tenant, &document, Some(position))?;
+        prepared.push(document.to_json());
+    }
+    stage.records = prepared;
+    Ok(serde_json::to_value(stage)?)
+}
