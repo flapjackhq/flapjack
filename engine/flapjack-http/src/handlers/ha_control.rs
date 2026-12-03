@@ -169,6 +169,8 @@ pub async fn register_index(
 pub struct RemoveRequest {
     tenant_id: String,
     identity: String,
+    #[serde(default)]
+    retire: bool,
 }
 
 pub async fn remove_index(
@@ -189,15 +191,25 @@ pub async fn remove_index(
                 "Mutations are fenced".to_owned(),
             ))
         })?;
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        log.remove_index(
-            &state.manager,
-            &request.tenant_id,
-            &request.identity,
-            permit,
-        ),
-    )
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        if request.retire {
+            log.retire_index(
+                &state.manager,
+                &request.tenant_id,
+                &request.identity,
+                permit,
+            )
+            .await
+        } else {
+            log.remove_index(
+                &state.manager,
+                &request.tenant_id,
+                &request.identity,
+                permit,
+            )
+            .await
+        }
+    })
     .await;
     match result {
         Ok(Ok(RemovalOutcome::Removed)) => Ok(Json(
@@ -220,7 +232,12 @@ pub async fn remove_index(
             tracing::warn!(tenant=request.tenant_id, %error, "HA local removal is not settled");
             Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Local removal is not settled; repeat the same request".to_owned(),
+                if request.retire {
+                    "Retirement is held; an earlier remote upload cannot be proven finished"
+                        .to_owned()
+                } else {
+                    "Local removal is not settled; repeat the same request".to_owned()
+                },
             )
                 .into())
         }

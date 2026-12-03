@@ -47,6 +47,12 @@ impl AppendedOperationIdentity {
 }
 
 impl OpLogAppendReceipt {
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn commit_effect(&mut self) -> Result<()> {
+        self.finalization.advance_committed_seq(self.sequence)?;
+        self.finalization.mark_safe();
+        Ok(())
+    }
     /// Read exactly the appended row while lifecycle replacement and retraction are excluded.
     ///
     /// An absent or corrupt row disproves the durability this append already certified,
@@ -102,6 +108,32 @@ impl IndexManager {
         op_type: &str,
         payload: serde_json::Value,
     ) -> Result<OpLogAppendReceipt> {
+        self.append_oplog_owned(tenant_id, op_type, payload, None, None, false)
+            .await
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) async fn append_ha_metadata_row(
+        &self,
+        tenant_id: &str,
+        task: &str,
+        op_type: &str,
+        payload: serde_json::Value,
+        replay: Option<&OpLogEntry>,
+    ) -> Result<OpLogAppendReceipt> {
+        self.append_oplog_owned(tenant_id, op_type, payload, Some(task), replay, true)
+            .await
+    }
+
+    async fn append_oplog_owned(
+        &self,
+        tenant_id: &str,
+        op_type: &str,
+        mut payload: serde_json::Value,
+        task: Option<&str>,
+        replay: Option<&OpLogEntry>,
+        deferred: bool,
+    ) -> Result<OpLogAppendReceipt> {
         let target = publication::PublicationTarget::new(tenant_id)?;
         let observed = publication::capture_publication_epoch(&self.base_path, &target)
             .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
@@ -139,21 +171,51 @@ impl IndexManager {
         } else {
             AppendDurability::Buffered
         };
+        if let Some(task) = task {
+            payload
+                .as_object_mut()
+                .ok_or_else(|| {
+                    FlapjackError::InvalidDocument("metadata payload must be an object".into())
+                })?
+                .insert(
+                    "_flapjack_task_id".into(),
+                    serde_json::Value::String(task.into()),
+                );
+        }
         let expected = AppendedOperationIdentity {
             tenant_id: tenant_id.to_string(),
             op_type: op_type.to_string(),
             payload: payload.clone(),
         };
-        let sequence = oplog.append(op_type, payload, durability)?;
-        if immediately_committed {
+        let sequence = if let (Some(task), Some(source)) = (task, replay) {
+            let origin =
+                crate::index::oplog::OpLogOrigin::new(source.timestamp_ms, source.node_id.clone())
+                    .with_origin_seq(source.seq);
+            oplog
+                .append_operations_for_task(
+                    task,
+                    vec![crate::index::oplog::OpLogOperation::replicated(
+                        op_type, payload, origin,
+                    )],
+                )?
+                .first()
+                .ok_or_else(|| FlapjackError::Io("metadata append has no receipt".into()))?
+                .seq
+        } else {
+            oplog.append(op_type, payload, durability)?
+        };
+        if immediately_committed && !deferred {
             permit.advance_committed_seq(sequence)?;
         }
-        permit.mark_safe();
+        if !deferred {
+            permit.mark_safe();
+        }
         Ok(OpLogAppendReceipt {
             oplog,
             sequence,
             expected,
-            taskless_recovery_sequence: immediately_committed.then_some(sequence),
+            taskless_recovery_sequence: (immediately_committed && replay.is_none())
+                .then_some(sequence),
             finalization: permit,
             _admission: admission,
         })

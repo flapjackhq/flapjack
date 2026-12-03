@@ -27,6 +27,17 @@ pub(in crate::handlers) fn merge_non_topology_settings_payload(
     settings: &mut IndexSettings,
     payload: &mut SetSettingsRequest,
 ) -> Result<(), (StatusCode, String)> {
+    if let Some(value) = payload.hits_per_page {
+        if !(1..=crate::dto::MAX_HITS_PER_PAGE as u32).contains(&value) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid value for hitsPerPage ({value}), should be in the range [1:{}]",
+                    crate::dto::MAX_HITS_PER_PAGE
+                ),
+            ));
+        }
+    }
     if let Some(distinct_value) = parse_distinct_value_strict(payload.distinct.take())
         .map_err(|message| (StatusCode::BAD_REQUEST, message.to_string()))?
     {

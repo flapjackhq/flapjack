@@ -532,6 +532,60 @@ mod tests {
         assert!(result.exhaustive_facet_values);
     }
 
+    fn assert_production_ranked_report(report: crate::query::executor::QueryPhaseReport) {
+        assert_eq!(report.execution_path, "relevance");
+        assert_eq!(report.matched_docs, 2);
+        assert_eq!(report.visited_segments, 1);
+        assert_eq!(report.candidates_collected, 2);
+        assert!(report.prepare_ns > 0);
+        assert!(report.rank_ns > 0);
+        assert!(report.cold);
+        // Validate the reported residual, not a residual derived and added back
+        // locally. Component timing budgets remain in executor::metrics_tests;
+        // this cold integration query verifies accounting and phase participation.
+        crate::query::executor::assert_phase_reconciliation(
+            "production-ranked",
+            report,
+            true,
+            false,
+        );
+    }
+
+    fn captured_hosted_report() -> crate::query::executor::QueryPhaseReport {
+        // Public Nightly 46994418873: phases and residual reconcile exactly,
+        // despite exceeding the separate component timing allowance.
+        crate::query::executor::QueryPhaseReport {
+            prepare_ns: 3_425_095,
+            collect_ns: 82_592_832,
+            rank_ns: 23_128_952,
+            fetch_ns: 26_610,
+            facet_extract_ns: 0,
+            unattributed_ns: 10_272_020,
+            total_ns: 119_445_509,
+            matched_docs: 2,
+            visited_segments: 1,
+            candidates_collected: 2,
+            facet_cardinality: 0,
+            cold: true,
+            execution_path: "relevance",
+        }
+    }
+
+    #[test]
+    fn production_phase_reconciliation_accepts_the_captured_hosted_report() {
+        assert_production_ranked_report(captured_hosted_report());
+    }
+
+    #[test]
+    #[should_panic(expected = "production-ranked: residual")]
+    fn production_phase_reconciliation_rejects_an_incorrect_reported_residual() {
+        let mut report = captured_hosted_report();
+        report.total_ns =
+            report.prepare_ns + report.collect_ns + report.rank_ns + report.fetch_ns + 1_000_000;
+        report.unattributed_ns = 0;
+        assert_production_ranked_report(report);
+    }
+
     #[tokio::test]
     async fn production_ranked_search_phase_report_reconciles_short_query() {
         const OPTIONAL_FILTER_COUNT: usize = 20_000;
@@ -556,37 +610,24 @@ mod tests {
         let result = result.unwrap();
 
         assert_eq!(result.total, 2);
+        let mut ids = result
+            .documents
+            .iter()
+            .map(|hit| hit.document.id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, ["one", "two"]);
         assert_eq!(reports.len(), 1);
         let report = reports[0];
-        assert_eq!(report.execution_path, "relevance");
-        assert_eq!(report.matched_docs, 2);
-        assert_eq!(report.visited_segments, 1);
-        assert_eq!(report.candidates_collected, 2);
-        assert!(report.prepare_ns > 0);
-        assert!(report.collect_ns > 0);
-        assert!(report.fetch_ns > 0);
-        let attributed_ns = report
-            .prepare_ns
-            .checked_add(report.collect_ns)
-            .and_then(|total| total.checked_add(report.rank_ns))
-            .and_then(|total| total.checked_add(report.fetch_ns))
-            .and_then(|total| total.checked_add(report.facet_extract_ns))
-            .expect("attributed query phases must not overflow");
-        let unattributed_ns = report
-            .total_ns
-            .checked_sub(attributed_ns)
-            .expect("attributed query phases must not exceed total time");
-        assert_eq!(
-            attributed_ns + unattributed_ns,
-            report.total_ns,
-            "ranked production report must reconcile exactly"
-        );
-        // Scheduler jitter below 2ms is noise; slower queries allow at most 5%.
+        assert_production_ranked_report(report);
+        // Keep the original production-query attribution budget in addition to
+        // independently checking the reported residual above.
         let residual_budget_ns = 2_000_000_u64.max(report.total_ns / 20);
         assert!(
-            unattributed_ns <= residual_budget_ns,
-            "production ranked-search unattributed {unattributed_ns}ns exceeds \
-             {residual_budget_ns}ns for report {report:?}"
+            report.unattributed_ns <= residual_budget_ns,
+            "production ranked-search unattributed {}ns exceeds {}ns for report {report:?}",
+            report.unattributed_ns,
+            residual_budget_ns,
         );
     }
 }

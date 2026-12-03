@@ -428,6 +428,16 @@ pub(crate) async fn clear_index_impl(
     state: &Arc<AppState>,
     index_name: &String,
 ) -> Result<i64, FlapjackError> {
+    if state.manager.ha_log().is_some() {
+        crate::ha_log::admit_document_index(&state.manager, index_name)?;
+        let task = state.manager.enqueue_ha_metadata(
+            index_name,
+            "clear_index",
+            serde_json::json!({"index_name":index_name}),
+        )?;
+        state.manager.wait_for_write_durable(&task.id).await?;
+        return Ok(task.numeric_id);
+    }
     reject_writes_to_virtual_replica(state, index_name)?;
     let replica_names = standard_replicas_for_primary(state, index_name)?;
 

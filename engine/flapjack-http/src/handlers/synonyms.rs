@@ -80,6 +80,18 @@ pub async fn save_synonym(
     Path((index_name, _object_id)): Path<(String, String)>,
     Json(synonym): Json<Synonym>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    if state.manager.ha_log().is_some() {
+        validate_index_http(&index_name)?;
+        let mut response = crate::ha_log::metadata_write(
+            &state,
+            &index_name,
+            "save_synonym",
+            serde_json::to_value(&synonym).map_err(HandlerError::internal)?,
+        )
+        .await?;
+        response.0["id"] = serde_json::Value::String(synonym.object_id().to_owned());
+        return Ok(response);
+    }
     validate_index_http(&index_name)?;
     save_resource_item::<SynonymStore>(state.manager.as_ref(), &index_name, synonym.clone())
         .map_err(HandlerError::internal)?;
@@ -126,6 +138,23 @@ pub async fn delete_synonym(
     State(state): State<Arc<AppState>>,
     Path((index_name, object_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    if state.manager.ha_log().is_some() {
+        validate_index_http(&index_name)?;
+        crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+        if load_existing_store::<SynonymStore>(&state.manager, &index_name)
+            .map_err(HandlerError::internal)?
+            .is_none_or(|store| store.get(&object_id).is_none())
+        {
+            return Err(HandlerError::not_found("synonym not found"));
+        }
+        return crate::ha_log::metadata_write(
+            &state,
+            &index_name,
+            "delete_synonym",
+            serde_json::json!({"objectID":object_id}),
+        )
+        .await;
+    }
     validate_index_http(&index_name)?;
     let removed = delete_resource_item_and_publish::<SynonymStore>(&state, &index_name, &object_id)
         .await
@@ -171,6 +200,18 @@ pub async fn save_synonyms(
     Query(params): Query<HashMap<String, String>>,
     Json(synonyms): Json<Vec<Synonym>>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    if state.manager.ha_log().is_some() {
+        crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+        let replace = parse_bool_query_param(&params, "replaceExistingSynonyms")?;
+        let _forward = parse_bool_query_param(&params, "forwardToReplicas")?;
+        return crate::ha_log::metadata_write(
+            &state,
+            &index_name,
+            "save_synonyms",
+            serde_json::json!({"synonyms":synonyms,"replace":replace}),
+        )
+        .await;
+    }
     let replace = parse_bool_query_param(&params, "replaceExistingSynonyms")?;
 
     let synonyms_json: Vec<serde_json::Value> = synonyms
@@ -231,6 +272,15 @@ pub async fn clear_synonyms(
     State(state): State<Arc<AppState>>,
     ValidatedIndexName(index_name): ValidatedIndexName,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    if state.manager.ha_log().is_some() {
+        return crate::ha_log::metadata_write(
+            &state,
+            &index_name,
+            "clear_synonyms",
+            serde_json::json!({}),
+        )
+        .await;
+    }
     clear_resource_store::<SynonymStore>(state.manager.as_ref(), &index_name)
         .map_err(HandlerError::internal)?;
     state

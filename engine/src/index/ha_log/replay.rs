@@ -96,10 +96,15 @@ pub(super) async fn apply_group(
     if committed < group.cursor.source_seq {
         return Err(invalid("replay group was not committed"));
     }
+    journal.max_task_number = journal
+        .max_task_number
+        .max(task_numbers::max_number(&group.entries)?);
+    manager.raise_ha_task_floor(journal.max_task_number)?;
     journal.cursor = group.cursor;
     journal.leadership = group.leadership;
     journal.applied_at_ms = chrono::Utc::now().timestamp_millis();
     save_progress(manager, tenant, upload, journal).await?;
+    task_numbers::publish_replayed(manager, tenant, upload, &group.entries)?;
     upload.note_object();
     if journal.promotion_intent.is_none() {
         upload

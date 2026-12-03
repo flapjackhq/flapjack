@@ -1,0 +1,80 @@
+name: Dependency advisories
+
+on:
+  schedule:
+    - cron: '47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-advisories-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  npm:
+    name: Dashboard production advisories
+    if: github.repository == 'gridl-dev/flapjack_dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+      # The owner audits the lockfile directly; no npm install or build is needed.
+      - name: Audit production dependencies
+        run: bash engine/dashboard/scripts/audit_gate.sh
+
+  rust:
+    name: Engine dependency advisories
+    if: github.repository == 'gridl-dev/flapjack_dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        working-directory: .
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+      - name: Cache advisory tool binaries
+        id: tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-audit
+            ~/.cargo/bin/cargo-deny
+          key: advisory-tools-${{ runner.os }}-${{ runner.arch }}-audit-0.23.0-deny-0.22.2
+      - name: Install pinned advisory tools
+        id: install
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.2
+          fallback: none
+      - name: Verify installed advisory tool versions
+        run: |
+          test "$(cargo-audit --version)" = 'cargo-audit 0.23.0'
+          test "$(cargo deny --version)" = 'cargo-deny 0.22.2'
+      # These are the test_security_audit.rs commands. Running in engine keeps
+      # .cargo/audit.toml and deny.toml as the only exception owners.
+      # Never cache advisory databases: every hour must fetch current advisories.
+      - name: Cargo audit
+        run: cargo audit --deny warnings
+      - name: Cargo deny advisories
+        if: ${{ !cancelled() && (steps.tools.outputs.cache-hit == 'true' || steps.install.outcome == 'success') }}
+        run: cargo deny check advisories

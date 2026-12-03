@@ -8985,7 +8985,7 @@ async fn facet_rebuild_replays_durable_intent_after_restart() {
     let tenant = "facet_replay";
     let manager = IndexManager::new(temp.path());
     manager.create_tenant(tenant).unwrap();
-    let mut doc = write_queue_test_document("kept", "facet restart");
+    let mut doc = write_queue_test_document("kept", "running");
     doc.fields
         .insert("group".into(), FieldValue::Text("all".into()));
     manager
@@ -9002,6 +9002,8 @@ async fn facet_rebuild_replays_durable_intent_after_restart() {
     drop(manager);
     let requested = IndexSettings {
         attributes_for_faceting: vec!["group".into()],
+        index_languages: vec!["en".into()],
+        query_type: "prefixNone".into(),
         ..Default::default()
     };
     WriteAdmissionStore::open(temp.path(), tenant)
@@ -9035,6 +9037,13 @@ async fn facet_rebuild_replays_durable_intent_after_restart() {
         TaskStatus::Succeeded
     );
     assert_eq!(tenant_admission_record_count(temp.path(), tenant), 0);
+    assert_eq!(
+        restarted
+            .search(tenant, "run", None, None, 10)
+            .unwrap()
+            .total,
+        1
+    );
 }
 
 #[tokio::test]
@@ -9059,6 +9068,7 @@ async fn facet_rebuild_commit_failure_keeps_old_snapshot_and_fails_task() {
             tenant,
             IndexSettings {
                 attributes_for_faceting: vec!["title".into()],
+                index_languages: vec!["en".into()],
                 ..Default::default()
             },
         )
@@ -9088,6 +9098,41 @@ async fn facet_rebuild_commit_failure_keeps_old_snapshot_and_fails_task() {
         stored_before
     );
     assert_eq!(tenant_admission_record_count(temp.path(), tenant), 1);
+    assert!(manager
+        .get_settings(tenant)
+        .unwrap()
+        .index_languages
+        .is_empty());
+    let _ = manager.drain_all_write_queues().await;
+    let index = manager.get_or_load(tenant).unwrap();
+    let mut writer = index.writer().unwrap();
+    let fresh = write_queue_test_document("after-failure", "running");
+    writer
+        .add_document(index.converter().to_tantivy(&fresh, None).unwrap())
+        .unwrap();
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    index.reader().reload().unwrap();
+    let exact = IndexSettings {
+        query_type: "prefixNone".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        manager
+            .search_with_options(
+                tenant,
+                "run",
+                &SearchOptions {
+                    settings_override: Some(&exact),
+                    typo_tolerance: Some(false),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .total,
+        0,
+        "failed language rebuild must restore the writer's old tokenizer"
+    );
 }
 
 #[tokio::test]

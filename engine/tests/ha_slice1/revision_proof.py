@@ -284,7 +284,10 @@ class RevisionProof(ReviewProof):
     def test_revision_standard_replicas_refused_at_startup(self):
         engine=self.engine()
         self.batch(engine,[{'objectID':'one'}])
-        self.assertEqual(request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})[0],503)
+        code, raw, _ = request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+        self.assertEqual(code, 409, raw)
+        self.assertEqual(json.loads(raw)['message'], 'This operation is not available on a high-availability index')
+        self.assertFalse((self.root/'data/docs_replica').exists())
         engine.close()
         engine=self.engine(enabled=False)
         settings=api(engine.base,'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})

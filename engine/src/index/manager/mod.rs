@@ -190,10 +190,15 @@ mod query;
 mod ranking;
 pub(crate) use ranking::{FastRankingComputer, RankingColumnsCache};
 pub(crate) use ranking::{GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode};
+#[cfg(feature = "s3-snapshots")]
+mod ha_recovery;
+#[cfg(feature = "s3-snapshots")]
+mod ha_tasks;
 mod recovery;
 mod search;
 mod search_phases;
 pub mod settings_tasks;
+mod task_ids;
 pub(crate) mod task_retention;
 pub(crate) mod tokenization;
 #[cfg(feature = "vector-search")]
@@ -466,20 +471,6 @@ impl IndexManager {
             .ok_or_else(|| FlapjackError::TaskNotFound(task_id.to_string()))
     }
 
-    /// Allocate a process-unique numeric task ID seeded from current epoch millis.
-    /// The atomic allocator prevents simultaneous requests from reserving the
-    /// same alias before either one publishes its task record.
-    fn next_numeric_task_id(&self) -> i64 {
-        loop {
-            let numeric_id = self
-                .next_task_numeric_id
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            if !self.tasks.contains_key(&numeric_id.to_string()) {
-                return numeric_id;
-            }
-        }
-    }
-
     /// Count tasks in Enqueued or Processing state for a given tenant.
     pub fn pending_task_count(&self, tenant_id: &str) -> usize {
         let prefix = format!("task_{}_", tenant_id);
@@ -663,26 +654,6 @@ impl IndexManager {
                 (tid, bytes)
             })
             .collect()
-    }
-
-    /// Reserve the real task identity before an atomic publication journal is
-    /// committed. Numeric gaps on failed publication are safe; fabricated or
-    /// post-commit identities are not.
-    pub(crate) fn reserve_noop_task(&self, index_name: &str) -> Result<TaskInfo> {
-        validate_index_name(index_name)?;
-        let numeric_id = self.next_numeric_task_id();
-        let task_id = format!("task_{}_{}", index_name, uuid::Uuid::new_v4());
-        let mut task = TaskInfo::new(task_id.clone(), numeric_id, 0);
-        task.status = TaskStatus::Succeeded;
-        Ok(task)
-    }
-
-    pub(crate) fn commit_reserved_noop_task(&self, index_name: &str, task: TaskInfo) -> TaskInfo {
-        // Synchronous metadata operations still publish ordinary task IDs, so
-        // they must pass through the same retention owner as queued writes.
-        self.task_retention
-            .insert(&self.tasks, index_name, task.clone(), MAX_TASKS_PER_TENANT);
-        task
     }
 
     /// Return the tenant's `OpLog`, creating and caching it on first access. Opens the

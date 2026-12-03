@@ -84,6 +84,10 @@ pub(super) struct Registry {
     pub indexes: BTreeMap<String, StoredRegistration>,
     #[serde(default)]
     pub suppressed_bootstrap: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_identities: BTreeSet<(String, String)>,
+    #[serde(default)]
+    pub remote_put_tracking_complete: bool,
 }
 
 impl Registry {
@@ -92,6 +96,8 @@ impl Registry {
             format: 1,
             indexes: BTreeMap::new(),
             suppressed_bootstrap: BTreeSet::new(),
+            retired_identities: BTreeSet::new(),
+            remote_put_tracking_complete: true,
         }
     }
 
@@ -132,6 +138,7 @@ impl HaLogConfig {
     /// Called before startup restore. Explicit local removals suppress stale
     /// bootstrap entries until a new POST; new bootstrap names still work.
     pub fn prepare_registrations(&mut self, base: &Path) -> Result<()> {
+        self.attempt_root = Some(base.to_owned());
         if self.startup_registry.is_some() {
             return Ok(());
         }
@@ -148,7 +155,11 @@ impl HaLogConfig {
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|s| s > 0);
         for (tenant, identity) in &self.identities {
-            if registry.suppressed_bootstrap.contains(tenant) {
+            if registry.suppressed_bootstrap.contains(tenant)
+                || registry
+                    .retired_identities
+                    .contains(&(tenant.clone(), identity.clone()))
+            {
                 continue;
             }
             if let Some(existing) = registry.indexes.get(tenant) {
@@ -193,6 +204,11 @@ impl HaLogConfig {
         self.identities = registry
             .indexes
             .iter()
+            .filter(|(name, stored)| {
+                !registry
+                    .retired_identities
+                    .contains(&((*name).clone(), stored.configuration.identity.clone()))
+            })
             .map(|(name, stored)| (name.clone(), stored.configuration.identity.clone()))
             .collect();
         self.startup_registry = Some(registry);
@@ -213,6 +229,9 @@ pub struct HaIndexContext {
 }
 
 impl HaIndexContext {
+    pub fn generation(&self) -> uuid::Uuid {
+        self.upload.generation
+    }
     pub fn config(&self) -> &HaLogConfig {
         &self.upload.config
     }
@@ -270,7 +289,7 @@ impl HaLog {
             .collect()
     }
 
-    fn registry_snapshot(&self) -> Registry {
+    pub(super) fn registry_snapshot(&self) -> Registry {
         Registry {
             format: 1,
             indexes: self
@@ -288,6 +307,8 @@ impl HaLog {
                 })
                 .collect(),
             suppressed_bootstrap: self.suppressed_bootstrap.lock().unwrap().clone(),
+            retired_identities: self.retired_identities.lock().unwrap().clone(),
+            remote_put_tracking_complete: self.remote_put_tracking_complete,
         }
     }
 
@@ -298,6 +319,14 @@ impl HaLog {
     ) -> Result<RegistrationOutcome> {
         request.validate()?;
         let _serial = self.registration_gate.lock().await;
+        if self
+            .retired_identities
+            .lock()
+            .unwrap()
+            .contains(&(request.tenant_id.clone(), request.identity.clone()))
+        {
+            return Ok(RegistrationOutcome::Conflict("HA identity is retired"));
+        }
         if let Some(context) = self.index_context(&request.tenant_id) {
             if context.stopped() {
                 return Ok(RegistrationOutcome::Busy);

@@ -12,6 +12,8 @@ pub(crate) mod backpressure;
 mod compensation;
 mod facet_rebuild;
 mod finalization;
+#[cfg(feature = "s3-snapshots")]
+mod ha_metadata;
 use facet_rebuild::rebuild_facets;
 pub(crate) mod segment_observation;
 mod vectors;
@@ -772,6 +774,9 @@ pub struct ReplicatedWriteOrigin {
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_seq: Option<u64>,
+    #[cfg(feature = "s3-snapshots")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_task: Option<Box<crate::index::ha_log::task_numbers::TaskFrame>>,
 }
 
 impl ReplicatedWriteOrigin {
@@ -780,6 +785,8 @@ impl ReplicatedWriteOrigin {
             timestamp_ms,
             node_id,
             origin_seq: None,
+            #[cfg(feature = "s3-snapshots")]
+            ha_task: None,
         }
     }
 
@@ -797,6 +804,8 @@ impl ReplicatedWriteOrigin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WriteAction {
+    #[cfg(feature = "s3-snapshots")]
+    HaMetadata(Box<crate::index::ha_log::metadata::MetadataAction>),
     RebuildFacets(Box<crate::index::settings::IndexSettings>),
     Add(Document),
     Upsert(Document),
@@ -1667,11 +1676,23 @@ async fn handle_received_write_op(
 ) -> crate::error::Result<bool> {
     let tenant_id = &ctx.tenant_id;
     let action_count = op.actions.len();
+    #[cfg(feature = "s3-snapshots")]
+    if let Some(WriteAction::HaMetadata(action)) = op.actions.first() {
+        ha_metadata::apply(ctx, writer, pending, &op, action, cancellation).await?;
+        return Ok(true);
+    }
     if let Some(WriteAction::RebuildFacets(settings)) = op.actions.first() {
         let result = async {
             flush_pending_batch(ctx, writer, pending, cancellation).await?;
             let active_writer = writer_lifecycle::writer_for_queue(ctx, writer).await?;
-            let result = rebuild_facets(ctx, active_writer, &op.task_id, settings, cancellation);
+            let result = rebuild_facets(
+                ctx,
+                active_writer,
+                &op.task_id,
+                settings,
+                cancellation,
+                true,
+            );
             if result.is_err() {
                 let _ = active_writer.rollback();
             }
@@ -1710,7 +1731,13 @@ async fn handle_received_write_op(
     }
 
     pending.push(op);
+    #[cfg(all(feature = "s3-snapshots", any(test, feature = "fault-injection")))]
+    let artificially_paused = ha_metadata::document_checkpoint(ctx).await?;
     if !should_flush_pending_batch(pending.len(), resolved_batch_size) {
+        #[cfg(all(feature = "s3-snapshots", any(test, feature = "fault-injection")))]
+        if artificially_paused {
+            return Ok(true);
+        }
         return Ok(false);
     }
 
@@ -2126,6 +2153,27 @@ async fn stage_write_op_for_commit(
     #[cfg(feature = "vector-search")]
     vectors::process_vectors_for_write_op(context, &mut prepared).await;
 
+    #[cfg(feature = "s3-snapshots")]
+    if context
+        .tasks
+        .get(&prepared.task_id)
+        .is_some_and(|task| task.ha_registration_generation.is_some())
+    {
+        let number = prepared
+            .numeric_id
+            .parse::<i64>()
+            .map_err(|_| crate::FlapjackError::WriteAckTimeout)?;
+        let total = prepared.oplog_ops.len();
+        for (ordinal, operation) in prepared.oplog_ops.iter_mut().enumerate() {
+            crate::index::ha_log::task_numbers::TaskFrame {
+                number,
+                ordinal,
+                total,
+                eligible: prepared.rejected.is_empty(),
+            }
+            .insert(&mut operation.payload)?;
+        }
+    }
     let _valid_docs_json = finalization::write_valid_documents(writer, &prepared.valid_docs)?;
     prepared.oplog_receipts = finalization::append_batch_to_oplog(
         context.oplog,
@@ -2216,6 +2264,12 @@ fn prepare_write_actions(
                 );
             }
             WriteAction::Compact | WriteAction::RebuildFacets(_) => {}
+            #[cfg(feature = "s3-snapshots")]
+            WriteAction::HaMetadata(_) => {
+                return Err(crate::FlapjackError::Io(
+                    "metadata entered document preparation".into(),
+                ))
+            }
         }
     }
     Ok(())
@@ -2335,6 +2389,16 @@ fn oplog_operation(
             Some(crate::index::oplog::OpLogOperation::local(op_type, payload))
         }
         OplogWriteOrigin::Replicated(origin) => {
+            #[cfg(feature = "s3-snapshots")]
+            let payload = {
+                let mut payload = payload;
+                if let Some(frame) = &origin.ha_task {
+                    frame
+                        .insert(&mut payload)
+                        .expect("document payload is an object");
+                }
+                payload
+            };
             Some(crate::index::oplog::OpLogOperation::replicated(
                 op_type,
                 payload,

@@ -478,8 +478,12 @@ fn validate_object_idempotency_targets(
 pub(super) enum AddDocumentsError {
     /// Rejected before enqueue (validation, pause, parse, backpressure). No task id.
     Rejected(FlapjackError),
+    HaRefused,
     /// Enqueued but the durable commit failed or timed out; reports the `taskID`.
-    DurableCommitFailed { task_id: i64, source: FlapjackError },
+    DurableCommitFailed {
+        task_id: i64,
+        source: FlapjackError,
+    },
 }
 
 impl From<FlapjackError> for AddDocumentsError {
@@ -499,6 +503,7 @@ impl axum::response::IntoResponse for AddDocumentsError {
     fn into_response(self) -> axum::response::Response {
         match self {
             AddDocumentsError::Rejected(err) => err.into_response(),
+            AddDocumentsError::HaRefused => crate::ha_log::fixed_refusal().into_response(),
             AddDocumentsError::DurableCommitFailed { task_id, source } => {
                 let ambiguous = matches!(source, FlapjackError::WriteAckTimeout)
                     && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1");
@@ -520,7 +525,9 @@ impl axum::response::IntoResponse for AddDocumentsError {
                     FlapjackError::WriteAckTimeout
                         | FlapjackError::TooManyConcurrentWrites { .. }
                         | FlapjackError::QueueFull
-                ) {
+                ) || (matches!(source, FlapjackError::IndexPaused(_))
+                    && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1"))
+                {
                     response
                         .headers_mut()
                         .insert("Retry-After", "1".parse().unwrap());
@@ -749,7 +756,11 @@ pub async fn delete_object(
         .documents_deleted_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let task = state.manager.make_noop_task(&index_name)?;
+    let task = if state.manager.ha_log().is_some() {
+        delete_task
+    } else {
+        state.manager.make_noop_task(&index_name)?
+    };
     Ok(Json(DeleteObjectResponse {
         task_id: task.numeric_id,
         deleted_at: chrono::Utc::now().to_rfc3339(),
@@ -806,45 +817,46 @@ pub async fn put_object(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
-    if state.manager.ha_log().is_some() {
-        // Upsert replaces the document itself. An explicit delete would expose
-        // an absent value if a log-object cut separated it from this upsert.
-        let task = state
-            .manager
-            .add_documents(&index_name, vec![document.clone()])?;
-        if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
-            return Ok(
-                AddDocumentsError::durable_commit_failed(task.numeric_id, source).into_response(),
-            );
-        }
-    } else {
-        let delete_ids = vec![object_id.clone()];
-        let delete_task = match delete_documents_durable_task_aware(
-            &state,
-            &index_name,
-            delete_ids.clone(),
-        )
-        .await
-        {
-            Ok(task) => task,
-            Err(err) => return Ok(err.into_response()),
+    let ha_task =
+        if state.manager.ha_log().is_some() {
+            // Upsert replaces the document itself. An explicit delete would expose
+            // an absent value if a log-object cut separated it from this upsert.
+            let task = state
+                .manager
+                .add_documents(&index_name, vec![document.clone()])?;
+            if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
+                return Ok(
+                    AddDocumentsError::durable_commit_failed(task.numeric_id, source)
+                        .into_response(),
+                );
+            }
+            Some(task)
+        } else {
+            let delete_ids = vec![object_id.clone()];
+            let delete_task =
+                match delete_documents_durable_task_aware(&state, &index_name, delete_ids.clone())
+                    .await
+                {
+                    Ok(task) => task,
+                    Err(err) => return Ok(err.into_response()),
+                };
+            if let Err(err) = sync_delete_documents_to_standard_replicas_task_aware(
+                &state,
+                &index_name,
+                &delete_ids,
+                delete_task.numeric_id,
+            )
+            .await
+            {
+                return Ok(err.into_response());
+            }
+            state
+                .manager
+                .add_documents_durable(&index_name, vec![document.clone()])
+                .await?;
+            sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
+            None
         };
-        if let Err(err) = sync_delete_documents_to_standard_replicas_task_aware(
-            &state,
-            &index_name,
-            &delete_ids,
-            delete_task.numeric_id,
-        )
-        .await
-        {
-            return Ok(err.into_response());
-        }
-        state
-            .manager
-            .add_documents_durable(&index_name, vec![document.clone()])
-            .await?;
-        sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
-    }
     batch::trigger_replication(&state, &index_name, pre_seq, false);
 
     // Increment usage counter: 1 document indexed (put = upsert)
@@ -855,7 +867,10 @@ pub async fn put_object(
         .documents_indexed_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let task = state.manager.make_noop_task(&index_name)?;
+    let task = match ha_task {
+        Some(task) => task,
+        None => state.manager.make_noop_task(&index_name)?,
+    };
     Ok(Json(PutObjectResponse {
         task_id: task.numeric_id,
         object_id,
@@ -944,6 +959,7 @@ pub async fn delete_by_query(
     Json(req): Json<DeleteByQueryRequest>,
 ) -> Result<axum::response::Response, FlapjackError> {
     check_not_paused(&state.paused_indexes, &index_name)?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     let filter = if let Some(filter_str) = &req.filters {
         Some(
@@ -956,6 +972,10 @@ pub async fn delete_by_query(
         ));
     };
 
+    let max_matches = state
+        .manager
+        .ha_log()
+        .map(|log| log.delete_by_query_max_matches());
     const BATCH_SIZE: usize = 1000;
     let mut all_ids = Vec::new();
     let mut offset = 0;
@@ -977,6 +997,9 @@ pub async fn delete_by_query(
         }
 
         for doc in &result.documents {
+            if max_matches.is_some_and(|limit| all_ids.len() >= limit) {
+                return Ok(crate::ha_log::fixed_refusal().into_response());
+            }
             all_ids.push(doc.document.id.clone());
         }
 
@@ -1031,7 +1054,11 @@ pub async fn delete_by_query(
         .documents_deleted_total
         .fetch_add(deleted_count, std::sync::atomic::Ordering::Relaxed);
 
-    let task = state.manager.make_noop_task(&index_name)?;
+    let task = if state.manager.ha_log().is_some() {
+        delete_task
+    } else {
+        state.manager.make_noop_task(&index_name)?
+    };
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "deletedAt": chrono::Utc::now().to_rfc3339()
@@ -1066,6 +1093,11 @@ pub async fn add_record_auto_id(
     use crate::idempotency::{IdempotencyRecord, IDEMPOTENCY_HEADER};
 
     flapjack::validate_index_name(&index_name)?;
+
+    // A cached old response cannot bypass this identity's retirement fence.
+    if state.manager.ha_log().is_some() {
+        crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+    }
 
     let idem_key = headers
         .get(IDEMPOTENCY_HEADER)
@@ -1188,6 +1220,7 @@ pub async fn partial_update_object(
 ) -> Result<axum::response::Response, FlapjackError> {
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant(&index_name)?;
 
     let create_if_not_exists = params.create_if_not_exists.unwrap_or(true);
@@ -1207,6 +1240,25 @@ pub async fn partial_update_object(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
+    if state.manager.ha_log().is_some() {
+        // Resolve the patch once, then admit one whole replacement upsert. A
+        // deadline can drop this waiter, never split delete from replacement.
+        let task = match document {
+            Some(document) => state.manager.add_documents(&index_name, vec![document])?,
+            None => state.manager.make_noop_task(&index_name)?,
+        };
+        if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
+            return Ok(
+                AddDocumentsError::durable_commit_failed(task.numeric_id, source).into_response(),
+            );
+        }
+        return Ok(Json(PartialUpdateObjectResponse {
+            task_id: task.numeric_id,
+            object_id,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .into_response());
+    }
     let delete_ids = vec![object_id.clone()];
 
     if had_existing {

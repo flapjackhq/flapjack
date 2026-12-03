@@ -18,9 +18,78 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def test_local_store_cases_fit_one_collection_without_prefix_crossover(self):
+        from stores import LocalStore
+        store=LocalStore('http://local.invalid','run-only')
+        buckets=set()
+        def create(path,method='GET',body=None,headers=None):
+            self.assertEqual(method,'PUT')
+            if path not in buckets and buckets:return (503,b'no free volumes',{})
+            buckets.add(path);return (200,b'',{})
+        with patch.object(store,'request',side_effect=create) as send:
+            cases=[store.case('case-'+str(number)) for number in range(180)]
+        self.assertEqual(len({bucket for bucket,_ in cases}),1)
+        self.assertEqual(len({prefix for _,prefix in cases}),180)
+        self.assertTrue(all(prefix.startswith('run-only/case-') for _,prefix in cases))
+        self.assertEqual(send.call_count,1,'local cases must not allocate one collection per test')
+
+    def test_local_store_explicit_alternate_bucket_preserves_cross_bucket_proof(self):
+        from stores import LocalStore
+        store=LocalStore('http://local.invalid','run-only')
+        with patch.object(store,'request',return_value=(200,b'',{})) as send:
+            primary,prefix=store.case('ordinary')
+            alternate,other=store.isolated_bucket_case('alternate')
+            again,_=store.case('another')
+        self.assertNotEqual(primary,alternate)
+        self.assertEqual(again,primary)
+        self.assertNotEqual(prefix,other)
+        self.assertEqual(send.call_count,2)
+
+    def test_local_store_failed_bucket_create_is_not_cached(self):
+        from stores import LocalStore
+        store=LocalStore('http://local.invalid','run-only')
+        with patch.object(store,'request',side_effect=[(503,b'not ready',{}),(200,b'',{})]) as send:
+            with self.assertRaises(RuntimeError):store.case('first')
+            bucket,prefix=store.case('second')
+        self.assertEqual(send.call_args_list[0].args,send.call_args_list[1].args)
+        self.assertEqual(prefix,'run-only/second')
+
+    def test_startup_promotion_retries_same_intent_after_retryable_503(self):
+        from step1_probe import ensure_writer
+        engine=SimpleNamespace(base='http://engine')
+        state={'role':'follower','promotion_number':6,'promotion_intent':7}
+        success={'role':'writer','promotion_number':7}
+        replies=[(200,json.dumps(state).encode(),{}),
+                 (503,b'promotion not confirmed',{}),
+                 (503,b'promotion not confirmed',{}),
+                 (200,json.dumps(success).encode(),{})]
+        with patch('step1_probe.request',side_effect=replies) as send, patch('step1_probe.time.sleep'):
+            self.assertEqual(ensure_writer(engine),success)
+        posts=send.call_args_list[1:]
+        self.assertEqual(len(posts),3)
+        self.assertTrue(all(call==posts[0] for call in posts),'retry must preserve the exact promotion request')
+        self.assertEqual(posts[0].args[2],{'tenant_id':'docs','promotion_number':7})
+
+    def test_startup_promotion_does_not_retry_terminal_status(self):
+        from step1_probe import ensure_writer
+        state={'role':'follower','promotion_number':0}
+        with patch('step1_probe.request',side_effect=[(200,json.dumps(state).encode(),{}),(409,b'refused',{})]) as send:
+            with self.assertRaises(AssertionError):ensure_writer(SimpleNamespace(base='http://engine'))
+        self.assertEqual(send.call_count,2)
+
+    def test_startup_promotion_retry_is_bounded(self):
+        from step1_probe import ensure_writer
+        state={'role':'follower','promotion_number':0}
+        with patch('step1_probe.request',side_effect=[(200,json.dumps(state).encode(),{}),(503,b'not confirmed',{})]) as send, patch('step1_probe.time.monotonic',side_effect=[0,16]):
+            with self.assertRaises(AssertionError):ensure_writer(SimpleNamespace(base='http://engine'))
+        self.assertEqual(send.call_count,2)
+
     def test_replica_startup_fixture_waits_for_published_settings_before_shutdown(self):
         from revision_proof import RevisionProof
         case=RevisionProof('test_revision_standard_replicas_refused_at_startup')
+        folder=tempfile.TemporaryDirectory(prefix='ha-replica-fixture-')
+        self.addCleanup(folder.cleanup)
+        case.root=Path(folder.name)
         published=False
         enabled=SimpleNamespace(base='http://enabled',close=Mock())
         def close_disabled():
@@ -40,9 +109,11 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(path,'/1/indexes/docs/settings')
             return {'replicas':['docs_replica']}
         with patch.object(case,'engine',side_effect=[enabled,disabled,RuntimeError('HA slice 1 does not support replica')]), \
-             patch.object(case,'batch'), patch('revision_proof.request',return_value=(503,b'',{})), \
+             patch.object(case,'batch'), patch('revision_proof.request',return_value=(409,json.dumps({'message':'This operation is not available on a high-availability index'}).encode(),{})) as refused, \
              patch('revision_proof.api',side_effect=api), patch('revision_proof.time.sleep'):
             case.test_revision_standard_replicas_refused_at_startup()
+        refused.assert_called_once_with(enabled.base+'/1/indexes/docs/settings','PUT',{'replicas':['docs_replica']})
+        enabled.close.assert_called_once()
         self.assertEqual(len(task_reads),2)
 
     def test_configuration_snapshot_key_file_is_documented_as_refused(self):

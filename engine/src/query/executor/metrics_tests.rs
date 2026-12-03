@@ -26,7 +26,7 @@ fn facet_requests() -> Vec<FacetRequest> {
         .collect()
 }
 
-fn assert_phase_reconciliation(
+pub(crate) fn assert_phase_reconciliation(
     family: &str,
     report: QueryPhaseReport,
     requires_fetch: bool,

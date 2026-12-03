@@ -1,4 +1,4 @@
-# Experimental HA S3 document log
+# Experimental HA S3 index log
 
 Ported from public-base `v1.0.21..6700109` onto private main after #149 and #150.
 Historical run output and reports are intentionally excluded from this change.
@@ -8,8 +8,9 @@ Every other value refuses startup. With it enabled, a successful document save,
 document batch or individual delete waits for its exact committed task rows to
 be confirmed in the numbered S3 log. Local admission alone cannot satisfy that
 wait. Unsupported HTTP mutations are refused in this mode; POST searches remain
-available. Batch actions are limited to `addObject`, `updateObject` and
-`deleteObject`. The ordinary API is unchanged when the flag is off.
+available. Batch document actions are `addObject`, `updateObject`, `deleteObject`,
+`delete`, `partialUpdateObject` and `partialUpdateObjectNoCreate`. Batch clear and
+unknown actions receive the fixed HA refusal. The ordinary API is unchanged when the flag is off.
 
 ## Configuration
 
@@ -98,7 +99,7 @@ on commit, snapshot publication and observation of a verified snapshot note.
 The frozen-tree copy and every local trim share a path-stable exclusion pin,
 including across oplog reopen. A cancelled HTTP request retains its checkpoint
 until its blocking copy has finished. Compression runs after the copy pin ends.
-S3 objects are never cleaned up in this slice.
+S3 log objects are never cleaned up. Snapshot pair retention is described below.
 
 S3 log slots and local oplog sequence numbers are different coordinates: a slot
 can contain several consecutive entries. Both are recorded in the cursor.
@@ -145,9 +146,9 @@ location after writers close. A crash during restore leaves the live index
 absent so restart repeats recovery. Same-disk primary restart instead reads the
 existing journal and settles its pending slot before uploading another batch.
 
-Settings and other write implementations, task IDs after recovery, Go API
-integration, S3 log cleanup and customer deletion remain outside this slice.
-The HTTP scope guard prevents those mutations from invalidating coordinates.
+Task IDs after recovery, customer deletion and S3 log cleanup remain outside
+this implementation. The HTTP scope guard refuses mutations outside the closed
+list described below before they can invalidate recovery coordinates.
 
 ## Runtime local membership
 
@@ -495,3 +496,120 @@ Snapshot duty uses convergence, not a versioned ownership lease. The Go
 controller corrects duty within its five-second reconciliation interval. Two
 snapshotters may briefly overlap; unique immutable names and conditional creates
 make that harmless. An already-admitted export may finish after duty changes.
+
+## Ordered HA metadata
+
+With HA enabled, settings, rule and synonym saves, batches, deletes and clears
+join document writes on the existing per-index write worker. Metadata appends
+are synced before their atomic files are published, and the append receipt
+excludes snapshots/retraction until the file and committed position agree.
+Follower application, fresh-folder restore and deferred same-disk recovery use
+the same core plans. Replacement-batch flags are preserved. Language and facet
+changes rebuild existing native documents inside the synced metadata receipt,
+then publish the settings file and watermark. Same-disk HA recovery repeats each
+pending settings rebuild even when the file already matches; file equality is
+not a completion certificate. Ordinary settings and recovery are unchanged.
+
+Settings keep the bounded engine-wide worker and return a task before S3
+confirmation. Only polling that task as `published` establishes durability:
+its exact row must be confirmed under the same registration generation. An old
+generation answers 404. The global worker waits for local completion only;
+one index's blocked uploads cannot block another's settings publication.
+Rules and synonyms retain confirmation before a successful reply.
+
+Settings mentioning `replicas`, `primary` or `embedders`, including explicit
+null, receive 409 with `This operation is not available on a high-availability index`.
+Other settings preserve existing embedder configuration. HA metadata reads load
+the existing atomic files instead of using the legacy settings/rule/synonym
+caches, preventing an old concurrent reader from resurrecting a value after
+publication. This adds metadata-file I/O per HA read. Ordinary caches and
+settings/resource behavior remain unchanged with the switch off.
+
+The new HA row types are `settings`, `save_rule`, `save_rules`, `delete_rule`,
+`clear_rules`, `save_synonym`, `save_synonyms`, `delete_synonym` and
+`clear_synonyms`. They are unreleased: the first engine release containing this
+change writes them only with HA enabled; no release version is assigned here.
+An older engine meeting an unknown type still holds that index. Snapshot notes
+retain their existing strict schema.
+
+
+## Whole-document mutations and the closed list
+
+With HA enabled, both partial-update verbs resolve their patch once and enqueue
+one complete replacement `upsert`, without a separate delete. Replaying an
+increment reuses the resolved value. Expiry of the request deadline leaves the
+whole admitted operation running; it cannot expose an intermediate deletion.
+
+Delete-by-query resolves its matching IDs before any deletion.
+`FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES` defaults to 100,000; a larger result
+receives 409 with `This operation is not available on a high-availability index`
+and changes nothing. The setting must be a positive integer at HA startup. It
+is ignored when HA is off.
+
+HA clear is an ordered write-worker operation. It syncs the existing
+`clear_index` row before removing documents and vectors in place, then advances
+the committed position. Settings, rules, synonyms, the oplog, version store and
+HA journal retain their coordinates. Following, fresh restore and same-disk
+recovery apply the same clear. The first release containing this change writes
+HA `clear_index` rows; the change is unreleased and assigns no version here.
+Older engines hold on an unknown row type. The snapshot-note schema is unchanged.
+
+Every mounted mutation route and batch action is either logged or receives the
+same fixed 409 refusal. This includes mutations unrelated to an individual
+index, such as keys, dictionaries and events. Existing read routes, HA controls
+and the configuration put remain available. Router-derived and batch-derived
+tests make additions fail closed. Admission for every newly allowed write runs
+before creating a tenant or changing its files. The existing private write
+preflight still runs before HA batch-action admission.
+
+With the switch off, the added HA-owner checks, optional delete-by-query limit
+check and recovery-mode predicates select their existing ordinary fallbacks.
+Ordinary clear retains the separate in-place implementation already on main.
+No route or schema was added or changed.
+
+## Slice 4: client task numbers and retirement
+
+Every newly logged HA row carries the client task number and its position in a
+bounded task frame. The number becomes published only after the complete frame
+is confirmed, including when it spans several log objects. Replay registers
+only complete eligible frames under the exact index name. Internal replay and
+settings-worker tasks are not client task IDs. Before each HA admission, the
+counter is raised above observed replayed numbers and to at least the current
+epoch millisecond. This is a per-process counter, not a globally coordinated ID.
+Settings retain their existing early response: poll the returned client number
+until published. A no-row operation can publish on its issuing generation.
+
+Unknown client task numbers return 404. Task records are memory-only and retained
+within the existing 1,000-record per-index bound (private work also occupies
+records). Four limits remain: restart loses those records; a restored snapshot
+contains no task map for rows already captured; a no-row operation is unknown
+after failover; and fresh-folder restore uses a throwaway replay manager, so its
+replayed task map is not transferred to the live manager. The scalar maximum is
+persisted and transferred even when the task map is not. Old rows lacking a task
+frame remain readable but cannot reconstruct a client task number.
+
+The private removal call accepts `retire: true`. It persistently fences the exact
+index identity, joins its remote workers and any captured snapshots, settles
+only its already-journaled pending slot with the same bytes in the same slot,
+and then removes the local copy. Repeated HTTP deadlines rejoin one owned job;
+`removed` means finished. An ordinary removal without `retire` keeps its existing
+contract, including a captured snapshot finishing in its original namespace.
+A retired identity cannot be registered again; a replacement identity is not
+removed by a retry for the old one. Retirement does not delete remote objects.
+
+A timed-out or cancelled remote create may still reach storage after its caller
+has gone. Before dispatch, each attempt therefore records a durable barrier
+outside the index folder. A clean 200 (or a completed log-create 412) clears only
+that attempt's barrier; a later GET or successful resend cannot erase uncertainty
+about an earlier attempt. Retirement returns retryable 503 with a plain held
+message if any such barrier remains. It also holds for history created before
+attempt tracking, or when its pending journal cannot be recovered. These are
+conservative refusal limits: the engine cannot prove that a delayed request will
+never arrive after another component deletes the remote prefix. Automatic repair
+or manual barrier removal is not implemented. Upgrading an existing HA registry
+therefore does not make its old remote history safe to retire. Older strict HA
+registry readers may refuse the upgraded registry; ordinary indexes are unaffected.
+
+No snapshot-note fields are added. The new row task annotation is an optional
+payload field, read by this slice; older readers cannot reconstruct its client
+status. All HA behavior remains behind `FLAPJACK_HA_S3_LOG`, off by default.

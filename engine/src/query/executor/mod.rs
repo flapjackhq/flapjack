@@ -45,6 +45,8 @@ pub use facets::FacetSearchParams;
 pub(crate) use metrics::capture_query_phase_reports;
 pub use metrics::{gather_query_phase_metric_families, QueryPhaseReport};
 use metrics::{QueryExecutionPath, QueryPhase, QueryPhaseCell, QueryPhaseGuard};
+#[cfg(test)]
+pub(crate) use metrics_tests::assert_phase_reconciliation;
 pub(crate) use sorting::SortValue;
 
 fn group_doc_addresses_for_fetch(

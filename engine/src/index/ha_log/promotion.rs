@@ -175,6 +175,9 @@ async fn settle_writer(
     // publication pin. An unpaced producer cannot extend this suffix.
     let _quiesce = manager.quiesce_tenant(&tenant.to_owned()).await?;
     loop {
+        if upload.stopped.load(Ordering::Acquire) || upload.retired.load(Ordering::Acquire) {
+            return Err(invalid("identity retired during promotion"));
+        }
         match upload_once(manager, config, tenant, upload).await {
             Ok(true) => return Err(invalid("previous writer batch is not settled")),
             Ok(false) => {}
@@ -208,6 +211,9 @@ async fn prepare_plan(
             return Ok(false);
         }
         loop {
+            if upload.stopped.load(Ordering::Acquire) || upload.retired.load(Ordering::Acquire) {
+                return Err(invalid("identity retired during promotion"));
+            }
             match config
                 .next_log_object(tenant, &journal.identity, plan.end())
                 .await?
@@ -275,6 +281,9 @@ async fn settle_claim(
     while !journal.promotion_plan.as_ref().unwrap().abandoned
         && journal.promotion_plan.as_ref().unwrap().claim.is_none()
     {
+        if upload.stopped.load(Ordering::Acquire) || upload.retired.load(Ordering::Acquire) {
+            return Err(invalid("identity retired during promotion"));
+        }
         let fresh = journal.pending.is_none();
         if fresh {
             let plan = journal.promotion_plan.as_ref().unwrap();
@@ -353,12 +362,18 @@ async fn apply_plan(
         while std::env::var_os("FLAPJACK_HA_TEST_HOLD_PROMOTION_APPLY_FILE")
             .is_some_and(|path| Path::new(&path).exists())
         {
+            if upload.stopped.load(Ordering::Acquire) || upload.retired.load(Ordering::Acquire) {
+                return Err(invalid("identity retired during promotion"));
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     while journal.cursor != *journal.promotion_plan.as_ref().unwrap().goal() {
         let mut group = ReplayGroup::new(journal.cursor.clone(), journal.leadership.clone());
         loop {
+            if upload.stopped.load(Ordering::Acquire) || upload.retired.load(Ordering::Acquire) {
+                return Err(invalid("identity retired during promotion"));
+            }
             let plan = journal.promotion_plan.as_ref().unwrap();
             let next = group
                 .cursor

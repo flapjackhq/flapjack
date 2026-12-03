@@ -1,0 +1,162 @@
+{
+  "client": "official algoliasearch",
+  "records": 16000,
+  "cases": [
+    {
+      "searchParams": {
+        "query": "anchor cobalt",
+        "queryType": "prefixNone",
+        "typoTolerance": false,
+        "hitsPerPage": 20,
+        "attributesToHighlight": []
+      },
+      "total": 5290,
+      "ids": [
+        "r15997",
+        "r15994",
+        "r15991",
+        "r15988",
+        "r15985",
+        "r15982",
+        "r15979",
+        "r15976",
+        "r15973",
+        "r15970",
+        "r15967",
+        "r15964",
+        "r15961",
+        "r15958",
+        "r15955",
+        "r15952",
+        "r15949",
+        "r15946",
+        "r15943",
+        "r15940"
+      ]
+    },
+    {
+      "searchParams": {
+        "query": "anchor cobalt",
+        "queryType": "prefixNone",
+        "typoTolerance": true,
+        "hitsPerPage": 20,
+        "attributesToHighlight": []
+      },
+      "total": 5290,
+      "ids": [
+        "r15997",
+        "r15994",
+        "r15991",
+        "r15988",
+        "r15985",
+        "r15982",
+        "r15979",
+        "r15976",
+        "r15973",
+        "r15970",
+        "r15967",
+        "r15964",
+        "r15961",
+        "r15958",
+        "r15955",
+        "r15952",
+        "r15949",
+        "r15946",
+        "r15943",
+        "r15940"
+      ]
+    },
+    {
+      "searchParams": {
+        "query": "anchor cobalt",
+        "queryType": "prefixLast",
+        "typoTolerance": false,
+        "hitsPerPage": 20,
+        "attributesToHighlight": []
+      },
+      "total": 5290,
+      "ids": [
+        "r15997",
+        "r15994",
+        "r15991",
+        "r15988",
+        "r15985",
+        "r15982",
+        "r15979",
+        "r15976",
+        "r15973",
+        "r15970",
+        "r15967",
+        "r15964",
+        "r15961",
+        "r15958",
+        "r15955",
+        "r15952",
+        "r15949",
+        "r15946",
+        "r15943",
+        "r15940"
+      ]
+    },
+    {
+      "searchParams": {
+        "query": "anchor cobalt",
+        "queryType": "prefixLast",
+        "typoTolerance": true,
+        "hitsPerPage": 20,
+        "attributesToHighlight": []
+      },
+      "total": 5290,
+      "ids": [
+        "r15997",
+        "r15994",
+        "r15991",
+        "r15988",
+        "r15985",
+        "r15982",
+        "r15979",
+        "r15976",
+        "r15973",
+        "r15970",
+        "r15967",
+        "r15964",
+        "r15961",
+        "r15958",
+        "r15955",
+        "r15952",
+        "r15949",
+        "r15946",
+        "r15943",
+        "r15940"
+      ]
+    }
+  ],
+  "deleted": true,
+  "expectedCount": 5290,
+  "expectedIds": [
+    "r15997",
+    "r15994",
+    "r15991",
+    "r15988",
+    "r15985",
+    "r15982",
+    "r15979",
+    "r15976",
+    "r15973",
+    "r15970",
+    "r15967",
+    "r15964",
+    "r15961",
+    "r15958",
+    "r15955",
+    "r15952",
+    "r15949",
+    "r15946",
+    "r15943",
+    "r15940"
+  ],
+  "matches": true,
+  "completed": true,
+  "captured": "2026-12-02",
+  "dataset": "i in0..16000; n=(i+52000)%4001; objectID=r{i:05}; title=anchorage if n<31 else anchor; description=cobalt nebula if n%3==0 else quiet; sequence=i; customRanking=desc(sequence)"
+}

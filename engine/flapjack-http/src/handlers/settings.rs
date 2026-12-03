@@ -358,11 +358,12 @@ fn settings_changed_fields(payload: &SetSettingsRequest) -> SettingsChangedField
     SettingsChangedFields::from_static_names(names)
 }
 
-fn faceting_configuration_changed(
+fn document_indexing_settings_changed(
     previous_settings: &IndexSettings,
     next_settings: &IndexSettings,
 ) -> bool {
     previous_settings.attributes_for_faceting != next_settings.attributes_for_faceting
+        || previous_settings.index_languages != next_settings.index_languages
 }
 
 pub(in crate::handlers) fn validate_exact_index_settings(
@@ -381,7 +382,7 @@ pub(in crate::handlers) fn validate_exact_index_settings(
         .map_err(|error| error.to_string())
 }
 
-async fn rebuild_documents_for_updated_faceting(
+async fn rebuild_documents_for_updated_settings(
     state: &AppState,
     index_name: &str,
     settings: &IndexSettings,
@@ -406,9 +407,9 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     let settings_existed = settings_path.exists();
     let previous_settings = load_settings_or_default(&settings_path)?;
     let previous_replicas = previous_settings.replicas.clone();
-    let faceting_changed = faceting_configuration_changed(&previous_settings, settings);
-    let faceting_reindex_required =
-        faceting_changed || (ensure_faceting_on_exact_reapply && settings_existed);
+    let indexing_changed = document_indexing_settings_changed(&previous_settings, settings);
+    let indexing_rebuild_required =
+        indexing_changed || (ensure_faceting_on_exact_reapply && settings_existed);
     let is_virtual_settings_only =
         settings.primary.is_some() && !index_path.join("meta.json").exists();
 
@@ -434,8 +435,8 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     persist_replica_primary_links(state, index_name, &validated_replicas)
         .map_err(|error| HandlerError::from(error.to_string()))?;
 
-    if faceting_reindex_required && !is_virtual_settings_only {
-        rebuild_documents_for_updated_faceting(state, index_name, settings).await?;
+    if indexing_rebuild_required && !is_virtual_settings_only {
+        rebuild_documents_for_updated_settings(state, index_name, settings).await?;
     }
 
     save_settings(settings, &settings_path)?;
@@ -470,6 +471,7 @@ struct SettingsMutationPlan {
     forward_to_replicas: bool,
     attributes_for_faceting_provided: bool,
     query_languages_provided: bool,
+    index_languages_provided: bool,
 }
 
 async fn persist_settings_mutation(
@@ -498,6 +500,7 @@ async fn finish_settings_mutation(
             &plan.settings,
             plan.attributes_for_faceting_provided,
             plan.query_languages_provided,
+            plan.index_languages_provided,
         )
         .await?;
     }
@@ -565,6 +568,7 @@ fn settings_mutation_plan(
     let unsupported = unsupported_settings_params(&payload);
     let attributes_for_faceting_provided = payload.attributes_for_faceting.is_some();
     let query_languages_provided = payload.query_languages.is_some();
+    let index_languages_provided = payload.index_languages.is_some();
     let mut settings =
         load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))?;
     let previous = settings.clone();
@@ -580,6 +584,7 @@ fn settings_mutation_plan(
         forward_to_replicas,
         attributes_for_faceting_provided,
         query_languages_provided,
+        index_languages_provided,
     })
 }
 
@@ -606,6 +611,84 @@ pub async fn set_settings(
     Query(query_params): Query<HashMap<String, String>>,
     Json(payload): Json<SetSettingsRequest>,
 ) -> Result<impl IntoResponse, HandlerError> {
+    if state.manager.ha_log().is_some() {
+        crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+        let log = state.manager.ha_log().unwrap();
+        let context = log
+            .index_context(&index_name)
+            .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
+        // Reserve the original registration through validation and queue admission.
+        let _admission = context.pin(&state.manager, log)?;
+        if payload.replicas.is_some()
+            || payload.embedders.is_some()
+            || payload
+                .other
+                .as_ref()
+                .is_some_and(|values| values.contains_key("primary"))
+        {
+            return Err(crate::ha_log::fixed_refusal());
+        }
+        let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
+        let plan = settings_mutation_plan(&state, &index_name, payload.clone(), forward)?;
+        let unsupported = plan.unsupported;
+        let owner = Arc::clone(&state);
+        let name = index_name.clone();
+        let task =
+            state
+                .manager
+                .enqueue_ha_settings_operation(&index_name, move |target| async move {
+                    let task = owner.manager.get_task(&target)?;
+                    owner
+                        .manager
+                        .ha_log()
+                        .ok_or(flapjack::FlapjackError::WriteAckTimeout)?
+                        .task_published(&task)?;
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    settings_handoff_checkpoint(&name).await?;
+                    let (metadata, worker_done) = {
+                        let log = owner
+                            .manager
+                            .ha_log()
+                            .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
+                        // Check the captured generation UNDER the canonical publication pin.
+                        // Old queued work must never bind itself to a replacement identity.
+                        let _admission = context.pin(&owner.manager, log)?;
+                        log.task_published(&owner.manager.get_task(&target)?)?;
+                        crate::ha_log::admit_document_index(&owner.manager, &name)?;
+                        let plan = settings_mutation_plan(&owner, &name, payload, forward)
+                            .map_err(background_settings_error)?;
+                        let worker_done = owner.manager.ha_settings_worker_completion(&name)?;
+                        let metadata = owner.manager.enqueue_ha_settings_metadata(
+                            &name,
+                            serde_json::to_value(plan.settings)?,
+                            &target,
+                        )?;
+                        (metadata, worker_done)
+                    };
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    settings_completion_checkpoint(&name).await?;
+                    owner
+                        .manager
+                        .finish_ha_settings_locally(
+                            &metadata.id,
+                            &target,
+                            worker_done,
+                            Some(&context),
+                        )
+                        .await
+                })?;
+        let response = SetSettingsResponse {
+            task_id: task.numeric_id,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            unsupported_params: (!unsupported.is_empty()).then_some(unsupported),
+        };
+        let status = if response.unsupported_params.is_some() {
+            StatusCode::MULTI_STATUS
+        } else {
+            StatusCode::OK
+        };
+        return Ok((status, Json(response)));
+    }
     let changed_fields = settings_changed_fields(&payload);
     let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
     let plan = settings_mutation_plan(&state, &index_name, payload.clone(), forward)?;
@@ -762,6 +845,40 @@ pub async fn get_settings(
     let settings = load_settings_or_default(&settings_path)?;
 
     Ok(Json(settings.redacted_for_response()))
+}
+
+/// Fault-only checkpoint before metadata handoff; ordinary requests do no I/O.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) async fn settings_handoff_checkpoint(index: &str) -> flapjack::error::Result<()> {
+    if index != "docs" {
+        return Ok(());
+    }
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_SETTINGS_HANDOFF_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    std::fs::write(path.with_extension("reached"), b"ready\n")?;
+    while !path.with_extension("release").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// Pause only local fault tests after the metadata task is owned by its queue.
+#[cfg(any(test, feature = "fault-injection"))]
+async fn settings_completion_checkpoint(index: &str) -> flapjack::error::Result<()> {
+    if index != "docs" {
+        return Ok(());
+    }
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    std::fs::write(path.with_extension("reached"), b"admitted\n")?;
+    while !path.with_extension("release").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

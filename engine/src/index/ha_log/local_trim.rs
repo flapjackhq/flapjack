@@ -210,7 +210,13 @@ pub(super) async fn observe(
 ) {
     let tenant = context.registration().tenant_id;
     loop {
-        tokio::time::sleep(end_check::MAINTENANCE_INTERVAL).await;
+        if context.stopped() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(end_check::MAINTENANCE_INTERVAL) => {},
+            _ = context.upload.stop_wake.notified() => {},
+        }
         let (Some(manager), Some(log)) = (manager.upgrade(), log.upgrade()) else {
             return;
         };

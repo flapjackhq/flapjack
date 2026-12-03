@@ -468,6 +468,102 @@ async fn test_set_settings_index_languages_roundtrip() {
     assert_eq!(settings["indexLanguages"], serde_json::json!(["en"]));
 }
 
+#[tokio::test]
+async fn test_index_languages_rebuilds_existing_records_and_forwarded_replicas() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    let primary = "language-primary";
+    let replica = "language-replica";
+    state.manager.create_tenant(primary).unwrap();
+    let documents = vec![
+        flapjack::Document::from_json(&serde_json::json!({
+            "objectID":"cjk", "title":"東京タワー観光", "nil":null
+        }))
+        .unwrap(),
+        flapjack::Document::from_json(&serde_json::json!({
+            "objectID":"english", "title":"running", "nil":null
+        }))
+        .unwrap(),
+    ];
+    state
+        .manager
+        .add_documents_sync(primary, documents.clone())
+        .await
+        .unwrap();
+    let stored_documents = documents
+        .iter()
+        .map(|document| {
+            (
+                document.id.clone(),
+                state
+                    .manager
+                    .get_document(primary, &document.id)
+                    .unwrap()
+                    .unwrap()
+                    .to_json(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let response = post_settings_for(&app, primary, r#"{"replicas":["language-replica"]}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    for (languages, cjk_hits, stemmed_hits) in [("[]", 1, 0), (r#"["en"]"#, 0, 1), ("[]", 1, 0)] {
+        let response = post_settings_for_with_forward(
+            &app,
+            primary,
+            &format!(r#"{{"indexLanguages":{languages}}}"#),
+            true,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        for index in [primary, replica] {
+            for (query, expected) in [("京", cjk_hits), ("run", stemmed_hits)] {
+                let result = post_search_json(
+                    &app,
+                    index,
+                    serde_json::json!({
+                        "query":query, "queryType":"prefixNone", "typoTolerance":false
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    result["nbHits"], expected,
+                    "{index} {languages} {query}: {result}"
+                );
+            }
+            for (id, stored) in &stored_documents {
+                assert_eq!(
+                    state
+                        .manager
+                        .get_document(index, id)
+                        .unwrap()
+                        .unwrap()
+                        .to_json(),
+                    *stored
+                );
+            }
+        }
+    }
+    state.manager.graceful_shutdown().await;
+    drop(app);
+    drop(state);
+    let restarted = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&restarted));
+    for index in [primary, replica] {
+        let result = post_search_json(
+            &app,
+            index,
+            serde_json::json!({
+                "query":"京", "queryType":"prefixNone", "typoTolerance":false
+            }),
+        )
+        .await;
+        assert_eq!(result["nbHits"], 1);
+        assert_eq!(result["hits"][0]["objectID"], "cjk");
+    }
+    restarted.manager.graceful_shutdown().await;
+}
+
 /// TODO: Document test_set_settings_reindexes_existing_documents_for_facets.
 #[tokio::test]
 async fn test_set_settings_reindexes_existing_documents_for_facets() {
@@ -681,6 +777,40 @@ async fn test_merge_settings_payload_partial_update_preserves_omitted_fields() {
 }
 
 #[tokio::test]
+async fn test_saved_hits_per_page_rejects_out_of_range_before_returning_task() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = settings_router(state);
+    for valid in [1, 1000] {
+        let response = post_settings(&app, &format!(r#"{{"hitsPerPage":{valid}}}"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(get_settings_json(&app).await["hitsPerPage"], valid);
+    }
+    for invalid in [0, 1001, 10000] {
+        let response = post_settings(
+            &app,
+            &format!(r#"{{"hitsPerPage":{invalid},"searchableAttributes":["changed"]}}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(error.get("taskID").is_none(), "{error}");
+        assert_eq!(error["status"], 400);
+        assert!(error["message"].as_str().unwrap().starts_with(&format!(
+            "Invalid value for hitsPerPage ({invalid}), should be in the range [1:1000]"
+        )));
+        assert_eq!(get_settings_json(&app).await["hitsPerPage"], 1000);
+        assert_ne!(
+            get_settings_json(&app).await["searchableAttributes"],
+            serde_json::json!(["changed"])
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_selected_false_zero_empty_array_and_empty_string_values_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let state = TestStateBuilder::new(&tmp).build_shared();
@@ -696,7 +826,7 @@ async fn test_selected_false_zero_empty_array_and_empty_string_values_roundtrip(
             "highlightPreTag": "",
             "highlightPostTag": "",
             "snippetEllipsisText": "",
-            "hitsPerPage": 0,
+            "hitsPerPage": 1,
             "paginationLimitedTo": 0,
             "queryLanguages": [],
             "removeStopWords": false,
@@ -720,7 +850,7 @@ async fn test_selected_false_zero_empty_array_and_empty_string_values_roundtrip(
     for field in ["highlightPreTag", "highlightPostTag", "snippetEllipsisText"] {
         assert_eq!(settings[field], serde_json::json!(""), "{field}");
     }
-    assert_eq!(settings["hitsPerPage"], serde_json::json!(0));
+    assert_eq!(settings["hitsPerPage"], serde_json::json!(1));
     assert_eq!(settings["paginationLimitedTo"], serde_json::json!(0));
     assert_eq!(settings["removeStopWords"], serde_json::json!(false));
     assert_eq!(settings["ignorePlurals"], serde_json::json!(false));
@@ -2662,7 +2792,7 @@ async fn test_a5_forward_to_replicas_propagates_empty_list_clears() {
     let resp = post_settings_for(
         &app,
         "products_price_asc",
-        r#"{"attributesForFaceting": ["category"], "queryLanguages": ["en"]}"#,
+        r#"{"attributesForFaceting": ["category"], "queryLanguages": ["en"], "indexLanguages": ["en"]}"#,
     )
     .await;
     assert_eq!(resp.status().as_u16() / 100, 2);
@@ -2671,7 +2801,7 @@ async fn test_a5_forward_to_replicas_propagates_empty_list_clears() {
     let resp = post_settings_for_with_forward(
         &app,
         "products",
-        r#"{"attributesForFaceting": [], "queryLanguages": []}"#,
+        r#"{"attributesForFaceting": [], "queryLanguages": [], "indexLanguages": []}"#,
         true,
     )
     .await;
@@ -2690,6 +2820,10 @@ async fn test_a5_forward_to_replicas_propagates_empty_list_clears() {
             .unwrap_or(serde_json::Value::Null),
         serde_json::json!([]),
         "forwardToReplicas should preserve an explicit empty queryLanguages clear"
+    );
+    assert!(
+        replica_settings.get("indexLanguages").is_none(),
+        "forwardToReplicas should clear indexLanguages: {replica_settings}"
     );
 }
 

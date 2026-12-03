@@ -101,6 +101,7 @@ fn prepare_search_params(
         req.hits_per_page = loaded_settings
             .as_ref()
             .map(|settings| settings.hits_per_page as usize);
+        req.validate()?;
     }
     let facet_requests = build_facet_requests(req, loaded_settings.as_deref());
     let distinct_count = resolve_distinct_count(req, loaded_settings.as_deref());

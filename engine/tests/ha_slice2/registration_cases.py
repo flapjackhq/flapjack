@@ -195,8 +195,14 @@ class RegistrationCases:
         self.assertEqual(json.loads(raw)['content_sha256'], snapshot['content_sha256'])
         current = api(engine.base, '/internal/application-configuration')
         self.assertEqual(current, snapshot)
-        # Existing non-document scope restrictions continue after installation.
-        self.assertEqual(request(engine.base+'/1/indexes/docs/settings', 'PUT', {})[0], 503)
+        # Dictionary installation does not grant a follower write admission.
+        settings_path = self.root/'data/docs/settings.json'
+        before = settings_path.read_bytes() if settings_path.exists() else None
+        code, raw, _ = request(engine.base+'/1/indexes/docs/settings', 'PUT', {})
+        self.assertEqual(code, 403, raw)
+        self.assertNotIn('taskID', json.loads(raw))
+        self.assertEqual(settings_path.read_bytes() if settings_path.exists() else None, before)
+        self.assertEqual(api(engine.base, '/internal/application-configuration'), snapshot)
 
     def test_registration_routes_require_admin_and_stay_unmounted_with_flag_off(self):
         bootstrap = self.engine(enabled=False)
@@ -282,7 +288,12 @@ class RegistrationCases:
         for method, body in [('POST', self.registration_body()),
             ('DELETE', {'tenant_id': 'docs', 'identity': self.identities['docs']})]:
             code, raw, _ = request(engine.base+'/internal/ha/indexes', method, body)
-            self.assertIn(code, (404, 503), raw)
+            self.assertEqual(code,409,raw)
+            self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
+        # Reads bypass mutation refusal: 404 rather than a query-extraction400
+        # or method405 independently proves these private controls are unmounted.
+        self.assertEqual(request(engine.base+'/internal/ha/status')[0],404)
+        self.assertEqual(request(engine.base+'/internal/ha/indexes')[0],404)
         self.assertFalse((self.root/'no-auth'/'docs').exists())
         self.assertEqual(json.loads((self.root/'no-auth'/'.ha-indexes.json').read_text())['indexes'], {})
 
@@ -396,7 +407,8 @@ class RegistrationCases:
     def test_one_follower_uses_two_persisted_bucket_namespaces_after_restart(self):
         if self.store.real_s3:
             self.skipTest('two buckets are local-store only')
-        alternate, prefix = self.store.case(self._testMethodName + '-alternate-' + self.identities['docs'])
+        alternate, prefix = self.store.isolated_bucket_case(self._testMethodName + '-alternate-' + self.identities['docs'])
+        self.assertNotEqual(alternate,self.bucket,'this fixture must exercise two distinct buckets')
         first = self.engine('first', extra_env={'FLAPJACK_HA_INDEX_IDENTITIES': json.dumps({'docs': self.identities['docs']})})
         second = self.engine('second', extra_env={'FLAPJACK_S3_BUCKET': alternate, 'FLAPJACK_S3_REGION': 'eu-west-1', 'FLAPJACK_HA_S3_PREFIX': prefix,
             'FLAPJACK_HA_INDEX_IDENTITIES': json.dumps({'second': self.identities['second']})})
