@@ -14,6 +14,12 @@ from end_check_cases import EndCheckCases
 from registration_cases import RegistrationCases
 from promotion_cases import PromotionCases
 from snapshot_policy_cases import SnapshotPolicyCases
+from reliability_cases import ReliabilityCases
+from metadata_cases import MetadataCases
+from mutation_cases import MutationCases
+from task_cases import TaskCases
+from retirement_cases import RetirementCases
+from language_cases import LanguageCases
 from step1_probe import api, request
 
 
@@ -21,7 +27,7 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
     safety_stop = None
     preserved_cases = []
 

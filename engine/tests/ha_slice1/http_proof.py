@@ -544,14 +544,37 @@ class Proof(unittest.TestCase):
     def test_6_unsupported_mutations_cannot_replace_log_coordinates(self):
         engine = self.engine()
         self.assertEqual(self.batch(engine, [{"objectID": "kept", "marker": "kept"}])[0], 200)
-        for path, method, body in [("/1/indexes/docs/clear", "POST", {}), ("/1/indexes/docs", "DELETE", None),
-                                   ("/1/indexes/docs/import", "POST", b"invalid"), ("/1/indexes/docs/settings", "PUT", {}),
-                                   ("/1/indexes/docs/kept/partial", "POST", {"marker": "changed"})]:
-            self.assertEqual(request(engine.base + path, method, body)[0], 503, path)
-        self.assertEqual(request(engine.base + "/1/indexes/docs/batch", "POST", {"requests": [{"action": "clear"}]})[0], 400)
+        settings = api(engine.base, "/1/indexes/docs/settings", "PUT", {})
+        deadline = time.monotonic() + 10
+        while api(engine.base, f"/1/indexes/docs/task/{settings['taskID']}")["status"] != "published":
+            self.assertLess(time.monotonic(), deadline, "empty settings task did not publish")
+            time.sleep(.02)
+        code,raw,_=request(engine.base+'/1/indexes/docs/kept/partial','POST',{'marker':'partial'})
+        self.assertEqual(code,200,raw)
+        self.assertEqual(api(engine.base,'/1/indexes/docs/kept')['marker'],'partial')
+        code,raw,_=request(engine.base+'/1/indexes/docs/clear','POST',{})
+        self.assertEqual(code,200,raw)
+        self.assertEqual(request(engine.base+'/1/indexes/docs/kept')[0],404)
+        self.assertEqual(self.batch(engine,[{'objectID':'kept','marker':'kept'}])[0],200)
+        before = self.logs()
+        for path, method, body in [
+            ("/1/indexes/docs", "DELETE", None),
+            ("/1/indexes/docs/import", "POST", b"invalid"),
+            ("/1/indexes/docs/settings", "PUT", {"replicas": []}),
+            ("/1/indexes/docs/batch", "POST", {"requests": [{"action": "clear"}]}),
+        ]:
+            code, raw, _ = request(engine.base + path, method, body)
+            self.assertEqual(code,409,path)
+            self.assertEqual(json.loads(raw)["message"], "This operation is not available on a high-availability index")
+            self.assertNotIn('taskID',json.loads(raw))
+        self.assertEqual(self.logs(), before, "refused mutations must not append or replace log rows")
         self.assertEqual(api(engine.base, "/1/indexes/docs/kept")["marker"], "kept")
         self.assertEqual(api(engine.base, "/1/indexes/docs/query", "POST", {"query": "kept"})["nbHits"], 1)
-        self.measurements["unsupported_writes"] = "refused; existing document and POST search preserved"
+        restored=self.engine('refusal-restored',promote=False)
+        self.assertEqual(api(restored.base,'/1/indexes/docs/kept')['marker'],'kept')
+        self.assertEqual(api(restored.base,'/1/indexes/docs/query','POST',{'query':'kept'})['nbHits'],1)
+        self.assertEqual(self.logs(),before,'fresh-folder read-only restore must not replace log coordinates')
+        self.measurements["unsupported_writes"] = "partial and clear logged; fixed refusals preserve exact rows, document and search on primary and fresh restore"
 
     def test_7_store_create_if_absent_is_repeatable(self):
         key = "conditional-race"

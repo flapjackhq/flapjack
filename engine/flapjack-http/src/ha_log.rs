@@ -7,9 +7,8 @@ use flapjack::index::ha_log::{
 use flapjack::IndexManager;
 use std::sync::Arc;
 
-/// Replacing/clearing an index would reuse sequence coordinates beneath an
-/// active uploader. Those write types are deliberately unavailable in slice 1.
-/// Reuse the existing route policy so POST searches remain readable.
+/// Supported mutations enter the ordered HA log. Permanently unsupported
+/// shapes receive the fixed refusal; POST searches retain the read policy.
 pub(crate) async fn scope_guard(
     axum::extract::State(state): axum::extract::State<Arc<crate::handlers::AppState>>,
     request: axum::extract::Request,
@@ -29,8 +28,9 @@ pub(crate) async fn scope_guard(
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map(|p| p.as_str())
-        .unwrap_or("");
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_default();
+    let route = route.as_str();
     let allowed = matches!(
         (request.method().as_str(), route),
         (
@@ -41,16 +41,47 @@ pub(crate) async fn scope_guard(
                 | "/internal/ha/promote"
                 | "/internal/ha/indexes"
         ) | ("PUT" | "DELETE", "/1/indexes/:indexName/:objectID")
+            | ("POST" | "PUT", "/1/indexes/:indexName/:objectID/partial")
+            | (
+                "POST",
+                "/1/indexes/:indexName/clear" | "/1/indexes/:indexName/deleteByQuery"
+            )
             | ("DELETE", "/internal/ha/indexes")
             | ("PUT", "/internal/application-configuration")
+            | ("POST" | "PUT", "/1/indexes/:indexName/settings")
+            | (
+                "PUT" | "DELETE",
+                "/1/indexes/:indexName/rules/:objectID"
+                    | "/1/indexes/:indexName/synonyms/:objectID"
+            )
+            | (
+                "POST",
+                "/1/indexes/:indexName/rules/batch"
+                    | "/1/indexes/:indexName/rules/clear"
+                    | "/1/indexes/:indexName/synonyms/batch"
+                    | "/1/indexes/:indexName/synonyms/clear"
+                    | "/1/indexes/:indexName/rules/search"
+                    | "/1/indexes/:indexName/synonyms/search"
+            )
     );
     if allowed {
+        let request = if route == "/1/indexes/:indexName/settings" {
+            match settings_payload_guard(request).await {
+                Ok(request) => request,
+                Err(response) => return response,
+            }
+        } else {
+            request
+        };
         if !matches!(
             route,
             "/1/indexes/:indexName/snapshot"
                 | "/internal/ha/promote"
                 | "/internal/ha/indexes"
                 | "/internal/application-configuration"
+                | "/1/indexes/:indexName/settings"
+                | "/1/indexes/:indexName/rules/search"
+                | "/1/indexes/:indexName/synonyms/search"
         ) {
             let log = state.manager.ha_log().unwrap();
             return match log.document_request(next.run(request)).await {
@@ -73,10 +104,7 @@ pub(crate) async fn scope_guard(
         }
         return next.run(request).await;
     }
-    crate::error_response::json_error(
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "HA slice 1 permits document save, batch, delete and snapshot only",
-    )
+    axum::response::IntoResponse::into_response(fixed_refusal())
 }
 
 fn invalid(message: impl Into<String>) -> FlapjackError {
@@ -91,6 +119,17 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
             FlapjackError::Forbidden(
                 "HA writes are not configured or are stopped for this index".into(),
             )
+        })?;
+        // A previous failed worker may have left durable admission for startup
+        // replay. Its synchronous writer acquisition can fail before a task is
+        // allocated, so apply the same HA retry contract at this boundary.
+        manager.get_or_load(tenant).map_err(|error| match error {
+            FlapjackError::Tantivy(ref message)
+                if message.contains("Failed to acquire Lockfile: LockBusy") =>
+            {
+                FlapjackError::IndexPaused(tenant.to_owned())
+            }
+            other => other,
         })?;
     }
     Ok(())
@@ -287,6 +326,9 @@ async fn restore_one_attempt(
     let mut replayed_objects = 0;
     let mut replayed_entries = 0;
     loop {
+        if let Some((log, context, _)) = &generation {
+            context.check_current(log)?;
+        }
         let bytes = match read_restore_position(config, tenant, identity, &cursor).await? {
             NextLogObject::Object(bytes) => bytes,
             NextLogObject::End => break,
@@ -337,6 +379,9 @@ async fn restore_one_attempt(
         cursor.clone(),
         leadership,
     )?;
+    let task_floor = staged.ha_task_number_floor();
+    flapjack::index::ha_log::save_recovered_task_floor(&staging.path().join(tenant), task_floor)?;
+    manager.raise_ha_task_floor(task_floor)?;
     // Release all Tantivy and sqlite handles before the directory is moved.
     staged.unload(&tenant.to_string())?;
     drop(staged);
@@ -451,6 +496,25 @@ pub(crate) async fn snapshot_context_to_s3(
     let log = manager
         .ha_log()
         .ok_or_else(|| invalid("HA log is disabled"))?;
+    let lifetime = log.snapshot_lifetime(context).await?;
+    let manager = Arc::clone(manager);
+    let context = context.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _lifetime = lifetime;
+        let result = snapshot_owned_to_s3(&manager, &context).await;
+        let _ = send.send(result);
+    });
+    receive.await.map_err(|error| invalid(error.to_string()))?
+}
+
+async fn snapshot_owned_to_s3(
+    manager: &Arc<IndexManager>,
+    context: &HaIndexContext,
+) -> Result<serde_json::Value> {
+    let log = manager
+        .ha_log()
+        .ok_or_else(|| invalid("HA log is disabled"))?;
     let registration = context.registration();
     let tenant = registration.tenant_id.as_str();
     let config = context.config();
@@ -493,11 +557,18 @@ pub(crate) async fn snapshot_context_to_s3(
     .map_err(|e| invalid(e.to_string()))??;
     note.snapshot_sha256 = digest;
     let upload_started = std::time::Instant::now();
+    context.check_not_retired()?;
+    let barrier = flapjack::index::ha_log::begin_snapshot_upload(manager, context, &key)?;
     config.create_file(&key, archive.path()).await?;
+    flapjack::index::ha_log::finish_snapshot_upload(manager, &barrier)?;
     let snapshot_upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
+    context.check_not_retired()?;
+    let barrier =
+        flapjack::index::ha_log::begin_snapshot_upload(manager, context, &format!("{key}.json"))?;
     config
         .create(&format!("{key}.json"), &serde_json::to_vec(&note)?)
         .await?;
+    flapjack::index::ha_log::finish_snapshot_upload(manager, &barrier)?;
     let published_key = format!("{key}.json");
     let published = config
         .get(&published_key)
@@ -514,4 +585,64 @@ pub(crate) async fn snapshot_context_to_s3(
     Ok(
         serde_json::json!({"status": "uploaded", "key": key, "size_bytes": size, "upload_mode": config.snapshot_upload_mode(size), "log_number": note.cursor.slot, "source_seq": note.cursor.source_seq, "floor": 0, "write_quiesce_ms": write_quiesce_ms, "snapshot_export_ms": snapshot_export_ms, "snapshot_upload_ms": snapshot_upload_ms}),
     )
+}
+
+/// Admit before any index effect; the canonical worker retains the operation if
+/// its HTTP waiter expires. Rules and synonyms wait for their exact row in S3.
+pub(crate) async fn metadata_write(
+    state: &Arc<crate::handlers::AppState>,
+    tenant: &str,
+    operation: &str,
+    payload: serde_json::Value,
+) -> std::result::Result<axum::Json<serde_json::Value>, crate::error_response::HandlerError> {
+    admit_document_index(&state.manager, tenant)?;
+    let task = state
+        .manager
+        .enqueue_ha_metadata(tenant, operation, payload)?;
+    state.manager.wait_for_write_durable(&task.id).await?;
+    Ok(axum::Json(
+        serde_json::json!({"taskID":task.numeric_id,"updatedAt":chrono::Utc::now().to_rfc3339()}),
+    ))
+}
+
+pub(crate) fn fixed_refusal() -> crate::error_response::HandlerError {
+    (
+        axum::http::StatusCode::CONFLICT,
+        "This operation is not available on a high-availability index".to_owned(),
+    )
+        .into()
+}
+
+async fn settings_payload_guard(
+    request: axum::extract::Request,
+) -> std::result::Result<axum::extract::Request, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let limit = crate::router::max_body_mb_from_value(
+        std::env::var("FLAPJACK_MAX_BODY_MB").ok().as_deref(),
+    )
+    .saturating_mul(1024 * 1024);
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
+        crate::error_response::json_error(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body too large",
+        )
+    })?;
+    if serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            value.as_object().map(|fields| {
+                ["replicas", "primary", "embedders"]
+                    .iter()
+                    .any(|key| fields.contains_key(*key))
+            })
+        })
+        .unwrap_or(false)
+    {
+        return Err(fixed_refusal().into_response());
+    }
+    Ok(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
 }

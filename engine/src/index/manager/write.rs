@@ -307,6 +307,167 @@ impl super::IndexManager {
         self.add_documents_inner(tenant_id, docs, true, false)
     }
 
+    #[cfg(feature = "s3-snapshots")]
+    pub fn enqueue_ha_settings_operation<F, Fut>(
+        &self,
+        tenant: &str,
+        operation: F,
+    ) -> Result<TaskInfo>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        let generation = self
+            .ha_log()
+            .ok_or(FlapjackError::WriteAckTimeout)?
+            .admission_generation(tenant)?;
+        let mut task = TaskInfo::new(
+            format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
+            self.next_numeric_task_id(),
+            1,
+        );
+        task.ha_registration_generation = Some(generation);
+        self.task_queue
+            .enqueue_operation(task.clone(), tenant, operation(task.id.clone()))?;
+        Ok(task)
+    }
+
+    /// Observe the exact existing worker without closing its sender or cancelling
+    /// it. Capture this under the publication pin before admitting metadata.
+    #[cfg(feature = "s3-snapshots")]
+    pub fn ha_settings_worker_completion(
+        &self,
+        tenant: &str,
+    ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
+        let handle = self
+            .write_task_handles
+            .get(tenant)
+            .map(|handle| handle.clone())
+            .ok_or_else(|| FlapjackError::Io("settings write worker is missing".into()))?;
+        let tenant = tenant.to_owned();
+        Ok(async move { handle.drain(tenant).await })
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub async fn finish_ha_settings_locally<F>(
+        &self,
+        source: &str,
+        destination: &str,
+        worker_done: F,
+        context: Option<&crate::index::ha_log::HaIndexContext>,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = Result<()>> + Send,
+    {
+        let result = tokio::select! {
+            result = self.await_task_terminal(source, None) => result,
+            result = worker_done => self.settle_ha_settings_worker_exit(source, context, result),
+        };
+        match result {
+            Ok(()) => {}
+            // Eviction after a row may have committed cannot prove a no-row failure.
+            Err(FlapjackError::TaskNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let source = match self.get_task(source) {
+            Ok(task) => task,
+            Err(FlapjackError::TaskNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let target = match self.get_task(destination) {
+            Ok(task) => task,
+            Err(FlapjackError::TaskNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for alias in [destination.to_owned(), target.numeric_id.to_string()] {
+            self.tasks.alter(&alias, |_, mut task| {
+                if task.id == target.id {
+                    task.committed_oplog_seqs = source.committed_oplog_seqs.clone();
+                    task.received_documents = 1;
+                }
+                task
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    fn settle_ha_settings_worker_exit(
+        &self,
+        source: &str,
+        context: Option<&crate::index::ha_log::HaIndexContext>,
+        worker_result: Result<()>,
+    ) -> Result<()> {
+        // Always re-read the canonical id after the exact worker has ended.
+        // Numeric aliases may still say Enqueued after processing has started.
+        let task = self.get_task(source)?;
+        match &task.status {
+            TaskStatus::Succeeded => Self::validate_completed_write(&task),
+            TaskStatus::Failed(message) => Err(Self::error_from_terminal_task_failure(message)),
+            TaskStatus::Enqueued | TaskStatus::Processing => {
+                let error = worker_result.err().unwrap_or_else(|| {
+                    FlapjackError::Io("settings write worker ended before completion".into())
+                });
+                let status = if task.status == TaskStatus::Enqueued {
+                    // This worker never began the metadata action: no row exists.
+                    TaskStatus::Failed(error.to_string())
+                } else {
+                    // A panic after append is uncertain. Hold only the captured
+                    // registration, and finish without a publication certificate.
+                    if let Some(context) = context.filter(|context| {
+                        task.ha_registration_generation == Some(context.generation())
+                    }) {
+                        context.fail(&error);
+                    }
+                    TaskStatus::Succeeded
+                };
+                for alias in [source.to_owned(), task.numeric_id.to_string()] {
+                    self.tasks.alter(&alias, |_, mut current| {
+                        if current.id == task.id {
+                            current.status = status.clone();
+                            current.committed_oplog_seqs = None;
+                        }
+                        current
+                    });
+                }
+                if matches!(status, TaskStatus::Failed(_)) {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Clear only record-vector data; keep every index resource and log coordinate.
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn clear_ha_record_vectors(&self, tenant: &str) -> Result<()> {
+        #[cfg(feature = "vector-search")]
+        self.vector_indices.remove(tenant);
+        let path = self.base_path.join(tenant);
+        match std::fs::remove_dir_all(path.join(crate::index::write_queue::PERSISTED_VECTORS_DIR)) {
+            Ok(()) => crate::index::utils::sync_directory(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn admit_ha_metadata_action(
+        &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        action: crate::index::ha_log::metadata::MetadataAction,
+    ) -> Result<TaskInfo> {
+        self.admit_write_actions(
+            tenant,
+            index,
+            vec![WriteAction::HaMetadata(Box::new(action))],
+            WriteAdmissionMode::Live,
+        )
+    }
+
     /// HA recovery is a sequential log, not peer conflict resolution. Distinct
     /// IDs commute within an operation; repeating an ID starts the next one so
     /// the queue cannot move its delete ahead of an earlier staged add.
@@ -329,6 +490,8 @@ impl super::IndexManager {
         entries: &[crate::index::oplog::OpLogEntry],
         pending: &mut Option<HaReplayTask>,
     ) -> Result<()> {
+        self.task_retention.mark_ha_tenant(tenant);
+        self.raise_ha_task_floor(crate::index::ha_log::task_numbers::max_number(entries)?)?;
         let index = self.get_or_load(tenant)?;
         // A cancelled waiter may have admitted work which still owns the queue.
         // Join that exact task BEFORE choosing a suffix from committed_seq.
@@ -348,12 +511,42 @@ impl super::IndexManager {
             }
         }
         while start < entries.len() {
+            if crate::index::ha_log::metadata::is_metadata(&entries[start].op_type) {
+                let entry = &entries[start];
+                let action = crate::index::ha_log::metadata::MetadataAction {
+                    operation: entry.op_type.clone(),
+                    payload: entry.payload.clone(),
+                    replay: Some(entry.clone()),
+                    client: None,
+                };
+                let task = self
+                    .admit_ha_replay_actions(
+                        tenant,
+                        &index,
+                        vec![WriteAction::HaMetadata(Box::new(action))],
+                    )
+                    .await?;
+                *pending = Some(HaReplayTask {
+                    id: task.id,
+                    source_seq: entry.seq,
+                });
+                self.settle_ha_replay_task(tenant, pending).await?;
+                start += 1;
+                continue;
+            }
             let mut seen = std::collections::HashSet::new();
             let mut actions = Vec::new();
             let mut end = start;
             for entry in &entries[start..] {
-                let origin = ReplicatedWriteOrigin::new(entry.timestamp_ms, entry.node_id.clone())
-                    .with_origin_seq(entry.seq);
+                if crate::index::ha_log::metadata::is_metadata(&entry.op_type) {
+                    break;
+                }
+                let mut origin =
+                    ReplicatedWriteOrigin::new(entry.timestamp_ms, entry.node_id.clone())
+                        .with_origin_seq(entry.seq);
+                origin.ha_task =
+                    crate::index::ha_log::task_numbers::TaskFrame::read(&entry.payload)?
+                        .map(Box::new);
                 let action = match entry.op_type.as_str() {
                     "upsert" => {
                         let body = entry.payload.get("body").ok_or_else(|| {
@@ -730,7 +923,18 @@ impl super::IndexManager {
         ha_generation: Option<uuid::Uuid>,
     ) -> Result<TaskInfo> {
         let numeric_id = self.next_numeric_task_id();
-        let task_id = format!("task_{}_{}", tenant_id, uuid::Uuid::new_v4());
+        #[cfg(feature = "s3-snapshots")]
+        let internal = actions.iter().any(
+            |action| matches!(action, WriteAction::HaMetadata(action) if action.client.is_some()),
+        );
+        #[cfg(not(feature = "s3-snapshots"))]
+        let internal = false;
+        let suffix = if internal {
+            format!("ha-internal-{}", uuid::Uuid::new_v4())
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let task_id = format!("task_{tenant_id}_{suffix}");
         let received_documents = actions.len();
         let ticket = WriteAdmissionTicket::new(tenant_id.to_string(), admission_guard.observed());
         let record = WriteAdmissionRecord::new(
@@ -987,7 +1191,19 @@ impl super::IndexManager {
             // Do not use resolve_durable_write_timeout's admission-only success.
             // Timeout cancels this waiter, never the queue or the uploader.
             return tokio::time::timeout_at(log.write_deadline(), async {
-                self.await_task_terminal(task_id, None).await?;
+                if let Err(error) = self.await_task_terminal(task_id, None).await {
+                    if matches!(&error, FlapjackError::Tantivy(message) if message.contains("Failed to acquire Lockfile: LockBusy")) {
+                        let task = self.get_task(task_id)?;
+                        if let (Some(tenant), Some(generation), Some(manager)) = (
+                            Self::tenant_id_from_task_key(task_id),
+                            task.ha_registration_generation,
+                            self.self_weak.upgrade(),
+                        ) {
+                            return log.recover_client_writer_lock(&manager, tenant, generation).await;
+                        }
+                    }
+                    return Err(error);
+                }
                 log.confirm_task(self, task_id).await
             })
             .await

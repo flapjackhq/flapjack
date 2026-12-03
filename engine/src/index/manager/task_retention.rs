@@ -1,17 +1,18 @@
 use crate::types::{TaskInfo, TaskStatus};
 use dashmap::DashMap;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 /// Serializes task publication with retention so concurrent admissions cannot
 /// all observe the same free slot and race past the per-tenant bound.
 pub(crate) struct TaskRetention {
-    admission: Mutex<()>,
+    admission: Mutex<BTreeSet<String>>,
 }
 
 impl TaskRetention {
     pub(crate) fn new() -> Self {
         Self {
-            admission: Mutex::new(()),
+            admission: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -22,17 +23,50 @@ impl TaskRetention {
         task: TaskInfo,
         max_tasks: usize,
     ) {
-        let _guard = self
+        let mut guard = self
             .admission
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        if task.ha_registration_generation.is_some() {
+            guard.insert(tenant_id.to_owned());
+        }
         // Refresh aliases in place so readers never lose an already-published
         // task. Exclude this task from eviction just as a new reserved slot is.
         let reserved_slots = usize::from(!tasks.contains_key(&task.id));
-        Self::evict_locked(tasks, tenant_id, max_tasks, reserved_slots, Some(&task.id));
+        Self::evict_locked(
+            tasks,
+            tenant_id,
+            max_tasks,
+            reserved_slots,
+            Some(&task.id),
+            guard.contains(tenant_id),
+        );
         tasks.insert(task.id.clone(), task.clone());
         tasks.insert(task.numeric_id.to_string(), task);
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn mark_ha_tenant(&self, tenant: &str) {
+        self.admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tenant.to_owned());
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn insert_replayed(
+        &self,
+        tasks: &DashMap<String, TaskInfo>,
+        tenant: &str,
+        task: TaskInfo,
+        max_tasks: usize,
+    ) {
+        let mut guard = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(tenant.to_owned());
+        let reserved = usize::from(!tasks.contains_key(&task.id));
+        Self::evict_locked(tasks, tenant, max_tasks, reserved, Some(&task.id), true);
+        tasks.insert(task.id.clone(), task);
     }
 
     pub(crate) fn trim(
@@ -41,11 +75,18 @@ impl TaskRetention {
         tenant_id: &str,
         max_tasks: usize,
     ) {
-        let _guard = self
+        let guard = self
             .admission
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::evict_locked(tasks, tenant_id, max_tasks, 0, None);
+        Self::evict_locked(
+            tasks,
+            tenant_id,
+            max_tasks,
+            0,
+            None,
+            guard.contains(tenant_id),
+        );
     }
 
     fn evict_locked(
@@ -54,13 +95,24 @@ impl TaskRetention {
         max_tasks: usize,
         reserved_slots: usize,
         protected_task_id: Option<&str>,
+        exact_tenant: bool,
     ) {
         let write_prefix = format!("task_{tenant_id}_");
         let export_prefix = format!("export_{tenant_id}_");
         let tenant_tasks: Vec<_> = tasks
             .iter()
             .filter(|entry| {
-                entry.key().starts_with(&write_prefix) || entry.key().starts_with(&export_prefix)
+                if exact_tenant {
+                    entry
+                        .key()
+                        .strip_prefix("task_")
+                        .or_else(|| entry.key().strip_prefix("export_"))
+                        .and_then(|id| id.rsplit_once('_'))
+                        .is_some_and(|(owner, _)| owner == tenant_id)
+                } else {
+                    entry.key().starts_with(&write_prefix)
+                        || entry.key().starts_with(&export_prefix)
+                }
             })
             .map(|entry| {
                 (
@@ -94,7 +146,12 @@ impl TaskRetention {
         terminal_tasks.sort_by_key(|(_, _, created_at)| *created_at);
         for (task_id, numeric_id, _) in terminal_tasks.iter().take(target_removals) {
             tasks.remove(task_id);
-            tasks.remove(&numeric_id.to_string());
+            if exact_tenant {
+                tasks.remove_if(&numeric_id.to_string(), |_, alias| alias.id == *task_id);
+            } else {
+                // Keep ordinary task-retention behaviour unchanged.
+                tasks.remove(&numeric_id.to_string());
+            }
         }
     }
 }
@@ -174,5 +231,29 @@ mod tests {
             assert!(tasks.contains_key(&task.id));
             assert!(tasks.contains_key(&task.numeric_id.to_string()));
         }
+    }
+    #[test]
+    fn slice4_a5_live_admission_and_trim_preserve_other_index_and_its_alias() {
+        let tasks = DashMap::new();
+        let retention = TaskRetention::new();
+        let generation = uuid::Uuid::new_v4();
+        let mut other = TaskInfo::new("task_A_B_original".into(), 90, 1);
+        other.status = TaskStatus::Succeeded;
+        other.ha_registration_generation = Some(generation);
+        other.created_at -= std::time::Duration::from_secs(86400);
+        retention.insert(&tasks, "A_B", other.clone(), 10);
+        let mut replayed = TaskInfo::new("task_A_90".into(), 90, 1);
+        replayed.status = TaskStatus::Succeeded;
+        replayed.ha_registration_generation = Some(generation);
+        retention.insert_replayed(&tasks, "A", replayed.clone(), 1);
+        let mut current = TaskInfo::new("task_A_live".into(), 91, 1);
+        current.status = TaskStatus::Succeeded;
+        current.ha_registration_generation = Some(generation);
+        retention.insert(&tasks, "A", current.clone(), 1);
+        retention.trim(&tasks, "A", 1);
+        assert_eq!(tasks.get(&other.id).unwrap().id, other.id);
+        assert_eq!(tasks.get("90").unwrap().id, other.id);
+        assert!(tasks.get(&replayed.id).is_none());
+        assert_eq!(tasks.get(&current.id).unwrap().id, current.id);
     }
 }

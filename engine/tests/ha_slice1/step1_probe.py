@@ -55,7 +55,15 @@ def ensure_writer(engine, tenant="docs"):
     state=api(engine.base,"/internal/ha/status?tenant_id="+tenant)
     if state['role']=='follower':
         number=state.get('promotion_intent') or (state['promotion_number']+1)
-        return api(engine.base,"/internal/ha/promote","POST",{'tenant_id':tenant,'promotion_number':number})
+        body={'tenant_id':tenant,'promotion_number':number}
+        deadline=time.monotonic()+15
+        while True:
+            status,raw,_=request(engine.base+"/internal/ha/promote","POST",body)
+            if status==200:return json.loads(raw)
+            # An uncertain promotion is explicitly retried with the SAME number.
+            # This setup retry precedes any timed promotion/backlog experiment.
+            assert status==503 and time.monotonic()<deadline, ("/internal/ha/promote",status,raw[:1000])
+            time.sleep(.02)
     return state
 
 

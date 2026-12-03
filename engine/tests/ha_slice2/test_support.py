@@ -139,5 +139,62 @@ class RegistrationInventoryTests(unittest.TestCase):
         ])
 
 
+class RouteCensusTests(unittest.TestCase):
+    def test_unknown_batch_pattern_cannot_silently_disappear(self):
+        import tempfile
+        from route_inventory import batch_action_inventory
+        with tempfile.TemporaryDirectory(prefix='ha-census-') as folder:
+            engine=Path(folder)
+            source=engine/'flapjack-http/src/handlers/objects/batch.rs'
+            source.parent.mkdir(parents=True)
+            source.write_text('async fn apply() {\n    match action.as_str() {\n        "known" => (),\n        FUTURE_ACTION => (),\n        _ => (),\n    }\n}\nasync fn flush_pending() {}\n')
+            with self.assertRaisesRegex(ValueError,'unrecognized batch action pattern'):
+                batch_action_inventory(engine)
+
+    def test_multiline_batch_patterns_cannot_silently_disappear(self):
+        import tempfile
+        from route_inventory import batch_action_inventory
+        patterns = [
+            ('"futureA"\n            | "futureB"', ['futureA', 'futureB', 'known']),
+            ('FUTURE_ACTION\n            | OTHER_ACTION', None),
+        ]
+        for pattern, expected in patterns:
+            with self.subTest(pattern=pattern), tempfile.TemporaryDirectory(prefix='ha-census-') as folder:
+                engine = Path(folder)
+                source = engine/'flapjack-http/src/handlers/objects/batch.rs'
+                source.parent.mkdir(parents=True)
+                source.write_text('async fn apply() {\n    match action.as_str() {\n        "known" => (),\n        '+pattern+' => (),\n        _ => (),\n    }\n}\nasync fn flush_pending() {}\n')
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, 'unrecognized batch action pattern'):
+                        batch_action_inventory(engine)
+                else:
+                    self.assertEqual(batch_action_inventory(engine), expected)
+
+
+class RouterMountCensusTests(unittest.TestCase):
+    def test_unrecognized_router_mounts_cannot_silently_disappear(self):
+        import tempfile
+        from route_inventory import router_inventory
+        engine = Path(__file__).resolve().parents[2]
+        source = (engine/'flapjack-http/src/router.rs').read_text()
+        migration = (engine/'flapjack-http/src/handlers/migration/mod.rs').read_text()
+        mounts = [
+            '.route_service("/new", service)',
+            '.nest_service("/new", service)',
+            '.nest("/new", Router::new().route("/child", put(handler)))',
+        ]
+        for mount in mounts:
+            with self.subTest(mount=mount), tempfile.TemporaryDirectory(prefix='ha-route-census-') as folder:
+                root = Path(folder)
+                router = root/'flapjack-http/src/router.rs'
+                router.parent.mkdir(parents=True)
+                router.write_text(source+'\nfn new_routes() -> Router { Router::new()'+mount+' }\n')
+                path = root/'flapjack-http/src/handlers/migration/mod.rs'
+                path.parent.mkdir(parents=True)
+                path.write_text(migration)
+                with self.assertRaisesRegex(ValueError, 'unrecognized router mount'):
+                    router_inventory(root)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -43,7 +43,11 @@ impl IndexUpload {
             verified_snapshot: std::sync::Mutex::new(None),
             apply_gate: Arc::new(Mutex::new(())),
             wake: tokio::sync::Notify::new(),
+            stop_wake: tokio::sync::Notify::new(),
             end_check: std::sync::Mutex::new(end_check::EndCheck::default()),
+            task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
 }
@@ -66,6 +70,7 @@ impl Journal {
             takeover_slot: None,
             requires_legacy_reconcile: false,
             applied_at_ms: chrono::Utc::now().timestamp_millis(),
+            max_task_number: 0,
         }
     }
 }
@@ -81,6 +86,7 @@ impl HaIndexContext {
     /// Reuse publication admission ownership. Check membership again UNDER the
     /// pin, so a delayed old operation cannot enter a replacement generation.
     pub fn pin(&self, manager: &IndexManager, log: &HaLog) -> Result<HaIndexWorkGuard> {
+        self.check_not_retired()?;
         self.check_current(log)?;
         let name = self.registration().tenant_id;
         let target = publication::PublicationTarget::new(&name)?;
@@ -110,6 +116,7 @@ impl HaLog {
             handle.abort();
             return;
         }
+        handles.retain(|worker| !worker.is_finished());
         self.track_abort(handle.abort_handle());
         handles.push(handle);
     }
@@ -132,6 +139,25 @@ impl HaLog {
         let path = manager.base_path.join(tenant).join(STATE_FILE);
         let (journal, legacy) =
             open_journal(manager, &upload.config, tenant, &registration.identity).await?;
+        let mut task_floor = journal.max_task_number;
+        if let Some(pending) = &journal.pending {
+            task_floor = task_floor.max(task_numbers::max_number(&pending.entries)?);
+        }
+        // A previous boot may have committed local recovery and died before
+        // remote confirmation raised the journal's task maximum. Those rows
+        // remain beyond the confirmed cursor until upload/snapshot retention.
+        if let Some(oplog) = manager.get_existing_oplog(tenant)? {
+            let mut through = journal.cursor.source_seq;
+            while through < oplog.current_seq() {
+                let entries = oplog.read_recovery_bounded(through, MAX_ENTRIES_BYTES)?;
+                let last = entries
+                    .last()
+                    .ok_or_else(|| invalid("local task-floor suffix is missing"))?;
+                task_floor = task_floor.max(task_numbers::max_number(&entries)?);
+                through = last.seq;
+            }
+        }
+        manager.raise_ha_task_floor(task_floor)?;
         upload
             .confirmed
             .store(journal.cursor.source_seq, Ordering::Release);
@@ -299,7 +325,12 @@ pub(super) async fn start(
     for (name, stored) in registry.indexes {
         let generation =
             uuid::Uuid::parse_str(&stored.generation).map_err(|e| invalid(e.to_string()))?;
+        let retired = registry.retired_identities.contains(&(
+            stored.configuration.tenant_id.clone(),
+            stored.configuration.identity.clone(),
+        ));
         let upload = IndexUpload::new(&config, stored.configuration, generation);
+        upload.retired.store(retired, Ordering::Relaxed);
         upload
             .registered_at_ms
             .store(stored.registered_at_ms, Ordering::Relaxed);
@@ -311,11 +342,39 @@ pub(super) async fn start(
         workers: std::sync::Mutex::new(Vec::new()),
         registration_gate: Mutex::new(()),
         suppressed_bootstrap: std::sync::Mutex::new(registry.suppressed_bootstrap),
+        retired_identities: std::sync::Mutex::new(registry.retired_identities),
+        snapshot_contexts: std::sync::Mutex::new(Vec::new()),
+        retirements: std::sync::Mutex::new(BTreeMap::new()),
+        remote_put_tracking_complete: registry.remote_put_tracking_complete,
     });
     for (tenant, upload) in log.contexts() {
-        log.activate_index(manager, &HaIndexContext { upload })
+        let context = HaIndexContext { upload };
+        if context.upload.retired.load(Ordering::Acquire) {
+            // An unfinished retirement must not reopen a writer, chase the log,
+            // or restore an absent tree. A repeated retire settles its raw journal.
+            context.upload.stopped.store(true, Ordering::Release);
+            let path = manager.base_path.join(&tenant).join(STATE_FILE);
+            let loaded = std::fs::read(&path)
+                .map_err(FlapjackError::from)
+                .and_then(|bytes| Journal::load(&bytes));
+            match loaded {
+                Ok(journal)
+                    if journal.format == 1
+                        && journal.identity == context.registration().identity
+                        && journal.prefix == context.upload.config.prefix =>
+                {
+                    manager.raise_ha_task_floor(journal.max_task_number)?;
+                    *context.upload.journal.lock().await = journal;
+                }
+                _ => context.fail(invalid(
+                    "retired identity has no recoverable journal; retirement is held",
+                )),
+            }
+            continue;
+        }
+        log.activate_index(manager, &context)
             .await
-            .map_err(|e| invalid(format!("activate {tenant}: {e}")))?;
+            .map_err(|error| invalid(format!("activate {tenant}: {error}")))?;
     }
     Ok(log)
 }

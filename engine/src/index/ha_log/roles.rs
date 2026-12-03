@@ -131,7 +131,8 @@ impl HaLog {
         let held = upload.held.lock().unwrap().clone();
         let registration = upload.registration.read().unwrap().clone();
         let ready = upload.ready.load(Ordering::Acquire);
-        let writable = upload.writable.load(Ordering::Acquire);
+        let writable =
+            upload.writable.load(Ordering::Acquire) && !upload.retired.load(Ordering::Acquire);
         let state = if held.is_some()
             || upload.stopped.load(Ordering::Acquire)
             || (ready
@@ -195,6 +196,7 @@ impl HaLog {
         let context = HaIndexContext {
             upload: Arc::clone(&upload),
         };
+        context.check_not_retired()?;
         context.check_current(self)?;
         if !upload.ready.load(Ordering::Acquire) {
             return Err(invalid("index is not ready for promotion"));
@@ -588,6 +590,62 @@ pub(super) async fn catch_up_on_start(
     // new arrivals. Promotion has its separate checked claim/apply boundary.
     let _ = follow_once(manager, config, tenant, upload).await?;
     Ok(())
+}
+
+impl HaLog {
+    /// A native lock failure terminates the local worker. Drain its exact
+    /// generation before reopening on retry. The owned task survives HTTP expiry.
+    pub(crate) async fn recover_client_writer_lock(
+        self: &Arc<Self>,
+        manager: &Arc<IndexManager>,
+        tenant: &str,
+        generation: uuid::Uuid,
+    ) -> Result<()> {
+        let context = self
+            .index_context(tenant)
+            .ok_or(FlapjackError::WriteAckTimeout)?;
+        if context.upload.generation != generation {
+            return Err(FlapjackError::WriteAckTimeout);
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let log = Arc::clone(self);
+        let manager = Arc::clone(manager);
+        let name = tenant.to_owned();
+        let current = context.clone();
+        let worker = tokio::spawn(async move {
+            let drained = std::sync::Mutex::new(None);
+            let result = manager
+                .quiesce_tenant_checked(&name, || {
+                    current.check_current(&log)?;
+                    *drained.lock().unwrap() = manager
+                        .write_task_handles
+                        .get(&name)
+                        .map(|owner| owner.value().clone());
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = &result {
+                if error
+                    .to_string()
+                    .contains("Failed to acquire Lockfile: LockBusy")
+                {
+                    // The canonical drain has joined this failed worker. Retire
+                    // only that observed owner; a newer queue keeps its handle.
+                    if let Some(handle) = drained.into_inner().unwrap() {
+                        manager
+                            .write_task_handles
+                            .remove_if(&name, |_, owner| owner.same_handle(&handle));
+                    }
+                } else if current.check_current(&log).is_ok() {
+                    current.fail(error);
+                }
+            }
+            drop(result);
+            let _ = send.send(Err(FlapjackError::IndexPaused(name)));
+        });
+        self.track_index_worker(&context, worker);
+        receive.await.map_err(|_| FlapjackError::WriteAckTimeout)?
+    }
 }
 
 #[cfg(test)]

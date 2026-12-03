@@ -3002,7 +3002,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flapjack"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "aes-gcm-siv",
  "arrow",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-http"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "aes-gcm-siv",
  "aws-config",
@@ -3129,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-replication"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "dashmap",
  "flapjack",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-server"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3168,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-ssl"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "chrono",
  "dashmap",
@@ -6524,9 +6524,9 @@ dependencies = [
 
 [[package]]
 name = "tantivy"
-version = "0.26.1"
+version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edde6a10743fff00a4e1a8c9ef020bf5f3cbad301b7d2d39f2b07f123c4eac07"
+checksum = "861facfabd71044968f364837f9a083b56464ba5a59079f88706ee5c451ca069"
 dependencies = [
  "aho-corasick",
  "arc-swap",

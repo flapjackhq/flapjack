@@ -212,6 +212,7 @@ impl QueryPhaseCell {
             self.reset();
         }
         self.ensure_started();
+        let prepare_started_at = Instant::now();
         self.execution_path
             .store(execution_path as u8, Ordering::Relaxed);
         self.visited_segments
@@ -219,6 +220,7 @@ impl QueryPhaseCell {
         let generation_id = searcher.generation().generation_id();
         let cold = SEARCHER_GENERATIONS.observe(index_identity, generation_id);
         self.cold.store(cold, Ordering::Relaxed);
+        self.observe(QueryPhase::Prepare, prepare_started_at.elapsed());
         QueryPhaseGuard {
             cell: self,
             _execution_lock: execution_lock,
@@ -375,4 +377,29 @@ pub(crate) fn capture_query_phase_reports<T>(
 
 fn monotonic_ns() -> u64 {
     (QUERY_PHASE_CLOCK.elapsed().as_nanos().min(u64::MAX as u128) as u64).saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn begin_attributes_cold_generation_tracking_to_prepare() {
+        let fixture = crate::query::executor::parity_fixtures::build_parity_fixture();
+        let executor = fixture.executor("");
+        let cell = QueryPhaseCell::default();
+        drop(cell.begin(
+            &executor.converter,
+            fixture.searcher(),
+            QueryExecutionPath::Relevance,
+        ));
+        let report = cell.report();
+        assert!(report.cold);
+        assert!(report.prepare_ns > 0, "cold tracking must be attributed");
+        assert_eq!(report.collect_ns, 0);
+        assert_eq!(report.rank_ns, 0);
+        assert_eq!(report.fetch_ns, 0);
+        assert_eq!(report.facet_extract_ns, 0);
+        assert_eq!(report.prepare_ns + report.unattributed_ns, report.total_ns);
+    }
 }

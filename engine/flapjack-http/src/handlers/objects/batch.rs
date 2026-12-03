@@ -404,11 +404,15 @@ async fn flush_pending_batch_operations(
         .await?;
         // Deletes committed synchronously — replicate immediately.
         trigger_replication(state, index_name, pre_seq, false);
-        state
-            .manager
-            .make_noop_task(index_name)
-            .map_err(AddDocumentsError::from)?
-            .numeric_id
+        if state.manager.ha_log().is_some() {
+            delete_task.numeric_id
+        } else {
+            state
+                .manager
+                .make_noop_task(index_name)
+                .map_err(AddDocumentsError::from)?
+                .numeric_id
+        }
     } else if !deletes.is_empty() {
         // Commit final deletes and upsert the final document for each saved ID.
         let delete_task =
@@ -498,14 +502,16 @@ async fn execute_batch_operations(
         && operations.iter().any(|(_, op)| {
             !matches!(
                 op.action.as_str(),
-                "addObject" | "updateObject" | "deleteObject"
+                "addObject"
+                    | "updateObject"
+                    | "deleteObject"
+                    | "delete"
+                    | "partialUpdateObject"
+                    | "partialUpdateObjectNoCreate"
             )
         })
     {
-        return Err(FlapjackError::InvalidDocument(
-            "HA slice 1 batch supports addObject, updateObject and deleteObject only".into(),
-        )
-        .into());
+        return Err(AddDocumentsError::HaRefused);
     }
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant(&index_name)?;

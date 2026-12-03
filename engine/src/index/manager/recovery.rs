@@ -73,6 +73,8 @@ impl RecoveryOriginProofs {
             | WriteAction::DeleteNoLwwUpdate(_)
             | WriteAction::Compact
             | WriteAction::RebuildFacets(_) => None,
+            #[cfg(feature = "s3-snapshots")]
+            WriteAction::HaMetadata(_) => None,
         }
     }
 }
@@ -104,10 +106,26 @@ fn recovery_action_matches(
                     == Some(crate::index::oplog::delete_effect_digest(action_object_id))
         }
         WriteAction::Compact | WriteAction::RebuildFacets(_) => false,
+        #[cfg(feature = "s3-snapshots")]
+        WriteAction::HaMetadata(_) => false,
     }
 }
 
 impl IndexManager {
+    fn ha_recovery_enabled(&self, tenant_path: &Path) -> bool {
+        #[cfg(feature = "s3-snapshots")]
+        {
+            self.ha_log().is_some()
+                || (std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
+                    && tenant_path.join(crate::index::ha_log::STATE_FILE).is_file())
+        }
+        #[cfg(not(feature = "s3-snapshots"))]
+        {
+            let _ = tenant_path;
+            false
+        }
+    }
+
     /// Recover the uncommitted oplog tail for a tenant after startup.
     ///
     /// Config changes are restored first. Document changes then commit to Tantivy,
@@ -150,11 +168,21 @@ impl IndexManager {
                 ops[0].seq,
                 through
             );
+            #[cfg(feature = "s3-snapshots")]
+            if self.ha_recovery_enabled(tenant_path) {
+                // Local durable rows may be newer than the remote journal.
+                // Raise before any replay or admission can reuse their numbers.
+                self.raise_ha_task_floor(crate::index::ha_log::task_numbers::max_number(&ops)?)?;
+                self.recover_ha_settings(tenant_id, tenant_path, index, &ops)?;
+            }
             self.replay_config_ops(tenant_id, tenant_path, &ops)?;
             let settings = self.load_settings_after_config(tenant_id, tenant_path)?;
             let document_ops: Vec<OpLogEntry> = ops
                 .iter()
-                .filter(|entry| Self::is_document_recovery_op(entry.op_type.as_str()))
+                .filter(|entry| {
+                    Self::is_document_recovery_op(entry.op_type.as_str())
+                        || (entry.op_type == "clear_index" && self.ha_recovery_enabled(tenant_path))
+                })
                 .cloned()
                 .collect();
             let final_seq = ops.last().unwrap().seq;
@@ -253,6 +281,22 @@ impl IndexManager {
         ops: &[OpLogEntry],
     ) -> Result<()> {
         for entry in ops {
+            #[cfg(feature = "s3-snapshots")]
+            if self.ha_recovery_enabled(tenant_path)
+                && crate::index::ha_log::metadata::is_metadata(&entry.op_type)
+            {
+                // Clear belongs to the document pass; HA settings have already
+                // completed their native rebuild under the recovery permit.
+                if !matches!(entry.op_type.as_str(), "clear_index" | "settings") {
+                    crate::index::ha_log::metadata::Plan::prepare(
+                        tenant_path,
+                        &entry.op_type,
+                        &entry.payload,
+                    )?
+                    .apply(self, tenant_id)?;
+                }
+                continue;
+            }
             match entry.op_type.as_str() {
                 "settings" => {
                     let settings_path = tenant_path.join("settings.json");
@@ -347,6 +391,12 @@ impl IndexManager {
         context.index.reader().reload()?;
         context.index.invalidate_searchable_paths_cache();
 
+        #[cfg(feature = "s3-snapshots")]
+        if ops.iter().any(|entry| entry.op_type == "clear_index") {
+            // Only HA recovery admits this alias into the document pass. Remove
+            // persisted vectors even in a build without vector-search enabled.
+            self.clear_ha_record_vectors(context.tenant_id)?;
+        }
         #[cfg(feature = "vector-search")]
         self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);
 
@@ -377,7 +427,10 @@ impl IndexManager {
         let mut plans = Vec::with_capacity(ops.len());
         let mut planned_versions: HashMap<String, VersionRecord> = HashMap::new();
         for entry in ops {
-            if entry.op_type == "clear" {
+            if matches!(entry.op_type.as_str(), "clear" | "clear_index") {
+                if entry.op_type == "clear_index" {
+                    planned_versions.clear();
+                }
                 plans.push(RecoveryDocumentPlan {
                     receipt: OpLogReceipt {
                         seq: entry.seq,
@@ -492,7 +545,7 @@ impl IndexManager {
             "delete" => {
                 Self::recover_delete_entry(context, entry)?;
             }
-            "clear" => {
+            "clear" | "clear_index" => {
                 context.writer.delete_all_documents()?;
             }
             _ => {
@@ -616,10 +669,11 @@ impl IndexManager {
     ) {
         let mut vector_index: Option<crate::vector::index::VectorIndex> = None;
         let mut vectors_modified = false;
+        let ha_recovery = self.ha_recovery_enabled(tenant_path);
 
         for entry in ops {
             vectors_modified |=
-                Self::apply_vector_recovery_entry(tenant_id, entry, &mut vector_index);
+                Self::apply_vector_recovery_entry(tenant_id, entry, &mut vector_index, ha_recovery);
         }
 
         if vectors_modified {
@@ -632,11 +686,16 @@ impl IndexManager {
         tenant_id: &str,
         entry: &OpLogEntry,
         vector_index: &mut Option<crate::vector::index::VectorIndex>,
+        ha_recovery: bool,
     ) -> bool {
         match entry.op_type.as_str() {
             "upsert" => Self::recover_vectors_from_upsert(tenant_id, entry, vector_index),
             "delete" => Self::recover_vector_delete(entry, vector_index),
             "clear" => Self::recover_vector_clear(vector_index),
+            "clear_index" if ha_recovery => {
+                *vector_index = None;
+                true
+            }
             _ => false,
         }
     }
@@ -1273,5 +1332,43 @@ mod tests {
             error.to_string().contains("expected seq 4, found 5"),
             "sequence failure must identify the exact missing local sequence: {error}"
         );
+    }
+    #[cfg(feature = "vector-search")]
+    #[tokio::test]
+    async fn slice4_a4_ordinary_vector_rebuild_ignores_clear_index_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let tenant_path = root.path().join("docs");
+        std::fs::create_dir(&tenant_path).unwrap();
+        let manager = IndexManager::new(root.path());
+        assert!(!manager.ha_recovery_enabled(&tenant_path));
+        let rows = [
+            OpLogEntry {
+                seq: 1,
+                timestamp_ms: 1,
+                node_id: "fixture".into(),
+                tenant_id: "docs".into(),
+                op_type: "upsert".into(),
+                payload: serde_json::json!({"objectID":"ordinary-vector","body":{"_id":"ordinary-vector","_vectors":{"default":[1.0,0.0,0.0]}}}),
+            },
+            OpLogEntry {
+                seq: 2,
+                timestamp_ms: 2,
+                node_id: "fixture".into(),
+                tenant_id: "docs".into(),
+                op_type: "clear_index".into(),
+                payload: serde_json::json!({"index_name":"docs"}),
+            },
+        ];
+        // Ordinary staged-delta rebuild passes raw combined history here; its
+        // existing clear semantics must not change with the new HA row alias.
+        manager.rebuild_vector_index("docs", &tenant_path, &rows);
+        let vectors = manager
+            .get_vector_index("docs")
+            .expect("ordinary vector reconstruction changed");
+        assert_eq!(
+            vectors.read().unwrap().get("ordinary-vector").unwrap(),
+            Some(vec![1.0, 0.0, 0.0])
+        );
+        manager.graceful_shutdown().await;
     }
 }

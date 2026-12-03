@@ -1,0 +1,274 @@
+//! HA metadata runs on the existing per-index write worker, never waiting on S3.
+use super::*;
+use crate::index::ha_log::metadata::{MetadataAction, Plan};
+
+pub(super) async fn apply(
+    ctx: &WriteQueueContext,
+    writer: &mut Option<crate::index::ManagedIndexWriter>,
+    pending: &mut Vec<WriteOp>,
+    op: &WriteOp,
+    action: &MetadataAction,
+    cancellation: &WriteQueueCancellation,
+) -> crate::error::Result<()> {
+    let manager = ctx
+        .manager
+        .upgrade()
+        .ok_or_else(|| crate::FlapjackError::Io("index manager dropped".into()))?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    metadata_flush_checkpoint(ctx, pending.len()).await?;
+    if let Err(error) = flush_pending_batch(ctx, writer, pending, cancellation).await {
+        // No metadata append was attempted. Settle this task as well as the
+        // preceding document tasks before the worker exits, so a settings
+        // operation waiting here cannot strand the engine-wide settings queue.
+        finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
+        ctx.admission_store.remove_task(&op.task_id)?;
+        return Err(error);
+    }
+    mark_task_processing(&ctx.tasks, &op.task_id);
+    let before = async {
+        let epoch = manager.observe_index_epoch(&ctx.tenant_id)?;
+        let admission = manager.guard_index_epoch(&ctx.tenant_id, epoch)?;
+        if action.replay.is_none() {
+            let generation = ctx
+                .tasks
+                .get(&op.task_id)
+                .and_then(|task| task.ha_registration_generation)
+                .ok_or(crate::FlapjackError::WriteAckTimeout)?;
+            manager
+                .ha_log()
+                .ok_or(crate::FlapjackError::WriteAckTimeout)?
+                .validate_admission_generation(&ctx.tenant_id, generation)?;
+        }
+        let path = ctx.base_path.join(&ctx.tenant_id);
+        let plan = Plan::prepare(&path, &action.operation, &action.payload)?;
+        if matches!(&plan, Plan::Clear) {
+            // Acquire before append: native lock refusal must leave no clear row.
+            writer_lifecycle::writer_for_queue(ctx, writer).await?;
+        }
+        let rebuild_settings = if let Plan::Settings(settings) = &plan {
+            let previous = load_write_settings(&ctx.base_path, &ctx.tenant_id)?.unwrap_or_default();
+            previous.attributes_for_faceting != settings.attributes_for_faceting
+                || previous.index_languages != settings.index_languages
+        } else {
+            false
+        };
+        if rebuild_settings {
+            // Refuse a native lock before append, but apply no native effect yet.
+            writer_lifecycle::writer_for_queue(ctx, writer).await?;
+        }
+        Ok::<_, crate::FlapjackError>((plan, admission, rebuild_settings))
+    }
+    .await;
+    let (plan, _admission, rebuild_settings) = match before {
+        Ok(value) => value,
+        Err(error) => {
+            finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
+            ctx.admission_store.remove_task(&op.task_id)?;
+            return Ok(());
+        }
+    };
+    let mut payload = action.payload.clone();
+    if action.replay.is_none() {
+        let number = match &action.client {
+            Some(client) => client.number,
+            None => {
+                ctx.tasks
+                    .get(&op.task_id)
+                    .ok_or_else(|| crate::FlapjackError::TaskNotFound(op.task_id.clone()))?
+                    .numeric_id
+            }
+        };
+        crate::index::ha_log::task_numbers::TaskFrame {
+            number,
+            ordinal: 0,
+            total: 1,
+            eligible: true,
+        }
+        .insert(&mut payload)?;
+    }
+    let appended = manager
+        .append_ha_metadata_row(
+            &ctx.tenant_id,
+            &op.task_id,
+            &action.operation,
+            payload,
+            action.replay.as_ref(),
+        )
+        .await;
+    let mut receipt = match appended {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            uncertain(ctx, &manager, op, &error);
+            return Err(error);
+        }
+    };
+    // There is no await between append, file publication and its watermark.
+    // The receipt fences snapshots and other appends through the complete effect.
+    let result = (|| {
+        let entry = receipt.read_entry()?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        metadata_effect_checkpoint(ctx, entry.seq)?;
+        if let Some(source) = &action.replay {
+            if source.seq != entry.seq {
+                return Err(crate::FlapjackError::Io(
+                    "HA metadata changed sequence coordinates".into(),
+                ));
+            }
+        }
+        if matches!(&plan, Plan::Clear) {
+            let active = writer
+                .as_mut()
+                .ok_or_else(|| crate::FlapjackError::Io("clear writer missing".into()))?;
+            active.delete_all_documents()?;
+            active.commit()?;
+            ctx.index.reader().reload()?;
+            ctx.index.invalidate_searchable_paths_cache();
+            manager.invalidate_facet_cache(&ctx.tenant_id);
+            manager.clear_ha_record_vectors(&ctx.tenant_id)?;
+        } else if let Plan::Settings(settings) = &plan {
+            if rebuild_settings {
+                let active = writer
+                    .as_mut()
+                    .ok_or_else(|| crate::FlapjackError::Io("settings writer missing".into()))?;
+                if let Err(error) = facet_rebuild::rebuild_facets(
+                    ctx,
+                    active,
+                    &op.task_id,
+                    settings,
+                    cancellation,
+                    true,
+                ) {
+                    let _ = active.rollback();
+                    return Err(error);
+                }
+            } else {
+                plan.apply(&manager, &ctx.tenant_id)?;
+            }
+        } else {
+            plan.apply(&manager, &ctx.tenant_id)?;
+        }
+        receipt.commit_effect()?;
+        ctx.admission_store.remove_task(&op.task_id)?;
+        if let Some(client) = &action.client {
+            let generation = ctx
+                .tasks
+                .get(&op.task_id)
+                .and_then(|task| task.ha_registration_generation);
+            for alias in [&client.id, &client.number.to_string()] {
+                ctx.tasks.alter(alias, |_, mut task| {
+                    if task.id == client.id && task.ha_registration_generation == generation {
+                        task.committed_oplog_seqs = Some(Arc::from([entry.seq]));
+                        task.received_documents = 1;
+                    }
+                    task
+                });
+            }
+        }
+        let numeric = ctx
+            .tasks
+            .get(&op.task_id)
+            .ok_or_else(|| crate::FlapjackError::TaskNotFound(op.task_id.clone()))?
+            .numeric_id
+            .to_string();
+        for id in [&op.task_id, &numeric] {
+            ctx.tasks.alter(id, |_, mut task| {
+                task.committed_oplog_seqs = Some(Arc::from([entry.seq]));
+                task.status = TaskStatus::Succeeded;
+                task.received_documents = 1;
+                task.indexed_documents = 1;
+                task
+            });
+        }
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        uncertain(ctx, &manager, op, error);
+    }
+    result
+}
+
+fn uncertain(
+    ctx: &WriteQueueContext,
+    manager: &crate::IndexManager,
+    op: &WriteOp,
+    error: &crate::FlapjackError,
+) {
+    // Locally finished, without a publication certificate: wire task polling
+    // remains notPublished. Do not block the global settings worker on S3 or
+    // claim a failed/no-row outcome after an uncertain append.
+    let numeric = ctx
+        .tasks
+        .get(&op.task_id)
+        .map(|task| task.numeric_id.to_string());
+    for id in std::iter::once(op.task_id.as_str()).chain(numeric.as_deref()) {
+        ctx.tasks.alter(id, |_, mut task| {
+            task.status = TaskStatus::Succeeded;
+            task.committed_oplog_seqs = None;
+            task
+        });
+    }
+    if let Some(log) = manager.ha_log() {
+        if let Some(context) = log.index_context(&ctx.tenant_id) {
+            context.fail(error);
+        }
+    }
+}
+
+/// Hold the exact pending-document/metadata boundary in local fault builds.
+#[cfg(any(test, feature = "fault-injection"))]
+async fn metadata_flush_checkpoint(
+    ctx: &WriteQueueContext,
+    pending: usize,
+) -> crate::error::Result<()> {
+    if ctx.tenant_id != "docs" {
+        return Ok(());
+    }
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_METADATA_FLUSH_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    std::fs::write(path.with_extension("reached"), pending.to_string())?;
+    while !path.with_extension("release").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+// Pause a received document after queue creation has completed. Reset the
+// flush clock after this artificial pause so the next queued metadata action
+// can exercise its own preceding-document flush deterministically.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) async fn document_checkpoint(ctx: &WriteQueueContext) -> crate::error::Result<bool> {
+    if ctx.tenant_id != "docs" {
+        return Ok(false);
+    }
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_DOCUMENT_GATE") else {
+        return Ok(false);
+    };
+    let path = std::path::PathBuf::from(path);
+    std::fs::write(path.with_extension("reached"), b"pending\n")?;
+    while !path.with_extension("release").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(true)
+}
+
+/// A synchronous crash seam inside the synced metadata publication receipt.
+#[cfg(any(test, feature = "fault-injection"))]
+fn metadata_effect_checkpoint(ctx: &WriteQueueContext, seq: u64) -> crate::error::Result<()> {
+    if ctx.tenant_id != "docs" {
+        return Ok(());
+    }
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_METADATA_EFFECT_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.with_extension("armed").exists() {
+        return Ok(());
+    }
+    std::fs::write(path.with_extension("reached"), seq.to_string())?;
+    while !path.with_extension("release").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}

@@ -2222,13 +2222,57 @@ pub async fn rollup_cache_status() -> impl IntoResponse {
         .into_response()
 }
 
+/// Snapshot quiesce deliberately unloads HA runtime state. Retain the opened
+/// reader for those fenced indexes; all other loaded/durable mismatches fail.
+fn storage_inventory(manager: &IndexManager) -> Result<Vec<ReleaseInventoryEntry>, String> {
+    let Some(log) = manager.ha_log() else {
+        prepare_release_inventory(manager)?;
+        return canonical_release_inventory(manager);
+    };
+    let mut durable = physical_release_inventory_names(manager)?;
+    durable.sort();
+    let mut entries = Vec::new();
+    for name in &durable {
+        let index = manager
+            .get_or_load(name)
+            .map_err(|error| format!("storage inventory could not load {name}: {error}"))?;
+        let count = if let Some(count) = manager.tenant_doc_count(name) {
+            count
+        } else {
+            let target = flapjack::index::manager::publication::PublicationTarget::new(name)
+                .map_err(|error| error.to_string())?;
+            if !log.contains_index(name)
+                || !flapjack::index::manager::publication::publication_admission_is_fenced(
+                    &manager.base_path,
+                    &target,
+                )
+            {
+                return Err(format!(
+                    "storage inventory has an unexplained unloaded index {name}"
+                ));
+            }
+            index.reader().searcher().num_docs()
+        };
+        entries.push(ReleaseInventoryEntry {
+            index_id: name.clone(),
+            document_count: count,
+        });
+    }
+    let loaded = manager.loaded_tenant_ids();
+    let mut observed = physical_release_inventory_names(manager)?;
+    observed.sort();
+    if loaded.iter().any(|name| !durable.contains(name)) || observed != durable {
+        return Err("storage inventory loaded/durable tenant mismatch".into());
+    }
+    Ok(entries)
+}
+
 /// GET /internal/storage
 /// Returns disk usage and doc count for every durable tenant.
 pub async fn storage_all(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, crate::error_response::HandlerError> {
-    prepare_release_inventory(&state.manager)?;
-    let tenants = canonical_release_inventory(&state.manager)?
+    let tenants = storage_inventory(&state.manager)?
         .into_iter()
         .map(|entry| {
             let bytes = state.manager.tenant_storage_bytes(&entry.index_id);

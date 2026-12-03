@@ -26,6 +26,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 mod algolia_ranking;
+mod multiword_recall;
 mod numeric_sort_paths;
 mod rule_counts;
 mod secondary_sort;
@@ -3602,6 +3603,29 @@ async fn response_includes_settings_user_data_metadata() {
     let body = body_json(resp).await;
 
     assert_eq!(body["userData"], json!({"custom": "data"}));
+}
+
+#[tokio::test]
+async fn response_rejects_saved_hits_per_page_over_request_limit() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_basic_search_state(&tmp);
+    let index_name = "oversized_saved_hits_per_page_idx";
+    state.manager.create_tenant(index_name).unwrap();
+    save_index_settings(
+        &state,
+        index_name,
+        &flapjack::index::settings::IndexSettings {
+            hits_per_page: crate::dto::MAX_HITS_PER_PAGE as u32 + 1,
+            ..Default::default()
+        },
+    );
+    let app = search_router(state);
+    let response = post_search(&app, index_name, json!({"query": "trail"}), None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = body_json(response).await;
+    assert!(error["message"].as_str().unwrap().contains("hitsPerPage"));
+    let overridden = post_search(&app, index_name, json!({"hitsPerPage": 1}), None).await;
+    assert_eq!(overridden.status(), StatusCode::OK);
 }
 
 /// Verify that AI provider API keys in userData are redacted to '<redacted>' while preserving other fields.

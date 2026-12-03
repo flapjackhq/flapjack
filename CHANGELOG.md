@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.25] - 2026-12-02
+
+### Fixed
+
+- Preserve exact matches in typo-tolerant multiword searches across document-buffer boundaries by updating Tantivy to 0.26.2. The defect also affected v1.0.23 and v1.0.24; existing indexes need no reindexing.
+- Validate saved hitsPerPage limits and revalidate historical defaults before searching.
+- Rebuild populated indexes in the background when indexLanguages changes, including standard replicas.
+- Attribute searcher-generation preparation time to the Prepare query phase.
+
+### Changed
+
+- Include the current off-by-default HA reliability, metadata-log and document-mutation work. HA remains disabled when FLAPJACK_HA_S3_LOG is unset.
+
+
 ## [1.0.24] - 2026-12-02
 
 ### Fixed

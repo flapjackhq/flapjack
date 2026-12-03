@@ -9376,3 +9376,75 @@ async fn storage_ownership_inventory_refuses_ambiguous_and_damaged_roots() {
         assert_eq!(std::fs::read(path).unwrap(), b"invalid");
     }
 }
+
+#[tokio::test]
+#[serial_test::serial]
+#[allow(clippy::await_holding_lock)]
+async fn ha_storage_inventory_reads_follower_while_snapshot_boundary_unloads_runtime() {
+    use crate::test_helpers::{EnvVarRestoreGuard, TestStateBuilder, ENV_MUTEX};
+    use axum::response::IntoResponse;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let _env = ENV_MUTEX.lock().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(query_param("list-type","2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<ListBucketResult><Name>local-inventory</Name><IsTruncated>false</IsTruncated></ListBucketResult>"))
+        .with_priority(1).mount(&server).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let _ha = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_LOG", "1");
+    let _bucket = EnvVarRestoreGuard::set("FLAPJACK_S3_BUCKET", "local-inventory");
+    let _region = EnvVarRestoreGuard::set("FLAPJACK_S3_REGION", "us-east-1");
+    let _endpoint = EnvVarRestoreGuard::set("FLAPJACK_S3_ENDPOINT", &server.uri());
+    let _access = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "local-test");
+    let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
+    let _identities = EnvVarRestoreGuard::set(
+        "FLAPJACK_HA_INDEX_IDENTITIES",
+        r#"{"docs":"inventory-hold"}"#,
+    );
+    let temp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&temp).build_shared();
+    state.manager.create_tenant("docs").unwrap();
+    let mut config = flapjack::index::ha_log::HaLogConfig::from_env()
+        .unwrap()
+        .unwrap();
+    config.prepare_registrations(temp.path()).unwrap();
+    state.manager.enable_ha_log(config).await.unwrap();
+    let log = state.manager.ha_log().unwrap();
+    let context = log.index_context("docs").unwrap();
+    let (_note, checkpoint) = log
+        .snapshot_boundary_context(&state.manager, &context)
+        .await
+        .unwrap();
+    assert!(
+        state.manager.loaded_tenant_ids().is_empty(),
+        "fixture must hold the real unloaded snapshot boundary"
+    );
+    let response = match storage_all(State(Arc::clone(&state))).await {
+        Ok(body) => body.into_response(),
+        Err(error) => error.into_response(),
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["tenants"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tenants"][0]["id"], "docs");
+    assert_eq!(body["tenants"][0]["doc_count"], 0);
+    // A genuine extra loaded tenant remains a mismatch even during HA quiesce.
+    state.manager.create_tenant("ghost").unwrap();
+    std::fs::remove_dir_all(temp.path().join("ghost")).unwrap();
+    let mismatch = match storage_all(State(Arc::clone(&state))).await {
+        Ok(body) => body.into_response(),
+        Err(error) => error.into_response(),
+    };
+    assert_eq!(mismatch.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    drop(checkpoint);
+    state.manager.graceful_shutdown().await;
+}

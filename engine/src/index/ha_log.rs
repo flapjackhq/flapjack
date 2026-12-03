@@ -21,14 +21,18 @@ use tokio::sync::Mutex;
 mod end_check;
 mod fencing;
 mod local_trim;
+pub mod metadata;
 mod multipart;
 mod promotion;
 mod rebuild;
 mod registry;
 mod replay;
+mod retirement;
 mod roles;
 mod runtime;
+pub use retirement::{begin_snapshot_upload, finish_snapshot_upload, HaSnapshotLifetime};
 mod snapshot_policy;
+pub mod task_numbers;
 mod traffic;
 pub use rebuild::{finish_rebuild, quarantine_marked_indexes};
 pub use registry::{HaIndexContext, IndexRegistration, RegistrationOutcome};
@@ -59,10 +63,12 @@ pub struct HaLogConfig {
     pub io_timeout: Duration,
     pub snapshot_timeout: Duration,
     snapshot_policy: snapshot_policy::Policy,
+    delete_by_query_max_matches: usize,
     pool: Arc<std::sync::OnceLock<s3::Bucket>>,
     pub poll_interval: Duration,
     traffic: Arc<traffic::Traffic>,
     startup_registry: Option<registry::Registry>,
+    attempt_root: Option<PathBuf>,
 }
 
 impl HaLogConfig {
@@ -104,6 +110,14 @@ impl HaLogConfig {
             }
             Ok(Duration::from_millis(ms))
         }
+        let delete_by_query_max_matches = std::env::var("FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES")
+            .map_or(Ok(100_000), |value| value.parse::<usize>())
+            .map_err(|_| invalid("FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES must be positive"))?;
+        if delete_by_query_max_matches == 0 {
+            return Err(invalid(
+                "FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES must be positive",
+            ));
+        }
         Ok(Some(Self {
             s3,
             prefix,
@@ -112,10 +126,12 @@ impl HaLogConfig {
             io_timeout: duration("FLAPJACK_HA_IO_TIMEOUT_MS", 3_000)?,
             snapshot_timeout: duration("FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS", 1_800_000)?,
             snapshot_policy: snapshot_policy::Policy::from_env()?,
+            delete_by_query_max_matches,
             pool: Arc::new(std::sync::OnceLock::new()),
             poll_interval: duration("FLAPJACK_HA_POLL_INTERVAL_MS", 2_000)?,
             traffic: Arc::new(traffic::Traffic::default()),
             startup_registry: None,
+            attempt_root: None,
         }))
     }
 
@@ -179,6 +195,9 @@ impl HaLogConfig {
     }
 
     pub async fn create(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        // This attempt's uncertainty outlives later same-slot settlement and
+        // local folder removal. Cancellation must never erase the barrier.
+        let barrier = self.begin_log_upload(key)?;
         let bucket = self.bucket()?;
         let scoped_key = self.scoped_key(key);
         let mut headers = http::HeaderMap::new();
@@ -240,6 +259,9 @@ impl HaLogConfig {
         .await
         .map_err(|_| invalid("PUT deadline"))?
         .map_err(|e| invalid(format!("PUT: {e}")))?;
+        if matches!(response.as_u16(), 200 | 412) {
+            self.finish_log_upload(barrier.as_deref())?;
+        }
         if response.as_u16() != 200 {
             return Err(invalid(format!("conditional PUT HTTP {}", response)));
         }
@@ -479,10 +501,12 @@ impl LogObject {
         for entry in &self.entries {
             if seq.checked_add(1) != Some(entry.seq)
                 || entry.tenant_id != tenant
-                || !matches!(entry.op_type.as_str(), "upsert" | "delete")
+                || !(matches!(entry.op_type.as_str(), "upsert" | "delete")
+                    || metadata::is_metadata(&entry.op_type))
             {
                 return Err(invalid("noncontiguous or unsupported log entry"));
             }
+            task_numbers::TaskFrame::read(&entry.payload)?;
             seq = entry.seq;
         }
         Ok(seq)
@@ -570,6 +594,8 @@ struct Journal {
     #[serde(default)]
     applied_at_ms: i64,
     #[serde(default)]
+    max_task_number: i64,
+    #[serde(default)]
     requires_legacy_reconcile: bool,
 }
 
@@ -628,7 +654,13 @@ pub fn save_recovered_position(
     cursor: Cursor,
     leadership: Leadership,
 ) -> Result<()> {
+    let max_task_number = match std::fs::read(path.join(STATE_FILE)) {
+        Ok(bytes) => Journal::load(&bytes)?.max_task_number,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
     Journal {
+        max_task_number,
         format: 1,
         identity: identity.into(),
         prefix: prefix.into(),
@@ -646,6 +678,13 @@ pub fn save_recovered_position(
         applied_at_ms: chrono::Utc::now().timestamp_millis(),
     }
     .save(&path.join(STATE_FILE))
+}
+
+pub fn save_recovered_task_floor(path: &Path, number: i64) -> Result<()> {
+    let file = path.join(STATE_FILE);
+    let mut journal = Journal::load(&std::fs::read(&file)?)?;
+    journal.max_task_number = journal.max_task_number.max(number);
+    journal.save(&file)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -690,8 +729,12 @@ struct IndexUpload {
     writable: std::sync::atomic::AtomicBool,
     apply_gate: Arc<Mutex<()>>,
     wake: tokio::sync::Notify,
+    stop_wake: tokio::sync::Notify,
     held: std::sync::Mutex<Option<String>>,
     verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
+    task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
+    retired: std::sync::atomic::AtomicBool,
+    snapshot_lifetime: Arc<tokio::sync::RwLock<()>>,
 }
 
 pub struct HaLog {
@@ -700,6 +743,10 @@ pub struct HaLog {
     workers: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
     registration_gate: Mutex<()>,
     suppressed_bootstrap: std::sync::Mutex<BTreeSet<String>>,
+    retired_identities: std::sync::Mutex<BTreeSet<(String, String)>>,
+    snapshot_contexts: std::sync::Mutex<Vec<Weak<IndexUpload>>>,
+    retirements: retirement::Slots,
+    remote_put_tracking_complete: bool,
 }
 
 impl Drop for HaLog {
@@ -711,6 +758,10 @@ impl Drop for HaLog {
 }
 
 impl HaLog {
+    pub fn delete_by_query_max_matches(&self) -> usize {
+        self.config.delete_by_query_max_matches
+    }
+
     pub async fn start(manager: &Arc<IndexManager>, config: HaLogConfig) -> Result<Arc<Self>> {
         runtime::start(manager, config).await
     }
@@ -733,6 +784,7 @@ impl HaLog {
         if let Ok(upload) = self.index_upload(tenant) {
             if upload.ready.load(Ordering::Acquire)
                 && !upload.stopped.load(Ordering::Acquire)
+                && !upload.retired.load(Ordering::Acquire)
                 && upload.writable.load(Ordering::Acquire)
                 && upload.held.lock().unwrap().is_none()
             {
@@ -797,6 +849,32 @@ impl HaLog {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// A local task is published only when its own rows are remotely confirmed
+    /// under the same registration generation. This check never waits on S3.
+    pub fn task_published(&self, task: &crate::types::TaskInfo) -> Result<bool> {
+        let indexes = self.indexes.read().unwrap();
+        let upload = indexes
+            .iter()
+            .filter(|(name, _)| task.id.starts_with(&format!("task_{name}_")))
+            .max_by_key(|(name, _)| name.len())
+            .map(|(_, upload)| upload)
+            .ok_or_else(|| FlapjackError::TaskNotFound(task.numeric_id.to_string()))?;
+        if task.ha_registration_generation != Some(upload.generation)
+            || upload.stopped.load(Ordering::Acquire)
+            || upload.retired.load(Ordering::Acquire)
+        {
+            return Err(FlapjackError::TaskNotFound(task.numeric_id.to_string()));
+        }
+        let Some(sequences) = &task.committed_oplog_seqs else {
+            return Ok(false);
+        };
+        Ok(task.status == crate::types::TaskStatus::Succeeded
+            && sequences.len() == task.received_documents
+            && sequences
+                .last()
+                .is_none_or(|seq| *seq <= upload.confirmed.load(Ordering::Acquire)))
     }
 
     /// Called only while snapshot_boundary owns quiesce and whole-object gate.
@@ -1004,7 +1082,7 @@ async fn run_uploader(
         let Some(manager) = manager.upgrade() else {
             return;
         };
-        if upload.stopped.load(Ordering::Acquire) {
+        if upload.stopped.load(Ordering::Acquire) || upload.retired.load(Ordering::Acquire) {
             return;
         }
         if !manager.base_path.join(&tenant).exists() {
@@ -1087,7 +1165,10 @@ async fn upload_once(
         #[cfg(any(test, feature = "fault-injection"))]
         if std::env::var("FLAPJACK_HA_TEST_PAUSE_AFTER_JOURNAL_SYNC").as_deref() == Ok(tenant) {
             tracing::warn!(tenant, "HA journal synced; test pause before upload");
-            std::future::pending::<()>().await;
+            while !upload.stopped.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return Ok(true);
         }
         let object = journal.pending.as_ref().unwrap();
         let bytes = journal.pending_wire.as_ref().unwrap().as_bytes();
@@ -1156,6 +1237,9 @@ fn confirm_journal(
         .pending
         .as_ref()
         .ok_or_else(|| invalid("confirmation has no pending record"))?;
+    journal.max_task_number = journal
+        .max_task_number
+        .max(task_numbers::max_number(&pending.entries)?);
     journal.leadership = journal.leadership.after(pending)?;
     let own_intent = pending.record_type == "takeover";
     if own_intent {
@@ -1555,10 +1639,12 @@ pub(crate) mod tests {
             io_timeout: Duration::from_millis(50),
             snapshot_timeout: Duration::from_secs(2),
             snapshot_policy: snapshot_policy::Policy::default(),
+            delete_by_query_max_matches: 100_000,
             pool: Arc::new(std::sync::OnceLock::new()),
             poll_interval: Duration::from_secs(2),
             traffic: Arc::new(traffic::Traffic::default()),
             startup_registry: None,
+            attempt_root: None,
         }
     }
 
@@ -1775,6 +1861,10 @@ pub(crate) mod tests {
             workers: std::sync::Mutex::new(Vec::new()),
             registration_gate: Mutex::new(()),
             suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+            retired_identities: std::sync::Mutex::new(BTreeSet::new()),
+            snapshot_contexts: std::sync::Mutex::new(Vec::new()),
+            retirements: std::sync::Mutex::new(BTreeMap::new()),
+            remote_put_tracking_complete: true,
         };
         assert!(
             log.confirm_task(&manager, &task.id).await.is_err(),
@@ -1794,6 +1884,10 @@ pub(crate) mod tests {
             workers: std::sync::Mutex::new(Vec::new()),
             registration_gate: Mutex::new(()),
             suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+            retired_identities: std::sync::Mutex::new(BTreeSet::new()),
+            snapshot_contexts: std::sync::Mutex::new(Vec::new()),
+            retirements: std::sync::Mutex::new(BTreeMap::new()),
+            remote_put_tracking_complete: true,
         })
     }
 
@@ -1991,14 +2085,19 @@ pub(crate) mod tests {
                 promotion_slots_lost: 0,
                 takeover_slot: None,
                 applied_at_ms: 0,
+                max_task_number: 0,
                 requires_legacy_reconcile: false,
             }),
             confirmed: AtomicU64::new(0),
             writable: std::sync::atomic::AtomicBool::new(true),
             apply_gate: Arc::new(Mutex::new(())),
             wake: tokio::sync::Notify::new(),
+            stop_wake: tokio::sync::Notify::new(),
             held: std::sync::Mutex::new(None),
             verified_snapshot: std::sync::Mutex::new(None),
+            task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
 
@@ -2577,6 +2676,10 @@ pub(crate) mod tests {
             indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload)])),
             registration_gate: Mutex::new(()),
             suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+            retired_identities: std::sync::Mutex::new(BTreeSet::new()),
+            snapshot_contexts: std::sync::Mutex::new(Vec::new()),
+            retirements: std::sync::Mutex::new(BTreeMap::new()),
+            remote_put_tracking_complete: true,
             workers: std::sync::Mutex::new(Vec::new()),
         };
         let mut bound = manager.get_task(&task.id).unwrap();
@@ -2639,6 +2742,10 @@ pub(crate) mod tests {
             indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload.clone())])),
             registration_gate: Mutex::new(()),
             suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+            retired_identities: std::sync::Mutex::new(BTreeSet::new()),
+            snapshot_contexts: std::sync::Mutex::new(Vec::new()),
+            retirements: std::sync::Mutex::new(BTreeMap::new()),
+            remote_put_tracking_complete: true,
             workers: std::sync::Mutex::new(Vec::new()),
         };
         let mut bound = manager.get_task(&task.id).unwrap();
@@ -2791,5 +2898,626 @@ pub(crate) mod tests {
             .unwrap();
         crate::index::oplog::write_committed_seq(&path, 1).unwrap();
         assert_eq!(oplog.read_committed_bounded(0, 16).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_lock_recovery_survives_cancelled_http_waiter() {
+        use crate::index::manager::publication;
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(cfg).await.unwrap();
+        manager.get_or_load("docs").unwrap();
+        let log = Arc::clone(manager.ha_log().unwrap());
+        let context = log.index_context("docs").unwrap();
+        let pin = context.pin(&manager, &log).unwrap();
+        let generation = context.upload.generation;
+        let owner = Arc::clone(&manager);
+        let recover = Arc::clone(&log);
+        let waiter = tokio::spawn(async move {
+            recover
+                .recover_client_writer_lock(&owner, "docs", generation)
+                .await
+        });
+        let target = publication::PublicationTarget::new("docs").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !publication::publication_admission_is_fenced(root.path(), &target) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.loaded_tenant_ids(), vec!["docs"]);
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        drop(pin);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !manager.loaded_tenant_ids().is_empty()
+                || publication::publication_admission_is_fenced(root.path(), &target)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        manager.get_or_load("docs").unwrap();
+        assert_eq!(manager.loaded_tenant_ids(), vec!["docs"]);
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_lock_recovery_does_not_quiesce_a_different_generation() {
+        use crate::index::manager::publication;
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(cfg).await.unwrap();
+        manager.get_or_load("docs").unwrap();
+        let log = manager.ha_log().unwrap();
+        let context = log.index_context("docs").unwrap();
+        let workers = context.upload.workers.lock().unwrap().len();
+        assert!(matches!(
+            log.recover_client_writer_lock(&manager, "docs", uuid::Uuid::new_v4())
+                .await,
+            Err(FlapjackError::WriteAckTimeout)
+        ));
+        assert_eq!(manager.loaded_tenant_ids(), vec!["docs"]);
+        assert_eq!(context.upload.workers.lock().unwrap().len(), workers);
+        let target = publication::PublicationTarget::new("docs").unwrap();
+        assert!(!publication::publication_admission_is_fenced(
+            root.path(),
+            &target
+        ));
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_lock_recovery_retires_completed_worker_handles() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(cfg).await.unwrap();
+        let log = manager.ha_log().unwrap();
+        let context = log.index_context("docs").unwrap();
+        let original_workers = context.upload.workers.lock().unwrap().len();
+        for _ in 0..3 {
+            manager.get_or_load("docs").unwrap();
+            assert!(matches!(
+                log.recover_client_writer_lock(&manager, "docs", context.upload.generation)
+                    .await,
+                Err(FlapjackError::IndexPaused(_))
+            ));
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            context.upload.workers.lock().unwrap().len() <= original_workers + 1,
+            "completed recovery handles must not accumulate on each failed write"
+        );
+        manager.graceful_shutdown().await;
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_startup_replays_deferred_metadata_before_runtime_ha_installation() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        manager.enable_ha_log(cfg).await.unwrap();
+        assert!(manager
+            .ha_log()
+            .unwrap()
+            .promote(&manager, "docs", 1)
+            .await
+            .unwrap());
+        let receipt = manager.append_ha_metadata_row("docs","task_docs_unacknowledged","save_rule",
+            serde_json::json!({"objectID":"deferred","consequence":{"userData":{"marker":"must-replay"}}}),None).await.unwrap();
+        assert_eq!(
+            manager
+                .get_oplog("docs")
+                .unwrap()
+                .committed_seq()
+                .unwrap()
+                .unwrap_or(0),
+            0
+        );
+        assert!(!root.path().join("docs/rules.json").exists());
+        drop(receipt);
+        manager.graceful_shutdown().await;
+        drop(manager);
+        let reopened = IndexManager::new(root.path());
+        assert!(
+            reopened.ha_log().is_none(),
+            "reproduce the real startup before runtime installation"
+        );
+        reopened.get_or_load("docs").unwrap();
+        assert_eq!(
+            reopened.get_oplog("docs").unwrap().committed_seq().unwrap(),
+            Some(1)
+        );
+        let rules =
+            crate::index::rules::RuleStore::load(&root.path().join("docs/rules.json")).unwrap();
+        assert_eq!(
+            rules.get("deferred").unwrap().consequence.user_data,
+            Some(serde_json::json!({"marker":"must-replay"}))
+        );
+        reopened.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slice4_evicted_committed_settings_task_cannot_be_reported_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let settings = crate::index::settings::IndexSettings {
+            hits_per_page: 7,
+            ..Default::default()
+        };
+        let payload = serde_json::to_value(&settings).unwrap();
+        let mut receipt = manager
+            .append_ha_metadata_row(
+                "docs",
+                "task_docs_completed",
+                "settings",
+                payload.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let row = receipt.read_entry().unwrap();
+        crate::index::ha_log::metadata::Plan::prepare(
+            &root.path().join("docs"),
+            "settings",
+            &payload,
+        )
+        .unwrap()
+        .apply(&manager, "docs")
+        .unwrap();
+        receipt.commit_effect().unwrap();
+        drop(receipt);
+        let mut completed = TaskInfo::new("task_docs_completed".into(), 100, 1);
+        completed.status = TaskStatus::Succeeded;
+        completed.committed_oplog_seqs = Some(Arc::from([row.seq]));
+        manager.insert_task_for_test(completed.clone());
+        let mut client = TaskInfo::new("task_docs_client".into(), 101, 1);
+        client.status = TaskStatus::Processing;
+        manager.insert_task_for_test(client.clone());
+        manager
+            .finish_ha_settings_locally(
+                &completed.id,
+                &client.id,
+                std::future::ready(Err(FlapjackError::Io("later worker failure".into()))),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.get_task(&client.id).unwrap().committed_oplog_seqs,
+            completed.committed_oplog_seqs,
+            "a worker error cannot override a completed row certificate"
+        );
+        manager.insert_task_for_test(client.clone());
+        manager.evict_old_tasks("docs", 0);
+        assert!(
+            manager.get_task(&completed.id).is_err(),
+            "fixture must evict the terminal task"
+        );
+        assert_eq!(
+            manager.get_oplog("docs").unwrap().committed_seq().unwrap(),
+            Some(row.seq)
+        );
+        assert_eq!(
+            crate::index::settings::IndexSettings::load(root.path().join("docs/settings.json"))
+                .unwrap()
+                .hits_per_page,
+            7
+        );
+        assert!(manager.finish_ha_settings_locally(&completed.id,&client.id,std::future::pending(),None).await.is_ok(),
+            "a missing terminal task after its committed row must not turn client completion into Failed");
+        assert!(!matches!(
+            manager.get_task(&client.id).unwrap().status,
+            TaskStatus::Failed(_)
+        ));
+        manager.graceful_shutdown().await;
+    }
+    #[tokio::test]
+    async fn slice4_processing_settings_worker_exit_holds_only_its_captured_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        let cfg = config("http://127.0.0.1:1");
+        let original = HaIndexContext {
+            upload: Arc::new(pending_upload(&cfg)),
+        };
+        let replacement = HaIndexContext {
+            upload: Arc::new(pending_upload(&cfg)),
+        };
+        for (numeric, context) in [(100, &replacement), (102, &original)] {
+            let mut source = TaskInfo::new(format!("task_docs_source_{numeric}"), numeric, 1);
+            source.status = TaskStatus::Processing;
+            source.ha_registration_generation = Some(original.generation());
+            let client = TaskInfo::new(format!("task_docs_client_{numeric}"), numeric + 1, 1);
+            manager.insert_task_for_test(source.clone());
+            manager.insert_task_for_test(client.clone());
+            manager
+                .finish_ha_settings_locally(
+                    &source.id,
+                    &client.id,
+                    std::future::ready(Err(FlapjackError::Io("worker panicked".into()))),
+                    Some(context),
+                )
+                .await
+                .unwrap();
+            let settled = manager.get_task(&source.id).unwrap();
+            assert_eq!(settled.status, TaskStatus::Succeeded);
+            assert!(settled.committed_oplog_seqs.is_none());
+            assert!(manager
+                .get_task(&client.id)
+                .unwrap()
+                .committed_oplog_seqs
+                .is_none());
+            assert!(replacement.upload.held.lock().unwrap().is_none());
+        }
+        assert!(original.upload.held.lock().unwrap().is_some());
+        manager.graceful_shutdown().await;
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_a4_deferred_clear_reopens_before_runtime_ha_installation() {
+        let _credentials = Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        manager
+            .add_documents_durable(
+                "docs",
+                vec![Document::from_json(
+                    &serde_json::json!({"objectID":"old","marker":"before-clear"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        let settings = crate::index::settings::IndexSettings {
+            hits_per_page: 7,
+            ..Default::default()
+        };
+        settings
+            .save(root.path().join("docs/settings.json"))
+            .unwrap();
+        metadata::Plan::prepare(
+            &root.path().join("docs"),
+            "save_rule",
+            &serde_json::json!({"objectID":"kept-rule","consequence":{}}),
+        )
+        .unwrap()
+        .apply(&manager, "docs")
+        .unwrap();
+        metadata::Plan::prepare(&root.path().join("docs"), "save_synonym",
+            &serde_json::json!({"objectID":"kept-synonym","type":"synonym","synonyms":["oak","tree"]})).unwrap().apply(&manager,"docs").unwrap();
+        std::fs::create_dir_all(root.path().join("docs/vectors")).unwrap();
+        std::fs::write(
+            root.path().join("docs/vectors/old-record-data"),
+            b"must be cleared",
+        )
+        .unwrap();
+        // This row has synced, but its effect/watermark has not. No clear was acknowledged.
+        let mut receipt = manager
+            .append_ha_metadata_row(
+                "docs",
+                "task_docs_unacknowledged",
+                "clear_index",
+                serde_json::json!({"index_name":"docs"}),
+                None,
+            )
+            .await
+            .unwrap();
+        let sequence = receipt.read_entry().unwrap().seq;
+        drop(receipt);
+        // Startup has durable HA evidence before the runtime owner is installed.
+        std::fs::write(root.path().join("docs").join(STATE_FILE), b"{}").unwrap();
+        manager.graceful_shutdown().await;
+        drop(manager);
+        let reopened = IndexManager::new(root.path());
+        assert!(reopened.ha_log().is_none());
+        reopened.get_or_load("docs").unwrap();
+        assert!(
+            reopened.get_document("docs", "old").unwrap().is_none(),
+            "a synced clear_index row must clear documents before advancing its watermark"
+        );
+        assert_eq!(
+            reopened.get_oplog("docs").unwrap().committed_seq().unwrap(),
+            Some(sequence)
+        );
+        assert_eq!(
+            crate::index::settings::IndexSettings::load(root.path().join("docs/settings.json"))
+                .unwrap()
+                .hits_per_page,
+            7
+        );
+        assert!(
+            crate::index::rules::RuleStore::load(&root.path().join("docs/rules.json"))
+                .unwrap()
+                .get("kept-rule")
+                .is_some()
+        );
+        assert!(root.path().join("docs/synonyms.json").is_file());
+        assert!(!root.path().join("docs/vectors").exists());
+        assert!(root.path().join("docs/oplog").is_dir());
+        assert!(crate::index::version_store::VersionStore::database_path(
+            &root.path().join("docs")
+        )
+        .is_file());
+        reopened.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_a4_resolved_partial_upsert_replays_twice_without_incrementing_again() {
+        let _credentials = Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let row = OpLogEntry {
+            seq: 1,
+            timestamp_ms: 1,
+            node_id: "fixture".into(),
+            tenant_id: "docs".into(),
+            op_type: "upsert".into(),
+            payload: serde_json::json!({"objectID":"one","body":{"_id":"one","counter":2}}),
+        };
+        manager
+            .replay_ha_entries("docs", std::slice::from_ref(&row))
+            .await
+            .unwrap();
+        manager
+            .replay_ha_entries("docs", std::slice::from_ref(&row))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .get_document("docs", "one")
+                .unwrap()
+                .unwrap()
+                .to_json()["counter"]
+                .as_f64(),
+            Some(2.0)
+        );
+        assert_eq!(
+            manager
+                .get_oplog("docs")
+                .unwrap()
+                .read_since(0)
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.graceful_shutdown().await;
+    }
+    #[cfg(feature = "vector-search")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_a4_live_clear_removes_vectors_and_later_write_reopens_cleanly() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        // Manual vectors are indexed only for configured embedders. Provision
+        // this userProvided schema before enabling HA; clear must preserve it.
+        crate::index::settings::IndexSettings {
+            embedders: Some(
+                serde_json::from_value(serde_json::json!({
+                    "default":{"source":"userProvided","dimensions":3}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+        .save(root.path().join("docs/settings.json"))
+        .unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        cfg.ack_timeout = Duration::from_secs(5);
+        manager.enable_ha_log(cfg).await.unwrap();
+        assert!(manager
+            .ha_log()
+            .unwrap()
+            .promote(&manager, "docs", 1)
+            .await
+            .unwrap());
+        manager
+            .add_documents_durable(
+                "docs",
+                vec![Document::from_json(&serde_json::json!({
+                    "objectID":"old","marker":"before-clear","_vectors":{"default":[1.0,0.0,0.0]}
+                }))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        assert!(manager
+            .get_vector_index("docs")
+            .unwrap()
+            .read()
+            .unwrap()
+            .get("old")
+            .unwrap()
+            .is_some());
+        let clear = manager
+            .enqueue_ha_metadata(
+                "docs",
+                "clear_index",
+                serde_json::json!({"index_name":"docs"}),
+            )
+            .unwrap();
+        manager.wait_for_write_durable(&clear.id).await.unwrap();
+        assert!(manager.get_document("docs", "old").unwrap().is_none());
+        assert!(manager.get_vector_index("docs").is_none());
+        assert!(!root.path().join("docs/vectors").exists());
+        manager
+            .add_documents_durable(
+                "docs",
+                vec![Document::from_json(&serde_json::json!({
+                    "objectID":"new","marker":"after-clear","_vectors":{"default":[0.0,1.0,0.0]}
+                }))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        let vectors = manager.get_vector_index("docs").unwrap();
+        assert!(vectors.read().unwrap().get("old").unwrap().is_none());
+        assert!(vectors.read().unwrap().get("new").unwrap().is_some());
+        manager.graceful_shutdown().await;
+        drop(manager);
+        let reopened = IndexManager::new(root.path());
+        reopened.get_or_load("docs").unwrap();
+        assert!(reopened.get_document("docs", "old").unwrap().is_none());
+        assert!(reopened.get_document("docs", "new").unwrap().is_some());
+        let vectors = reopened.get_vector_index("docs").unwrap();
+        assert!(vectors.read().unwrap().get("old").unwrap().is_none());
+        assert!(vectors.read().unwrap().get("new").unwrap().is_some());
+        reopened.graceful_shutdown().await;
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_a5_no_row_task_is_published_on_its_issuing_engine() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        cfg.ack_timeout = Duration::from_secs(5);
+        manager.enable_ha_log(cfg).await.unwrap();
+        let log = manager.ha_log().unwrap();
+        assert!(log.promote(&manager, "docs", 1).await.unwrap());
+        let before = log
+            .index_upload("docs")
+            .unwrap()
+            .journal
+            .lock()
+            .await
+            .cursor
+            .clone();
+        let task = manager.make_noop_task("docs").unwrap();
+        let client = manager
+            .ha_client_task(Some("docs"), &task.numeric_id.to_string())
+            .unwrap();
+        assert!(log.task_published(&client).unwrap());
+        assert_eq!(client.committed_oplog_seqs.as_deref(), Some(&[][..]));
+        assert_eq!(
+            log.index_upload("docs")
+                .unwrap()
+                .journal
+                .lock()
+                .await
+                .cursor,
+            before
+        );
+        manager.graceful_shutdown().await;
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn slice4_a5_counter_after_replay_and_promotion_exceeds_observed_numbers() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let original_root = tempfile::tempdir().unwrap();
+        let original = IndexManager::new(original_root.path());
+        original.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        cfg.ack_timeout = Duration::from_secs(5);
+        original.enable_ha_log(cfg.clone()).await.unwrap();
+        assert!(original
+            .ha_log()
+            .unwrap()
+            .promote(&original, "docs", 1)
+            .await
+            .unwrap());
+        let (cursor, writer) = {
+            let upload = original.ha_log().unwrap().index_upload("docs").unwrap();
+            let journal = upload.journal.lock().await;
+            (journal.cursor.clone(), journal.leadership.writer_id.clone())
+        };
+        original.graceful_shutdown().await;
+        drop(original);
+        // A replayed number can exceed this process's start-time seed. The
+        // encoded frame is tolerated by old readers, so the baseline test
+        // exercises the real allocator defect instead of failing to compile.
+        let observed = chrono::Utc::now().timestamp_millis() + 600_000;
+        let entry = OpLogEntry {
+            seq: 1,
+            timestamp_ms: 1,
+            node_id: "fixture".into(),
+            tenant_id: "docs".into(),
+            op_type: "upsert".into(),
+            payload: serde_json::json!({
+                "objectID":"future", "body":{"objectID":"future","marker":"replayed"},
+                "_flapjack_ha_task":{"number":observed,"ordinal":0,"total":1,"eligible":true}
+            }),
+        };
+        let object =
+            LogObject::new("docs", "unique-docs", &cursor, vec![entry], &writer, 1).unwrap();
+        cfg.create(
+            &log_key("unique-docs", object.slot),
+            &serde_json::to_vec(&object).unwrap(),
+        )
+        .await
+        .unwrap();
+        let next_root = tempfile::tempdir().unwrap();
+        let next = IndexManager::new(next_root.path());
+        next.create_tenant("docs").unwrap();
+        next.enable_ha_log(cfg).await.unwrap();
+        assert!(next
+            .ha_log()
+            .unwrap()
+            .promote(&next, "docs", 2)
+            .await
+            .unwrap());
+        let request_started = chrono::Utc::now().timestamp_millis();
+        let task = next
+            .add_documents_durable(
+                "docs",
+                vec![Document::from_json(&serde_json::json!({
+                    "objectID":"after", "marker":"accepted"
+                }))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            task.numeric_id > observed,
+            "new writer reused the replayed numeric range: {} <= {}",
+            task.numeric_id,
+            observed
+        );
+        assert!(task.numeric_id >= request_started);
+        assert!(next.get_document("docs", "future").unwrap().is_some());
+        next.graceful_shutdown().await;
     }
 }

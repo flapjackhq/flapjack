@@ -39,9 +39,25 @@ pub async fn get_task(
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
 ) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
-    let task = state.manager.get_task(&task_id)?;
+    let task = if state.manager.ha_log().is_some() {
+        state.manager.ha_client_task(None, &task_id)?
+    } else {
+        state.manager.get_task(&task_id)?
+    };
     trace_delete_term_observation(&task);
-    Ok(Json(map_task_status_to_algolia(&task.status)?))
+    let published = state
+        .manager
+        .ha_log()
+        .map(|log| log.task_published(&task))
+        .transpose()?;
+    let mut result = map_task_status_to_algolia(&task.status)?;
+    if let Some(published) = published {
+        if !published {
+            result.status = "notPublished".into();
+            result.pending_task = true;
+        }
+    }
+    Ok(Json(result))
 }
 
 /// Get task status for a specific index
@@ -71,10 +87,14 @@ pub async fn get_task_for_index(
         format!("task_{}_{}", index_name, task_id)
     };
 
-    let task = state
-        .manager
-        .get_task(&full_task_id)
-        .or_else(|_| state.manager.get_task(&task_id))?;
+    let task = if state.manager.ha_log().is_some() {
+        state.manager.ha_client_task(Some(&index_name), &task_id)?
+    } else {
+        state
+            .manager
+            .get_task(&full_task_id)
+            .or_else(|_| state.manager.get_task(&task_id))?
+    };
 
     // Validate the task belongs to this index.
     // Task IDs have the format "task_{index_name}_{uuid}", so check that
@@ -86,7 +106,19 @@ pub async fn get_task_for_index(
     }
 
     trace_delete_term_observation(&task);
-    Ok(Json(map_task_status_to_algolia(&task.status)?))
+    let published = state
+        .manager
+        .ha_log()
+        .map(|log| log.task_published(&task))
+        .transpose()?;
+    let mut result = map_task_status_to_algolia(&task.status)?;
+    if let Some(published) = published {
+        if !published {
+            result.status = "notPublished".into();
+            result.pending_task = true;
+        }
+    }
+    Ok(Json(result))
 }
 
 fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {

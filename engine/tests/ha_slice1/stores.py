@@ -88,13 +88,29 @@ class LocalStore:
     def __init__(self, endpoint, run_prefix):
         self.endpoint = endpoint.rstrip("/")
         self.run_prefix = safe_prefix(run_prefix)
+        # SeaweedFS allocates a collection's volumes per bucket. A bucket per
+        # test exhausts its volume slots before the full suite finishes. Match
+        # real-S3 mode: one run bucket, with independent per-case prefixes.
+        self.bucket = "ha-proof-" + hashlib.sha256(run_prefix.encode()).hexdigest()[:16]
+        self._bucket_created = False
+        self._bucket_lock = threading.Lock()
 
     def case(self, name):
-        bucket = "ha-proof-" + hashlib.sha256(name.encode()).hexdigest()[:16]
-        status, _, _ = self.request("/" + bucket, "PUT")
+        with self._bucket_lock:
+            if not self._bucket_created:
+                status, _, _ = self.request("/" + self.bucket, "PUT")
+                if status != 200:
+                    raise RuntimeError("local bucket creation failed")
+                self._bucket_created = True
+        return self.bucket, self.run_prefix + "/" + name
+
+    def isolated_bucket_case(self, name):
+        """Explicit local-only extra bucket for cross-bucket protocol proofs."""
+        bucket = "ha-proof-" + hashlib.sha256((self.run_prefix+"/bucket/"+name).encode()).hexdigest()[:16]
+        status, _, _ = self.request("/"+bucket,"PUT")
         if status != 200:
-            raise RuntimeError("local bucket creation failed")
-        return bucket, self.run_prefix + "/" + name
+            raise RuntimeError("local alternate bucket creation failed")
+        return bucket,self.run_prefix+"/"+name
 
     def request(self, path, method="GET", body=None, headers=None):
         return request(self.endpoint + path, method, body, headers)

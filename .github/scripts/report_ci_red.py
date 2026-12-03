@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 SOURCES = (
     ('gridl-dev/flapjack_dev', 'private-ci.yml'),
+    ('gridl-dev/flapjack_dev', 'advisories.yml'),
     ('flapjackhq/flapjack', 'ci.yml'),
     ('flapjackhq/flapjack', 'nightly.yml'),
     ('flapjackhq/flapjack', 'union.yml'),

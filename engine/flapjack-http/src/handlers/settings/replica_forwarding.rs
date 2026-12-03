@@ -10,6 +10,7 @@ pub(super) async fn forward_settings_to_replicas(
     primary_settings: &IndexSettings,
     attributes_for_faceting_provided: bool,
     query_languages_provided: bool,
+    index_languages_provided: bool,
 ) -> Result<(), crate::error_response::HandlerError> {
     use flapjack::index::replica::parse_replica_entry;
 
@@ -34,17 +35,18 @@ pub(super) async fn forward_settings_to_replicas(
             &mut replica_settings,
             attributes_for_faceting_provided,
             query_languages_provided,
+            index_languages_provided,
         );
 
         replica_settings.primary = preserved_primary;
         replica_settings.replicas = preserved_replicas;
 
-        if super::faceting_configuration_changed(&previous, &replica_settings)
+        if super::document_indexing_settings_changed(&previous, &replica_settings)
             && settings_path
                 .parent()
                 .is_some_and(|dir| dir.join("meta.json").exists())
         {
-            super::rebuild_documents_for_updated_faceting(state, &replica_name, &replica_settings)
+            super::rebuild_documents_for_updated_settings(state, &replica_name, &replica_settings)
                 .await?;
         }
         replica_settings.save(&settings_path)?;
@@ -60,6 +62,7 @@ fn apply_forwarded_primary_fields(
     replica_settings: &mut IndexSettings,
     attributes_for_faceting_provided: bool,
     query_languages_provided: bool,
+    index_languages_provided: bool,
 ) {
     if let Some(searchable_attributes) = &primary_settings.searchable_attributes {
         replica_settings.searchable_attributes = Some(searchable_attributes.clone());
@@ -96,6 +99,9 @@ fn apply_forwarded_primary_fields(
     }
     if query_languages_provided {
         replica_settings.query_languages = primary_settings.query_languages.clone();
+    }
+    if index_languages_provided {
+        replica_settings.index_languages = primary_settings.index_languages.clone();
     }
     if let Some(numeric_attributes_for_filtering) =
         &primary_settings.numeric_attributes_for_filtering

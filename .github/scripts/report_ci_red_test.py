@@ -65,3 +65,90 @@ class BeadsReportingTest(unittest.TestCase):
         import subprocess
         with self.assertRaises(subprocess.CalledProcessError):
             self.invoke([], failing_create=True)
+
+
+class AdvisoryReportingTest(unittest.TestCase):
+    def test_consecutive_red_advisory_hours_create_one_bead(self):
+        from unittest import mock
+        import report_ci_red as reporter
+        repo, workflow = 'gridl-dev/flapjack_dev', 'advisories.yml'
+        # Replay the vulnerable version through the real npm policy owner before
+        # feeding its failure to the existing scheduled-run reporting path.
+        import json
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            report = fixture / 'audit.json'
+            report.write_text(json.dumps({
+                'auditReportVersion': 2,
+                'vulnerabilities': {'react-router': {
+                    'name': 'react-router', 'version': '6.30.4', 'severity': 'high',
+                    'via': [{'url': 'https://github.com/advisories/GHSA-x8j4-g9rr-8j87',
+                             'severity': 'high'}],
+                }},
+                'metadata': {'vulnerabilities': {
+                    'info': 0, 'low': 0, 'moderate': 0, 'high': 1, 'critical': 0, 'total': 1,
+                }},
+            }))
+            npm = fixture / 'npm'
+            npm.write_text('#!/bin/sh\ncat "$AUDIT_FIXTURE"\nexit 1\n')
+            npm.chmod(0o755)
+            gate = subprocess.run(
+                ['bash', str(root / 'engine/dashboard/scripts/audit_gate.sh'), directory],
+                env=dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'],
+                         AUDIT_FIXTURE=str(report)), capture_output=True, text=True,
+            )
+        self.assertEqual(gate.returncode, 1, gate.stdout + gate.stderr)
+        self.assertIn('high=1', gate.stdout + gate.stderr)
+        issues, created = [], []
+        hour = ['2026-12-02T16:47:00Z']
+
+        def read(args):
+            if args[0] == 'bd':
+                return issues
+            if args[1] == 'pr':
+                return []
+            if args[args.index('--workflow') + 1] != workflow:
+                return []
+            run_id = 47 if hour[0].endswith('16:47:00Z') else 48
+            return [dict(run(date=hour[0]), name='Dependency advisories',
+                         databaseId=run_id,
+                         url=f'https://github.com/gridl-dev/flapjack_dev/actions/runs/{run_id}',
+                         event='schedule')]
+
+        def create(args, **kwargs):
+            created.append(args)
+            issues.append(dict(status='open', labels=args[args.index('--labels') + 1].split(',')))
+
+        # Exercise the actual source registry: missing advisories.yml must fail.
+        with mock.patch.object(reporter, 'read_json', side_effect=read), \
+             mock.patch.object(reporter.subprocess, 'check_output', return_value='current\n'), \
+             mock.patch.object(reporter.subprocess, 'run', side_effect=create):
+            reporter.main()
+            hour[0] = '2026-12-02T17:47:00Z'
+            reporter.main()
+        self.assertEqual(len(created), 1)
+        self.assertIn(label_for(repo, workflow, 'main'), issues[0]['labels'])
+        self.assertEqual(created[0][created[0].index('--external-ref') + 1],
+                         'https://github.com/gridl-dev/flapjack_dev/actions/runs/47')
+
+
+class PrivateAdvisoryGuardTest(unittest.TestCase):
+    def test_every_advisory_job_is_guarded_from_the_public_mirror(self):
+        import re
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / '.github/workflows/advisories.yml').read_text()
+        jobs = workflow.split('\njobs:\n', 1)[1]
+        blocks = re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', jobs,
+                            re.MULTILINE | re.DOTALL)
+        self.assertTrue(blocks, 'the workflow must contain advisory jobs')
+        for name, block in blocks:
+            with self.subTest(job=name):
+                guard = re.search(r'^    if: (.+)$', block, re.MULTILINE)
+                self.assertIsNotNone(guard, 'publicly mirrored job must have a repository guard')
+                self.assertEqual(guard.group(1), "github.repository == 'gridl-dev/flapjack_dev'")
