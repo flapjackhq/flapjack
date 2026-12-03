@@ -23,6 +23,8 @@ pub fn is_metadata(operation: &str) -> bool {
     matches!(
         operation,
         "settings"
+            | "replace_stage"
+            | "replace_commit"
             | "clear_index"
             | "save_rule"
             | "save_rules"
@@ -37,12 +39,28 @@ pub fn is_metadata(operation: &str) -> bool {
 
 pub(crate) enum Plan {
     Clear,
+    ReplaceStage(super::replace_stage::Stage),
+    ReplaceCommit(super::replace_commit::Commit),
     Settings(Box<IndexSettings>),
     Rules(RuleStore),
     Synonyms(SynonymStore),
 }
 
 impl Plan {
+    pub(crate) fn prior_stage_sequence(&self, path: &Path, replay: bool) -> Result<Option<u64>> {
+        match (self, replay) {
+            (Self::ReplaceCommit(commit), false) => match commit.admission(path)? {
+                super::replace_stage::Admission::Append => Ok(None),
+                super::replace_stage::Admission::Duplicate(sequence) => Ok(Some(sequence)),
+            },
+            (Self::ReplaceStage(stage), false) => match stage.admission(path)? {
+                super::replace_stage::Admission::Append => Ok(None),
+                super::replace_stage::Admission::Duplicate(sequence) => Ok(Some(sequence)),
+            },
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn prepare(
         path: &Path,
         operation: &str,
@@ -55,16 +73,33 @@ impl Plan {
                 .ok_or_else(|| invalid("metadata delete has no objectID"))
         };
         Ok(match operation {
+            "replace_stage" => {
+                let stage: super::replace_stage::Stage = serde_json::from_value(payload.clone())?;
+                stage.validate()?;
+                Self::ReplaceStage(stage)
+            }
+            "replace_commit" => {
+                let commit: super::replace_commit::Commit =
+                    serde_json::from_value(payload.clone())?;
+                commit.validate()?;
+                Self::ReplaceCommit(commit)
+            }
             "clear_index" => Self::Clear,
             "settings" => {
                 let settings: IndexSettings = serde_json::from_value(payload.clone())?;
-                if settings.replicas.is_some() || settings.primary.is_some() {
+                if settings.primary.is_some() {
                     return Err(invalid("replica settings are unavailable on HA indexes"));
                 }
                 settings
                     .validate_embedders()
                     .map_err(FlapjackError::InvalidQuery)?;
-                Self::Settings(Box::new(settings))
+                let primary = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| invalid("invalid primary path"))?;
+                Self::Settings(Box::new(super::replica_views::normalize_settings(
+                    primary, settings,
+                )?))
             }
             "save_rule" | "save_rules" | "delete_rule" | "clear_rules" => {
                 let file = path.join("rules.json");
@@ -134,11 +169,14 @@ impl Plan {
     pub(crate) fn apply(&self, manager: &IndexManager, tenant: &str) -> Result<()> {
         let path = manager.base_path.join(tenant);
         match self {
-            Self::Clear => return Err(invalid("clear requires the ordered document writer")),
+            Self::Clear | Self::ReplaceCommit(_) => {
+                return Err(invalid("operation requires the ordered document writer"))
+            }
+            Self::ReplaceStage(_) => {
+                return Err(invalid("replacement stage requires row coordinates"))
+            }
             Self::Settings(settings) => {
-                settings.save(path.join("settings.json"))?;
-                manager.invalidate_settings_cache(tenant);
-                manager.invalidate_facet_cache(tenant);
+                manager.apply_ha_replica_settings(tenant, settings)?;
             }
             Self::Rules(store) => {
                 store.save(&path.join("rules.json"))?;
@@ -150,6 +188,18 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn apply_entry(
+        &self,
+        manager: &IndexManager,
+        tenant: &str,
+        sequence: u64,
+    ) -> Result<()> {
+        match self {
+            Self::ReplaceStage(stage) => stage.apply_at(&manager.base_path.join(tenant), sequence),
+            _ => self.apply(manager, tenant),
+        }
     }
 }
 

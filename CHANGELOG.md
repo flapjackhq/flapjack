@@ -7,6 +7,28 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.26] - 2026-12-03
+
+### Added
+
+- Support sorted standard replicas on HA indexes as views over their primary's records, with ordered settings and independently preserved sort settings.
+- Stage replacement records durably and publish them together through a single HA replace-commit operation on writers, followers and fresh-folder restores.
+
+### Fixed
+
+- Start the lazy write worker when settings, rules, synonyms or clear is the first operation on an empty registered or promoted HA index.
+- Keep HA snapshot write pauses limited to stable file staging; hash downloads while streaming and validate/install restores in one archive pass.
+- Bound crawler transport-test readiness by observing early request completion.
+
+### Changed
+
+- Require successful full post-merge private CI before rendering a public candidate. Publish verified Linux release artifacts before other platforms.
+- All HA functionality remains behind `FLAPJACK_HA_S3_LOG`, disabled by default. Existing ordinary indexes require no migration; no deployment is included.
+
+### Known limitations
+
+- Replacement commits on indexes with embedders do not populate vectors until the records are saved again. Mixed-version replication is not guaranteed.
+
 ## [1.0.25] - 2026-12-02
 
 ### Fixed

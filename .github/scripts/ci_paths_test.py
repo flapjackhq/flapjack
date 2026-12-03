@@ -103,7 +103,7 @@ class PublicAggregateTest(unittest.TestCase):
         block = workflow.read_text().split('  public-candidate-gate:\n', 1)[1]
         script = textwrap.dedent(block.split("          python3 - <<'PY'\n", 1)[1].rsplit('          PY', 1)[0])
         env = dict(os.environ, NEEDS_JSON=json.dumps(results), RUST_NEEDED=rust,
-                   ACTUAL_REPOSITORY=repository, ACTUAL_REF=ref)
+                   ACTUAL_REPOSITORY=repository, ACTUAL_EVENT="push", ACTUAL_REF=ref, GITHUB_OUTPUT=os.devnull)
         return subprocess.run(['python3', '-c', script], env=env, capture_output=True, text=True).returncode
 
     def test_success_and_explicit_docs_skip(self):

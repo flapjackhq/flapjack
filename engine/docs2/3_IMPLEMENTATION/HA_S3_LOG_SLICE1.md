@@ -374,17 +374,17 @@ admission into success and do not cancel the queued remainder of a request.
 
 Publication sidecars, numbered log identity, immutable pending bytes, conditional
 creation, uncertainty settlement, checkpoint coordinates and fresh-folder replay
-are unchanged by the history port. The write block still includes tree copying
-and archive creation; shortening it requires pinning a consistent generation of
-immutable segments and safe copies/reflinks of mutable SQLite/oplog metadata.
+are unchanged by the history port. Slice 4 freezes managed immutable segments
+and independent copies of mutable SQLite/oplog metadata under that boundary,
+then reopens writes before archive creation.
 
 ## Shared changes that also execute with the flag off
 
-* IndexManager carries an empty HA OnceLock when off.
+* IndexManager carries empty HA and lazy replica-namespace OnceLocks when off.
 * Router/startup/admission/wait/export helpers check that empty owner or the flag
   and then follow the existing non-HA path. Snapshot timeout selection falls back
   to the original request timeout. No HA uploader, HA store request, restore,
-  temporary-file cleanup, replica refusal or snapshot-key refusal runs off.
+  temporary-file cleanup, HA replica policy or snapshot-key refusal runs off.
   HTTP document writes check the same empty owner before creating/loading a tenant.
 * OpLog open/retraction gathers per-segment sequence bounds in its existing scan;
   append/retraction maintain those bounds and the log has a bounded-reader cursor.
@@ -416,7 +416,8 @@ A document write refused before admission because its identity is unconfigured
 or held returns a plain 403, without the ambiguous-write header. Already admitted
 writes whose confirmation deadline expires retain the ambiguous 503 contract.
 Snapshots use an independent upload budget. Their response reports export,
-upload and write-quiesce milliseconds; write admission reopens before upload.
+upload and write-quiesce milliseconds; write admission reopens after staging,
+before compression and upload.
 
 With the flag off, the additional atomic trim ceiling is initialized to zero
 and the optional copy pin to None. Oplog open and snapshot staging check the
@@ -517,8 +518,9 @@ generation answers 404. The global worker waits for local completion only;
 one index's blocked uploads cannot block another's settings publication.
 Rules and synonyms retain confirmation before a successful reply.
 
-Settings mentioning `replicas`, `primary` or `embedders`, including explicit
-null, receive 409 with `This operation is not available on a high-availability index`.
+Standard `replicas` are accepted as HA views, as described below. Settings
+mentioning `primary` or `embedders`, including explicit null, and `virtual()`
+replica names receive 409 with `This operation is not available on a high-availability index`.
 Other settings preserve existing embedder configuration. HA metadata reads load
 the existing atomic files instead of using the legacy settings/rule/synonym
 caches, preventing an old concurrent reader from resurrecting a value after
@@ -527,8 +529,8 @@ settings/resource behavior remain unchanged with the switch off.
 
 The new HA row types are `settings`, `save_rule`, `save_rules`, `delete_rule`,
 `clear_rules`, `save_synonym`, `save_synonyms`, `delete_synonym` and
-`clear_synonyms`. They are unreleased: the first engine release containing this
-change writes them only with HA enabled; no release version is assigned here.
+`clear_synonyms`. Their first public emitter is v1.0.25, and they are written
+only with HA enabled.
 An older engine meeting an unknown type still holds that index. Snapshot notes
 retain their existing strict schema.
 
@@ -613,3 +615,169 @@ registry readers may refuse the upgraded registry; ordinary indexes are unaffect
 No snapshot-note fields are added. The new row task annotation is an optional
 payload field, read by this slice; older readers cannot reconstruct its client
 status. All HA behavior remains behind `FLAPJACK_HA_S3_LOG`, off by default.
+
+## Slice 4: stage HA snapshots before compression
+
+The HA snapshot boundary still drains local writes, waits for their exact log
+position, and writes the embedded checkpoint. While that boundary is held, the
+engine stages a frozen tree on the data volume. It hard-links only immutable
+Tantivy files named in `.managed.json`, excluding `meta.json` and the managed
+list itself. The oplog and version database are always byte-copied; other files
+are copied too. Any link error falls back to an independent copy. Temporary
+names and listed files that have disappeared are skipped, and symlinks are
+refused. The shared recursive copy used by ordinary snapshots and publication
+is unchanged.
+
+The same blocking owner releases the write-refusing guard immediately after
+staging. Compression, validation, hashing and upload use the frozen tree while
+new writes can be confirmed. The pause still includes draining writes, waiting
+for a native merge and copying mutable files; it is not a live-writer capture.
+`write_quiesce_ms` records that actual guard window, while `snapshot_export_ms`
+also includes compression and validation. Local measurements are not a promise
+about another filesystem or server.
+
+The whole-operation snapshot lifetime introduced for retirement remains active
+through archiving, upload and publication. A retired identity is checked before
+the archive create and before its note create. Plain removal can still finish a
+captured snapshot in its original namespace. Startup also removes owned
+`.tmp-ha-verify-` orphans, using the existing exact temporary-name filter. No log
+object, snapshot-note field, default switch or ordinary snapshot path changes.
+
+## One-pass HA restore
+
+HA restore hashes the chunks as they are downloaded and checks that digest
+against the snapshot note before extraction. Extraction reads the compressed
+archive once, checks each entry's path and type before unpacking it into an
+owned staging tree, and finishes the gzip stream so its trailer is checked.
+Directory permissions are applied after their children, as in the existing tar
+importer. Only a fully checked, synced tree is renamed into an absent or empty
+destination; an existing non-empty destination is refused.
+
+This removes the separate archive-file hash read and validation re-decode from
+HA installation. Snapshot-note fields, compression and encryption formats are
+unchanged. The shared header predicate is factored without changing its checks
+or errors, so ordinary byte-based exports and imports keep their existing behavior. Existing
+HA background downloads retain the no-hash API. No ordinary customer path or
+switch default changes.
+
+## Standard HA replica views (E2)
+
+With `FLAPJACK_HA_S3_LOG=1`, standard names in a primary's `replicas`
+settings create settings-only views of its records. Each view begins with the
+primary's complete settings. The primary's single logged settings row and
+settings file carry the authoritative view settings in the private
+`_flapjack_ha_replicas` map. This field is omitted from public settings responses
+and is absent from ordinary settings files. No public settings schema changes.
+
+Derived sibling folders contain only `settings.json` with a `primary` link.
+They are rebuilt on settings application, replay, registration, restore and
+startup, and removed when detached or when their primary is removed or retired.
+A view has no records, log identity or snapshot of its own. Listing reports it
+as a standard replica, with the primary's record count. Searching redirects to
+that primary's reader with the view's query settings; index-time settings do
+not reindex its shared records. Rules and synonyms belong to the primary.
+`virtual()` replicas, primary-field changes and embedder changes remain refused.
+An existing physical index or registered primary cannot be claimed as a view.
+
+With HA off, ordinary replica behavior is unchanged. Shared `IndexSettings`
+gains an absent-by-default optional private map and public-response redaction;
+the manager gains a lazily allocated HA namespace lock. No new switch or default.
+
+## HA replica settings and reads (E3)
+
+A settings mutation addressed to a standard HA view is admitted and logged
+through its primary's registration. It changes the view's entry in the complete
+primary settings map in one `settings` row. `forwardToReplicas=true` on a primary
+merges the supplied non-topology settings into every view in that same row.
+Native indexing settings on a view are stored but do not reindex shared records.
+An HA view cannot itself have replicas. Primary/embedder changes and `virtual()`
+names remain refused.
+
+Settings keep A3's asynchronous acknowledgement: wait for the returned task to
+be `published` before relying on a newly created replica or its settings. Task
+polling under an existing view's name resolves only to that view's primary and
+uses its original row/generation certificate, including replay after promotion.
+It cannot look up another primary's task. Fresh-folder startup keeps the primary's
+existing memory-only task-history policy, including possible 404 after snapshot
+or staged restore; a copier resends settings on that response. Record, rule and synonym mutations to
+a view return 400 before any admission or effect. Document/browse/search and
+resource reads resolve to the same primary; the view has no separate records,
+rules or synonyms.
+
+With HA off, settings, task, resource-load and admission helpers take their
+original path after the empty-owner check. There is no new public route, schema,
+switch or default, and ordinary replica behavior is unchanged.
+
+## Atomic replacement staging (E4)
+
+With `FLAPJACK_HA_S3_LOG=1`, the private admin-only
+`POST /internal/ha/replace` stages a part:
+
+```json
+{"tenant_id":"docs","id":"move-opaque-id","part":0,"records":[{"objectID":"one","price":12}]}
+```
+
+The index must be a writable registered primary. IDs are safe ASCII tokens of
+at most 128 bytes; `committed` is reserved. Parts are zero-based and bounded to
+1,000 records and 1 MiB of record JSON. Records need explicit `objectID` or `id`
+values and use the batch path's identity conversion, size and vector checks.
+An empty part is allowed (an empty replacement can stage part zero, then commit
+one part when E5 is present). Staged records do not change searches.
+
+The existing metadata worker checks ordering immediately before append. The next
+part appends one `replace_stage` row; the identical last part reuses its exact row
+and adds none. A different last part, a gap or a new ID starting above zero gives
+409 with no row. A new ID's part zero replaces the old staged set. Each part is
+atomically written at `replace/<id>/<part>`, including its source row sequence,
+before the committed sequence advances. Replay reapplies the written row; these
+files are copied into HA snapshots. A restart after the file write but before the
+watermark repeats the same file effect. There is no snapshot-note change.
+
+A 200 waits for the exact row in the log. The admin route also checks the remote
+tail before replying, including a duplicate that attempts no new conditional PUT;
+a takeover, foreign object, hole or read failure refuses the reply. Normal document
+PUT confirmation retains its existing clean-create behavior. Followers refuse
+staging and change no part file. A 503 is uncertain: resend the identical part,
+not a new index or slot. E5 adds the commit form on this same route.
+
+With HA off, the route is not mounted. Its private admin ACL classification and
+the added operation-name classifier are shared code; ordinary routes emit no such
+row. The reused batch helper changes only widen Rust visibility. No default,
+public settings schema, ordinary record behavior or snapshot format changes.
+
+## Atomic staged replacement commit
+
+The same admin `POST /internal/ha/replace` route accepts exactly one of the
+stage form above or `{"tenant_id":"docs","id":"token","parts":3}`.
+The existing per-index worker validates the active id and complete part count
+before appending one `replace_commit` row. An unknown id or wrong count is 409
+with no row. Repeating the last committed id and its count waits for the original
+row's confirmation, checks the remote tail, and adds no row, including when the
+first call is still queued. That committed id cannot start a new stage.
+
+The effect flushes earlier native writes, deletes all records, and prepares and
+adds staged records in part order before one native commit and reader reload.
+The existing batch preparation rejects individual records; rejected records have
+no delete effect. A later accepted copy of an objectID wins. No per-record log
+rows or vectors are installed for staged records. Settings, rules, synonyms and
+primary-backed replica views stay in place. A save ordered before the commit is
+replaced; one ordered after it remains.
+
+After the native commit, `replace/committed` records the id, source sequence and
+part count. Only after the committed watermark covers it are its part files
+removed. Restart repeats an incomplete effect from the retained files, or cleans
+up a watermark-covered marker. Missing parts stop the index. Stage and commit
+rows share the ordered document recovery pass so one stage cannot erase another
+commit's inputs before that commit is replayed. Snapshots still copy the whole
+folder and need no additional note fields.
+
+HA facet-cache identities include the full generation of the request's captured
+searcher, including its segments and deletes. An older query completing after a
+reader reload can only refill its older generation's cache. A query on a primary
+or sorted view therefore returns coherent old or new records, counts and facets.
+The documented promotion gap can still expose new, old, new, each whole.
+
+This remains behind `FLAPJACK_HA_S3_LOG`, off by default. With it off, facet keys
+construct an absent generation and retain ordinary cache behavior; search checks
+the empty HA owner. The replacement and recovery effects require HA admission.
+No new route, switch, public schema, default or snapshot-note field is added.

@@ -181,7 +181,10 @@ impl IndexManager {
                 .iter()
                 .filter(|entry| {
                     Self::is_document_recovery_op(entry.op_type.as_str())
-                        || (entry.op_type == "clear_index" && self.ha_recovery_enabled(tenant_path))
+                        || (matches!(
+                            entry.op_type.as_str(),
+                            "clear_index" | "replace_stage" | "replace_commit"
+                        ) && self.ha_recovery_enabled(tenant_path))
                 })
                 .cloned()
                 .collect();
@@ -208,6 +211,10 @@ impl IndexManager {
             if !bounded {
                 break;
             }
+        }
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_recovery_enabled(tenant_path) {
+            crate::index::ha_log::replace_commit::cleanup(tenant_path, through)?;
         }
         recovery_permit.mark_recovered()?;
 
@@ -287,13 +294,16 @@ impl IndexManager {
             {
                 // Clear belongs to the document pass; HA settings have already
                 // completed their native rebuild under the recovery permit.
-                if !matches!(entry.op_type.as_str(), "clear_index" | "settings") {
+                if !matches!(
+                    entry.op_type.as_str(),
+                    "clear_index" | "settings" | "replace_stage" | "replace_commit"
+                ) {
                     crate::index::ha_log::metadata::Plan::prepare(
                         tenant_path,
                         &entry.op_type,
                         &entry.payload,
                     )?
-                    .apply(self, tenant_id)?;
+                    .apply_entry(self, tenant_id, entry.seq)?;
                 }
                 continue;
             }
@@ -392,7 +402,10 @@ impl IndexManager {
         context.index.invalidate_searchable_paths_cache();
 
         #[cfg(feature = "s3-snapshots")]
-        if ops.iter().any(|entry| entry.op_type == "clear_index") {
+        if ops
+            .iter()
+            .any(|entry| matches!(entry.op_type.as_str(), "clear_index" | "replace_commit"))
+        {
             // Only HA recovery admits this alias into the document pass. Remove
             // persisted vectors even in a build without vector-search enabled.
             self.clear_ha_record_vectors(context.tenant_id)?;
@@ -427,8 +440,11 @@ impl IndexManager {
         let mut plans = Vec::with_capacity(ops.len());
         let mut planned_versions: HashMap<String, VersionRecord> = HashMap::new();
         for entry in ops {
-            if matches!(entry.op_type.as_str(), "clear" | "clear_index") {
-                if entry.op_type == "clear_index" {
+            if matches!(
+                entry.op_type.as_str(),
+                "clear" | "clear_index" | "replace_stage" | "replace_commit"
+            ) {
+                if matches!(entry.op_type.as_str(), "clear_index" | "replace_commit") {
                     planned_versions.clear();
                 }
                 plans.push(RecoveryDocumentPlan {
@@ -547,6 +563,30 @@ impl IndexManager {
             }
             "clear" | "clear_index" => {
                 context.writer.delete_all_documents()?;
+            }
+            #[cfg(feature = "s3-snapshots")]
+            "replace_stage" => {
+                crate::index::ha_log::metadata::Plan::prepare(
+                    &self.base_path.join(context.tenant_id),
+                    &entry.op_type,
+                    &entry.payload,
+                )?
+                .apply_entry(self, context.tenant_id, entry.seq)?;
+            }
+            #[cfg(feature = "s3-snapshots")]
+            "replace_commit" => {
+                let commit = serde_json::from_value(entry.payload.clone())?;
+                crate::index::write_queue::ha_replace::apply(
+                    context.index,
+                    context.writer,
+                    context.settings,
+                    context.tenant_id,
+                    &self.base_path.join(context.tenant_id),
+                    &commit,
+                    entry.seq,
+                )?;
+                self.invalidate_facet_cache(context.tenant_id);
+                self.clear_ha_record_vectors(context.tenant_id)?;
             }
             _ => {
                 return Err(FlapjackError::Tantivy(format!(
@@ -692,7 +732,7 @@ impl IndexManager {
             "upsert" => Self::recover_vectors_from_upsert(tenant_id, entry, vector_index),
             "delete" => Self::recover_vector_delete(entry, vector_index),
             "clear" => Self::recover_vector_clear(vector_index),
-            "clear_index" if ha_recovery => {
+            "clear_index" | "replace_commit" if ha_recovery => {
                 *vector_index = None;
                 true
             }

@@ -324,7 +324,7 @@ fn validate_operation_body_sizes(
     Ok(())
 }
 
-fn required_object_id<'a>(
+pub(crate) fn required_object_id<'a>(
     body: &'a HashMap<String, serde_json::Value>,
     action: &str,
 ) -> Result<&'a str, FlapjackError> {
@@ -334,7 +334,7 @@ fn required_object_id<'a>(
         .ok_or_else(|| FlapjackError::InvalidQuery(format!("Missing objectID in {}", action)))
 }
 
-fn document_from_body(
+pub(crate) fn document_from_body(
     body: HashMap<String, serde_json::Value>,
     object_id: String,
 ) -> Result<Document, FlapjackError> {

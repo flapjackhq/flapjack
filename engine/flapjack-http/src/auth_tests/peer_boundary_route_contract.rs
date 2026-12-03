@@ -7,9 +7,9 @@
 
 use axum::http::Method;
 
-pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 35;
+pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 36;
 pub(crate) const PEER_ALLOWED_ROUTE_COUNT: usize = 8;
-pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 27;
+pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InternalRouteTier {
@@ -194,6 +194,14 @@ pub(crate) const INTERNAL_ROUTE_CONTRACT: &[InternalRouteRow] = &[
         tier: InternalRouteTier::AdminOnly,
         high_risk_mutation: true,
         rationale: "operator-only permanent promotion intent",
+    },
+    InternalRouteRow {
+        method: Method::POST,
+        mounted_pattern: "/internal/ha/replace",
+        specimen_path: "/internal/ha/replace",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: true,
+        rationale: "stages or commits destination records under operator-only HA authority",
     },
     InternalRouteRow {
         method: Method::POST,

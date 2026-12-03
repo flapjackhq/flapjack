@@ -467,6 +467,12 @@ fn lookup_cached_facets(
         facet_fields,
     )
     .with_max_values_per_facet(opts.max_values_per_facet);
+    #[cfg(feature = "s3-snapshots")]
+    let cache_key = if manager.ha_log().is_some() {
+        cache_key.with_reader_generation(resolved.searcher.generation().clone())
+    } else {
+        cache_key
+    };
     let cached_result = manager.facet_cache.get(&cache_key).and_then(|cached| {
         let (timestamp, count, facets_map, facets_stats, cached_exhaustive_facets) =
             cached.as_ref();

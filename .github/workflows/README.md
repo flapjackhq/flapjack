@@ -7,7 +7,9 @@ This directory contains GitHub Actions workflows that are synced to the public `
 1. **Development (`flapjackhq/flapjack_dev`)**: Actions checks PRs and `main`.
    **Private candidate gate** is the single required check and runs again for
    native merge-queue groups (`strict=false`). Broad Rust tests run on PRs;
-   `main` pushes build their archives to seed caches, outside the queue. The canonical local runner remains:
+   `main` pushes call the complete shared candidate graph after merging,
+   outside the protected queue path. The public-candidate publisher requires
+   that exact main commit's latest complete run to be green. The canonical local runner remains:
    ```bash
    ./engine/s/test --ci
    ```
@@ -23,7 +25,8 @@ This directory contains GitHub Actions workflows that are synced to the public `
 ### ci.yml - Continuous Integration
 
 Runs the same complete job graph on public `main` and trusted
-`public-candidate/**` branches. The stable **Public candidate gate** fails unless
+`public-candidate/**` branches, and through `workflow_call` on every private
+`main` push. The stable **Public candidate gate** fails unless
 every expected job succeeds, so branch protection needs only one durable check
 name.
 
@@ -39,8 +42,12 @@ which reads base-branch code and checks the PR's live state before cancellation.
 - Official Algolia client and InstantSearch contract tests
 
 **Repository Check:**
-`ci.yml` keeps secret-bearing jobs on trusted public pushes. Private PR jobs
-receive only a read-only token. Foreign repositories run neither gate.
+`ci.yml` keeps reference integration jobs on trusted public pushes or the
+explicit private-main call. Its boolean input distinguishes that call from the
+inert direct private push, so each main merge runs the complete graph once.
+Private PRs and merge groups keep their existing checks and read-only test
+permissions. The caller forwards only the two named Algolia reference inputs.
+Foreign repositories run neither gate.
 
 ### private-ci.yml / rust-tests.yml / ci-red.yml
 
@@ -58,8 +65,9 @@ the workflow checks out that revision, runs the full sharded suite and reports
 suite builds nextest archives once per feature lane, then runs four hash shards
 with `--no-fail-fast`. Each lane owns its archive-to-shard dependency, so its
 shards can start while the other lane is still building. Private archives begin
-after path routing, alongside the candidate and Clippy jobs. Main pushes skip
-only shard execution; their builds continue to populate main's caches. Nightly uses the same archive runner for the default
+after path routing, alongside the candidate and Clippy jobs. PRs use the existing private archive calls. Main's shared graph owns both
+archives and their shards, including main cache writes; the legacy private
+calls skip main to avoid duplicate artifact names. Nightly uses the same archive runner for the default
 workspace. Integration-test server binaries travel inside the archive.
 The vector fixture keeps workspace crates unoptimized, matching its original dev
 build, while using the test profile's optimized third-party dependencies. The
@@ -89,6 +97,13 @@ a clean clone of `flapjackhq/flapjack`:
 ```bash
 scripts/publish_public_candidate.sh /path/to/clean/flapjackhq/flapjack
 ```
+
+The publisher first requires the newest exact-source `Private CI` main-push
+run to complete successfully, including its shared **Public candidate gate**
+in the current attempt. Missing, running, failed, cancelled or skipped proof
+refuses before rendering or pushing a public branch. An older green run cannot
+hide a newer red one. `Record red CI` already records failures when `Private CI`
+completes. The protected merge queue keeps its existing fast prerequisites.
 
 The publisher opens or reuses a candidate PR. It never merges, tags, releases,
 or deploys. Merge the reviewed public PR only after **Public candidate gate** is
@@ -125,7 +140,9 @@ for the successful release and its full compatibility gates.
 
 ## Required GitHub Secrets
 
-Set these in the public repo settings (`flapjackhq/flapjack`):
+The public repository (`flapjackhq/flapjack`) and private main caller
+(`flapjackhq/flapjack_dev`) both require these reference integration inputs in
+Actions secrets. Existing fixtures fail closed when they are absent:
 
 - `ALGOLIA_APP_ID` - For integration tests
 - `ALGOLIA_ADMIN_KEY` - For integration tests
@@ -197,3 +214,16 @@ fault-injection feature; no cloud credentials or cloud requests are used. The
 large snapshot proof is explicit and excluded from this routine suite. Check
 this job and the broad Rust shards before merging HA changes, in addition to
 the protected candidate gate.
+
+### Linux-first releases
+
+The Release workflow publishes the tag, notes, and both Linux packages after
+version, exact predecessor compatibility, GHCR credential, and source CI gates
+pass. macOS Intel, macOS ARM, and Windows each use the same build steps as Linux,
+but attach their assets independently after their own build and the Linux release
+succeed. Waiting or failed desktop runners do not delay Linux publication or
+stable Linux image promotion. The workflow remains incomplete/red until every
+platform finishes; inspect the target's attachment job before announcing its
+artifact. Late attachment verifies that the existing tag points at this exact
+source and preserves the published title and notes. A failed attachment can be
+rerun against the same workflow source and version.

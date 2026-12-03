@@ -84,6 +84,19 @@ pub(crate) fn route_policy(method: &Method, path: &str) -> RoutePolicy {
 
 /// Resolves ACL for non-index routes: keys, usage, analytics, personalization, logs,
 /// configs, metrics, internal endpoints, A/B tests, events, and user-token deletion.
+fn ha_control_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
+    if *method == Method::POST && matches!(path, "/internal/ha/promote" | "/internal/ha/replace") {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
+    if matches!(*method, Method::POST | Method::DELETE) && path == "/internal/ha/indexes" {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
+    if *method == Method::GET && path == "/internal/ha/status" {
+        return Some(required("admin", RouteEffect::Read));
+    }
+    None
+}
+
 fn fixed_path_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
     if path == "/1/dashboard/session" {
         return match *method {
@@ -155,14 +168,8 @@ fn fixed_path_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
     if path == "/metrics" {
         return Some(required("admin", RouteEffect::Read));
     }
-    if *method == Method::POST && path == "/internal/ha/promote" {
-        return Some(required("admin", RouteEffect::Mutation));
-    }
-    if matches!(*method, Method::POST | Method::DELETE) && path == "/internal/ha/indexes" {
-        return Some(required("admin", RouteEffect::Mutation));
-    }
-    if *method == Method::GET && path == "/internal/ha/status" {
-        return Some(required("admin", RouteEffect::Read));
+    if let Some(policy) = ha_control_policy(method, path) {
+        return Some(policy);
     }
     if matches!(
         (method, path),

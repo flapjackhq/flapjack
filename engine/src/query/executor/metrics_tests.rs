@@ -125,6 +125,34 @@ fn execute_text_family(
 }
 
 #[test]
+fn field_sort_metadata_preparation_is_attributed_before_collection() {
+    let fixture = build_parity_fixture();
+    let executor = fixture.executor("");
+    let guard = executor.begin_phase_report(
+        fixture.searcher(),
+        super::metrics::QueryExecutionPath::SortFast,
+    );
+    let before = executor.phase_report().prepare_ns;
+    let (documents, total, _) = executor
+        .execute_exact_field_sort(
+            fixture.searcher(),
+            Box::new(AllQuery),
+            vec![("objectID".to_string(), SortOrder::Asc)],
+            (SEARCH_LIMIT, 0),
+            None,
+        )
+        .unwrap();
+    assert_eq!(total, TOTAL_DOCS);
+    assert_eq!(documents.len(), SEARCH_LIMIT);
+    assert!(
+        executor.phase_report().prepare_ns > before,
+        "field metadata and collector construction must be attributed to Prepare"
+    );
+    drop(guard);
+    assert_phase_budget("field_sort_metadata", executor.phase_report(), true, false);
+}
+
+#[test]
 fn cold_query_phase_budget_attributes_count_rank_fetch_and_facet() {
     let fixture = build_parity_fixture();
 

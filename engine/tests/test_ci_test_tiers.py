@@ -269,8 +269,8 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
     texts = topology_texts(root) if texts is None else texts
     ci = texts[".github/workflows/ci.yml"]
     ci_events = _workflow_events(ci)
-    if ci_events != {"push", "workflow_dispatch"}:
-        raise ContractError(f"public CI events must be push-only plus private validation dispatch, found {sorted(ci_events)}")
+    if ci_events != {"push", "workflow_dispatch", "workflow_call"}:
+        raise ContractError(f"public CI events must remain push-only plus private validation dispatch/reuse, found {sorted(ci_events)}")
     branches = _push_branches(ci)
     if branches != ["main", "public-candidate/**"]:
         raise ContractError(
@@ -301,11 +301,13 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
             raise ContractError(f"trusted candidate cancellation is missing: {fragment}")
     jobs = _jobs_from_workflow(ci)
     ci_check = jobs.get("check-repo", "")
+    public_if = re.search(r"^          if (.+)$", ci_check, re.MULTILINE)
+    public_check = public_if[0] if public_if else ""
     if (
         "ACTUAL_REPOSITORY: ${{ github.repository }}" not in ci_check
         or "ACTUAL_EVENT: ${{ github.event_name }}" not in ci_check
-        or '[ "$ACTUAL_EVENT" = "push" ]' not in ci_check
-        or '[ "$ACTUAL_REPOSITORY" = "flapjackhq/flapjack" ]' not in ci_check
+        or '[ "$ACTUAL_EVENT" = "push" ]' not in public_check
+        or '[ "$ACTUAL_REPOSITORY" = "flapjackhq/flapjack" ]' not in public_check
     ):
         raise ContractError("public CI repository identity must be env-bound before shell use")
     gate = jobs.get("public-candidate-gate")
@@ -335,7 +337,7 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
             f"missing={sorted(expected_dependencies - actual_dependencies)} "
             f"unexpected={sorted(actual_dependencies - expected_dependencies)}"
         )
-    if not re.search(r"^    if:\s*always\(\) && github.repository == 'flapjackhq/flapjack' && github.event_name == 'push'\s*$", gate, re.MULTILINE):
+    if "if: always() && ((github.repository == 'flapjackhq/flapjack' && github.event_name == 'push') || (github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.private-main))" not in gate:
         raise ContractError("Public candidate gate must have a job-level if: always()")
     required_gate_fragments = (
         "name: Public candidate gate",
@@ -868,7 +870,7 @@ class TestTierContract(unittest.TestCase):
     def test_aggregate_gate_always_condition_must_remain_job_level(self):
         texts = self.topology_mutation(
             ".github/workflows/ci.yml",
-            "    name: Public candidate gate\n    if: always() && github.repository == 'flapjackhq/flapjack' && github.event_name == 'push'\n",
+            "    name: Public candidate gate\n    if: always() && ((github.repository == 'flapjackhq/flapjack' && github.event_name == 'push') || (github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.private-main))\n",
             "    name: Public candidate gate\n",
         )
         with self.assertRaisesRegex(ContractError, "job-level if: always"):

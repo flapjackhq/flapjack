@@ -40,6 +40,7 @@ pub(crate) async fn scope_guard(
                 | "/1/indexes/:indexName/snapshot"
                 | "/internal/ha/promote"
                 | "/internal/ha/indexes"
+                | "/internal/ha/replace"
         ) | ("PUT" | "DELETE", "/1/indexes/:indexName/:objectID")
             | ("POST" | "PUT", "/1/indexes/:indexName/:objectID/partial")
             | (
@@ -115,6 +116,11 @@ fn invalid(message: impl Into<String>) -> FlapjackError {
 /// manager reopening remains usable for reads and maintenance outside this map.
 pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Result<()> {
     if let Some(log) = manager.ha_log() {
+        if manager.ha_replica_primary(tenant)?.is_some() {
+            return Err(FlapjackError::InvalidQuery(
+                "HA replicas are read-only; write to the primary index".into(),
+            ));
+        }
         log.admit(tenant).map_err(|_| {
             FlapjackError::Forbidden(
                 "HA writes are not configured or are stopped for this index".into(),
@@ -135,46 +141,58 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
     Ok(())
 }
 
-/// HA combined document admissions do not run standard-replica forwarding.
-/// Settings mutations are already refused by scope_guard. Also reject persisted
-/// configurations before serving, including those recovered from a snapshot.
+/// Derived standard views are rebuilt from their primary's complete logged settings.
+/// An unfinished ordinary settings operation cannot cross into HA startup.
 pub(crate) fn reject_replica_configuration(manager: &IndexManager) -> Result<()> {
-    let unsupported = |name: &str| {
-        FlapjackError::InvalidDocument(format!(
-            "HA slice 1 does not support replica configuration on index {name}"
-        ))
-    };
-    // A flag-off linking request may have been acknowledged but not published
-    // when the server stopped. Refuse before restore/replay can create replicas
-    // beneath an HA instance that has already passed its startup policy.
     for record in manager.settings_task_records()? {
         if matches!(
             record.task.status,
             flapjack::TaskStatus::Enqueued | flapjack::TaskStatus::Processing
         ) {
-            return Err(unsupported(&record.tenant));
+            return Err(FlapjackError::InvalidDocument(format!(
+                "HA cannot reopen unfinished ordinary settings on index {}",
+                record.tenant
+            )));
         }
     }
+    let files = ha_settings_files(manager)?;
+    // Prune stale sidecars before validating children, independent of directory order.
+    for (name, settings) in &files {
+        if settings.primary.is_none() {
+            manager.reconcile_ha_replica_views(name)?;
+        }
+    }
+    for (name, settings) in files {
+        if settings.primary.is_some() && manager.base_path.join(&name).exists() {
+            manager.ha_replica_primary(&name)?.ok_or_else(|| {
+                FlapjackError::InvalidDocument(format!(
+                    "HA replica has no canonical primary: {name}"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn ha_settings_files(
+    manager: &IndexManager,
+) -> Result<Vec<(String, flapjack::index::settings::IndexSettings)>> {
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(&manager.base_path)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if flapjack::validate_index_name(name).is_err() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if flapjack::validate_index_name(&name).is_err() {
             continue;
         }
-        let path = entry.path().join("settings.json");
-        if !path.exists() {
-            continue;
-        }
-        let settings = flapjack::index::settings::IndexSettings::load(path)?;
-        if settings.primary.is_some() || settings.replicas.as_ref().is_some_and(|r| !r.is_empty()) {
-            return Err(unsupported(name));
+        let file = entry.path().join("settings.json");
+        if file.is_file() {
+            files.push((name, flapjack::index::settings::IndexSettings::load(file)?));
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 /// Publish only completely restored trees. A crash during replay leaves the
@@ -207,7 +225,8 @@ pub(crate) async fn restore_registered_index(
         &registration.identity,
         Some((log, context, pin)),
     )
-    .await
+    .await?;
+    manager.reconcile_ha_replica_views(&registration.tenant_id)
 }
 
 async fn restore_one_index(
@@ -280,21 +299,21 @@ async fn restore_one_attempt(
         let archive = tempfile::Builder::new()
             .prefix(".tmp-ha-download-")
             .tempfile_in(&manager.base_path)?;
-        snapshot_bytes = config
-            .download_file(&note.snapshot_key, archive.path())
-            .await? as usize;
+        let (downloaded_bytes, digest) = config
+            .download_file_hashed(&note.snapshot_key, archive.path())
+            .await?;
+        snapshot_bytes = downloaded_bytes as usize;
+        if digest != note.snapshot_sha256 {
+            return Err(invalid("snapshot digest mismatch"));
+        }
         snapshot_download_ms = download_started.elapsed().as_secs_f64() * 1000.0;
         let install_started = std::time::Instant::now();
-        let expected = note.snapshot_sha256.clone();
         let destination = staging.path().join(tenant);
         let owner = Arc::clone(&staging);
         let pin = generation.as_ref().map(|(_, _, pin)| pin.clone());
         tokio::task::spawn_blocking(move || {
             let _owner = owner;
             let _pin = pin;
-            if sha256_file(archive.path())? != expected {
-                return Err(invalid("snapshot digest mismatch"));
-            }
             flapjack::index::snapshot::import_ha_from_file(archive.path(), &destination)
         })
         .await
@@ -472,8 +491,8 @@ async fn read_restore_position(
     }
 }
 
-/// A single quiesce guard covers drain, exact log confirmation, manifest write
-/// and byte export. Upload happens after the immutable bytes are complete.
+/// Quiesce through drain, exact log confirmation, checkpoint write and staging.
+/// Compress and upload from immutable input after write admission is reopened.
 pub(crate) async fn snapshot_to_s3(
     manager: &Arc<IndexManager>,
     tenant: &str,
@@ -522,15 +541,19 @@ async fn snapshot_owned_to_s3(
     let (mut note, guard) = log.snapshot_boundary_context(manager, context).await?;
     let export_started = std::time::Instant::now();
     let path = manager.base_path.join(tenant);
-    let archive = tokio::task::spawn_blocking(move || {
-        // Cancelling the HTTP future cannot cancel blocking I/O. Keep admission
-        // closed in that worker until its immutable export has really finished.
-        let _guard = guard;
-        flapjack::index::snapshot::export_ha_to_file(&path)
+    let (archive, write_quiesce_ms) = tokio::task::spawn_blocking(move || {
+        let staged = flapjack::index::snapshot::stage_ha_snapshot(&path)?;
+        // The immutable stage owns every file compression will read. Release
+        // refusal here, in this same blocking owner, before any gzip work.
+        drop(guard);
+        let write_quiesce_ms = quiesce_started.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(any(test, feature = "fault-injection"))]
+        flapjack::index::snapshot::ha_snapshot_checkpoint_for_test("STAGE")?;
+        let archive = staged.archive()?;
+        Ok::<_, FlapjackError>((archive, write_quiesce_ms))
     })
     .await
     .map_err(|e| invalid(e.to_string()))??;
-    let write_quiesce_ms = quiesce_started.elapsed().as_secs_f64() * 1000.0;
     let snapshot_export_ms = export_started.elapsed().as_secs_f64() * 1000.0;
     tracing::info!(
         tenant,
@@ -561,6 +584,13 @@ async fn snapshot_owned_to_s3(
     let barrier = flapjack::index::ha_log::begin_snapshot_upload(manager, context, &key)?;
     config.create_file(&key, archive.path()).await?;
     flapjack::index::ha_log::finish_snapshot_upload(manager, &barrier)?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    tokio::task::spawn_blocking(|| {
+        flapjack::index::snapshot::ha_snapshot_checkpoint_for_test("UPLOAD")
+    })
+    .await
+    .map_err(|error| invalid(error.to_string()))??;
+
     let snapshot_upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
     context.check_not_retired()?;
     let barrier =
@@ -632,7 +662,7 @@ async fn settings_payload_guard(
         .ok()
         .and_then(|value| {
             value.as_object().map(|fields| {
-                ["replicas", "primary", "embedders"]
+                ["primary", "embedders"]
                     .iter()
                     .any(|key| fields.contains_key(*key))
             })

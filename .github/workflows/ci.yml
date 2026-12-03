@@ -1,7 +1,18 @@
 name: CI
 
-# Public mirror release check. Private PRs and the merge queue use private-ci.yml.
+# Shared complete candidate graph. Private main calls it after the fast merge queue.
+# Public main and trusted candidate pushes use the same job owners.
 on:
+  workflow_call:
+    inputs:
+      private-main:
+        type: boolean
+        default: false
+    secrets:
+      ALGOLIA_APP_ID:
+        required: false
+      ALGOLIA_ADMIN_KEY:
+        required: false
   workflow_dispatch:
     inputs:
       source-ref:
@@ -13,9 +24,9 @@ on:
       - main
       - public-candidate/**
 
-# Candidate code receives no repository write capability. Credentialed integration
-# jobs are reached only by trusted candidate branches published from private main,
-# never by pull_request code from an untrusted fork.
+# Candidate jobs retain read-only repository permissions. Reference integration
+# jobs require a trusted mirror push or the private-main call; pull_request and
+# merge_group events never reach this complete graph.
 permissions:
   contents: read
 
@@ -27,11 +38,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Public secret-bearing jobs run only for trusted mirror pushes.
+  # The input distinguishes the private call from this file's inert private push run.
   check-repo:
     runs-on: ubuntu-latest
     outputs:
-      is-public-repo: ${{ steps.check.outputs.is-public-repo }}
+      trusted-candidate: ${{ steps.check.outputs.trusted-candidate }}
       rust-needed: ${{ steps.paths.outputs.rust-needed }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -47,11 +58,17 @@ jobs:
         env:
           ACTUAL_REPOSITORY: ${{ github.repository }}
           ACTUAL_EVENT: ${{ github.event_name }}
+          ACTUAL_REF: ${{ github.ref }}
+          PRIVATE_MAIN: ${{ inputs.private-main }}
         run: |
-          if [ "$ACTUAL_REPOSITORY" = "flapjackhq/flapjack" ] && [ "$ACTUAL_EVENT" = "push" ]; then
-            echo "is-public-repo=true" >> "$GITHUB_OUTPUT"
+          if [ "$ACTUAL_REPOSITORY" = "flapjackhq/flapjack" ] && [ "$ACTUAL_EVENT" = "push" ] &&
+             [[ "$ACTUAL_REF" == refs/heads/main || "$ACTUAL_REF" == refs/heads/public-candidate/* ]]; then
+            echo "trusted-candidate=true" >> "$GITHUB_OUTPUT"
+          elif [ "$ACTUAL_REPOSITORY" = "gridl-dev/flapjack_dev" ] && [ "$ACTUAL_EVENT" = "push" ] &&
+               [ "$ACTUAL_REF" = refs/heads/main ] && [ "$PRIVATE_MAIN" = true ]; then
+            echo "trusted-candidate=true" >> "$GITHUB_OUTPUT"
           else
-            echo "is-public-repo=false" >> "$GITHUB_OUTPUT"
+            echo "trusted-candidate=false" >> "$GITHUB_OUTPUT"
           fi
   # Shape contracts for the release path, and for CI-harness wiring that a browser
   # suite would otherwise only surface hours later. These are pure shell + python3 (no
@@ -64,7 +81,7 @@ jobs:
   release-contracts:
     name: Release contracts
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -77,7 +94,7 @@ jobs:
         run: bash engine/tests/validate_public_ledger_citations_test.sh
 
       - name: Public-ledger citation oracle
-        run: bash engine/tests/validate_public_ledger_citations.sh --mode mirror
+        run: bash engine/tests/validate_public_ledger_citations.sh --mode "${{ github.repository == 'gridl-dev/flapjack_dev' && 'dev-predictive' || 'mirror' }}"
 
       - name: Release workflow structure contract
         run: bash engine/tests/test_release_workflow_structure.sh
@@ -145,7 +162,7 @@ jobs:
   fmt:
     name: Rustfmt
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -175,7 +192,7 @@ jobs:
   clippy:
     name: Clippy
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -224,7 +241,7 @@ jobs:
   rust-tests-fast:
     name: Rust candidate (fast)
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true' && needs.check-repo.outputs.rust-needed == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true' && needs.check-repo.outputs.rust-needed == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: 2
@@ -279,7 +296,7 @@ jobs:
   rust-tests-all:
     name: Rust tests (all)
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true' && needs.check-repo.outputs.rust-needed == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true' && needs.check-repo.outputs.rust-needed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -287,6 +304,7 @@ jobs:
     uses: ./.github/workflows/rust-tests.yml
     with:
       lane: ${{ matrix.lane }}
+      archive-runner: ${{ github.repository == 'gridl-dev/flapjack_dev' && matrix.lane == 'vector' && 'flapjack-archive-8' || 'ubuntu-latest' }}
 
   # ============================================================================
   # BUILD SERVER (shared by client contract tests)
@@ -295,7 +313,7 @@ jobs:
   build-server:
     name: Build server binary
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -341,7 +359,7 @@ jobs:
   integration-smoke:
     name: Integration smoke
     needs: [check-repo, build-server]
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -367,7 +385,7 @@ jobs:
   console:
     name: Svelte console conformance
     needs: [check-repo, build-server]
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -435,7 +453,7 @@ jobs:
   dashboard-unit:
     name: Dashboard unit tests
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -465,7 +483,7 @@ jobs:
   dashboard-build:
     name: Dashboard build
     needs: check-repo
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -504,7 +522,7 @@ jobs:
   dashboard-pages:
     name: Dashboard page tests
     needs: [check-repo, build-server]
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -576,7 +594,7 @@ jobs:
   dashboard-full-e2e:
     name: Dashboard full e2e tests
     needs: [check-repo, build-server]
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -654,7 +672,7 @@ jobs:
   dashboard-integration:
     name: Dashboard integration tests
     needs: [check-repo, build-server]
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -736,7 +754,7 @@ jobs:
   sdk-contract:
     name: SDK contract tests
     needs: [check-repo, build-server]
-    if: needs.check-repo.outputs.is-public-repo == 'true'
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
     runs-on: ubuntu-latest
     env:
       FLAPJACK_ADMIN_KEY: fj_devtestadminkey000000
@@ -825,7 +843,7 @@ jobs:
   # prerequisite, which would make the required check disappear instead of fail.
   public-candidate-gate:
     name: Public candidate gate
-    if: always() && github.repository == 'flapjackhq/flapjack' && github.event_name == 'push'
+    if: always() && ((github.repository == 'flapjackhq/flapjack' && github.event_name == 'push') || (github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.private-main))
     needs:
       - check-repo
       - release-contracts
@@ -849,7 +867,9 @@ jobs:
       - name: Require the trusted repository, branch, and every expected job
         env:
           ACTUAL_REPOSITORY: ${{ github.repository }}
+          ACTUAL_EVENT: ${{ github.event_name }}
           ACTUAL_REF: ${{ github.ref }}
+          PRIVATE_MAIN: ${{ inputs.private-main }}
           NEEDS_JSON: ${{ toJSON(needs) }}
           RUST_NEEDED: ${{ needs.check-repo.outputs.rust-needed }}
         run: |
@@ -859,6 +879,7 @@ jobs:
           import sys
 
           repository = os.environ["ACTUAL_REPOSITORY"]
+          event = os.environ["ACTUAL_EVENT"]
           ref = os.environ["ACTUAL_REF"]
           needs = json.loads(os.environ["NEEDS_JSON"])
           optional_rust = {"rust-tests-fast", "rust-tests-all"} if os.environ["RUST_NEEDED"] == "false" else set()
@@ -868,10 +889,14 @@ jobs:
               if result.get("result") != "success"
               and not (name in optional_rust and result.get("result") == "skipped")
           }
-          trusted_ref = ref == "refs/heads/main" or ref.startswith(
-              "refs/heads/public-candidate/"
+          trusted = (
+              repository == "flapjackhq/flapjack" and event == "push"
+              and (ref == "refs/heads/main" or ref.startswith("refs/heads/public-candidate/"))
+          ) or (
+              repository == "gridl-dev/flapjack_dev" and event == "push"
+              and ref == "refs/heads/main" and os.environ.get("PRIVATE_MAIN") == "true"
           )
-          if repository != "flapjackhq/flapjack" or not trusted_ref or failed:
+          if not trusted or failed:
               print(
                   "Public candidate gate refused: "
                   f"repository={repository!r} ref={ref!r} non_success={failed}",

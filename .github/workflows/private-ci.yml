@@ -220,6 +220,22 @@ jobs:
           path: ${{ runner.temp }}/ha-protocol-evidence
           retention-days: 7
 
+  mirror-candidate:
+    name: Private main candidate checks
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # The shared graph keeps test jobs read-only. Its separate manual-validation
+    # reporter owns status writes and is skipped in this event.
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
+    uses: ./.github/workflows/ci.yml
+    with:
+      private-main: true
+    secrets:
+      ALGOLIA_APP_ID: ${{ secrets.ALGOLIA_APP_ID }}
+      ALGOLIA_ADMIN_KEY: ${{ secrets.ALGOLIA_ADMIN_KEY }}
+
   check:
     name: Private candidate gate
     if: always() && github.repository == 'gridl-dev/flapjack_dev'
@@ -238,7 +254,7 @@ jobs:
 
   rust-all:
     needs: paths
-    if: github.event_name != 'merge_group' && needs.paths.outputs.rust-needed == 'true'
+    if: github.event_name == 'pull_request' && needs.paths.outputs.rust-needed == 'true'
     strategy:
       fail-fast: false
       matrix:

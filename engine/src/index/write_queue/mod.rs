@@ -14,6 +14,8 @@ mod facet_rebuild;
 mod finalization;
 #[cfg(feature = "s3-snapshots")]
 mod ha_metadata;
+#[cfg(feature = "s3-snapshots")]
+pub(crate) mod ha_replace;
 use facet_rebuild::rebuild_facets;
 pub(crate) mod segment_observation;
 mod vectors;

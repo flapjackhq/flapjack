@@ -420,6 +420,8 @@ impl super::IndexManager {
         validate_index_name(tenant_id)?;
         let path = self.base_path.join(tenant_id);
         if !path.exists() {
+            #[cfg(feature = "s3-snapshots")]
+            self.remove_ha_replica_views(tenant_id)?;
             return self.reconcile_absent_tenant_deletion(tenant_id, &path);
         }
 
@@ -428,6 +430,8 @@ impl super::IndexManager {
         // must abort deletion because no safe removal guarantee exists.
         let target = PublicationTarget::new(tenant_id.as_str())?;
         let _quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
+        #[cfg(feature = "s3-snapshots")]
+        self.remove_ha_replica_views(tenant_id)?;
         if let Some(collector) = self.analytics_collector.get() {
             publication::mark_analytics_purge_pending(&self.base_path, &target)?;
             let quarantine = collector

@@ -1286,10 +1286,68 @@ fn spawn_stalled_transport(
     })
 }
 
+// A request may end before its deliberately stalled peer reaches readiness.
+// Keep that outcome visible instead of waiting forever for a notification.
+async fn await_transport_stage<F: std::future::Future + Unpin>(
+    ready: &Notify,
+    request: &mut F,
+) -> Result<(), &'static str> {
+    tokio::select! {
+        biased;
+        _ = ready.notified() => Ok(()),
+        _ = request => Err("request ended before the targeted transport stage"),
+    }
+}
+
+// Setup uses sockets while Tokio's deadline clock is frozen. Bound it with a
+// real-time watchdog, which is cancelled and joined on every normal outcome.
+async fn with_transport_setup_watchdog<T>(
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let (cancel, cancelled) = std::sync::mpsc::channel();
+    let (expired, deadline) = tokio::sync::oneshot::channel();
+    let watchdog = std::thread::spawn(move || {
+        if cancelled.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = expired.send(());
+        }
+    });
+    let result = tokio::select! {
+        result = future => Some(result),
+        _ = deadline => None,
+    };
+    let _ = cancel.send(());
+    watchdog.join().unwrap();
+    result
+}
+
+#[tokio::test]
+async fn crawler_transport_fixture_detects_request_end_before_readiness() {
+    let ready = Notify::new();
+    let mut request = std::future::ready(());
+    let result = tokio::time::timeout(
+        Duration::from_millis(250),
+        await_transport_stage(&ready, &mut request),
+    )
+    .await
+    .expect("a completed request must not leave the fixture waiting for readiness");
+    assert_eq!(
+        result,
+        Err("request ended before the targeted transport stage")
+    );
+}
+
 async fn assert_transport_stall_maps_to_fetch_timeout(stage: TransportStall) {
     let identity = hermetic_tls_identity();
     let (listener, addr) = bind_hermetic_listener().await;
     let ready = Arc::new(Notify::new());
+    tokio::time::pause();
+    // Prevent paused time auto-advancing before the intended socket/TLS stage.
+    // The setup watchdog above is independent of this clock.
+    let clock = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
     let server = spawn_stalled_transport(
         listener,
         identity.acceptor.clone(),
@@ -1325,17 +1383,31 @@ async fn assert_transport_stall_maps_to_fetch_timeout(stage: TransportStall) {
     }
     let target = pinned_test_target(addr, "/stall");
     let guard = CrawlerExecutionGuard::new(CrawlerCancellation::default(), Duration::from_secs(30));
-    let fetch = tokio::spawn(async move { fetcher.fetch(&target, 1024, &guard).await });
-    ready.notified().await;
-    if matches!(stage, TransportStall::ResponseBody) {
-        body_started.notified().await;
+    let mut fetch = tokio::spawn(async move { fetcher.fetch(&target, 1024, &guard).await });
+    let readiness = with_transport_setup_watchdog(async {
+        await_transport_stage(&ready, &mut fetch).await?;
+        if matches!(stage, TransportStall::ResponseBody) {
+            await_transport_stage(&body_started, &mut fetch).await?;
+        }
+        Ok::<_, &'static str>(())
+    })
+    .await;
+    clock.abort();
+    if readiness != Some(Ok(())) {
+        fetch.abort();
+        server.abort();
+        tokio::time::resume();
+        panic!("transport fixture did not reach its targeted stage: {readiness:?}");
     }
-    let result = tokio::time::timeout(Duration::from_millis(250), fetch)
-        .await
+    // Only now advance past the same 20-ms production transport deadline.
+    tokio::time::advance(Duration::from_millis(21)).await;
+    let result = tokio::time::timeout(Duration::from_millis(250), fetch).await;
+    server.abort();
+    tokio::time::resume();
+    let result = result
         .expect("the targeted crawler transport deadline must beat the narrow watchdog")
         .unwrap();
     assert_eq!(result, Err(CrawlerRuntimeErrorCode::FetchTimeout));
-    server.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1369,9 +1441,9 @@ async fn crawler_runtime_monotonic_deadline_prevents_handoff_without_sleep() {
     ));
     assert!(handoff.batches.lock().unwrap().is_empty());
 
-    // Resume real monotonic time for the hermetic socket/TLS probes. Each has
-    // a 250-ms outer watchdog only to turn a removed inner transport
-    // deadline into a deterministic failure rather than a hung test process.
+    // Each socket/TLS probe freezes deadline time until its targeted stage,
+    // then advances past 20 ms. The unchanged 250-ms watchdog still detects a
+    // removed inner deadline; readiness is separately bounded in real time.
     tokio::time::resume();
     assert_transport_stall_maps_to_fetch_timeout(TransportStall::ConnectTls).await;
     assert_transport_stall_maps_to_fetch_timeout(TransportStall::ResponseHeaders).await;

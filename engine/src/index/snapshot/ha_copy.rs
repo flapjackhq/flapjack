@@ -170,3 +170,18 @@ mod tests {
         manager.graceful_shutdown().await;
     }
 }
+
+/// A local fault-build checkpoint; it never runs in an ordinary release build.
+#[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
+pub fn ha_snapshot_checkpoint_for_test(point: &str) -> Result<()> {
+    let key = format!("FLAPJACK_HA_TEST_SNAPSHOT_{point}_GATE");
+    let Some(path) = std::env::var_os(key) else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    std::fs::write(path.with_extension("reached"), point)?;
+    while !path.with_extension("release").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}

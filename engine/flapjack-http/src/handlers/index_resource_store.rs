@@ -106,7 +106,12 @@ pub(crate) fn load_existing_store<S: IndexResourceStore>(
     manager: &IndexManager,
     index_name: &str,
 ) -> Result<Option<S>, FlapjackError> {
-    let path = resource_path::<S>(manager, index_name);
+    let primary = if manager.ha_log().is_some() {
+        manager.ha_replica_primary(index_name)?
+    } else {
+        None
+    };
+    let path = resource_path::<S>(manager, primary.as_deref().unwrap_or(index_name));
     if !path.exists() {
         return Ok(None);
     }

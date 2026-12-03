@@ -142,6 +142,14 @@ fn physical_release_inventory_names(manager: &IndexManager) -> Result<Vec<String
         })?;
     let mut physical = Vec::new();
     for name in names {
+        if manager.ha_log().is_some()
+            && manager
+                .ha_replica_primary(&name)
+                .map_err(|error| format!("release inventory could not classify {name}: {error}"))?
+                .is_some()
+        {
+            continue;
+        }
         let virtual_replica = super::replicas::is_registered_virtual_replica(manager, &name)
             .map_err(|error| format!("release inventory could not classify {name}: {error}"))?;
         if !virtual_replica {

@@ -871,8 +871,8 @@ PY
 
 assert_public_release_matrix_is_closed() {
   local block actual expected
-  if ! block="$(job_block "build")"; then
-    fail "the public release workflow retains exactly its five existing target lanes (could not extract job block)"
+  if ! block="$(for job in build build_macos_intel build_macos_arm build_windows; do job_block "$job"; done)"; then
+    fail "the public release workflow retains exactly its five existing target lanes (could not extract job blocks)"
     return
   fi
   actual="$(sed -nE 's/^[[:space:]]*- target:[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' <<<"$block" | sort)"
@@ -1128,7 +1128,11 @@ assert_contains "$CI_WORKFLOW" '^\s*run: bash engine/tests/test_release_workflow
 assert_contains "$CI_WORKFLOW" '^\s*run: bash engine/tests/test_ghcr_publish_preflight\.sh\s*$' "ci.yml runs the GHCR publish preflight contract"
 assert_contains "$CI_WORKFLOW" '^\s*run: bash engine/tests/build_identity_cross_kat_supervision_test\.sh\s*$' "ci.yml runs the cross passthrough KAT supervision contract"
 assert_contains "$CI_WORKFLOW" '^\s*run: bash engine/tests/validate_public_ledger_citations_test\.sh\s*$' "ci.yml runs the public-ledger citation contract tests"
-assert_contains "$CI_WORKFLOW" '^\s*run: bash engine/tests/validate_public_ledger_citations\.sh --mode mirror\s*$' "ci.yml runs the public-ledger citation oracle in mirror mode"
+if python3 "$REPO_DIR/.github/scripts/private_candidate_parity_test.py" CandidateParity.test_citation_oracle_selects_the_existing_mode_for_each_repository; then
+  pass "ci.yml runs the citation oracle in mirror mode publicly and dev-predictive privately"
+else
+  fail "ci.yml runs the citation oracle in mirror mode publicly and dev-predictive privately"
+fi
 # The assertions above prove release.yml DECLARES the CI-status preflight job. This one
 # proves the preflight's behavioural contract is executed rather than merely present:
 # engine/tests/test_release_ci_status_preflight.sh shipped with REL-12 and was invoked by

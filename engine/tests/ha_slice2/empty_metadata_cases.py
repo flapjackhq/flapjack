@@ -1,0 +1,74 @@
+"""Metadata publication must not require a preceding document write or read."""
+import json
+import time
+from step1_probe import api, request
+
+
+class EmptyMetadataCases:
+    def empty_metadata_first(self, promoted):
+        env = {'FLAPJACK_HA_INDEX_IDENTITIES': None}
+        original = self.engine('empty-original', promote=False, extra_env=env)
+        follower = self.engine('empty-follower', promote=False, extra_env=env)
+        observer = self.engine('empty-observer', promote=False, extra_env=env) if promoted else follower
+        cases = [
+            ('settings', 'PUT', 'settings', {'searchableAttributes': ['title'], 'attributesForFaceting': ['marker'], 'hitsPerPage': 7}, 'settings'),
+            ('rule', 'PUT', 'rules/r', {'objectID': 'r', 'consequence': {'userData': {'marker': 'first'}}}, 'save_rule'),
+            ('rules', 'POST', 'rules/batch', [{'objectID': 'r', 'consequence': {}}], 'save_rules'),
+            ('clear-rules', 'POST', 'rules/clear', {}, 'clear_rules'),
+            ('synonym', 'PUT', 'synonyms/s', {'objectID': 's', 'type': 'synonym', 'synonyms': ['oak', 'tree']}, 'save_synonym'),
+            ('synonyms', 'POST', 'synonyms/batch', [{'objectID': 's', 'type': 'synonym', 'synonyms': ['oak', 'tree']}], 'save_synonyms'),
+            ('clear-synonyms', 'POST', 'synonyms/clear', {}, 'clear_synonyms'),
+            ('clear', 'POST', 'clear', {}, 'clear_index'),
+        ]
+        for name, method, suffix, body, operation in cases:
+            with self.subTest(first_write=name, promoted=promoted):
+                tenant = 'empty-' + name
+                self.identities[tenant] = self.identities['docs'] + '-' + tenant
+                for engine in dict.fromkeys([original, follower, observer]):
+                    code, raw, _ = self.register(engine, self.registration_body(tenant))
+                    self.assertEqual(code, 202, raw)
+                    self.wait_registered(engine, tenant)
+                def promote(engine, number):
+                    code, raw, _ = request(engine.base + '/internal/ha/promote', 'POST',
+                                          {'tenant_id': tenant, 'promotion_number': number}, timeout=180)
+                    self.assertEqual(code, 200, raw)
+                promote(original, 1)
+                if promoted:
+                    promote(follower, 2)
+                writer = follower if promoted else original
+                # No public reads or document writes before this first metadata call.
+                code, raw, _ = request(writer.base + f'/1/indexes/{tenant}/' + suffix, method, body)
+                self.assertEqual(code, 200, raw)
+                task = json.loads(raw)['taskID']
+                for engine in [writer, observer]:
+                    deadline = time.monotonic() + 15
+                    while True:
+                        code, raw, _ = request(engine.base + f'/1/indexes/{tenant}/task/{task}')
+                        self.assertIn(code, (200, 404), raw)
+                        if code == 200 and json.loads(raw)['status'] == 'published':
+                            break
+                        self.assertLess(time.monotonic(), deadline, raw)
+                        time.sleep(.02)
+                    if name == 'settings':
+                        settings = api(engine.base, f'/1/indexes/{tenant}/settings')
+                        for field, value in body.items():
+                            self.assertEqual(settings[field], value)
+                    elif name in ('rule', 'rules'):
+                        self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/rules/r')['objectID'], 'r')
+                    elif name in ('synonym', 'synonyms'):
+                        self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/synonyms/s')['synonyms'], ['oak', 'tree'])
+                    elif name == 'clear-rules':
+                        self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/rules/search', 'POST', {})['hits'], [])
+                    elif name == 'clear-synonyms':
+                        self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/synonyms/search', 'POST', {})['hits'], [])
+                    self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/query', 'POST', {'query': ''})['nbHits'], 0)
+                rows = [row for log in self.logs(tenant) for row in log['entries']]
+                self.assertEqual([row['op_type'] for row in rows], [operation])
+        self.measurements['empty_metadata_promoted' if promoted else 'empty_metadata_registered'] = {
+            'independent_first_write_routes': len(cases), 'documents': 0, 'task_published_on_writer_and_follower': True}
+
+    def test_ha_empty_registered_index_metadata_first_publishes_without_documents(self):
+        self.empty_metadata_first(False)
+
+    def test_ha_empty_promoted_index_metadata_first_publishes_without_documents(self):
+        self.empty_metadata_first(True)
