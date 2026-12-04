@@ -41,6 +41,7 @@ impl IndexUpload {
             writable: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::Mutex::new(None),
             verified_snapshot: std::sync::Mutex::new(None),
+            snapshot_archive_size: Default::default(),
             apply_gate: Arc::new(Mutex::new(())),
             wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),
@@ -150,6 +151,7 @@ impl HaLog {
         // remote confirmation raised the journal's task maximum. Those rows
         // remain beyond the confirmed cursor until upload/snapshot retention.
         if let Some(oplog) = manager.get_existing_oplog(tenant)? {
+            oplog.enable_ha_append_checks()?;
             let mut through = journal.cursor.source_seq;
             while through < oplog.current_seq() {
                 let entries = oplog.read_recovery_bounded(through, MAX_ENTRIES_BYTES)?;

@@ -1,0 +1,9 @@
+$served_hostname {
+  reverse_proxy 127.0.0.1:7700 {
+    header_down -X-Fjcloud-Engine-Unreached
+  }
+  handle_errors {
+    @dial vars_regexp {err.message} "^dial tcp 127[.]0[.]0[.]1:7700: "
+    header @dial X-Fjcloud-Engine-Unreached dial
+  }
+}

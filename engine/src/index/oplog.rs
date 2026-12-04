@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[cfg(feature = "s3-snapshots")]
+#[path = "oplog_ha.rs"]
+mod ha_append;
+
 #[cfg(test)]
 type CommittedSnapshotHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
@@ -281,6 +285,12 @@ pub struct OpLog {
     #[cfg(feature = "s3-snapshots")]
     ha_trim_limit: AtomicU64,
     #[cfg(feature = "s3-snapshots")]
+    ha_upload_ceiling: AtomicU64,
+    #[cfg(feature = "s3-snapshots")]
+    ha_append_checks: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    row_syncs: AtomicU64,
+    #[cfg(feature = "s3-snapshots")]
     ha_copy_gate: Option<std::sync::Arc<Mutex<()>>>,
     segment: Mutex<ActiveSegment>,
     // Segment IDs are not sequence numbers. This small in-memory index is
@@ -331,7 +341,11 @@ pub(crate) struct OpLogFinalizationPermit {
 }
 
 impl OpLogFinalizationPermit {
-    pub(crate) fn advance_committed_seq(&self, requested: u64) -> crate::error::Result<u64> {
+    pub(crate) fn advance_committed_seq(
+        &self,
+        requested: u64,
+        applied: impl IntoIterator<Item = u64>,
+    ) -> crate::error::Result<u64> {
         if self.recovery {
             return Err(OpLog::recovery_required_error());
         }
@@ -341,10 +355,21 @@ impl OpLogFinalizationPermit {
         let existing = self.oplog.committed_seq()?.unwrap_or(0);
         let current = self.oplog.current_seq();
         if existing > current || requested > current {
+            #[cfg(feature = "s3-snapshots")]
+            if self.oplog.ha_append_checks_enabled() {
+                self.oplog.recovery_required.store(true, Ordering::Release);
+            }
             return Err(crate::error::FlapjackError::Io(format!(
                 "committed watermark cannot advance beyond oplog tail {current} (existing={existing}, requested={requested})"
             )));
         }
+        #[cfg(feature = "s3-snapshots")]
+        if self.oplog.ha_append_checks_enabled() {
+            self.oplog
+                .check_applied_span(existing, requested, applied)?;
+        }
+        #[cfg(not(feature = "s3-snapshots"))]
+        let _ = applied;
         let committed = existing.max(requested);
         #[cfg(any(test, feature = "fault-injection"))]
         crate::index::write_queue::inject_finalization_fault(
@@ -352,6 +377,10 @@ impl OpLogFinalizationPermit {
             crate::index::write_queue::FinalizationFaultPoint::BeforeCommittedSeqPublication,
         )?;
         write_committed_seq(tenant_path, committed)?;
+        #[cfg(feature = "s3-snapshots")]
+        if self.oplog.ha_append_checks_enabled() {
+            self.oplog.raise_ha_upload_ceiling(committed)?;
+        }
         Ok(committed)
     }
 
@@ -393,6 +422,20 @@ impl OpLogFinalizationPermit {
             return Err(crate::error::FlapjackError::Io(format!(
                 "oplog recovery is incomplete: tail={current}, committed_seq={committed}"
             )));
+        }
+        #[cfg(feature = "s3-snapshots")]
+        if self.oplog.ha_append_checks_enabled() {
+            if self
+                .oplog
+                .segment
+                .lock()
+                .unwrap()
+                .recovery_failure
+                .is_some()
+            {
+                return Err(OpLog::recovery_required_error());
+            }
+            self.oplog.raise_ha_upload_ceiling(current)?;
         }
         self.safe = true;
         self.oplog.recovery_required.store(false, Ordering::Release);
@@ -939,6 +982,15 @@ impl OpLog {
             #[cfg(feature = "s3-snapshots")]
             ha_trim_limit: AtomicU64::new(0),
             #[cfg(feature = "s3-snapshots")]
+            ha_upload_ceiling: AtomicU64::new(committed_seq.unwrap_or(0).min(max_seq)),
+            #[cfg(feature = "s3-snapshots")]
+            ha_append_checks: std::sync::atomic::AtomicBool::new(
+                ha_copy_gate.is_some()
+                    && tenant_path.join(crate::index::ha_log::STATE_FILE).is_file(),
+            ),
+            #[cfg(test)]
+            row_syncs: AtomicU64::new(0),
+            #[cfg(feature = "s3-snapshots")]
             ha_copy_gate: ha_copy_gate.clone(),
             segment: Mutex::new(ActiveSegment {
                 writer: BufWriter::new(file),
@@ -1197,6 +1249,10 @@ impl OpLog {
         run_after_batch_sequence_snapshot_hook_for_test();
         let ops: Vec<_> = ops.into_iter().collect();
         if ops.is_empty() {
+            #[cfg(feature = "s3-snapshots")]
+            if self.ha_append_checks_enabled() {
+                self.check_append_allowed(&self.segment.lock().unwrap())?;
+            }
             return Ok(Vec::new());
         }
         let now = std::time::SystemTime::now()
@@ -1204,15 +1260,17 @@ impl OpLog {
             .unwrap()
             .as_millis() as u64;
         let mut seg = self.segment.lock().unwrap();
-        if let Some(error) = &seg.recovery_failure {
-            return Err(crate::error::FlapjackError::Io(error.clone()));
-        }
+        self.check_append_allowed(&seg)?;
         let recovery = if task_id.is_none() && durability == AppendDurability::Synced {
-            Some(self.begin_taskless_append(&mut seg)?)
+            match self.begin_taskless_append(&mut seg) {
+                Ok(intent) => Some(intent),
+                Err(error) => return self.finish_failed_append(&mut seg, None, error),
+            }
         } else {
             None
         };
-        let append_result = self.append_entries_locked(&mut seg, task_id, ops, now, durability);
+        let append_result =
+            self.append_entries_locked(&mut seg, task_id, ops, now, durability, self.current_seq());
         let (receipts, last_seq) = match append_result {
             Ok(result) => result,
             Err(error) => return self.finish_failed_append(&mut seg, recovery, error),
@@ -1254,9 +1312,9 @@ impl OpLog {
         ops: Vec<OpLogOperation>,
         now: u64,
         durability: AppendDurability,
+        mut last_seq: u64,
     ) -> crate::error::Result<(Vec<OpLogReceipt>, u64)> {
         let mut receipts = Vec::with_capacity(ops.len());
-        let mut last_seq = self.current_seq.load(Ordering::SeqCst);
         for op in ops {
             last_seq += 1;
             let effect_digest = operation_effect_digest(&op.op_type, &op.payload);
@@ -1318,7 +1376,7 @@ impl OpLog {
                     seg.writer
                         .get_mut()
                         .write_all(&line.as_bytes()[..line.len() / 2])?;
-                    seg.writer.get_ref().sync_all()?;
+                    self.sync_row_segment(seg)?;
                     crate::index::write_queue::inject_finalization_fault(
                         &self.tenant_id,
                         crate::index::write_queue::FinalizationFaultPoint::DuringTasklessOplogAppendAfterPartialWrite,
@@ -1343,7 +1401,7 @@ impl OpLog {
                 // hazard without slowing ordinary fault-injection builds.
                 seg.writer.flush()?;
                 if task_id.is_some() {
-                    seg.writer.get_ref().sync_all()?;
+                    self.sync_row_segment(seg)?;
                 }
                 return Err(injected_error);
             }
@@ -1366,7 +1424,7 @@ impl OpLog {
             )?;
         }
         if durability == AppendDurability::Synced {
-            seg.writer.get_ref().sync_all()?;
+            self.sync_row_segment(seg)?;
         }
         Ok((receipts, last_seq))
     }
@@ -1418,7 +1476,45 @@ impl OpLog {
         Ok(intent)
     }
 
+    fn check_append_allowed(&self, segment: &ActiveSegment) -> crate::error::Result<()> {
+        if let Some(error) = &segment.recovery_failure {
+            return Err(crate::error::FlapjackError::Io(error.clone()));
+        }
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_append_checks_enabled() && self.recovery_required.load(Ordering::Acquire) {
+            return Err(Self::recovery_required_error());
+        }
+        Ok(())
+    }
+
+    fn sync_row_segment(&self, segment: &ActiveSegment) -> crate::error::Result<()> {
+        segment.writer.get_ref().sync_all()?;
+        #[cfg(test)]
+        self.row_syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn finish_failed_append<T>(
+        &self,
+        segment: &mut ActiveSegment,
+        recovery: Option<TasklessAppendIntent>,
+        append_error: crate::error::FlapjackError,
+    ) -> crate::error::Result<T> {
+        // Keep the existing taskless rollback owner while the pipeline is off.
+        // Even a successful rollback cannot let an HA worker append past an
+        // uncertain failure without reopening and proving the durable suffix.
+        let result = self.finish_failed_append_inner(segment, recovery, append_error);
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_append_checks_enabled() {
+            if let Err(error) = &result {
+                segment.recovery_failure = Some(error.to_string());
+                self.recovery_required.store(true, Ordering::Release);
+            }
+        }
+        result
+    }
+
+    fn finish_failed_append_inner<T>(
         &self,
         segment: &mut ActiveSegment,
         recovery: Option<TasklessAppendIntent>,
@@ -1623,6 +1719,19 @@ impl OpLog {
             .store(segment_max_bytes, Ordering::Relaxed);
     }
 
+    /// The single published bound for both uploader work detection and reads.
+    /// The durable watermark may lead the in-memory publication briefly.
+    pub(crate) fn committed_read_ceiling(&self) -> crate::error::Result<u64> {
+        let committed = self.committed_seq()?.unwrap_or(0).min(self.current_seq());
+        #[cfg(feature = "s3-snapshots")]
+        let committed = if self.ha_append_checks_enabled() {
+            committed.min(self.ha_upload_ceiling())
+        } else {
+            committed
+        };
+        Ok(committed)
+    }
+
     /// HA-only bounded committed suffix. Older segments are skipped by their
     /// actual maximum sequence, not their filename. The cursor also remembers
     /// a byte offset for successive reads of the active segment. At most one
@@ -1685,7 +1794,7 @@ impl OpLog {
     ) -> crate::error::Result<Vec<OpLogEntry>> {
         segment.writer.flush()?;
         let committed = if committed_only {
-            self.committed_seq()?.unwrap_or(0).min(self.current_seq())
+            self.committed_read_ceiling()?
         } else {
             self.current_seq()
         };

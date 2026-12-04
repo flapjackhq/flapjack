@@ -18,6 +18,44 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def check_crash_snapshot_archive(self, *, committed=46, cursor=44, response_contents=46, response_cursor=44, slot=8, response_slot=8):
+        import ast, tarfile
+        source=Path(__file__).with_name('http_proof.py')
+        tree=ast.parse(source.read_text(),filename=str(source))
+        proof=next(node for node in tree.body if isinstance(node,ast.ClassDef) and node.name=='Proof')
+        method=next(node for node in proof.body if isinstance(node,ast.FunctionDef) and node.name=='test_1_continuous_writes_sigkill_disk_loss_snapshot_replay')
+        archive=next(node for node in method.body if isinstance(node,ast.With) and isinstance(node.items[0].context_expr,ast.Call) and isinstance(node.items[0].context_expr.func,ast.Attribute) and node.items[0].context_expr.func.attr=='open')
+        data=io.BytesIO()
+        with tarfile.open(fileobj=data,mode='w:gz') as tar:
+            for name,body in [('committed_seq',str(committed).encode()),('ha-snapshot.json',json.dumps({'cursor':{'source_seq':cursor,'slot':slot}}).encode())]:
+                entry=tarfile.TarInfo(name);entry.size=len(body);tar.addfile(entry,io.BytesIO(body))
+        scope={'self':self,'tarfile':tarfile,'io':io,'json':json,'snapshot':data.getvalue(),
+               'snap':{'contents_seq':response_contents,'source_seq':response_cursor,'log_number':response_slot}}
+        # Execute the native crash test's real tar parsing and assertions.
+        exec(compile(ast.Module(body=[archive],type_ignores=[]),str(source),'exec'),scope)
+
+    def test_crash_snapshot_accepts_exact_contents_ahead_of_replay_cursor(self):
+        self.check_crash_snapshot_archive()
+
+    def test_crash_snapshot_accepts_equal_contents_and_cursor(self):
+        self.check_crash_snapshot_archive(committed=44,response_contents=44)
+
+    def test_crash_snapshot_rejects_wrong_contents_position(self):
+        with self.assertRaises(AssertionError):
+            self.check_crash_snapshot_archive(response_contents=45)
+
+    def test_crash_snapshot_rejects_wrong_replay_cursor(self):
+        with self.assertRaises(AssertionError):
+            self.check_crash_snapshot_archive(response_cursor=43)
+
+    def test_crash_snapshot_rejects_cursor_beyond_archived_contents(self):
+        with self.assertRaises(AssertionError):
+            self.check_crash_snapshot_archive(committed=43,response_contents=43)
+
+    def test_crash_snapshot_rejects_wrong_log_slot(self):
+        with self.assertRaises(AssertionError):
+            self.check_crash_snapshot_archive(response_slot=9)
+
     def test_large_confirmed_batch_waits_for_publication_before_returning(self):
         import large
         with patch('large.request', return_value=(200,b'{"taskID":17}',{})), \

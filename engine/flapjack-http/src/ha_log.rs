@@ -705,9 +705,15 @@ pub(crate) async fn metadata_write(
         .manager
         .enqueue_ha_metadata(tenant, operation, payload)?;
     state.manager.wait_for_write_durable(&task.id).await?;
-    Ok(axum::Json(
-        serde_json::json!({"taskID":task.numeric_id,"updatedAt":chrono::Utc::now().to_rfc3339()}),
-    ))
+    let timestamp = if operation == "delete_synonym" {
+        "deletedAt"
+    } else {
+        "updatedAt"
+    };
+    Ok(axum::Json(serde_json::json!({
+        "taskID": task.numeric_id,
+        (timestamp): chrono::Utc::now().to_rfc3339()
+    })))
 }
 
 pub(crate) fn fixed_refusal() -> crate::error_response::HandlerError {

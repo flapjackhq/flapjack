@@ -475,12 +475,16 @@ With HA enabled, scheduled duty exports only when a newer applied log object
 exists and one configured limit is reached:
 
 - `FLAPJACK_HA_SNAPSHOT_MAX_OBJECTS`: more than 5,000 objects by default.
-- `FLAPJACK_HA_SNAPSHOT_MAX_BYTES`: more than 67,108,864 encoded log-object bytes
-  by default (64 MiB).
+- `FLAPJACK_HA_SNAPSHOT_MAX_BYTES`: the minimum encoded log-object byte threshold
+  since the latest snapshot, 67,108,864 bytes by default (64 MiB). The byte rule
+  fires at `max(minimum, FLAPJACK_HA_SNAPSHOT_LOG_RATIO * latest archive bytes)`.
+- `FLAPJACK_HA_SNAPSHOT_LOG_RATIO`: positive finite multiplier, 1 by default.
+  Archive size comes from the snapshot listing and is cached for that immutable
+  key. If the archive is absent from the listing, use the minimum threshold.
 - `FLAPJACK_HA_SNAPSHOT_MAX_AGE_SECS`: 21,600 seconds by default (six hours).
   Age comes from the newest note's immutable key, or this engine's persisted
   registration time when no note exists. Old local registries initialize that
-  time once on upgrade. Each setting must be a positive integer.
+  time once on upgrade. The object, minimum-byte and age limits must be positive integers.
 
 The scheduler interval remains the check cadence, not an unconditional export.
 Manual checkpoints remain available. These settings have no effect with HA off.

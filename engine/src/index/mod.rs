@@ -9,6 +9,7 @@ pub mod memory;
 pub mod memory_observer;
 mod node_id;
 pub mod oplog;
+pub mod partial_update;
 pub mod relevance;
 pub mod replica;
 pub mod rules;
@@ -173,6 +174,8 @@ pub struct SearchOptions<'a> {
     // Core controls
     pub geo: Option<&'a crate::query::geo::GeoParams>,
     pub filter: Option<&'a crate::types::Filter>,
+    /// Mandatory subset of the effective filter, also enforced for promotions.
+    pub forced_filter: Option<&'a crate::types::Filter>,
     pub sort: Option<&'a crate::types::Sort>,
     pub limit: usize,
     pub offset: usize,
@@ -255,6 +258,7 @@ impl<'a> Default for SearchOptions<'a> {
         SearchOptions {
             geo: None,
             filter: None,
+            forced_filter: None,
             sort: None,
             limit: 20,
             offset: 0,

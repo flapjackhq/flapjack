@@ -1,0 +1,627 @@
+use super::*;
+use base64::Engine as _;
+
+const HIDE: &str = "x-flapjack-hide-unretrievable";
+const FORCE: &str = "x-flapjack-forced-filters";
+const APPLIED: &str = "x-flapjack-restrictions-applied";
+
+fn fixture(tmp: &TempDir) -> Arc<AppState> {
+    let state = crate::test_helpers::TestStateBuilder::new(tmp)
+        .with_experiments()
+        .build_shared();
+    state.manager.create_tenant("keys").unwrap();
+    save_index_settings(
+        &state,
+        "keys",
+        &flapjack::index::settings::IndexSettings {
+            searchable_attributes: Some(vec![
+                "title".into(),
+                "secret".into(),
+                "profile.email".into(),
+            ]),
+            attributes_for_faceting: vec![
+                "filterOnly(tenant)".into(),
+                "filterOnly(region)".into(),
+                "searchable(brand)".into(),
+            ],
+            unretrievable_attributes: Some(vec![
+                "secret".into(),
+                "tenant".into(),
+                "brand".into(),
+                "profile.email".into(),
+                "children.email".into(),
+            ]),
+            attributes_to_highlight: Some(vec!["secret".into(), "profile.email".into()]),
+            attributes_to_snippet: Some(vec!["secret:5".into(), "profile.email:5".into()]),
+            ..Default::default()
+        },
+    );
+    state
+}
+
+async fn seed(state: &Arc<AppState>) {
+    let docs = [
+        ("a", "red", "us", "Apple"),
+        ("b", "blue", "us", "Pear"),
+        ("c", "red", "eu", "Apple"),
+    ]
+    .into_iter()
+    .map(|(id, tenant, region, brand)| {
+        let mut doc = Document::from_json(&json!({
+            "objectID":id, "title":"trail", "secret":"hidden trail",
+            "profile":{"email":"private trail", "name":"public trail"},
+            "profile.email":"literal private trail",
+            "children":[{"email":"child private trail", "label":"public child"}]
+        }))
+        .unwrap();
+        for (name, value) in [("tenant", tenant), ("region", region), ("brand", brand)] {
+            doc.fields
+                .insert(name.into(), FieldValue::Facet(value.into()));
+        }
+        doc
+    })
+    .collect();
+    state
+        .manager
+        .add_documents_sync("keys", docs)
+        .await
+        .unwrap();
+}
+
+fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/1/indexes/:indexName/query", post(search))
+        .route("/1/indexes/:indexName", get(search_get))
+        .route("/1/indexes/:indexName/queries", post(batch_search))
+        .route(
+            "/1/indexes/:indexName/browse",
+            post(crate::handlers::browse::browse_index),
+        )
+        .route(
+            "/1/indexes/:indexName/objects",
+            post(crate::handlers::objects::get_objects),
+        )
+        .route(
+            "/1/indexes/:indexName/facets/:facetName/query",
+            post(crate::handlers::facets::search_facet_values),
+        )
+        .route(
+            "/1/indexes/:indexName/facets/:facetName/searchForFacetValues",
+            post(crate::handlers::facets::search_facet_values),
+        )
+        .route(
+            "/1/indexes/:indexName/:objectID",
+            get(crate::handlers::objects::get_object),
+        )
+        .with_state(state)
+}
+
+async fn call(
+    app: &Router,
+    path: &str,
+    body: Option<Value>,
+    headers: &[(&str, String)],
+) -> axum::response::Response {
+    let mut builder = Request::builder()
+        .method(if body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        })
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, value);
+    }
+    let mut request = builder
+        .body(
+            body.map(|v| Body::from(v.to_string()))
+                .unwrap_or_else(Body::empty),
+        )
+        .unwrap();
+    request.extensions_mut().insert(crate::auth::ApiKey {
+        hash: "fixture".into(),
+        salt: "fixture".into(),
+        hmac_key: None,
+        created_at: 0,
+        acl: vec!["search".into(), "seeUnretrievableAttributes".into()],
+        description: String::new(),
+        indexes: Vec::new(),
+        max_hits_per_query: 0,
+        max_queries_per_ip_per_hour: 0,
+        query_parameters: String::new(),
+        referers: Vec::new(),
+        restrict_sources: None,
+        validity: 0,
+    });
+    app.clone().oneshot(request).await.unwrap()
+}
+
+fn forced(filters: &[&str]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(filters).unwrap())
+}
+
+fn ack(response: &axum::response::Response, expected: &str) {
+    ack_headers(response.headers(), expected);
+}
+
+fn ack_headers(headers: &axum::http::HeaderMap, expected: &str) {
+    let values: Vec<_> = headers.get_all(APPLIED).iter().collect();
+    assert_eq!(values.len(), 1, "one acknowledgement header required");
+    assert_eq!(values[0].to_str().unwrap(), expected);
+}
+
+fn records(body: &Value) -> Vec<&Value> {
+    if let Some(hits) = body.get("hits").and_then(Value::as_array) {
+        return hits.iter().collect();
+    }
+    if let Some(results) = body.get("results").and_then(Value::as_array) {
+        return results.iter().flat_map(records).collect();
+    }
+    if body.get("objectID").is_some() {
+        vec![body]
+    } else {
+        Vec::new()
+    }
+}
+
+fn ids(body: &Value) -> Vec<&str> {
+    let mut ids: Vec<_> = records(body)
+        .into_iter()
+        .map(|v| v["objectID"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn key_header_hide_covers_all_record_routes_and_nested_fields() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    let app = router(state);
+    for (path, body) in [
+        (
+            "/1/indexes/keys/query",
+            Some(json!({"query":"trail","filters":"tenant:red"})),
+        ),
+        ("/1/indexes/keys?query=trail&filters=tenant%3Ared", None),
+        (
+            "/1/indexes/*/queries",
+            Some(json!({"requests":[{"indexName":"keys","query":"trail","filters":"tenant:red"}]})),
+        ),
+        (
+            "/1/indexes/keys/browse",
+            Some(json!({"query":"trail","filters":"tenant:red"})),
+        ),
+        ("/1/indexes/keys/a", None),
+        (
+            "/1/indexes/*/objects",
+            Some(
+                json!({"requests":[{"indexName":"keys","objectID":"a"},{"indexName":"keys","objectID":"b"}]}),
+            ),
+        ),
+    ] {
+        let control = call(&app, path, body.clone(), &[]).await;
+        assert_eq!(control.status(), StatusCode::OK, "{path}");
+        let control = body_json(control).await;
+        let count = records(&control).len();
+        assert!(count > 0, "{path}: {control}");
+        assert!(
+            records(&control)
+                .iter()
+                .all(|hit| hit["secret"] == "hidden trail"),
+            "privileged control: {path}"
+        );
+        let response = call(&app, path, body, &[(HIDE, "true".into())]).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let applied = response.headers().clone();
+        let body = body_json(response).await;
+        assert_eq!(
+            records(&body).len(),
+            count,
+            "filtering on hidden tenant must keep working"
+        );
+        for hit in records(&body) {
+            for name in ["secret", "tenant", "brand", "profile.email"] {
+                assert!(hit.get(name).is_none(), "{path}: {hit}");
+            }
+            assert!(hit["profile"].get("email").is_none(), "{path}: {hit}");
+            assert_eq!(hit["profile"]["name"], "public trail");
+            assert!(hit["children"][0].get("email").is_none(), "{path}: {hit}");
+            assert_eq!(hit["children"][0]["label"], "public child");
+            for metadata in ["_highlightResult", "_snippetResult"] {
+                for name in ["secret", "profile.email"] {
+                    assert!(hit[metadata].get(name).is_none(), "{path}: {hit}");
+                }
+            }
+        }
+        ack_headers(&applied, "hide-unretrievable");
+    }
+}
+
+#[tokio::test]
+async fn key_header_forced_trees_cannot_be_escaped_or_echoed() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    let app = router(state);
+    for filters in [
+        "brand:Apple OR brand:Pear",
+        "brand:\"Apple\" OR brand:\"Pear\"",
+        "(brand:Apple OR brand:Pear) AND NOT region:xx",
+        "NOT brand:Pear",
+    ] {
+        for (constraints, expected) in [
+            (vec!["tenant:red"], vec!["a", "c"]),
+            (vec!["tenant:red", "region:us"], vec!["a"]),
+        ] {
+            for (path, body) in [
+                (
+                    "/1/indexes/keys/query",
+                    json!({"query":"trail","filters":filters}),
+                ),
+                (
+                    "/1/indexes/*/queries",
+                    json!({"requests":[{"indexName":"keys","params":format!("query=trail&filters={}",urlencoding::encode(filters))}]}),
+                ),
+            ] {
+                let response = call(&app, path, Some(body), &[(FORCE, forced(&constraints))]).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let applied = response.headers().clone();
+                let body = body_json(response).await;
+                assert_eq!(ids(&body), expected, "{filters}: {body}");
+                ack_headers(&applied, "forced-filters");
+                let echo = body
+                    .get("params")
+                    .unwrap_or(&body["results"][0]["params"])
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    !echo.contains("tenant") && !echo.contains("region%3Aus"),
+                    "{echo}"
+                );
+            }
+        }
+    }
+    for filters in ["tenant:blue) OR (objectID:b", "(tenant:red"] {
+        let response = call(
+            &app,
+            "/1/indexes/keys/query",
+            Some(json!({"filters":filters})),
+            &[(FORCE, forced(&["tenant:red"]))],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn key_header_forced_facets_and_cache_use_the_effective_filter() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    let app = router(state);
+    let control = body_json(
+        call(
+            &app,
+            "/1/indexes/keys/query",
+            Some(json!({"facets":["brand"]})),
+            &[],
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(control["nbHits"], 3);
+    assert_eq!(control["facets"]["brand"]["Apple"], 2);
+    let response = call(
+        &app,
+        "/1/indexes/keys/query",
+        Some(json!({"facets":["brand"]})),
+        &[
+            (FORCE, forced(&["tenant:red", "region:us"])),
+            (HIDE, "true".into()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let applied = response.headers().clone();
+    let body = body_json(response).await;
+    assert_eq!(body["nbHits"], 1);
+    ack_headers(&applied, "hide-unretrievable,forced-filters");
+    assert_eq!(ids(&body), vec!["a"]);
+    assert_eq!(body["facets"]["brand"], json!({"Apple":1}));
+    for path in [
+        "/1/indexes/keys/facets/brand/query",
+        "/1/indexes/keys/facets/brand/searchForFacetValues",
+    ] {
+        let response = call(
+            &app,
+            path,
+            Some(json!({})),
+            &[(FORCE, forced(&["tenant:red"])), (HIDE, "true".into())],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        ack(&response, "forced-filters");
+        let body = body_json(response).await;
+        assert_eq!(
+            body["facetHits"],
+            json!([{"value":"Apple","highlighted":"Apple","count":2}])
+        );
+    }
+    let response = call(
+        &app,
+        "/1/indexes/*/queries",
+        Some(json!({"requests":[{"indexName":"keys","type":"facet","facet":"brand"}]})),
+        &[(FORCE, forced(&["tenant:red", "region:us"]))],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    ack(&response, "forced-filters");
+    let body = body_json(response).await;
+    assert_eq!(
+        body["results"][0]["facetHits"],
+        json!([{"value":"Apple","highlighted":"Apple","count":1}])
+    );
+    for filter in [
+        "brand:Apple OR brand:Pear",
+        "brand:\"Apple\" OR brand:\"Pear\"",
+        "(brand:Apple OR brand:Pear) AND NOT region:xx",
+        "NOT brand:Pear",
+        "tenant:blue) OR (objectID:b",
+        "(tenant:red",
+    ] {
+        for constraints in [vec!["tenant:red"], vec!["tenant:red", "region:us"]] {
+            for path in [
+                "/1/indexes/keys/facets/brand/query",
+                "/1/indexes/keys/facets/brand/searchForFacetValues",
+                "/1/indexes/*/queries",
+            ] {
+                let facet = json!({"filters":filter,"facetQuery":""});
+                let body = if path.ends_with("/queries") {
+                    json!({"requests":[{"indexName":"keys","type":"facet","facet":"brand","filters":filter}]})
+                } else {
+                    facet
+                };
+                let response = call(&app, path, Some(body), &[(FORCE, forced(&constraints))]).await;
+                if filter.ends_with("(objectID:b") || filter == "(tenant:red" {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::BAD_REQUEST,
+                        "{path} {filter}"
+                    );
+                } else {
+                    assert_eq!(response.status(), StatusCode::OK, "{path} {filter}");
+                    ack(&response, "forced-filters");
+                    let body = body_json(response).await;
+                    let hits = body
+                        .get("facetHits")
+                        .unwrap_or(&body["results"][0]["facetHits"]);
+                    assert_eq!(
+                        *hits,
+                        json!([{"value":"Apple","highlighted":"Apple","count":if constraints.len()==1 {2} else {1}}])
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn key_header_rejects_malformed_or_repeated_headers_before_dispatch() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    let app = router(Arc::clone(&state));
+    for headers in [
+        vec![(HIDE, "false".into())],
+        vec![(HIDE, "TRUE".into())],
+        vec![(HIDE, "true".into()), (HIDE, "true".into())],
+        vec![(FORCE, "%%%".into())],
+        vec![(FORCE, forced(&[]))],
+        vec![(
+            FORCE,
+            base64::engine::general_purpose::STANDARD.encode("{}"),
+        )],
+        vec![(
+            FORCE,
+            base64::engine::general_purpose::STANDARD.encode("[1]"),
+        )],
+        vec![(FORCE, forced(&["(tenant:red"]))],
+        vec![
+            (FORCE, forced(&["tenant:red"])),
+            (FORCE, forced(&["tenant:red"])),
+        ],
+    ] {
+        for (path, body) in [
+            ("/1/indexes/keys/query", json!({})),
+            (
+                "/1/indexes/*/queries",
+                json!({"requests":[{"indexName":"keys"}]}),
+            ),
+            ("/1/indexes/keys/browse", json!({})),
+            ("/1/indexes/*/objects", json!({"requests":[]})),
+            ("/1/indexes/keys/facets/brand/query", json!({})),
+        ] {
+            let response = call(&app, path, Some(body), &headers).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{path} {headers:?}"
+            );
+        }
+        assert_eq!(
+            call(&app, "/1/indexes/keys/a", None, &headers)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(state
+        .usage_counters
+        .iter()
+        .all(|v| v.search_count.load(std::sync::atomic::Ordering::Relaxed) == 0));
+}
+
+#[tokio::test]
+async fn key_header_acknowledges_empty_skipped_and_facet_operands_only_where_supported() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    let app = router(state);
+    let headers = [(FORCE, forced(&["tenant:red"])), (HIDE, "true".into())];
+    for body in [
+        json!({"requests":[]}),
+        json!({"requests":[{"indexName":"keys","query":"no-such-word"}]}),
+        json!({"requests":[{"indexName":"keys","type":"facet","facet":"brand"}]}),
+        json!({"strategy":"stopIfEnoughMatches","requests":[{"indexName":"keys","hitsPerPage":1},{"indexName":"keys"}]}),
+    ] {
+        let response = call(&app, "/1/indexes/*/queries", Some(body), &headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        ack(&response, "hide-unretrievable,forced-filters");
+    }
+    let response = call(&app, "/1/indexes/keys/browse", Some(json!({})), &headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    ack(&response, "hide-unretrievable");
+}
+
+#[tokio::test]
+async fn key_header_forced_filter_guards_promotions_even_when_filter_promotes_is_unset() {
+    for filter_promotes in [None, Some(false), Some(true)] {
+        let tmp = TempDir::new().unwrap();
+        let state = fixture(&tmp);
+        seed(&state).await;
+        let mut consequence =
+            json!({"promote":[{"objectID":"b","position":0},{"objectID":"a","position":1}]});
+        if let Some(value) = filter_promotes {
+            consequence["filterPromotes"] = json!(value);
+        }
+        let mut rules = flapjack::index::rules::RuleStore::new();
+        rules.insert(serde_json::from_value(json!({"objectID":"pin","conditions":[{"pattern":"featured","anchoring":"is"}],"consequence":consequence})).unwrap());
+        rules.save(&tmp.path().join("keys/rules.json")).unwrap();
+        let app = router(state);
+        let response = call(
+            &app,
+            "/1/indexes/keys/query",
+            Some(json!({"query":"featured","filters":"region:eu"})),
+            &[(FORCE, forced(&["tenant:red"]))],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let expected = if filter_promotes == Some(true) {
+            vec![]
+        } else {
+            vec!["a"]
+        };
+        assert_eq!(ids(&body), expected);
+        assert_eq!(body["nbHits"], expected.len());
+    }
+}
+
+#[tokio::test]
+async fn key_header_forced_filter_rejects_resolved_neural_and_hybrid_modes() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    let app = router(Arc::clone(&state));
+    for body in [
+        json!({"mode":"neuralSearch"}),
+        json!({"hybrid":{"semanticRatio":0.5,"embedder":"default"}}),
+    ] {
+        for path in [
+            "/1/indexes/keys/query",
+            "/1/indexes/*/queries",
+            "/1/indexes/keys/facets/brand/query",
+            "/1/indexes/keys/facets/brand/searchForFacetValues",
+        ] {
+            let request = if path.ends_with("/queries") {
+                let mut operand = body.clone();
+                operand["indexName"] = json!("keys");
+                json!({"requests":[operand]})
+            } else {
+                body.clone()
+            };
+            assert_eq!(
+                call(
+                    &app,
+                    path,
+                    Some(request),
+                    &[(FORCE, forced(&["tenant:red"]))]
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+        }
+        let mut operand = body.clone();
+        operand["indexName"] = json!("keys");
+        operand["type"] = json!("facet");
+        operand["facet"] = json!("brand");
+        assert_eq!(
+            call(
+                &app,
+                "/1/indexes/*/queries",
+                Some(json!({"requests":[operand]})),
+                &[(FORCE, forced(&["tenant:red"]))]
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut settings = (*state.manager.get_settings("keys").unwrap()).clone();
+    settings.mode = Some(flapjack::index::settings::IndexMode::NeuralSearch);
+    save_index_settings(&state, "keys", &settings);
+    assert_eq!(
+        call(
+            &app,
+            "/1/indexes/keys/query",
+            Some(json!({})),
+            &[(FORCE, forced(&["tenant:red"]))]
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let keyword = call(
+        &app,
+        "/1/indexes/keys/query",
+        Some(json!({"mode":"keywordSearch"})),
+        &[(FORCE, forced(&["tenant:red"]))],
+    )
+    .await;
+    assert_eq!(keyword.status(), StatusCode::OK);
+    assert_eq!(ids(&body_json(keyword).await), vec!["a", "c"]);
+}
+
+#[tokio::test]
+async fn key_header_forced_filter_rejects_a_neural_interleaving_arm() {
+    let tmp = TempDir::new().unwrap();
+    let state = fixture(&tmp);
+    seed(&state).await;
+    state.manager.create_tenant("neural-arm").unwrap();
+    save_index_settings(
+        &state,
+        "neural-arm",
+        &flapjack::index::settings::IndexSettings {
+            mode: Some(flapjack::index::settings::IndexMode::NeuralSearch),
+            ..Default::default()
+        },
+    );
+    let store = state.experiment_store.as_ref().unwrap();
+    store
+        .create(interleaving_experiment("header-arm", "keys", "neural-arm"))
+        .unwrap();
+    store.start("header-arm").unwrap();
+    let response = call(
+        &router(state),
+        "/1/indexes/keys/query",
+        Some(json!({"query":"trail"})),
+        &[(FORCE, forced(&["tenant:red"]))],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

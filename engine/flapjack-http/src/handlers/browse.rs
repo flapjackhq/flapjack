@@ -199,8 +199,10 @@ pub async fn browse_index(
     Path(index_name): Path<String>,
     application: Option<Extension<AuthenticatedAppId>>,
     required_configuration: Option<Extension<crate::auth::RequiredApplicationConfiguration>>,
+    headers: axum::http::HeaderMap,
     Json(mut req): Json<BrowseRequest>,
-) -> Result<Json<serde_json::Value>, FlapjackError> {
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     req.apply_params_string();
     let dictionary_snapshot = super::search::capture_required_configuration(
         &state,
@@ -269,7 +271,14 @@ pub async fn browse_index(
     let total = result.total;
     let page_docs = &result.documents;
 
-    let hits = shape_browse_hits(page_docs, req.attributes_to_retrieve.as_deref());
+    let mut hits = shape_browse_hits(page_docs, req.attributes_to_retrieve.as_deref());
+    if restrictions.hide {
+        if let Some(settings) = state.manager.get_settings(&index_name) {
+            for hit in &mut hits {
+                super::restrictions::hide_record(hit, &settings);
+            }
+        }
+    }
 
     let next_offset = offset + hits.len();
     let next_cursor = build_next_cursor(
@@ -313,7 +322,7 @@ pub async fn browse_index(
         },
     );
 
-    Ok(Json(serde_json::Value::Object(response)))
+    Ok(restrictions.acknowledge(Json(serde_json::Value::Object(response)), true, false))
 }
 
 #[cfg(test)]

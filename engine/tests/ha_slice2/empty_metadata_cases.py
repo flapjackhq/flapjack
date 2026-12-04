@@ -15,9 +15,11 @@ class EmptyMetadataCases:
             ('rule', 'PUT', 'rules/r', {'objectID': 'r', 'consequence': {'userData': {'marker': 'first'}}}, 'save_rule'),
             ('rules', 'POST', 'rules/batch', [{'objectID': 'r', 'consequence': {}}], 'save_rules'),
             ('clear-rules', 'POST', 'rules/clear', {}, 'clear_rules'),
+            ('delete-missing-rule', 'DELETE', 'rules/missing', None, 'delete_rule'),
             ('synonym', 'PUT', 'synonyms/s', {'objectID': 's', 'type': 'synonym', 'synonyms': ['oak', 'tree']}, 'save_synonym'),
             ('synonyms', 'POST', 'synonyms/batch', [{'objectID': 's', 'type': 'synonym', 'synonyms': ['oak', 'tree']}], 'save_synonyms'),
             ('clear-synonyms', 'POST', 'synonyms/clear', {}, 'clear_synonyms'),
+            ('delete-missing-synonym', 'DELETE', 'synonyms/missing', None, 'delete_synonym'),
             ('clear', 'POST', 'clear', {}, 'clear_index'),
         ]
         for name, method, suffix, body, operation in cases:
@@ -39,7 +41,12 @@ class EmptyMetadataCases:
                 # No public reads or document writes before this first metadata call.
                 code, raw, _ = request(writer.base + f'/1/indexes/{tenant}/' + suffix, method, body)
                 self.assertEqual(code, 200, raw)
-                task = json.loads(raw)['taskID']
+                reply = json.loads(raw)
+                task = reply['taskID']
+                if name == 'delete-missing-rule':
+                    self.assertIsInstance(reply['updatedAt'], str)
+                elif name == 'delete-missing-synonym':
+                    self.assertIsInstance(reply['deletedAt'], str)
                 for engine in [writer, observer]:
                     deadline = time.monotonic() + 15
                     while True:
@@ -57,9 +64,9 @@ class EmptyMetadataCases:
                         self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/rules/r')['objectID'], 'r')
                     elif name in ('synonym', 'synonyms'):
                         self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/synonyms/s')['synonyms'], ['oak', 'tree'])
-                    elif name == 'clear-rules':
+                    elif name in ('clear-rules', 'delete-missing-rule'):
                         self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/rules/search', 'POST', {})['hits'], [])
-                    elif name == 'clear-synonyms':
+                    elif name in ('clear-synonyms', 'delete-missing-synonym'):
                         self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/synonyms/search', 'POST', {})['hits'], [])
                     self.assertEqual(api(engine.base, f'/1/indexes/{tenant}/query', 'POST', {'query': ''})['nbHits'], 0)
                 rows = [row for log in self.logs(tenant) for row in log['entries']]

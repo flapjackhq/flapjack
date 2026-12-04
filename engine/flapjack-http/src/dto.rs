@@ -175,6 +175,10 @@ pub struct BatchSearchRequest {
 #[derive(Debug, Default, Deserialize, Clone, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
+    /// Parsed request-local restriction; never accepted through JSON or echoed.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub forced_filter: Option<flapjack::types::Filter>,
     /// Trusted request-local view; never deserialized from customer input.
     #[serde(skip)]
     #[schema(ignore)]

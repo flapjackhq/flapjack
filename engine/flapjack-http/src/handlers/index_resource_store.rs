@@ -1,5 +1,6 @@
 //! Stub summary for index_resource_store.rs.
 use flapjack::error::FlapjackError;
+use flapjack::index::manager::OpLogAppendReceipt;
 use flapjack::index::replica::parse_replica_entry;
 use flapjack::index::rules::{Rule, RuleStore};
 use flapjack::index::settings::IndexSettings;
@@ -190,23 +191,37 @@ pub(crate) fn delete_resource_item<S: IndexResourceStore>(
     Ok(true)
 }
 
+/// An existing physical index acknowledges even an absent item. Retain the
+/// deletion in its oplog so replicated or retried deletes converge.
 pub(crate) async fn delete_resource_item_and_publish<S: IndexResourceStore>(
     state: &Arc<AppState>,
     index_name: &str,
     object_id: &str,
-) -> Result<bool, FlapjackError> {
-    let removed = delete_resource_item::<S>(state.manager.as_ref(), index_name, object_id)?;
-    if removed || super::replicas::has_physical_index_data(state, index_name) {
-        state
-            .manager
-            .append_oplog(
-                index_name,
-                S::DELETE_OPLOG_OPERATION,
-                serde_json::json!({"objectID": object_id}),
-            )
-            .await?;
+) -> Result<Option<OpLogAppendReceipt>, FlapjackError> {
+    if !super::replicas::has_physical_index_data(state, index_name)
+        && !resource_path::<S>(state.manager.as_ref(), index_name).exists()
+    {
+        return Ok(None);
     }
-    Ok(removed)
+    let epoch = state.manager.observe_index_epoch(index_name)?;
+    let accepted = {
+        let _admission = state.manager.guard_index_epoch(index_name, epoch)?;
+        let removed = delete_resource_item::<S>(state.manager.as_ref(), index_name, object_id)?;
+        removed || super::replicas::has_physical_index_data(state, index_name)
+    };
+    if !accepted {
+        return Ok(None);
+    }
+    state
+        .manager
+        .append_oplog_at_epoch(
+            index_name,
+            S::DELETE_OPLOG_OPERATION,
+            serde_json::json!({"objectID": object_id}),
+            epoch,
+        )
+        .await
+        .map(Some)
 }
 
 pub(crate) fn clear_resource_store<S: IndexResourceStore>(

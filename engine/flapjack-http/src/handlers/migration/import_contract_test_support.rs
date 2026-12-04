@@ -146,6 +146,7 @@ pub(super) async fn assert_preexisting_target_resources_exactly_absent(
             target_index.to_string(),
             PREEXISTING_DOCUMENT_ID.to_string(),
         )),
+        Default::default(),
     )
     .await
     .into_response();
@@ -235,12 +236,15 @@ pub(super) async fn assert_object_fields(
     page_marker: i64,
     score: i64,
 ) {
-    let Json(object) = get_object(
+    let object = get_object(
         State(Arc::clone(state)),
         AxumPath((target_index.to_string(), object_id.to_string())),
+        Default::default(),
     )
     .await
     .expect("activated document should be readable by objectID");
+    assert_eq!(object.status(), StatusCode::OK);
+    let object = body_json(object).await;
     assert_eq!(object["objectID"], object_id);
     assert_eq!(object["title"], title);
     assert_eq!(object["page_marker"], page_marker);

@@ -23,7 +23,9 @@ use crate::filter_parser::parse_filter;
 use crate::pause_registry::check_not_paused;
 use flapjack::error::FlapjackError;
 use flapjack::index::SearchOptions;
-use flapjack::types::{Document, FieldValue, TaskInfo};
+#[cfg(test)]
+use flapjack::types::FieldValue;
+use flapjack::types::{Document, TaskInfo};
 
 use flapjack::types::field_value_to_json_value;
 
@@ -184,179 +186,9 @@ where
     hex
 }
 
-/// Apply a built-in partial update operation (Increment, Decrement, Add, Remove, AddUnique).
-/// Returns the new FieldValue for the field, or None if the operation is invalid.
-fn apply_operation(
-    existing: Option<&FieldValue>,
-    operation: &str,
-    value: &serde_json::Value,
-) -> Option<FieldValue> {
-    match operation {
-        "Increment" | "IncrementFrom" | "IncrementSet" => {
-            let delta = value.as_f64().unwrap_or(0.0);
-            match existing {
-                Some(FieldValue::Integer(n)) => Some(FieldValue::Integer(*n + delta as i64)),
-                Some(FieldValue::Float(n)) => Some(FieldValue::Float(*n + delta)),
-                _ => {
-                    // Field missing or non-numeric: create with delta value
-                    if delta.fract() == 0.0 {
-                        Some(FieldValue::Integer(delta as i64))
-                    } else {
-                        Some(FieldValue::Float(delta))
-                    }
-                }
-            }
-        }
-        "Decrement" | "DecrementFrom" | "DecrementSet" => {
-            let delta = value.as_f64().unwrap_or(0.0);
-            match existing {
-                Some(FieldValue::Integer(n)) => Some(FieldValue::Integer(*n - delta as i64)),
-                Some(FieldValue::Float(n)) => Some(FieldValue::Float(*n - delta)),
-                _ => {
-                    if delta.fract() == 0.0 {
-                        Some(FieldValue::Integer(-(delta as i64)))
-                    } else {
-                        Some(FieldValue::Float(-delta))
-                    }
-                }
-            }
-        }
-        "Add" => {
-            let new_item = flapjack::types::json_value_to_field_value(value)?;
-            match existing {
-                Some(FieldValue::Array(arr)) => {
-                    let mut new_arr = arr.clone();
-                    new_arr.push(new_item);
-                    Some(FieldValue::Array(new_arr))
-                }
-                None => Some(FieldValue::Array(vec![new_item])),
-                _ => {
-                    // Non-array: wrap existing + new into array
-                    Some(FieldValue::Array(vec![existing.unwrap().clone(), new_item]))
-                }
-            }
-        }
-        "Remove" => {
-            let remove_json = serde_json::to_string(value).unwrap_or_default();
-            match existing {
-                Some(FieldValue::Array(arr)) => {
-                    let new_arr: Vec<FieldValue> = arr
-                        .iter()
-                        .filter(|item| {
-                            let item_json = serde_json::to_string(
-                                &flapjack::types::field_value_to_json_value(item),
-                            )
-                            .unwrap_or_default();
-                            item_json != remove_json
-                        })
-                        .cloned()
-                        .collect();
-                    Some(FieldValue::Array(new_arr))
-                }
-                _ => existing.cloned(),
-            }
-        }
-        "AddUnique" => {
-            let new_item = flapjack::types::json_value_to_field_value(value)?;
-            let new_json = serde_json::to_string(value).unwrap_or_default();
-            match existing {
-                Some(FieldValue::Array(arr)) => {
-                    let already_exists = arr.iter().any(|item| {
-                        let item_json = serde_json::to_string(
-                            &flapjack::types::field_value_to_json_value(item),
-                        )
-                        .unwrap_or_default();
-                        item_json == new_json
-                    });
-                    if already_exists {
-                        Some(FieldValue::Array(arr.clone()))
-                    } else {
-                        let mut new_arr = arr.clone();
-                        new_arr.push(new_item);
-                        Some(FieldValue::Array(new_arr))
-                    }
-                }
-                None => Some(FieldValue::Array(vec![new_item])),
-                _ => Some(FieldValue::Array(vec![existing.unwrap().clone(), new_item])),
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Check if a JSON value is a built-in operation object (has `_operation` key).
-fn is_operation(value: &serde_json::Value) -> bool {
-    value
-        .as_object()
-        .map(|obj| obj.contains_key("_operation"))
-        .unwrap_or(false)
-}
-
-/// Merge partial update fields into an existing document, or create a new one.
-/// Returns `None` only when the document doesn't exist and `create_if_not_exists` is false.
-pub(super) fn merge_partial_update(
-    existing: Option<Document>,
-    object_id: &str,
-    body: &serde_json::Map<String, serde_json::Value>,
-    create_if_not_exists: bool,
-) -> Result<Option<Document>, FlapjackError> {
-    match existing {
-        Some(doc) => {
-            let mut fields = doc.fields.clone();
-            for (k, v) in body {
-                if k == "objectID" || k == "id" {
-                    continue;
-                }
-                if is_operation(v) {
-                    let obj = v.as_object().unwrap();
-                    let op = obj.get("_operation").and_then(|o| o.as_str()).unwrap_or("");
-                    let op_value = obj.get("value").unwrap_or(&serde_json::Value::Null);
-                    if let Some(new_val) = apply_operation(fields.get(k), op, op_value) {
-                        fields.insert(k.clone(), new_val);
-                    }
-                } else if let Some(field_val) = flapjack::types::json_value_to_field_value(v) {
-                    fields.insert(k.clone(), field_val);
-                }
-            }
-            Ok(Some(Document {
-                id: object_id.to_string(),
-                fields,
-            }))
-        }
-        None => {
-            if !create_if_not_exists {
-                return Ok(None);
-            }
-            let mut json_obj = serde_json::Map::new();
-            json_obj.insert(
-                "_id".to_string(),
-                serde_json::Value::String(object_id.to_string()),
-            );
-            // For new documents, apply operations to empty fields
-            let mut fields_from_ops = std::collections::HashMap::new();
-            for (k, v) in body {
-                if k == "objectID" || k == "id" {
-                    continue;
-                }
-                if is_operation(v) {
-                    let obj = v.as_object().unwrap();
-                    let op = obj.get("_operation").and_then(|o| o.as_str()).unwrap_or("");
-                    let op_value = obj.get("value").unwrap_or(&serde_json::Value::Null);
-                    if let Some(new_val) = apply_operation(None, op, op_value) {
-                        fields_from_ops.insert(k.clone(), new_val);
-                    }
-                } else {
-                    json_obj.insert(k.clone(), v.clone());
-                }
-            }
-            let mut doc = Document::from_json(&serde_json::Value::Object(json_obj))?;
-            for (k, v) in fields_from_ops {
-                doc.fields.insert(k, v);
-            }
-            Ok(Some(doc))
-        }
-    }
-}
+pub(super) use flapjack::index::partial_update::merge_partial_update;
+#[cfg(test)]
+use flapjack::index::partial_update::{apply_operation, is_operation};
 
 /// Add or update documents in batch
 #[utoipa::path(
@@ -691,7 +523,9 @@ pub(super) async fn sync_delete_documents_to_standard_replicas_task_aware(
 pub async fn get_object(
     State(state): State<Arc<AppState>>,
     Path((index_name, object_id)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, FlapjackError> {
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     if state.manager.ha_log().is_none() && is_virtual_settings_only_index(&state, &index_name) {
         return Err(FlapjackError::ObjectNotFound);
     }
@@ -710,7 +544,13 @@ pub async fn get_object(
                 obj.insert(key, field_value_to_json_value(&value));
             }
 
-            Ok(Json(serde_json::Value::Object(obj)))
+            let mut value = serde_json::Value::Object(obj);
+            if restrictions.hide {
+                if let Some(settings) = state.manager.get_settings(&index_name) {
+                    super::restrictions::hide_record(&mut value, &settings);
+                }
+            }
+            Ok(restrictions.acknowledge(Json(value), true, false))
         }
     }
 }
@@ -911,8 +751,10 @@ pub async fn put_object(
 )]
 pub async fn get_objects(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<GetObjectsRequest>,
-) -> Result<Json<GetObjectsResponse>, FlapjackError> {
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let mut results = Vec::new();
 
     for request in req.requests {
@@ -936,7 +778,13 @@ pub async fn get_objects(
                     obj.insert(key, field_value_to_json_value(&value));
                 }
 
-                results.push(serde_json::Value::Object(obj));
+                let mut value = serde_json::Value::Object(obj);
+                if restrictions.hide {
+                    if let Some(settings) = state.manager.get_settings(&request.index_name) {
+                        super::restrictions::hide_record(&mut value, &settings);
+                    }
+                }
+                results.push(value);
             }
             Ok(None) => {
                 results.push(serde_json::Value::Null);
@@ -947,7 +795,7 @@ pub async fn get_objects(
         }
     }
 
-    Ok(Json(GetObjectsResponse { results }))
+    Ok(restrictions.acknowledge(Json(GetObjectsResponse { results }), true, false))
 }
 
 /// Delete objects matching a filter query

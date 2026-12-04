@@ -198,7 +198,8 @@ fn build_federated_response_value(
 pub async fn batch_search(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
-) -> Result<Json<serde_json::Value>, FlapjackError> {
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = crate::handlers::restrictions::ReadRestrictions::parse(request.headers())?;
     let secured_restrictions = request
         .extensions()
         .get::<crate::auth::SecuredKeyRestrictions>()
@@ -277,10 +278,11 @@ pub async fn batch_search(
 
     // Validate all requests up front.
     let hits_cap = compute_hits_cap(&api_key, &secured_restrictions);
-    let can_see_unretrievable = can_see_unretrievable_attributes(&api_key);
+    let can_see_unretrievable = can_see_unretrievable_attributes(&api_key) && !restrictions.hide;
     let mut prepared = Vec::new();
     for (position, mut request) in batch.requests.into_iter().enumerate() {
         request.apply_params_string();
+        request.forced_filter = restrictions.forced_filter.clone();
         request.dictionary_snapshot = dictionary_snapshot.clone();
         apply_key_restrictions(&mut request, &api_key);
         if request.user_token.is_none() {
@@ -338,7 +340,7 @@ pub async fn batch_search(
             federation_config,
             processing_time_ms,
         )?;
-        return Ok(Json(response));
+        return Ok(restrictions.acknowledge(Json(response), true, true));
     }
 
     let results = if stop_if_enough {
@@ -347,7 +349,7 @@ pub async fn batch_search(
         execute_batch_parallel(state, prepared, dictionary_application_id).await?
     };
 
-    Ok(Json(serde_json::json!({"results": results})))
+    Ok(restrictions.acknowledge(Json(serde_json::json!({"results": results})), true, true))
 }
 
 /// Executes a single search query within a multi-query batch request.
@@ -369,20 +371,7 @@ async fn execute_single_batch_query(
         .fetch_add(1, Ordering::Relaxed);
 
     if req.query_type.as_deref() == Some("facet") {
-        let facet_name = req.facet.clone().unwrap_or_default();
-        let facet_query = req.facet_query.clone().unwrap_or_default();
-        let max_facet_hits = req.max_facet_hits.unwrap_or(10);
-        let filters = req.filters.clone();
-        return crate::handlers::facets::search_facet_values_inline(
-            state,
-            &index_name,
-            &facet_name,
-            &facet_query,
-            max_facet_hits,
-            filters.as_deref(),
-            req.sort_facet_values_by.as_deref(),
-        )
-        .await;
+        return crate::handlers::facets::search_facet_values_inline(state, &index_name, &req).await;
     }
 
     let result = search_single_with_secured_hits_per_page_cap(

@@ -1,7 +1,6 @@
 //! Stub summary for single.rs.
 use axum::{
     extract::{Path, State},
-    response::IntoResponse,
     Json,
 };
 use std::sync::Arc;
@@ -110,6 +109,7 @@ pub async fn search(
     Path(index_name): Path<String>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = crate::handlers::restrictions::ReadRestrictions::parse(request.headers())?;
     let ctx = ExtractedRequestContext::from_request(&request);
     let body_bytes = axum::body::to_bytes(request.into_body(), 10_000_000)
         .await
@@ -118,6 +118,7 @@ pub async fn search(
         .map_err(|e| FlapjackError::InvalidQuery(format!("Invalid JSON: {}", e)))?;
     req.apply_params_string();
     ctx.apply_to(&mut req);
+    req.forced_filter = restrictions.forced_filter.clone();
     req.dictionary_snapshot = super::capture_required_configuration(
         &state,
         ctx.dictionary_application_id.as_deref(),
@@ -128,7 +129,7 @@ pub async fn search(
         index_name,
         req,
         ctx.hits_cap(),
-        ctx.can_see_unretrievable(),
+        ctx.can_see_unretrievable() && !restrictions.hide,
         ctx.dictionary_application_id,
     )
     .await?;
@@ -136,9 +137,9 @@ pub async fn search(
     if let Some(qid) = response.get("queryID").and_then(|v| v.as_str()) {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-algolia-query-id", qid.parse().unwrap());
-        Ok((headers, Json(response)).into_response())
+        Ok(restrictions.acknowledge((headers, Json(response)), true, true))
     } else {
-        Ok(Json(response).into_response())
+        Ok(restrictions.acknowledge(Json(response), true, true))
     }
 }
 
@@ -162,7 +163,8 @@ pub async fn search_get(
     State(state): State<Arc<AppState>>,
     Path(index_name): Path<String>,
     request: axum::extract::Request,
-) -> Result<Json<serde_json::Value>, FlapjackError> {
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = crate::handlers::restrictions::ReadRestrictions::parse(request.headers())?;
     let ctx = ExtractedRequestContext::from_request(&request);
     let raw_query = request.uri().query().unwrap_or("").to_string();
 
@@ -182,11 +184,11 @@ pub async fn search_get(
         index_name,
         req,
         ctx.hits_cap(),
-        ctx.can_see_unretrievable(),
+        ctx.can_see_unretrievable() && !restrictions.hide,
         ctx.dictionary_application_id,
     )
     .await?
     .0;
     response["params"] = serde_json::Value::String(raw_query);
-    Ok(Json(response))
+    Ok(restrictions.acknowledge(Json(response), true, false))
 }
