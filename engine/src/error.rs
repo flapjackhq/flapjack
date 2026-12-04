@@ -104,6 +104,9 @@ pub enum FlapjackError {
     #[error("Index paused for migration: {0}")]
     IndexPaused(String),
 
+    #[error("Snapshot already running")]
+    SnapshotAlreadyRunning,
+
     #[error("{0}")]
     Forbidden(String),
 }
@@ -221,6 +224,7 @@ impl FlapjackError {
             FlapjackError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::MemoryPressure { .. } => StatusCode::SERVICE_UNAVAILABLE,
             FlapjackError::IndexPaused(_) => StatusCode::SERVICE_UNAVAILABLE,
+            FlapjackError::SnapshotAlreadyRunning => StatusCode::CONFLICT,
             FlapjackError::Forbidden(_) => StatusCode::FORBIDDEN,
         }
     }
@@ -865,6 +869,7 @@ impl FlapjackError {
                 "Server under memory pressure, retry later".to_string()
             }
             FlapjackError::IndexPaused(_) => "Index is temporarily unavailable".to_string(),
+            FlapjackError::SnapshotAlreadyRunning => "Snapshot already running".into(),
             FlapjackError::ApplicationConfigurationUnavailable(_) => {
                 "Application configuration is temporarily unavailable".into()
             }

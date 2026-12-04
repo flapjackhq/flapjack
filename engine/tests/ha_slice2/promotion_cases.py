@@ -72,7 +72,7 @@ class PromotionCases:
                 self.assertEqual(state['state'],'following')
                 self.assertEqual(state['end_confirmed_at_ms'],initial_end,'unapplied promotion refreshed follower End')
                 self.assertLess(state['last_applied_slot'],state['takeover_slot'])
-                self.assertEqual(self.batch(candidate,[{'objectID':'must-refuse'}])[0],403)
+                self.assertEqual(self.batch(candidate,[{'objectID':'must-refuse'}])[0],503)
                 claims=[o for o in self.logs(include_takeovers=True) if o['record_type']=='takeover' and o['promotion_number']==2]
                 self.assertEqual(len(claims),1)
                 candidate.process.kill();candidate.process.wait()
@@ -132,7 +132,7 @@ class PromotionCases:
         self.assertFalse(worker.is_alive())
         self.assertNotIn('transport-error',attempts)
         self.assertGreaterEqual(behind,31,'fixture did not start with a committed backlog')
-        self.assertEqual(self.batch(writer,[{'objectID':'old-after-takeover'}])[0],403)
+        self.assertEqual(self.batch(writer,[{'objectID':'old-after-takeover'}])[0],503)
         objects=self.logs(include_takeovers=True)
         takeover=next(o['slot'] for o in objects if o['record_type']=='takeover' and o['promotion_number']==2)
         locations={entry['payload'].get('objectID') or entry['payload'].get('body',{}).get('_id'):obj['slot']
@@ -209,7 +209,7 @@ class PromotionCases:
                 self.assertEqual(journal['cursor']['slot'],0,'journal advanced within a multi-object commit group')
                 self.assertEqual(journal['cursor']['source_seq'],0)
                 self.assertEqual(journal['takeover_slot'],5)
-                self.assertEqual(self.batch(candidate,[{'objectID':'group-must-refuse'}])[0],403)
+                self.assertEqual(self.batch(candidate,[{'objectID':'group-must-refuse'}])[0],503)
                 candidate.process.kill();candidate.process.wait()
                 resumed=self.engine('group-crash',promote=False)
                 state=self.status(resumed)

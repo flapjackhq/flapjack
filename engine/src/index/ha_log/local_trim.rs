@@ -164,14 +164,11 @@ pub(super) async fn trim(
     if snapshot == 0 {
         return Ok(());
     }
-    let uploaded = {
-        let journal = upload.journal.lock().await;
-        if journal.role == Role::Writer {
-            journal.cursor.source_seq
-        } else {
-            u64::MAX
-        }
-    };
+    // Replay publishes its attempted journal in memory before saving it.
+    // Only confirmed advances after a successful durable journal save (or a
+    // checked startup journal), for both roles. Preserve every row above that
+    // durable cursor even while a newer snapshot is already verified.
+    let uploaded = upload.confirmed.load(Ordering::Acquire);
     let manager = Arc::clone(manager);
     let index = tenant.to_owned();
     // A concurrent checkpoint can hold the copy pin for a large tree. Waiting
@@ -275,7 +272,7 @@ fn verify_archive(path: &Path, note: &SnapshotNote) -> Result<()> {
         || embedded.cursor != note.cursor
         || embedded.floor != note.floor
         || embedded.leadership() != note.leadership()
-        || committed.unwrap_or(0) != note.cursor.source_seq
+        || committed.unwrap_or(0) < note.cursor.source_seq
     {
         return Err(invalid("snapshot state and note position disagree"));
     }

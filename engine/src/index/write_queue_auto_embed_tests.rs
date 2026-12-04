@@ -189,9 +189,14 @@ async fn test_auto_embed_on_upsert_replaces_vector() {
     // each request — deterministic, no reliance on mock ordering.
     Mock::given(method("POST"))
         .and(body_string_contains("first version"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "embedding": [1.0, 0.0, 0.0]
-        })))
+        // A successful enqueue does not mean the embedder has answered.
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(500))
+                .set_body_json(serde_json::json!({
+                    "embedding": [1.0, 0.0, 0.0]
+                })),
+        )
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -227,7 +232,7 @@ async fn test_auto_embed_on_upsert_replaces_vector() {
     .await
     .unwrap();
 
-    wait_for_write_queue_settle().await;
+    wait_for_task_success(tasks.as_ref(), &task1).await;
 
     // Verify initial vector is [1,0,0]
     {
@@ -709,7 +714,7 @@ async fn test_delete_removes_from_vector_index() {
     .await
     .unwrap();
 
-    wait_for_write_queue_settle().await;
+    wait_for_task_success(tasks.as_ref(), &task1).await;
 
     // Delete the document
     let task2 = register_task(tasks.as_ref(), "del_vec_t2", 2, 1);
@@ -998,7 +1003,7 @@ async fn test_vector_index_save_reflects_deletes() {
     .await
     .unwrap();
 
-    wait_for_write_queue_settle().await;
+    wait_for_task_success(tasks.as_ref(), &task1).await;
 
     // Delete one doc
     let task2 = register_task(tasks.as_ref(), "savedel_t2", 2, 1);
@@ -1116,7 +1121,7 @@ async fn test_vector_index_save_reflects_upserts() {
     .await
     .unwrap();
 
-    wait_for_write_queue_settle().await;
+    wait_for_task_success(tasks.as_ref(), &task1).await;
 
     // Upsert doc1 with new content (gets new embedding)
     let task2 = register_task(tasks.as_ref(), "upsert_t2", 2, 1);

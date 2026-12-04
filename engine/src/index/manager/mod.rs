@@ -140,6 +140,8 @@ pub struct IndexManager {
     pub(crate) ha_log: OnceLock<Arc<crate::index::ha_log::HaLog>>,
     #[cfg(feature = "s3-snapshots")]
     pub(crate) ha_replica_view_gate: OnceLock<std::sync::Mutex<()>>,
+    #[cfg(feature = "s3-snapshots")]
+    ha_record_snapshot_locks: OnceLock<DashMap<TenantId, Arc<std::sync::RwLock<()>>>>,
     node_id: String,
     pub(crate) loaded: DashMap<TenantId, Arc<Index>>,
     tenant_load_locks: DashMap<TenantId, Arc<std::sync::Mutex<()>>>,
@@ -216,10 +218,6 @@ use task_retention::TaskRetention;
 use tokenization::*;
 
 impl IndexManager {
-    fn is_task_terminal(status: &TaskStatus) -> bool {
-        !matches!(status, TaskStatus::Enqueued | TaskStatus::Processing)
-    }
-
     /// Create a new IndexManager with the given base directory.
     ///
     /// Each tenant's index will be stored in `{base_path}/{tenant_id}/`.
@@ -254,6 +252,8 @@ impl IndexManager {
                 ha_log: OnceLock::new(),
                 #[cfg(feature = "s3-snapshots")]
                 ha_replica_view_gate: OnceLock::new(),
+                #[cfg(feature = "s3-snapshots")]
+                ha_record_snapshot_locks: OnceLock::new(),
                 node_id: node_id.into(),
                 loaded: DashMap::new(),
                 tenant_load_locks: DashMap::new(),
@@ -552,6 +552,7 @@ impl IndexManager {
             return Ok(Arc::clone(&index));
         }
 
+        let participation = self.reserve_runtime_load(tenant_id);
         let index_languages = Self::read_index_languages(&path);
         let indexed_separators = Self::read_indexed_separators(&path);
         let keep_diacritics_on_characters = Self::read_keep_diacritics_on_characters(&path);
@@ -567,7 +568,7 @@ impl IndexManager {
             Ok(idx) => Arc::new(idx),
             Err(e) => {
                 let oplog_dir = path.join("oplog");
-                if oplog_dir.exists() {
+                if participation.is_some() && oplog_dir.exists() {
                     tracing::warn!("[RECOVERY {}] Index::open failed ({}), but oplog exists — creating fresh index for replay", tenant_id, e);
                     let cs_path = path.join("committed_seq");
                     if cs_path.exists() {
@@ -594,12 +595,24 @@ impl IndexManager {
                 }
             }
         };
-        self.recover_from_oplog(tenant_id, &index, &path)?;
-        #[cfg(feature = "s3-snapshots")]
-        if self.ha_log().is_some() {
-            self.reconcile_ha_replica_views(tenant_id)?;
+        if participation.is_some() {
+            self.recover_from_oplog(tenant_id, &index, &path)?;
+            #[cfg(feature = "s3-snapshots")]
+            if self.ha_log().is_some() {
+                self.reconcile_ha_replica_views(tenant_id)?;
+            }
         }
-        self.publish_loaded_runtime_state_if_unfenced(tenant_id, index)
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "index");
+        self.publish_loaded_runtime_state_if_unfenced(tenant_id, index, participation.as_ref())
+    }
+
+    fn reserve_runtime_load(
+        &self,
+        tenant_id: &str,
+    ) -> Option<publication::PublicationUnfencedOperation> {
+        let target = publication::PublicationTarget::new(tenant_id).ok()?;
+        publication::reserve_unfenced_publication_operation(&self.base_path, &target)
     }
 
     /// Get the number of loaded indexes.
@@ -750,6 +763,8 @@ impl IndexManager {
     }
 }
 
+#[cfg(test)]
+mod load_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

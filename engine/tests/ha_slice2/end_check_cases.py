@@ -72,4 +72,4 @@ class EndCheckCases:
         self.assertEqual(status, 409, body)
         self.assertIsNone(self.status(engine)['end_confirmed_at_ms'])
         self.assertEqual(self.remote(key[:-20] + f'{1:020}')[0], 404)
-        self.assertEqual(self.batch(engine, [{'objectID': 'refused'}])[0], 403)
+        self.assertEqual(self.batch(engine, [{'objectID': 'refused'}])[0], 503)

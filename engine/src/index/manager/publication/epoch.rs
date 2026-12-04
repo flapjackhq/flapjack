@@ -92,7 +92,7 @@ struct PublicationAdmissionRegistry {
 }
 
 #[derive(Debug)]
-struct PublicationUnfencedOperation {
+pub(crate) struct PublicationUnfencedOperation {
     lock_path: PathBuf,
 }
 
@@ -437,14 +437,23 @@ pub fn publication_admission_is_fenced(base: &Path, target: &PublicationTarget) 
 /// A later tenant quiesce fence registers itself first, blocking new
 /// reservations, then waits for existing reservations to finish before it drains
 /// live writers.
+#[cfg(test)]
 pub(crate) fn run_if_publication_admission_unfenced<T>(
     base: &Path,
     target: &PublicationTarget,
     operation: impl FnOnce() -> T,
 ) -> Option<T> {
-    let paths = publication_epoch_paths(base, target);
-    let _reservation = PublicationUnfencedOperation::try_register(paths.lock)?;
+    let _reservation = reserve_unfenced_publication_operation(base, target)?;
     Some(operation())
+}
+
+/// Reserve before cold I/O. A fenced load must remain unpublished even if
+/// its fence ends while the files are being read.
+pub(crate) fn reserve_unfenced_publication_operation(
+    base: &Path,
+    target: &PublicationTarget,
+) -> Option<PublicationUnfencedOperation> {
+    PublicationUnfencedOperation::try_register(publication_epoch_paths(base, target).lock)
 }
 
 /// Hold an existing publication lock for a read-only observation. Never create

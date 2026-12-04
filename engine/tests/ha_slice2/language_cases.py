@@ -19,7 +19,9 @@ class LanguageCases:
     def prepare_language_index(self,writer):
         initial=self.metadata_call(writer,'PUT','settings',{'indexLanguages':[]})
         self.wait_settings_published(writer,initial['taskID'])
-        self.assertEqual(self.batch(writer,self.language_documents())[0],200)
+        code,raw,_=self.batch(writer,self.language_documents())
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         self.assert_language_view(writer,False)
 
     def test_ha_language_settings_rebuild_writer_follower_and_restore(self):
@@ -77,7 +79,7 @@ class LanguageCases:
                 time.sleep(.2);self.assertFalse(snapshot.done(),'snapshot escaped the metadata effect receipt')
             finally:gate.with_suffix('.release').write_text('release')
             if snapshot is not None:
-                code,raw,_=snapshot.result(timeout=20);self.assertEqual(code,200,raw);self.assertGreaterEqual(json.loads(raw)['source_seq'],sequence)
+                code,raw,_=snapshot.result(timeout=20);self.assertEqual(code,200,raw);self.assertGreaterEqual(json.loads(raw)['contents_seq'],sequence)
         self.wait_settings_published(writer,change['taskID']);self.assert_language_view(writer,True)
         writer.process.kill();writer.process.wait();shutil.rmtree(self.root/'data')
         fresh=self.engine('language-effect-restore');self.assert_language_view(fresh,True)
@@ -160,8 +162,18 @@ class LanguageCases:
             self.assertEqual(current['max_task_number'],future-1)
             self.assertIsNone(current.get('pending'),'uploader must be held before journal creation')
             code,raw,_=request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[]})
-            self.assertEqual(code,200,raw)
-            self.assertGreater(json.loads(raw)['taskID'],future,f'restart {restart} reused a recovered client task number')
+            # The uploader is deliberately held below this no-op's acceptance
+            # position. It must time out, not acknowledge that unconfirmed view.
+            self.assertEqual(code,503,raw)
+            # Preserve the allocator proof without uploading or adding a row:
+            # inspect the issuer-only task allocated by this ambiguous request.
+            allocated=[]
+            for candidate in range(future+1,future+17):
+                status,reply,_=request(engine.base+f'/1/indexes/docs/task/{candidate}')
+                self.assertIn(status,(200,404),reply)
+                if status==200:allocated.append(candidate)
+            self.assertEqual(len(allocated),1,f'restart {restart} did not allocate exactly one fresh no-row task above the recovered floor')
+            self.assertGreater(allocated[0],future,f'restart {restart} reused a recovered client task number')
             self.assertEqual(request(engine.base+f'/1/indexes/docs/task/{future}')[0],404,'restart retains the documented task-map limit')
             engine.process.kill();engine.process.wait()
         self.assertFalse(any(row['payload'].get('_flapjack_ha_task',{}).get('number')==future for obj in self.logs() for row in obj['entries']))

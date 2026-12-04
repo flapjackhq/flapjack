@@ -12,6 +12,199 @@ from step1_probe import request
 
 
 class BatchBoundaryTests(unittest.TestCase):
+    def test_split_prefix_engines_enable_existing_phase_trace(self):
+        from task_cases import TaskCases
+        fixture = Mock()
+        calls = []
+        class EnginesReady(Exception):
+            pass
+        def engine(*args, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 2:
+                raise EnginesReady()
+            return Mock()
+        fixture.engine = engine
+        with self.assertRaises(EnginesReady):
+            TaskCases.test_ha_task_split_across_log_objects_is_not_published_from_a_prefix(fixture)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn('flapjack_write_timing=debug', call['extra_env']['RUST_LOG'])
+            self.assertEqual(call['extra_env']['FLAPJACK_LOG_FORMAT'], 'json')
+
+    def test_prefix_stack_capture_is_bounded_and_omits_arguments(self):
+        import tempfile
+        from types import SimpleNamespace
+        from task_cases import capture_prefix_follower_stack
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = SimpleNamespace(output=Path(folder), _testMethodName='prefix')
+            follower = SimpleNamespace(process=Mock(pid=12345))
+            follower.process.poll.return_value = None
+            with patch('task_cases.shutil.which', side_effect=lambda name: '/usr/bin/' + name), \
+                 patch('task_cases.subprocess.run') as run:
+                capture_prefix_follower_stack(fixture, follower)
+            args, kwargs = run.call_args
+            self.assertEqual(args[0][-2:], ['-p', '12345'])
+            self.assertIn('set print frame-arguments none', args[0])
+            self.assertIn('set debuginfod enabled off', args[0])
+            self.assertIn('thread apply all bt 32', args[0])
+            self.assertEqual(kwargs['timeout'], 5)
+            self.assertFalse(kwargs['check'])
+            with patch('task_cases.shutil.which', return_value=None), \
+                 patch('task_cases.subprocess.run') as absent:
+                capture_prefix_follower_stack(fixture, follower)
+            absent.assert_not_called()
+            self.assertIn('unavailable', (Path(folder)/'prefix'/'follower-stack.txt').read_text())
+
+    def test_debugger_protects_initial_frame_before_target_attachment(self):
+        import shutil, tempfile
+        from types import SimpleNamespace
+        from task_cases import capture_prefix_follower_stack
+        timeout=shutil.which('timeout') or shutil.which('gtimeout')
+        if not timeout:
+            self.skipTest('GNU timeout is required for the executing startup control')
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            debugger=root/'gdb'
+            debugger.write_text('#!'+sys.executable+'\n'+r'''
+import sys
+args=sys.argv[1:]
+early=[value for flag,value in zip(args,args[1:]) if flag=='-iex']
+# GDB initializes, loads/attaches the inferior, then executes ordinary -ex.
+for setting,marker in [
+    ('set print frame-arguments none','fixture-initial-frame-argument'),
+    ('set print entry-values no','fixture-initial-frame-entry'),
+    ('set debuginfod enabled off','fixture-remote-symbol-request'),
+    ('set auto-load off','fixture-autoload')]:
+    if setting not in early: print(marker)
+print('bounded-backtrace')
+''')
+            debugger.chmod(0o700)
+            fixture=SimpleNamespace(output=root,_testMethodName='prefix')
+            follower=SimpleNamespace(process=Mock(pid=12345))
+            follower.process.poll.return_value=None
+            paths={'gdb':str(debugger),'timeout':timeout}
+            with patch('task_cases.shutil.which',side_effect=paths.get):
+                capture_prefix_follower_stack(fixture,follower)
+            captured=(root/'prefix'/'follower-stack.txt').read_text()
+            self.assertIn('bounded-backtrace',captured,'the debugger must actually run')
+            for marker in ['fixture-initial-frame-argument','fixture-initial-frame-entry',
+                           'fixture-remote-symbol-request','fixture-autoload']:
+                with self.subTest(marker=marker):
+                    self.assertNotIn(marker,captured)
+
+    def test_stack_deadline_kills_debugger_behind_a_monitor(self):
+        import os, shutil, signal, subprocess, tempfile, time
+        from types import SimpleNamespace
+        from task_cases import capture_prefix_follower_stack
+        timeout=shutil.which('timeout') or shutil.which('gtimeout')
+        if not timeout:
+            self.skipTest('GNU timeout is required for the executing debugger cleanup control')
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            debugger=root/'gdb'
+            pid_file=root/'debugger.pid'
+            debugger.write_text('#!'+sys.executable+'\n'+
+                'import os,signal,time\n'+
+                'from pathlib import Path\n'+
+                'signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'+
+                'Path('+repr(str(pid_file))+').write_text(str(os.getpid()))\n'+
+                'time.sleep(60)\n')
+            debugger.chmod(0o700)
+            monitor=root/'sudo'
+            monitor.write_text('#!'+sys.executable+'\n'+
+                'import subprocess,sys\n'+
+                'raise SystemExit(subprocess.Popen(sys.argv[2:],start_new_session=True).wait())\n')
+            monitor.chmod(0o700)
+            paths={'gdb':str(debugger),'timeout':timeout,'sudo':str(monitor)}
+            fixture=SimpleNamespace(output=root,_testMethodName='prefix')
+            follower=SimpleNamespace(process=Mock(pid=12345))
+            follower.process.poll.return_value=None
+            try:
+                with patch('task_cases.shutil.which',side_effect=paths.get), \
+                     patch('task_cases.sys.platform','linux'),patch('task_cases.os.geteuid',return_value=1000):
+                    capture_prefix_follower_stack(fixture,follower)
+                self.assertTrue(pid_file.exists(),'the actual monitored debugger must have started')
+                pid=int(pid_file.read_text())
+                state=subprocess.run(['ps','-p',str(pid),'-o','stat='],capture_output=True,text=True).stdout.strip()
+                self.assertTrue(not state or state.startswith('Z'), 'debugger survived the inner deadline: '+state)
+            finally:
+                if pid_file.exists():
+                    try:os.kill(int(pid_file.read_text()),signal.SIGKILL)
+                    except ProcessLookupError:pass
+
+    def test_failed_capture_preserves_original_prefix_assertion_and_releases_put(self):
+        import contextlib, io
+        from types import SimpleNamespace
+        from task_cases import TaskCases
+        class Fixture(TaskCases, unittest.TestCase):
+            def runTest(self):
+                pass
+        class ReadyEvent:
+            def __init__(self):
+                self.released = False
+            def wait(self, timeout):
+                return True
+            def set(self):
+                self.released = True
+        fixture=Fixture()
+        fixture.proxy=Mock()
+        writer,follower=Mock(),Mock()
+        fixture.engine=Mock(side_effect=[writer,follower])
+        fixture.store=SimpleNamespace(request=Mock(return_value=(200,b'',{})))
+        entered,release=ReadyEvent(),ReadyEvent()
+        original=AssertionError('original prefix missing at20s')
+        fixture.wait_document=Mock(side_effect=original)
+        def batch(engine,documents):
+            self.assertIs(engine,writer)
+            self.assertEqual(len(documents),200)
+            fixture.store.request('/log/2','PUT',json.dumps({'record_type':'batch','entries':[
+                {'payload':{'_flapjack_ha_task':{'ordinal':1,'number':42}}}]}))
+            return 503,b'not confirmed',{}
+        fixture.batch=batch
+        with patch('task_cases.threading.Event',side_effect=[entered,release]), \
+             patch('task_cases.capture_prefix_follower_stack',side_effect=OSError('diagnostic unavailable')) as capture, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(AssertionError) as failure:
+                fixture.test_ha_task_split_across_log_objects_is_not_published_from_a_prefix()
+        self.assertIs(failure.exception,original)
+        capture.assert_called_once_with(fixture,follower)
+        self.assertTrue(release.released,'the pending PUT must be released even when capture fails')
+
+    def test_vector_writes_wait_for_published_tasks_before_dependent_reads(self):
+        from types import SimpleNamespace
+        from metadata_cases import MetadataCases
+        from replace_vector_cases import ReplaceVectorCases
+
+        class Fixture(ReplaceVectorCases, MetadataCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        case = Fixture()
+        engine = SimpleNamespace(base='http://local-vector-engine')
+        response = (200, json.dumps({'taskID': 41}).encode(), {})
+        for name, arguments, admission in [
+            ('vector_batch', ([{'objectID': 'one'}],), 'batch'),
+            ('vector_stage', ('stage', 0, [{'objectID': 'one'}]), 'replace_stage_call'),
+            ('vector_commit', ('stage', 1), 'replace_commit_call'),
+        ]:
+            with self.subTest(operation=name):
+                reads = []
+                def status(url, *args, **kwargs):
+                    self.assertEqual(url, engine.base + '/1/indexes/docs/task/41')
+                    reads.append(url)
+                    return (200, json.dumps({'status': 'published' if len(reads) == 2
+                                             else 'notPublished'}).encode(), {})
+                with patch.object(case, admission, return_value=response, create=True), \
+                     patch('metadata_cases.request', side_effect=status), \
+                     patch('metadata_cases.time.sleep'):
+                    self.assertIs(getattr(case, name)(engine, *arguments), response)
+                self.assertEqual(len(reads), 2, 'HTTP success alone must not end the write wait')
+                refused = (503, b'not confirmed', {})
+                with patch.object(case, admission, return_value=refused, create=True), \
+                     patch('metadata_cases.request') as poll:
+                    self.assertIs(getattr(case, name)(engine, *arguments), refused)
+                poll.assert_not_called()
+
     def test_slow_200_does_not_end_search_before_actual_503(self):
         import tempfile
         from types import SimpleNamespace
@@ -114,10 +307,11 @@ class LargeIngestTests(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('slice2_large',Path(__file__).with_name('large.py'))
         large=importlib.util.module_from_spec(spec);spec.loader.exec_module(large)
         engine=Mock();engine.base='http://local-engine'
-        responses=[(503,b'Index is temporarily unavailable',{}),(200,b'{}',{})]
-        with tempfile.TemporaryDirectory() as folder, patch.object(large._slice1,'request',side_effect=responses) as send, patch.object(large._slice1.time,'sleep'):
+        responses=[(503,b'Index is temporarily unavailable',{}),(200,b'{"taskID":1}',{})]
+        with tempfile.TemporaryDirectory() as folder, patch.object(large._slice1,'request',side_effect=responses) as send, patch.object(large._slice1.time,'sleep'), patch.object(large._slice1,'wait_for_published') as wait:
             large.ingest(engine,1,1024,Path(folder))
             self.assertEqual(send.call_count,2)
+            wait.assert_called_once_with(engine.base,1)
             self.assertEqual(send.call_args_list[0].args,send.call_args_list[1].args)
             rows=[json.loads(line) for line in (Path(folder)/'accepted.jsonl').read_text().splitlines()]
             self.assertEqual(rows,[{'status':200,'start':0,'count':1}])

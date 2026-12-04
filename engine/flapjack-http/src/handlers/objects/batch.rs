@@ -150,23 +150,7 @@ impl BatchExecutionState {
         mut body: HashMap<String, serde_json::Value>,
         position: usize,
     ) -> Result<(), FlapjackError> {
-        let explicit_id = body
-            .remove("objectID")
-            .or_else(|| body.remove("id"))
-            .and_then(|value| value.as_str().map(String::from));
-        let object_id = explicit_id.unwrap_or_else(|| {
-            let base = super::auto_id_from_body(body.iter());
-            let occurrence = self.anonymous_occurrences.entry(base.clone()).or_default();
-            // Keep retries deterministic while retaining distinct anonymous
-            // records with identical bodies inside the same envelope.
-            let id = if *occurrence == 0 {
-                base
-            } else {
-                format!("{base}_{occurrence}")
-            };
-            *occurrence += 1;
-            id
-        });
+        let object_id = added_object_id(&mut body, &mut self.anonymous_occurrences);
         self.push_object_id(object_id.clone());
         self.pending.record_operation();
         let document = document_from_body(body, object_id)?;
@@ -243,14 +227,20 @@ impl BatchExecutionState {
         Ok(())
     }
 
-    fn into_response(
+    async fn into_response(
         self,
         state: &Arc<AppState>,
         index_name: &str,
     ) -> Result<AddDocumentsResponse, FlapjackError> {
         let task_id = match self.last_task_id {
             Some(task_id) => task_id,
-            None => state.manager.make_noop_task(index_name)?.numeric_id,
+            None => {
+                state
+                    .manager
+                    .make_noop_task_durable(index_name)
+                    .await?
+                    .numeric_id
+            }
         };
 
         Ok(AddDocumentsResponse::Algolia {
@@ -377,7 +367,11 @@ async fn flush_pending_batch_operations(
     // Final saves and deletes have disjoint IDs, so grouped admission preserves
     // each ID's folded effect. Counts still describe the original operations.
     let task_id = if documents.is_empty() && deletes.is_empty() {
-        state.manager.make_noop_task(index_name)?.numeric_id
+        state
+            .manager
+            .make_noop_task_durable(index_name)
+            .await?
+            .numeric_id
     } else if state.manager.ha_log().is_some() && !documents.is_empty() && !deletes.is_empty() {
         // One admission owns all final document changes. Confirmation can time
         // out, but cannot prevent the remainder from reaching the queue.
@@ -385,6 +379,7 @@ async fn flush_pending_batch_operations(
             state
                 .manager
                 .apply_document_changes(index_name, deletes.clone(), documents.clone())?;
+        crate::retry_adoption::track(&task);
         state
             .manager
             .wait_for_write_durable(&task.id)
@@ -424,9 +419,7 @@ async fn flush_pending_batch_operations(
             delete_task.numeric_id,
         )
         .await?;
-        let task = state
-            .manager
-            .add_documents_durable(index_name, documents.clone())
+        let task = super::add_documents_tracked(state, index_name, documents.clone())
             .await
             .map_err(AddDocumentsError::from)?;
         sync_add_documents_to_standard_replicas(state, index_name, &documents)
@@ -437,9 +430,7 @@ async fn flush_pending_batch_operations(
         task.numeric_id
     } else {
         // addObject/updateObject — always upsert (Algolia replaces if objectID exists).
-        let task = state
-            .manager
-            .add_documents_durable(index_name, documents.clone())
+        let task = super::add_documents_tracked(state, index_name, documents.clone())
             .await
             .map_err(AddDocumentsError::from)?;
         sync_add_documents_to_standard_replicas(state, index_name, &documents)
@@ -530,9 +521,10 @@ async fn execute_batch_operations(
             .apply_operation(&state, &index_name, operation, position)
             .await?;
     }
+    crate::latency_middleware::write_validation_finished();
     execution.flush_pending(&state, &index_name).await?;
 
-    Ok(Json(execution.into_response(&state, &index_name)?))
+    Ok(Json(execution.into_response(&state, &index_name).await?))
 }
 
 /// Group a multi-index batch while retaining original positions for validation errors.
@@ -644,6 +636,78 @@ pub(super) fn trigger_replication(
             }
         }
     });
+}
+
+/// Reconstruct response metadata without re-reading or merging stored records.
+pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u64, u64, bool)> {
+    let request = serde_json::from_value::<AddDocumentsRequest>(value.clone()).ok();
+    let Some(request) = request else {
+        let id = value
+            .get("objectID")
+            .or_else(|| value.get("id"))?
+            .as_str()?
+            .to_owned();
+        return Some((vec![id], 0, 0, true));
+    };
+    let mut ids = Vec::new();
+    let mut indexed = 0;
+    let mut deleted = 0;
+    let mut anonymous = HashMap::<String, usize>::new();
+    let mut final_deletes = std::collections::HashSet::new();
+    for op in batch_operations_from_request(request) {
+        if op.index_name.is_some() {
+            return None;
+        }
+        let mut body = operation_body(&op.action, op.body).ok()?;
+        let id = match op.action.as_str() {
+            "addObject" => {
+                indexed += 1;
+                added_object_id(&mut body, &mut anonymous)
+            }
+            "updateObject" | "partialUpdateObject" | "partialUpdateObjectNoCreate" => {
+                indexed += 1;
+                required_object_id(&body, &op.action).ok()?.to_owned()
+            }
+            "deleteObject" | "delete" => {
+                deleted += 1;
+                required_object_id(&body, &op.action).ok()?.to_owned()
+            }
+            _ => return None,
+        };
+        match op.action.as_str() {
+            "deleteObject" | "delete" => {
+                final_deletes.insert(id.clone());
+            }
+            "partialUpdateObjectNoCreate" => {}
+            "partialUpdateObject" if op.create_if_not_exists == Some(false) => {}
+            _ => {
+                final_deletes.remove(&id);
+            }
+        }
+        ids.push(id);
+    }
+    Some((ids, indexed, deleted, !final_deletes.is_empty()))
+}
+
+// Shared with retry responses so anonymous IDs retain the original envelope order.
+fn added_object_id(
+    body: &mut HashMap<String, serde_json::Value>,
+    occurrences: &mut HashMap<String, usize>,
+) -> String {
+    body.remove("objectID")
+        .or_else(|| body.remove("id"))
+        .and_then(|value| value.as_str().map(String::from))
+        .unwrap_or_else(|| {
+            let base = super::auto_id_from_body(body.iter());
+            let occurrence = occurrences.entry(base.clone()).or_default();
+            let id = if *occurrence == 0 {
+                base
+            } else {
+                format!("{base}_{occurrence}")
+            };
+            *occurrence += 1;
+            id
+        })
 }
 
 #[cfg(test)]

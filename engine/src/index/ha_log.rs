@@ -34,13 +34,15 @@ mod retirement;
 mod roles;
 mod runtime;
 pub use retirement::{begin_snapshot_upload, finish_snapshot_upload, HaSnapshotLifetime};
+mod snapshot_capture;
 mod snapshot_policy;
+pub use snapshot_capture::{SnapshotCapture, SnapshotMetrics};
 pub mod task_numbers;
 mod traffic;
 pub use rebuild::{finish_rebuild, quarantine_marked_indexes};
 pub use registry::{HaIndexContext, IndexRegistration, RegistrationOutcome};
 pub use replay::ReplayGroup;
-pub use roles::{HaSnapshotGuard, Leadership, NextLogObject, Role};
+pub use roles::{Leadership, NextLogObject, Role};
 pub use runtime::{HaIndexWorkGuard, RemovalOutcome};
 
 pub const MAX_ENTRIES_BYTES: usize = 8 * 1024 * 1024;
@@ -762,6 +764,9 @@ struct IndexUpload {
     task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
     retired: std::sync::atomic::AtomicBool,
     snapshot_lifetime: Arc<tokio::sync::RwLock<()>>,
+    snapshot_capture: Arc<Mutex<()>>,
+    snapshot_failures: std::sync::Mutex<snapshot_capture::SnapshotFailures>,
+    last_confirmed: std::sync::Mutex<snapshot_capture::ConfirmedPosition>,
 }
 
 pub struct HaLog {
@@ -868,10 +873,21 @@ impl HaLog {
         {
             return Err(invalid("exact committed task rows are missing"));
         }
-        let through = sequences.last().copied().unwrap_or(0);
+        let no_rows = sequences.is_empty();
+        let through = task
+            .ha_source_seq()
+            .ok_or_else(|| invalid("task has no accepted source position"))?;
         loop {
             self.validate_admission_generation(&tenant, upload.generation)?;
             if upload.confirmed.load(Ordering::Acquire) >= through {
+                if no_rows {
+                    // The probe starts only after every row this no-op could
+                    // have observed is durable. A probe before this wait would
+                    // allow an unconfirmed local delete to hide a remote match.
+                    fencing::observe_writer(manager, &upload.config, &tenant, &upload, true)
+                        .await?;
+                    self.validate_admission_generation(&tenant, upload.generation)?;
+                }
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -904,7 +920,7 @@ impl HaLog {
                 .is_none_or(|seq| *seq <= upload.confirmed.load(Ordering::Acquire)))
     }
 
-    /// Called only while snapshot_boundary owns quiesce and whole-object gate.
+    /// Called on a follower while capture owns its apply gate, pin and finalization permit.
     async fn checkpoint(&self, manager: &IndexManager, tenant: &str) -> Result<SnapshotNote> {
         let upload = self.index_upload(tenant)?;
         if upload.held.lock().unwrap().is_some() {
@@ -1200,6 +1216,12 @@ async fn upload_once(
         let object = journal.pending.as_ref().unwrap();
         let bytes = journal.pending_wire.as_ref().unwrap().as_bytes();
         let key = log_key(&journal.identity, object.slot);
+        let _remote_timer = crate::index::write_queue::WritePhaseTimer::for_tasks(
+            "ha_s3_create_confirm",
+            object.entries.iter().filter_map(|entry| {
+                crate::index::oplog::payload_task_id(&entry.payload).map(str::to_owned)
+            }),
+        );
         match config.create(&key, bytes).await {
             Ok(()) => {
                 let (_, cursor) = LogObject::decode_stored_after(
@@ -1216,6 +1238,16 @@ async fn upload_once(
             }
         }
     }
+    let _remote_timer = crate::index::write_queue::WritePhaseTimer::for_tasks(
+        "ha_s3_settle_confirm",
+        journal
+            .pending
+            .iter()
+            .flat_map(|object| object.entries.iter())
+            .filter_map(|entry| {
+                crate::index::oplog::payload_task_id(&entry.payload).map(str::to_owned)
+            }),
+    );
     let pending = journal.pending.as_ref().unwrap();
     let identical_bytes = journal
         .pending_wire
@@ -1286,9 +1318,7 @@ fn confirm_journal(
     journal.save(state_path)?;
     upload.note_object();
     if journal.promotion_intent.is_none() {
-        upload
-            .confirmed
-            .store(journal.cursor.source_seq, Ordering::Release);
+        upload.record_confirmed(journal);
     }
     if own_intent {
         upload.writable.store(true, Ordering::Release);
@@ -1904,7 +1934,267 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    fn membership_log(cfg: HaLogConfig, upload: Arc<IndexUpload>) -> Arc<HaLog> {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn snapshot_ahead_contents_refreshes_but_trims_only_to_note_cursor() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let path = root.path().join("docs");
+        for end in [2, 4, 6] {
+            let rows = (end - 1..=end).map(|seq| OpLogEntry {
+                seq, timestamp_ms: seq, node_id: "source".into(), tenant_id: "docs".into(),
+                op_type: "upsert".into(), payload: serde_json::json!({"objectID":format!("row-{seq}"),"body":{"_id":format!("row-{seq}")}}),
+            }).collect::<Vec<_>>();
+            manager.replay_ha_entries("docs", &rows).await.unwrap();
+            manager
+                .get_oplog("docs")
+                .unwrap()
+                .rotate_segment_for_test()
+                .unwrap();
+        }
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.confirmed.store(6, Ordering::Release);
+        let log = membership_log(cfg.clone(), Arc::clone(&upload));
+        let context = log.index_context("docs").unwrap();
+        for contents in [1, 6] {
+            let mut note = SnapshotNote {
+                format: 1,
+                tenant_id: "docs".into(),
+                index_identity: "unique-docs".into(),
+                cursor: Cursor {
+                    source_seq: 2,
+                    slot: 1,
+                    hash: "boundary".into(),
+                },
+                floor: 0,
+                snapshot_key: format!("snapshots/unique-docs/{:020}-contents-{contents}.tar.gz", 1),
+                snapshot_sha256: String::new(),
+                promotion_number: 1,
+                writer_id: "source".into(),
+            };
+            crate::index::utils::atomic_write(
+                &path.join("committed_seq"),
+                contents.to_string().as_bytes(),
+            )
+            .unwrap();
+            crate::index::utils::atomic_write(
+                &path.join(SNAPSHOT_FILE),
+                &serde_json::to_vec(&note).unwrap(),
+            )
+            .unwrap();
+            let archive = crate::index::snapshot::export_ha_to_file(&path).unwrap();
+            note.snapshot_sha256 = sha256_file(archive.path()).unwrap();
+            cfg.create(&note.snapshot_key, &std::fs::read(archive.path()).unwrap())
+                .await
+                .unwrap();
+            cfg.create(
+                &format!("{}.json", note.snapshot_key),
+                &serde_json::to_vec(&note).unwrap(),
+            )
+            .await
+            .unwrap();
+            // Verification reads an external archive; local data is always6.
+            crate::index::utils::atomic_write(&path.join("committed_seq"), b"6").unwrap();
+            let result = log.refresh_snapshot_context(&manager, &context).await;
+            if contents < 2 {
+                assert!(result.is_err());
+                assert_eq!(manager.get_oplog("docs").unwrap().ha_trim_limit(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    upload
+                        .verified_snapshot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .cursor
+                        .source_seq,
+                    2
+                );
+                let oplog = manager.get_oplog("docs").unwrap();
+                assert_eq!(oplog.ha_trim_limit(), 2);
+                assert_eq!(
+                    oplog
+                        .read_recovery_bounded(2, MAX_ENTRIES_BYTES)
+                        .unwrap()
+                        .iter()
+                        .map(|row| row.seq)
+                        .collect::<Vec<_>>(),
+                    vec![3, 4, 5, 6]
+                );
+            }
+        }
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn follower_trim_preserves_suffix_until_replay_cursor_is_persisted() {
+        follower_trim_crash_window("before").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn follower_trim_preserves_suffix_while_cursor_save_is_pending() {
+        follower_trim_crash_window("pending").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn follower_trim_preserves_suffix_after_cursor_save_fails() {
+        follower_trim_crash_window("failed").await;
+    }
+
+    async fn follower_trim_crash_window(scenario: &str) {
+        let _credentials = Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(IndexManager::new(root.path()));
+        manager.create_tenant("docs").unwrap();
+        for end in [2, 4, 6] {
+            let rows = (end-1..=end).map(|seq| OpLogEntry {
+                seq,
+                timestamp_ms: seq,
+                node_id: "source".into(),
+                tenant_id: "docs".into(),
+                op_type: "upsert".into(),
+                payload: serde_json::json!({"objectID":format!("row-{seq}"),"body":{"_id":format!("row-{seq}")}}),
+            }).collect::<Vec<_>>();
+            manager.replay_ha_entries("docs", &rows).await.unwrap();
+            if end < 6 {
+                manager
+                    .get_oplog("docs")
+                    .unwrap()
+                    .rotate_segment_for_test()
+                    .unwrap();
+            }
+        }
+        let cfg = config("http://127.0.0.1:9");
+        let upload = Arc::new(pending_upload(&cfg));
+        {
+            let mut journal = upload.journal.lock().await;
+            journal.role = Role::Follower;
+            journal.pending = None;
+            journal.pending_wire = None;
+            journal.cursor.source_seq = 2;
+            journal.cursor.slot = 1;
+            journal
+                .save(&root.path().join("docs").join(STATE_FILE))
+                .unwrap();
+        }
+        upload.confirmed.store(2, Ordering::Release);
+        let note = SnapshotNote {
+            format: 1,
+            tenant_id: "docs".into(),
+            index_identity: "unique-docs".into(),
+            cursor: Cursor {
+                source_seq: 6,
+                slot: 3,
+                hash: "snapshot".into(),
+            },
+            floor: 3,
+            snapshot_key: "fixture".into(),
+            snapshot_sha256: "0".repeat(64),
+            promotion_number: 1,
+            writer_id: "source".into(),
+        };
+        // A verified snapshot from the source is newer than the follower's
+        // persisted cursor. Replay committed6, but save_progress has not run.
+        *upload.verified_snapshot.lock().unwrap() = Some(("fixture.json".into(), note));
+        if scenario != "before" {
+            let mut attempted = upload.journal.lock().await.clone();
+            attempted.cursor.source_seq = 6;
+            attempted.cursor.slot = 3;
+            if scenario == "pending" {
+                // Exact save_progress window after publishing the attempted
+                // journal in memory and before its durable save completes.
+                *upload.journal.lock().await = attempted;
+            } else {
+                let path = root.path().join("docs").join(STATE_FILE);
+                let durable = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                assert!(replay::save_progress(&manager, "docs", &upload, &attempted)
+                    .await
+                    .is_err());
+                assert!(upload.held.lock().unwrap().is_some());
+                assert_eq!(upload.journal.lock().await.cursor.source_seq, 6);
+                // Remove only the fixture's failed rename target and restore
+                // the old durable journal, as a crash would leave it.
+                std::fs::remove_dir(&path).unwrap();
+                atomic_write(&path, &durable).unwrap();
+            }
+            assert_eq!(upload.confirmed.load(Ordering::Acquire), 2);
+            let durable: Journal = serde_json::from_slice(
+                &std::fs::read(root.path().join("docs").join(STATE_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(durable.cursor.source_seq, 2);
+        }
+        let log = membership_log(cfg, Arc::clone(&upload));
+        let context = log.index_context("docs").unwrap();
+        let pin = context.pin(&manager, &log).unwrap();
+        local_trim::trim(&manager, "docs", &upload, pin)
+            .await
+            .unwrap();
+        assert_eq!(manager.get_oplog("docs").unwrap().ha_trim_limit(), 2);
+        manager.graceful_shutdown().await;
+        drop(manager);
+        // This is the startup task-floor scan's exact disk read after a crash
+        // in that commit-to-cursor window. It must retain3..6 contiguously.
+        let reopened = IndexManager::new(root.path());
+        reopened.get_or_load("docs").unwrap();
+        let oplog = reopened.get_oplog("docs").unwrap();
+        let rows = oplog.read_recovery_bounded(2, MAX_ENTRIES_BYTES).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            vec![3, 4, 5, 6]
+        );
+        for seq in 1..=6 {
+            assert!(reopened
+                .get_document("docs", &format!("row-{seq}"))
+                .unwrap()
+                .is_some());
+        }
+        reopened.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn registry_status_list_keeps_unloaded_restoring_and_held_registrations() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        let cfg = config("http://127.0.0.1:9");
+        let held = Arc::new(pending_upload(&cfg));
+        *held.held.lock().unwrap() = Some("fixture held".into());
+        let restoring = Arc::new(pending_upload(&cfg));
+        restoring.registration.write().unwrap().tenant_id = "unloaded".into();
+        restoring.ready.store(false, Ordering::Release);
+        let log = membership_log(cfg, held);
+        log.indexes
+            .write()
+            .unwrap()
+            .insert("unloaded".into(), restoring);
+        let rows = log.statuses().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["tenant_id"], "docs");
+        assert_eq!(rows[0]["state"], "needs_rebuild");
+        assert_eq!(rows[0]["held"], "fixture held");
+        assert_eq!(rows[1]["tenant_id"], "unloaded");
+        assert_eq!(rows[1]["state"], "restoring");
+        assert!(manager.loaded_tenant_ids().is_empty());
+        assert!(!root.path().join("unloaded").exists());
+        log.indexes.write().unwrap().clear();
+        assert!(log.statuses().await.unwrap().is_empty());
+    }
+
+    pub(super) fn membership_log(cfg: HaLogConfig, upload: Arc<IndexUpload>) -> Arc<HaLog> {
         Arc::new(HaLog {
             config: cfg,
             indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload)])),
@@ -2056,7 +2346,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn pending_upload(config: &HaLogConfig) -> IndexUpload {
+    pub(super) fn pending_upload(config: &HaLogConfig) -> IndexUpload {
         let entry = OpLogEntry {
             seq: 1,
             timestamp_ms: 1,
@@ -2125,6 +2415,9 @@ pub(crate) mod tests {
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
             retired: std::sync::atomic::AtomicBool::new(false),
             snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
+            snapshot_capture: Arc::new(Mutex::new(())),
+            snapshot_failures: Default::default(),
+            last_confirmed: Default::default(),
         }
     }
 
@@ -2269,6 +2562,7 @@ pub(crate) mod tests {
             }
             let upload = pending_upload(&config("http://127.0.0.1:1"));
             upload.journal.lock().await.cursor.source_seq = uploaded;
+            upload.confirmed.store(uploaded, Ordering::Release);
             *upload.verified_snapshot.lock().unwrap() = Some((
                 "verified".into(),
                 SnapshotNote {
@@ -2302,6 +2596,7 @@ pub(crate) mod tests {
             assert_eq!(remaining.len(), 2);
             crate::index::oplog::write_committed_seq(&tmp.path().join("docs"), 3).unwrap();
             upload.journal.lock().await.cursor.source_seq = 3;
+            upload.confirmed.store(3, Ordering::Release);
             upload
                 .verified_snapshot
                 .lock()
@@ -3547,6 +3842,388 @@ pub(crate) mod tests {
         assert!(next.get_document("docs", "future").unwrap().is_some());
         next.graceful_shutdown().await;
     }
+    async fn capture_writer_fixture(root: &Path) -> (MockServer, Arc<IndexManager>, Arc<HaLog>) {
+        let server = MockServer::start().await;
+        mock_persistent_log(&server).await;
+        let manager = IndexManager::new(root);
+        manager.create_tenant("docs").unwrap();
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        cfg.ack_timeout = Duration::from_secs(5);
+        manager.enable_ha_log(cfg).await.unwrap();
+        let log = Arc::clone(manager.ha_log().unwrap());
+        assert!(log.promote(&manager, "docs", 1).await.unwrap());
+        manager
+            .add_documents_durable(
+                "docs",
+                vec![
+                    Document::from_json(&serde_json::json!({"objectID":"seed","marker":"kept"}))
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        (server, manager, log)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn snapshot_capture_promotion_and_writer_refresh_wait_only_for_capture_hold() {
+        let _credentials = Credentials::local();
+        let source_root = tempfile::tempdir().unwrap();
+        let (_server, source, source_log) = capture_writer_fixture(source_root.path()).await;
+        let follower_root = tempfile::tempdir().unwrap();
+        let follower = IndexManager::new(follower_root.path());
+        follower.create_tenant("docs").unwrap();
+        follower
+            .enable_ha_log(source_log.config.clone())
+            .await
+            .unwrap();
+        let follower_log = Arc::clone(follower.ha_log().unwrap());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while follower_log.status("docs").await.unwrap()["source_seq"]
+            .as_u64()
+            .unwrap()
+            < 1
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for (manager, log, root, number) in [
+            (&source, &source_log, source_root.path(), 2),
+            (&follower, &follower_log, follower_root.path(), 3),
+        ] {
+            let context = log.index_context("docs").unwrap();
+            let (entered, reached) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = std::sync::Mutex::new(released);
+            let _hook = crate::index::snapshot::set_ha_copy_hook_for_test(
+                root.join("docs"),
+                Arc::new(move || {
+                    entered.send(()).unwrap();
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }),
+            );
+            let capture = {
+                let manager = Arc::clone(manager);
+                let log = Arc::clone(log);
+                let context = context.clone();
+                tokio::spawn(async move {
+                    let mut metrics = SnapshotMetrics::default();
+                    log.capture_snapshot_context(&manager, &context, &mut metrics)
+                        .await
+                })
+            };
+            tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(3)))
+                .await
+                .unwrap()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let promotion = {
+                let manager = Arc::clone(manager);
+                let log = Arc::clone(log);
+                tokio::spawn(async move { log.promote(&manager, "docs", number).await })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !promotion.is_finished(),
+                "promotion escaped capture pin/gate"
+            );
+            release.send(()).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(2), promotion)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap());
+            assert!(started.elapsed() < Duration::from_secs(2));
+            drop(capture.await.unwrap().unwrap());
+            assert!(manager.get_document("docs", "seed").unwrap().is_some());
+        }
+        source.graceful_shutdown().await;
+        follower.graceful_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn snapshot_capture_wait_allows_refresh_and_rejects_reloaded_oplog_owner() {
+        let _credentials = Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let (_server, manager, log) = capture_writer_fixture(root.path()).await;
+        let context = log.index_context("docs").unwrap();
+        let old = manager.get_oplog("docs").unwrap();
+        let held = old.acquire_snapshot().await.unwrap();
+        let mut capture = {
+            let manager = Arc::clone(&manager);
+            let log = Arc::clone(&log);
+            let context = context.clone();
+            Box::pin(async move {
+                let mut metrics = SnapshotMetrics::default();
+                log.capture_snapshot_context(&manager, &context, &mut metrics)
+                    .await
+            })
+        };
+        // Poll once into the held oplog permit. Probing the capture mutex
+        // itself can win its try-lock race and make the capture refuse409.
+        assert!(futures::poll!(&mut capture).is_pending());
+        let capture = tokio::spawn(capture);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), log.promote(&manager, "docs", 2))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        manager.get_or_load("docs").unwrap();
+        assert!(!Arc::ptr_eq(&old, &manager.get_oplog("docs").unwrap()));
+        drop(held);
+        assert!(matches!(
+            capture.await.unwrap(),
+            Err(FlapjackError::IndexPaused(_))
+        ));
+        assert!(!old.recovery_required());
+        let mut metrics = SnapshotMetrics::default();
+        drop(
+            log.capture_snapshot_context(&manager, &context, &mut metrics)
+                .await
+                .unwrap(),
+        );
+        assert!(manager.get_document("docs", "seed").unwrap().is_some());
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn snapshot_capture_staging_panic_releases_every_guard_and_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let cfg = config("http://127.0.0.1:9");
+        let log = membership_log(cfg.clone(), Arc::new(pending_upload(&cfg)));
+        let context = log.index_context("docs").unwrap();
+        let _hook = crate::index::snapshot::set_ha_copy_hook_for_test(
+            root.path().join("docs"),
+            Arc::new(|| panic!("deliberate staging panic")),
+        );
+        let mut metrics = SnapshotMetrics::default();
+        let result = log
+            .capture_snapshot_context(&manager, &context, &mut metrics)
+            .await;
+        assert!(matches!(result, Err(FlapjackError::IndexPaused(_))));
+        assert!(!manager.get_oplog("docs").unwrap().recovery_required());
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-ha-export-tree-")));
+        drop(
+            log.capture_snapshot_context(&manager, &context, &mut metrics)
+                .await
+                .unwrap(),
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn snapshot_capture_wait_does_not_pin_an_index_against_retirement() {
+        let _credentials = Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let (_server, manager, log) = capture_writer_fixture(root.path()).await;
+        let context = log.index_context("docs").unwrap();
+        let oplog = manager.get_or_create_oplog_result("docs").unwrap();
+        // A capture waiting behind a read-only permit owns no publication pin.
+        let held = oplog.acquire_snapshot().await.unwrap();
+        let lifetime = log.snapshot_lifetime(&context).await.unwrap();
+        let mut capture = {
+            let log = Arc::clone(&log);
+            let manager = Arc::clone(&manager);
+            let context = context.clone();
+            Box::pin(async move {
+                let _lifetime = lifetime;
+                let mut metrics = SnapshotMetrics::default();
+                log.capture_snapshot_context(&manager, &context, &mut metrics)
+                    .await
+            })
+        };
+        // Poll once into the held oplog permit. Probing the capture mutex
+        // itself can win its try-lock race and make the capture refuse409.
+        assert!(futures::poll!(&mut capture).is_pending());
+        let capture = tokio::spawn(capture);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            log.retire_index(&manager, "docs", "unique-docs", ()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, RemovalOutcome::Removed));
+        assert!(matches!(
+            capture.await.unwrap(),
+            Err(FlapjackError::IndexPaused(_))
+        ));
+        drop(held);
+        assert!(!root.path().join("docs").exists());
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn snapshot_capture_pending_follower_promotion_is_retryable() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let cfg = config("http://127.0.0.1:9");
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.writable.store(false, Ordering::Release);
+        {
+            let mut journal = upload.journal.lock().await;
+            journal.role = Role::Follower;
+            journal.pending = None;
+            journal.pending_wire = None;
+            journal.promotion_intent = Some(2);
+        }
+        let log = membership_log(cfg, upload);
+        let context = log.index_context("docs").unwrap();
+        let result = log
+            .capture_snapshot_context(&manager, &context, &mut SnapshotMetrics::default())
+            .await;
+        assert!(
+            matches!(result, Err(FlapjackError::IndexPaused(_))),
+            "pending promotion must give up with retryable503, not500"
+        );
+        assert!(context.upload.apply_gate.try_lock().is_ok());
+        assert!(context.pin(&manager, &log).is_ok());
+        assert!(!manager.get_oplog("docs").unwrap().recovery_required());
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn snapshot_capture_follower_journal_deadline_releases_gate_and_pin() {
+        let previous = std::env::var_os("FLAPJACK_HA_SNAPSHOT_HOLD_MS");
+        let _restore = Credentials(vec![("FLAPJACK_HA_SNAPSHOT_HOLD_MS", previous)]);
+        std::env::set_var("FLAPJACK_HA_SNAPSHOT_HOLD_MS", "25");
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let cfg = config("http://127.0.0.1:9");
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.writable.store(false, Ordering::Release);
+        let log = membership_log(cfg, Arc::clone(&upload));
+        let context = log.index_context("docs").unwrap();
+        let mut journal = upload.journal.lock().await;
+        journal.pending = None;
+        journal.pending_wire = None;
+        let mut metrics = SnapshotMetrics::default();
+        let result = log
+            .capture_snapshot_context(&manager, &context, &mut metrics)
+            .await;
+        assert!(matches!(result, Err(FlapjackError::IndexPaused(_))));
+        assert!(Arc::clone(&upload.apply_gate).try_lock_owned().is_ok());
+        assert!(!manager.get_oplog("docs").unwrap().recovery_required());
+        drop(journal);
+        drop(
+            log.capture_snapshot_context(&manager, &context, &mut metrics)
+                .await
+                .unwrap(),
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn snapshot_capture_rejects_insufficient_space_without_archiving_sparse_vectors() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let cfg = config("http://127.0.0.1:9");
+        let log = membership_log(cfg.clone(), Arc::new(pending_upload(&cfg)));
+        let context = log.index_context("docs").unwrap();
+        let vectors = root.path().join("docs/vectors");
+        std::fs::create_dir(&vectors).unwrap();
+        let sparse = vectors.join("index.usearch");
+        std::fs::File::create(&sparse)
+            .unwrap()
+            .set_len(fs2::available_space(root.path()).unwrap() + 2 * 1024 * 1024 * 1024)
+            .unwrap();
+        let mut metrics = SnapshotMetrics::default();
+        let result = log
+            .capture_snapshot_context(&manager, &context, &mut metrics)
+            .await;
+        assert!(
+            matches!(&result, Err(FlapjackError::IndexPaused(reason)) if reason.contains("insufficient archive space"))
+        );
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-ha-export-tree-")));
+        std::fs::remove_file(sparse).unwrap();
+        drop(
+            log.capture_snapshot_context(&manager, &context, &mut metrics)
+                .await
+                .unwrap(),
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn snapshot_capture_permit_wait_is_bounded_without_poisoning_oplog() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let cfg = config("http://127.0.0.1:9");
+        let upload = Arc::new(pending_upload(&cfg));
+        let log = membership_log(cfg, upload);
+        let context = log.index_context("docs").unwrap();
+        let oplog = manager.get_or_create_oplog_result("docs").unwrap();
+        let held = oplog.acquire_snapshot().await.unwrap();
+        let mut task = {
+            let log = Arc::clone(&log);
+            let manager = Arc::clone(&manager);
+            let context = context.clone();
+            Box::pin(async move {
+                let mut metrics = SnapshotMetrics::default();
+                log.capture_snapshot_context(&manager, &context, &mut metrics)
+                    .await
+            })
+        };
+        assert!(futures::poll!(&mut task).is_pending());
+        let task = tokio::spawn(task);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(FlapjackError::IndexPaused(_))
+        ));
+        assert!(!oplog.recovery_required());
+        drop(held);
+        let mut metrics = SnapshotMetrics::default();
+        let capture = log
+            .capture_snapshot_context(&manager, &context, &mut metrics)
+            .await
+            .unwrap();
+        let collision = log
+            .capture_snapshot_context(&manager, &context, &mut metrics)
+            .await;
+        assert!(matches!(
+            collision,
+            Err(FlapjackError::SnapshotAlreadyRunning)
+        ));
+        log.finish_snapshot_attempt(
+            &context,
+            &metrics,
+            &Err(FlapjackError::SnapshotAlreadyRunning),
+        );
+        assert_eq!(context.upload.snapshot_give_ups(), 0);
+        drop(capture);
+        manager.graceful_shutdown().await;
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn slice4_a6_staged_native_index_survives_writes_compaction_and_trim() {
@@ -3574,10 +4251,16 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let (note, guard) = log.snapshot_boundary(&manager, "docs").await.unwrap();
-        let path = root.path().join("docs");
-        let staged = crate::index::snapshot::stage_ha_snapshot(&path).unwrap();
-        drop(guard);
+        let context = log.index_context("docs").unwrap();
+        let mut metrics = SnapshotMetrics::default();
+        let capture = log
+            .capture_snapshot_context(&manager, &context, &mut metrics)
+            .await
+            .unwrap();
+        let note = capture.note;
+        let staged = capture.stage;
+        let _capture_guard = capture.guard;
+        assert_eq!(manager.loaded_tenant_ids(), vec!["docs".to_string()]);
         manager
             .add_documents_durable(
                 "docs",

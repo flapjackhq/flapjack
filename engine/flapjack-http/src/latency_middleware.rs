@@ -52,11 +52,62 @@ fn status_class_label(status: StatusCode) -> &'static str {
     }
 }
 
+struct WriteTiming {
+    started: std::time::Instant,
+    validation: std::sync::Mutex<Option<std::time::Duration>>,
+    tasks: std::sync::Mutex<Vec<String>>,
+}
+tokio::task_local! { static WRITE_TIMING: std::sync::Arc<WriteTiming>; }
+
+pub(crate) fn write_validation_finished() {
+    let _ = WRITE_TIMING.try_with(|timing| {
+        *timing.validation.lock().unwrap() = Some(timing.started.elapsed());
+    });
+}
+pub(crate) fn write_adopted(task: &flapjack::types::TaskInfo) {
+    let _ = WRITE_TIMING.try_with(|timing| {
+        *timing.tasks.lock().unwrap() = vec![task.id.clone()];
+    });
+}
+pub(crate) fn write_admitted(task: &flapjack::types::TaskInfo) {
+    write_adopted(task);
+    let _ = WRITE_TIMING.try_with(|timing| {
+        let elapsed = timing
+            .validation
+            .lock()
+            .unwrap()
+            .unwrap_or_else(|| timing.started.elapsed());
+        flapjack::index::write_queue::trace_write_phase(
+            "http_preflight",
+            elapsed,
+            std::slice::from_ref(&task.id),
+        );
+    });
+}
+
 pub async fn observe_request_latency(request: Request, next: Next) -> Response {
     let method = normalize_method_label(&request).to_string();
     let route = normalize_route_label(&request);
     let start = std::time::Instant::now();
-    let response = next.run(request).await;
+    let response = if route == "/1/indexes/:indexName/batch"
+        && method == "POST"
+        && tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG)
+    {
+        let timing = std::sync::Arc::new(WriteTiming {
+            started: start,
+            validation: std::sync::Mutex::new(None),
+            tasks: std::sync::Mutex::new(Vec::new()),
+        });
+        let response = WRITE_TIMING.scope(timing.clone(), next.run(request)).await;
+        flapjack::index::write_queue::trace_write_phase(
+            "http_total",
+            start.elapsed(),
+            &timing.tasks.lock().unwrap(),
+        );
+        response
+    } else {
+        next.run(request).await
+    };
     let status_class = status_class_label(response.status());
     REQUEST_DURATION_SECONDS
         .with_label_values(&[method.as_str(), route.as_str(), status_class])

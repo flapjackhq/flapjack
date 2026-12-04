@@ -1,5 +1,7 @@
 """Exercise the candidate workflow's real routing and protected gate decisions."""
 import importlib.util
+import copy
+import shutil
 import json
 import os
 from pathlib import Path
@@ -134,7 +136,7 @@ class CandidateParity(unittest.TestCase):
         self.assertIn("private-main: true", called)
         for name in ["ALGOLIA_APP_ID", "ALGOLIA_ADMIN_KEY"]:
             self.assertIn(name + ": ${{ secrets." + name + " }}", called)
-        self.assertEqual(parser._job_needs(private["check"]), {"paths", "candidate", "clippy"})
+        self.assertEqual(parser._job_needs(private["check"]), {"paths", "candidate", "clippy", "ha-build", "ha", "rust-all"})
         def runs(block, repository, event, ref):
             condition = re.search(r"^    if: (.+)$", block, re.MULTILINE)
             self.assertIsNotNone(condition)
@@ -152,6 +154,57 @@ class CandidateParity(unittest.TestCase):
         for name in parser._job_needs(self.jobs["public-candidate-gate"]):
             self.assertNotRegex(self.jobs[name], r"(?m)^      \S+: write$", name)
 
+
+
+job_fixture_spec = importlib.util.spec_from_file_location(
+    "release_job_fixture", ROOT / "engine/tests/test_release_candidate_ci.py")
+job_fixtures = importlib.util.module_from_spec(job_fixture_spec)
+job_fixture_spec.loader.exec_module(job_fixtures)
+
+
+class PrivateReleaseJobMetadata(job_fixtures.JobEvidenceFixture, unittest.TestCase):
+    def test_first_attempt_suite_evidence_proves_the_private_aggregate(self):
+        result, calls = self.invoke(self.fixture(private=True), private=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any('filter=all' in arg for call in calls for arg in call))
+
+    def test_private_aggregate_must_be_unique_completed_and_successful(self):
+        for field, value in (("name", "Not the aggregate"), ("status", "in_progress"),
+                             ("conclusion", "failure")):
+            f = self.fixture(private=True); f["checks"][0][field] = value
+            with self.subTest(field=field):
+                self.assertNotEqual(self.invoke(f, private=True)[0].returncode, 0)
+        f = self.fixture(private=True); duplicate = copy.deepcopy(f["checks"][0]); duplicate["id"] = 2
+        duplicate["details_url"] = duplicate["details_url"].replace("job/100", "job/101")
+        f["checks"].append(duplicate)
+        self.assertNotEqual(self.invoke(f, private=True)[0].returncode, 0)
+
+    def test_private_fallback_rechecks_branch_and_success(self):
+        for field, value in (("head_branch", "other"), ("conclusion", "failure")):
+            f = self.fixture(private=True); f["raw_override"] = {field: value}
+            with self.subTest(field=field):
+                self.assertNotEqual(self.invoke(f, private=True)[0].returncode, 0)
+
+    def test_reruns_still_use_their_successful_attempt_specific_jobs(self):
+        f = self.fixture(private=True); f["run"]["run_attempt"] = 2; f["jobs_error"] = None
+        f["jobs"] = [{"name": "Public candidate gate", "status": "completed", "conclusion": "success"}]
+        result, calls = self.invoke(f, private=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any('/attempts/2/jobs?' in arg for call in calls for arg in call))
+        self.assertFalse(any('/check-suites/' in arg for call in calls for arg in call))
+
+    def test_shared_controls_need_only_the_public_projection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); (root / "engine/tests").mkdir(parents=True)
+            (root / "engine/package").mkdir()
+            for name in ("release_candidate_ci.py", "release_ci_status_preflight", "release_job_evidence.py"):
+                shutil.copy2(ROOT / "engine/package" / name, root / "engine/package" / name)
+            test = root / "engine/tests/test_release_candidate_ci.py"
+            shutil.copy2(ROOT / "engine/tests/test_release_candidate_ci.py", test)
+            self.assertFalse((root / "scripts").exists())
+            result = subprocess.run([sys.executable, str(test), "ReleaseJobMetadata"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

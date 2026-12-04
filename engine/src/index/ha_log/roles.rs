@@ -127,6 +127,23 @@ impl HaLogConfig {
 impl HaLog {
     pub async fn status(&self, tenant: &str) -> Result<serde_json::Value> {
         let upload = self.index_upload(tenant)?;
+        self.status_upload(&upload).await
+    }
+
+    /// Capture complete registry membership before awaiting per-copy status.
+    /// Do not infer membership from loaded tenants or local data directories.
+    pub async fn statuses(&self) -> Result<Vec<serde_json::Value>> {
+        let contexts = self.contexts();
+        let mut statuses = Vec::with_capacity(contexts.len());
+        for (tenant, upload) in contexts {
+            let mut status = self.status_upload(&upload).await?;
+            status["tenant_id"] = tenant.into();
+            statuses.push(status);
+        }
+        Ok(statuses)
+    }
+
+    async fn status_upload(&self, upload: &IndexUpload) -> Result<serde_json::Value> {
         let journal = upload.journal.lock().await;
         let held = upload.held.lock().unwrap().clone();
         let registration = upload.registration.read().unwrap().clone();
@@ -156,6 +173,7 @@ impl HaLog {
             "writer_id":journal.leadership.writer_id,"last_applied_slot":journal.cursor.slot,
             "source_seq":journal.cursor.source_seq,
             "last_applied_age_ms":chrono::Utc::now().timestamp_millis().saturating_sub(journal.applied_at_ms).max(0),
+            "snapshot_give_ups":upload.snapshot_give_ups(),
             "held":held,"promotion_intent":journal.promotion_intent,
             "end_confirmed_at_ms":upload.end_confirmed_at_ms(),"s3":self.config.traffic.snapshot()
         }))
@@ -381,89 +399,6 @@ pub(super) async fn follow_once(
         upload.confirm_applied_end(checked, at_ms);
     }
     Ok(true)
-}
-
-/// Own both boundaries until uncancellable frozen-tree export has finished.
-pub struct HaSnapshotGuard {
-    _quiesce: crate::index::manager::TenantQuiesce,
-    _apply: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl HaLog {
-    pub async fn snapshot_boundary(
-        &self,
-        manager: &Arc<IndexManager>,
-        tenant: &str,
-    ) -> Result<(SnapshotNote, HaSnapshotGuard)> {
-        let context = self
-            .index_context(tenant)
-            .ok_or_else(|| invalid("index is not configured"))?;
-        self.snapshot_boundary_context(manager, &context).await
-    }
-
-    pub async fn snapshot_boundary_context(
-        &self,
-        manager: &Arc<IndexManager>,
-        context: &HaIndexContext,
-    ) -> Result<(SnapshotNote, HaSnapshotGuard)> {
-        context.check_current(self)?;
-        if !context.upload.ready.load(Ordering::Acquire) {
-            return Err(invalid("restoring index cannot publish a checkpoint"));
-        }
-        let registration = context.registration();
-        let tenant = registration.tenant_id.as_str();
-        let upload = &context.upload;
-        let (quiesce, gate) = loop {
-            if upload.held.lock().unwrap().is_some() {
-                return Err(invalid("stopped index cannot publish a checkpoint"));
-            }
-            if upload.writable.load(Ordering::Acquire) {
-                let quiesce = manager
-                    .quiesce_tenant_checked(&tenant.to_owned(), || context.check_current(self))
-                    .await?;
-                context.check_current(self)?;
-                let target = manager
-                    .get_existing_oplog(tenant)?
-                    .map(|log| log.committed_seq())
-                    .transpose()?
-                    .flatten()
-                    .unwrap_or(0);
-                tokio::time::timeout(upload.config.snapshot_timeout, async {
-                    loop {
-                        self.admit(tenant)?;
-                        if upload.confirmed.load(Ordering::Acquire) == target {
-                            break Ok::<_, FlapjackError>(());
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .map_err(|_| invalid("checkpoint upload deadline"))??;
-                let gate = Arc::clone(&upload.apply_gate).lock_owned().await;
-                break (quiesce, gate);
-            }
-            let gate = Arc::clone(&upload.apply_gate).lock_owned().await;
-            // Promotion may have completed while this snapshot waited. Writer
-            // ordering must leave the uploader free until admitted rows settle.
-            if upload.writable.load(Ordering::Acquire) {
-                drop(gate);
-                continue;
-            }
-            let quiesce = manager
-                .quiesce_tenant_checked(&tenant.to_owned(), || context.check_current(self))
-                .await?;
-            context.check_current(self)?;
-            break (quiesce, gate);
-        };
-        let note = self.checkpoint(manager, tenant).await?;
-        Ok((
-            note,
-            HaSnapshotGuard {
-                _quiesce: quiesce,
-                _apply: gate,
-            },
-        ))
-    }
 }
 
 pub(super) async fn validate_confirmed_cursor(

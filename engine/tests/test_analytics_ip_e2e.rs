@@ -238,7 +238,12 @@ async fn served_search_persists_only_minimized_client_ip() {
     )
     .send()
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "first document write failed: {error:?}; child log:\n{}",
+            server.accumulated_log()
+        )
+    });
     let write_status = write_response.status();
     let write_body: Value = write_response.json().await.unwrap();
     assert_eq!(

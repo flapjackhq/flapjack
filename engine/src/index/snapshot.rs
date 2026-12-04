@@ -21,7 +21,8 @@ pub use ha_copy::ha_snapshot_checkpoint_for_test;
 #[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
 pub use ha_copy::set_ha_copy_hook_for_test;
 pub use ha_copy::with_ha_snapshot_copy;
-pub use ha_stage::{stage_ha_snapshot, HaSnapshotStage};
+pub(crate) use ha_stage::stage_ha_commit;
+pub use ha_stage::{stage_ha_snapshot, HaSnapshotStage, SnapshotStageStats};
 
 const SNAPSHOT_KEY_FILE_ENV: &str = "FLAPJACK_SNAPSHOT_KEY_FILE";
 
@@ -328,6 +329,12 @@ pub fn validate_ha_encryption_config() -> Result<()> {
 pub fn cleanup_ha_work_files(volume: &Path) -> Result<()> {
     for entry in std::fs::read_dir(volume)? {
         let entry = entry?;
+        #[cfg(feature = "vector-search")]
+        if entry.file_type()?.is_dir() {
+            crate::vector::index::VectorIndex::cleanup_abandoned_saves(
+                &entry.path().join("vectors"),
+            )?;
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let owned = [

@@ -13,6 +13,7 @@ from replica_view_cases import ReplicaViewCases
 from replica_read_cases import ReplicaReadCases
 from replace_stage_cases import ReplaceStageCases
 from replace_commit_cases import ReplaceCommitCases
+from replace_vector_cases import ReplaceVectorCases
 from move_back_cases import MoveBackCases
 from end_check_cases import EndCheckCases
 from registration_cases import RegistrationCases
@@ -34,7 +35,7 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(ReplaceVectorCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
 
     safety_stop = None
     preserved_cases = []
@@ -137,8 +138,10 @@ class Slice2Proof(ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, Empty
         proxy = self.proxy()
         engine = self.engine(proxy=proxy, extra_env={
             'FLAPJACK_REQUEST_TIMEOUT_SECS': '1',
-            'FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS': '500'})
-        self.assertEqual(self.batch(engine, [{'objectID': 'budget', 'value': 'accepted'}])[0], 200)
+            'FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS': '500',
+            'RUST_LOG':'warn,flapjack::index::ha_log::snapshot_capture=info'})
+        code,raw,_=self.batch(engine,[{'objectID':'budget','value':'accepted'}]);self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
         proxy.mode = 'snapshot_delay'
         started = time.monotonic()
         status, raw, headers = request(engine.base+'/1/indexes/docs/snapshot', 'POST', {})
@@ -147,10 +150,10 @@ class Slice2Proof(ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, Empty
         self.assertLess(elapsed, 1.2, 'snapshot ignored its upload budget')
         self.assertNotIn('x-flapjack-write-ambiguous', {k.lower():v for k,v in headers.items()})
         text = Path(engine.log.name).read_text()
-        window = float(re.findall(r'write_quiesce_ms=([0-9.]+)', text)[-1])/1000
+        window = float(re.findall(r'hold_ms=([0-9.]+)', text)[-1])/1000
         self.measurements['short_snapshot_timeout'] = {
             'snapshot_timeout_seconds': .5, 'elapsed_seconds': elapsed,
-            'write_refusal_window_seconds': window, 'status': status}
+            'snapshot_hold_seconds': window, 'status': status}
         proxy.mode = 'normal'
         self.restore_matches_acks(engine, {'budget': {'value': 'accepted'}})
 

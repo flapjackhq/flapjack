@@ -207,7 +207,7 @@ class ReplaceCommitCases:
         self.assertEqual(len(self.replacement_commit_rows()),1)
         code,raw,_=self.replace_commit_call(old,'promoted',1)
         if code==200:self.stop_for_safety('success from a stale writer',{'body':raw.decode()})
-        self.assertIn(code,(403,503),raw)
+        self.assertEqual(code,503,raw)
 
     def test_ha_replace_commit_uncertain_reply_needs_original_row_confirmation(self):
         proxy=self.proxy()

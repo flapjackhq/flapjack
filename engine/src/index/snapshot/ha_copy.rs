@@ -54,18 +54,21 @@ pub fn set_ha_copy_hook_for_test(path: PathBuf, hook: CopyHook) -> HaCopyHookGua
     HaCopyHookGuard(path)
 }
 
+#[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
+pub(super) fn invoke_copy_hook(index_path: &Path) {
+    let hook = COPY_HOOKS.lock().unwrap().remove(index_path);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Hold the HA retention boundary while copying mutable checkpoint metadata and
 /// sealed log files into a frozen tree. Compression may run after it is released.
 pub fn with_ha_snapshot_copy<T>(index_path: &Path, copy: impl FnOnce() -> Result<T>) -> Result<T> {
     let gate = gate_for(&index_path.join("oplog"))?;
     let _guard = gate.lock().unwrap_or_else(|poison| poison.into_inner());
     #[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
-    {
-        let hook = COPY_HOOKS.lock().unwrap().remove(index_path);
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    invoke_copy_hook(index_path);
     copy()
 }
 

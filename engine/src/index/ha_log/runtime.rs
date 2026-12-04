@@ -48,6 +48,9 @@ impl IndexUpload {
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
             retired: std::sync::atomic::AtomicBool::new(false),
             snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
+            snapshot_capture: Arc::new(Mutex::new(())),
+            snapshot_failures: Default::default(),
+            last_confirmed: Default::default(),
         }
     }
 }
@@ -158,9 +161,7 @@ impl HaLog {
             }
         }
         manager.raise_ha_task_floor(task_floor)?;
-        upload
-            .confirmed
-            .store(journal.cursor.source_seq, Ordering::Release);
+        upload.record_confirmed(&journal);
         upload.writable.store(
             journal.role == Role::Writer
                 && journal.promotion_intent.is_none()

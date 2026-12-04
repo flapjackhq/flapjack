@@ -9,7 +9,17 @@ impl IndexManager {
         &self,
         tenant_id: &str,
     ) -> Option<Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>> {
-        self.vector_indices.get(tenant_id).map(|r| Arc::clone(&r))
+        if let Some(index) = self.vector_indices.get(tenant_id) {
+            return Some(Arc::clone(&index));
+        }
+        let target = publication::PublicationTarget::new(tenant_id).ok()?;
+        if !publication::publication_admission_is_fenced(&self.base_path, &target) {
+            return None;
+        }
+        // Fenced reads use persisted vectors without publishing shared runtime,
+        // including when their fence ends during I/O.
+        Self::read_vector_index(tenant_id, &self.base_path.join(tenant_id))
+            .map(|index| Arc::new(std::sync::RwLock::new(index)))
     }
 
     /// Return total memory used by all loaded vector indices, in bytes.
@@ -42,16 +52,21 @@ impl IndexManager {
             return;
         }
 
-        let Some(vectors_dir) = Self::persisted_vectors_dir(tenant_path) else {
-            return;
-        };
+        if let Some(index) = Self::read_vector_index(tenant_id, tenant_path) {
+            self.set_vector_index(tenant_id, index);
+        }
+    }
 
+    fn read_vector_index(
+        tenant_id: &str,
+        tenant_path: &Path,
+    ) -> Option<crate::vector::index::VectorIndex> {
+        let vectors_dir = Self::persisted_vectors_dir(tenant_path)?;
         let current_configs = Self::configured_embedder_fingerprints(tenant_path);
         if !Self::vector_fingerprint_matches(tenant_id, &vectors_dir, &current_configs) {
-            return;
+            return None;
         }
-
-        self.load_vector_index_from_disk(tenant_id, &vectors_dir);
+        Self::load_vector_index_from_disk(tenant_id, &vectors_dir)
     }
 
     fn persisted_vectors_dir(tenant_path: &Path) -> Option<PathBuf> {
@@ -128,19 +143,23 @@ impl IndexManager {
 
     /// Load a VectorIndex from the tenant's `vectors/` directory using cosine similarity.
     /// Logs the vector count on success or a warning on failure.
-    fn load_vector_index_from_disk(&self, tenant_id: &str, vectors_dir: &Path) {
+    fn load_vector_index_from_disk(
+        tenant_id: &str,
+        vectors_dir: &Path,
+    ) -> Option<crate::vector::index::VectorIndex> {
         match crate::vector::index::VectorIndex::load(vectors_dir, usearch::ffi::MetricKind::Cos) {
             Ok(vi) => {
                 let count = vi.len();
-                self.set_vector_index(tenant_id, vi);
                 tracing::info!(
                     "[LOAD {}] loaded vector index from disk ({} vectors)",
                     tenant_id,
                     count
                 );
+                Some(vi)
             }
             Err(e) => {
                 tracing::warn!("[LOAD {}] failed to load vector index: {}", tenant_id, e);
+                None
             }
         }
     }

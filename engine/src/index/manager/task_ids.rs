@@ -32,11 +32,27 @@ impl IndexManager {
         #[cfg(feature = "s3-snapshots")]
         if let Some(log) = self.ha_log() {
             task.ha_registration_generation = Some(log.admission_generation(index_name)?);
+            task.ha_noop_source_seq = Some(
+                self.get_existing_oplog(index_name)?
+                    .map(|oplog| oplog.current_seq())
+                    .unwrap_or(0),
+            );
             // A no-op has no rows to confirm. It is published only on this
             // issuing generation; there is nothing for a new engine to replay.
             task.committed_oplog_seqs = Some(Arc::from([]));
         }
         task.status = TaskStatus::Succeeded;
+        Ok(task)
+    }
+
+    /// Empty document writes still settle the issuing HA writer's complete
+    /// accepted view and authority before HTTP may return success.
+    pub async fn make_noop_task_durable(&self, index_name: &str) -> Result<TaskInfo> {
+        let task = self.make_noop_task(index_name)?;
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_log().is_some() {
+            self.wait_for_write_durable(&task.id).await?;
+        }
         Ok(task)
     }
 

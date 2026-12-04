@@ -17,6 +17,9 @@ use flapjack::types::{TaskInfo, TaskStatus};
 pub struct AlgoliaTaskResponse {
     pub status: String,
     pub pending_task: bool,
+    /// Last source row, or the log tail captured when a no-row HA task was accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_seq: Option<u64>,
 }
 
 /// Get task status by ID
@@ -52,6 +55,7 @@ pub async fn get_task(
         .transpose()?;
     let mut result = map_task_status_to_algolia(&task.status)?;
     if let Some(published) = published {
+        result.source_seq = task.ha_source_seq();
         if !published {
             result.status = "notPublished".into();
             result.pending_task = true;
@@ -127,6 +131,7 @@ pub async fn get_task_for_index(
         .transpose()?;
     let mut result = map_task_status_to_algolia(&task.status)?;
     if let Some(published) = published {
+        result.source_seq = task.ha_source_seq();
         if !published {
             result.status = "notPublished".into();
             result.pending_task = true;
@@ -153,11 +158,13 @@ fn map_task_status_to_algolia(
         TaskStatus::Enqueued | TaskStatus::Processing => AlgoliaTaskResponse {
             status: "notPublished".to_string(),
             pending_task: true,
+            source_seq: None,
         },
         TaskStatus::Failed(message) => return Err(FlapjackError::Io(message.clone())),
         TaskStatus::Succeeded => AlgoliaTaskResponse {
             status: "published".to_string(),
             pending_task: false,
+            source_seq: None,
         },
     })
 }

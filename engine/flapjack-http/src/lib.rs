@@ -22,6 +22,7 @@ pub mod notifications;
 pub mod openapi;
 pub mod openapi_export;
 pub mod pause_registry;
+pub(crate) mod retry_adoption;
 pub mod rollup_broadcaster;
 pub mod router;
 pub mod security_audit;

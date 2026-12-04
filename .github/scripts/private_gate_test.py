@@ -4,9 +4,13 @@ from private_gate import gate_succeeds
 
 
 class PrivateGate(unittest.TestCase):
+    def test_pr_gate_rejects_unobserved_ha_and_rust_results(self):
+        incomplete = {name: {"result": "success"} for name in ("paths", "candidate", "clippy")}
+        self.assertFalse(gate_succeeds(incomplete, "true"))
+
     def results(self, **changes):
         return {name: {"result": changes.get(name, "success")}
-                for name in ("paths", "candidate", "clippy")}
+                for name in ("paths", "candidate", "clippy", "ha-build", "ha", "rust-all")}
 
     def test_all_required_jobs_must_succeed(self):
         self.assertTrue(gate_succeeds(self.results(), "true"))
@@ -16,12 +20,21 @@ class PrivateGate(unittest.TestCase):
                     self.assertFalse(gate_succeeds(self.results(**{job: state}), "true"))
 
     def test_docs_skip_is_explicit_and_cannot_hide_failure(self):
-        self.assertTrue(gate_succeeds(self.results(clippy="skipped"), "false"))
+        self.assertTrue(gate_succeeds(self.results(clippy="skipped", **{
+            "ha-build": "skipped", "ha": "skipped", "rust-all": "skipped"}), "false"))
         for job in self.results():
             for state in ("failure", "cancelled"):
                 self.assertFalse(gate_succeeds(self.results(**{job: state}), "false"))
         for value in ("", "unknown", None):
             self.assertFalse(gate_succeeds(self.results(clippy="skipped"), value))
+
+    def test_only_explicit_queue_and_main_events_allow_heavy_suite_skips(self):
+        skipped = {"ha-build": "skipped", "ha": "skipped", "rust-all": "skipped"}
+        self.assertTrue(gate_succeeds(self.results(**skipped), "true", "merge_group"))
+        del skipped["ha-build"]
+        self.assertTrue(gate_succeeds(self.results(**skipped), "true", "push"))
+        for event in ("pull_request", "workflow_dispatch", "unknown"):
+            self.assertFalse(gate_succeeds(self.results(**skipped), "true", event))
 
     def test_missing_or_unexpected_jobs_cannot_disappear(self):
         for missing in self.results():

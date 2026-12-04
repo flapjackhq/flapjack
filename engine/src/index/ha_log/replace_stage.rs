@@ -9,12 +9,18 @@ use std::path::PathBuf;
 pub const MAX_RECORDS: usize = 1000;
 pub const MAX_RECORDS_BYTES: usize = 1024 * 1024;
 pub const CONFLICT: &str = "HA replacement conflict: ";
+pub const EMBEDDING_UNAVAILABLE: &str = "HA replacement embedding unavailable: ";
+
+pub type RecordVectors = Option<std::collections::BTreeMap<String, Vec<f32>>>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,
     pub part: u64,
     pub records: Vec<Value>,
+    /// Aligned to record positions, including rejected records and duplicates.
+    /// Required in the sole current row format; raw records own retry identity.
+    pub vectors: Vec<RecordVectors>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +142,15 @@ impl Stage {
 
     pub fn validate(&self) -> Result<()> {
         self.validate_limits()?;
+        if self.vectors.len() != self.records.len()
+            || self.vectors.iter().flatten().any(|names| {
+                names
+                    .values()
+                    .any(|v| v.is_empty() || v.iter().any(|f| !f.is_finite()))
+            })
+        {
+            return Err(invalid("resolved vectors do not match record positions"));
+        }
         for record in &self.records {
             crate::types::Document::from_json(record)?;
         }
@@ -169,7 +184,11 @@ impl Stage {
                 root.join(&self.id).join(self.part.to_string()),
             )?)?;
             prior.payload.validate()?;
-            if prior.source_seq > 0 && prior.payload == *self {
+            if prior.source_seq > 0
+                && prior.payload.id == self.id
+                && prior.payload.part == self.part
+                && prior.payload.records == self.records
+            {
                 return Ok(Admission::Duplicate(prior.source_seq));
             }
         }
@@ -295,11 +314,44 @@ fn effect_checkpoint(sequence: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_vectors_require_current_format_and_preserve_raw_retry_identity() {
+        assert!(!super::super::metadata::is_metadata("replace_stage"));
+        assert!(super::super::metadata::is_metadata("replace_stage_vectors"));
+        assert!(serde_json::from_value::<Stage>(serde_json::json!({
+            "id":"current", "part":0, "records":[{"objectID":"one"}]
+        }))
+        .is_err());
+        let root = tempfile::tempdir().unwrap();
+        let retry = stage("current", 0);
+        let mut resolved = retry.clone();
+        resolved.vectors[0] = Some(std::collections::BTreeMap::from([(
+            "default".into(),
+            vec![1., 0., 0.],
+        )]));
+        resolved.apply_at(root.path(), 7).unwrap();
+        assert_eq!(
+            retry.admission(root.path()).unwrap(),
+            Admission::Duplicate(7)
+        );
+        resolved.vectors.clear();
+        assert!(resolved.validate().is_err());
+        resolved
+            .vectors
+            .push(Some(std::collections::BTreeMap::from([(
+                "default".into(),
+                vec![f32::NAN],
+            )])));
+        assert!(resolved.validate().is_err());
+    }
+
     fn stage(id: &str, part: u64) -> Stage {
         Stage {
             id: id.into(),
             part,
             records: vec![serde_json::json!({"objectID": format!("row-{part}")})],
+            vectors: vec![None],
         }
     }
 
@@ -362,6 +414,7 @@ mod tests {
             vec![serde_json::json!({"objectID":"x","body":"x".repeat(MAX_RECORDS_BYTES)})];
         assert!(value.validate().is_err());
         value.records.clear();
+        value.vectors.clear();
         value.apply_at(root.path(), 1).unwrap();
         assert_eq!(
             value.admission(root.path()).unwrap(),

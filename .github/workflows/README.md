@@ -4,7 +4,7 @@ This directory contains GitHub Actions workflows that are synced to the public `
 
 ## How It Works
 
-1. **Development (`flapjackhq/flapjack_dev`)**: Actions checks PRs and `main`.
+1. **Private development**: Actions checks PRs and `main`.
    **Private candidate gate** is the single required check and runs again for
    native merge-queue groups (`strict=false`). Broad Rust tests run on PRs;
    `main` pushes call the complete shared candidate graph after merging,
@@ -51,7 +51,7 @@ Foreign repositories run neither gate.
 
 ### private-ci.yml / rust-tests.yml / ci-red.yml
 
-The private gate requires the contract/Rustfmt/core job and Clippy to succeed.
+The private PR gate requires the contract/Rustfmt/core job, Clippy, both Rust feature lanes and all eight HA shards to succeed. Missing, failed or cancelled families fail the aggregate.
 Clippy uses the public workflow's exact commands. The core job's 40-minute budget separates the 30-minute cold-compilation cap from the existing
 300-second core execution cap; each fast job retains its own dependency cache.
 The core build uses `exec python3 tests/extract_candidate_binary.py --build` to own
@@ -62,8 +62,23 @@ provenance-only diffs run Rust tests. Private maintainers can also dispatch
 `ci.yml` with an exact `source-ref` SHA;
 the workflow checks out that revision, runs the full sharded suite and reports
 **Sharded Rust tests** on that commit. The complete Rust
-suite builds nextest archives once per feature lane, then runs four hash shards
-with `--no-fail-fast`. Each lane owns its archive-to-shard dependency, so its
+suite builds test executables once per feature lane. Private CI transports one
+library archive to complete hash partitions (four vector, one remaining), then
+runs disjoint integration executable groups without case partitions. Inventory
+checks precede execution, and every grouped build runs a miniature real-archive
+coverage proof plus a scheduler-isolation proof. The browse-scalability and crash
+durability executables retain isolated groups; every Rust consumer uses a standard
+runner, keeping consumer work out of the archive builders' larger-runner pool. The shared fault build uses two compiler jobs on a standard runner, and all
+HA consumers use standard runners after flushing their verified binary. Within this PR graph, only
+vector archive construction uses the existing larger-runner pool. Offline transport
+cases still run once. No new runners are provisioned.
+
+Each grouped archive carries a measured unpacked footprint and digest. Consumers
+require that footprint plus an 8 GiB disk reserve; the original SDK cleanup is a
+checked fallback for insufficient space. Default/public callers keep complete
+monolithic hash partitions and their overlapping cleanup preparation. Every route
+uses `--no-fail-fast` and retains its original execution budget.
+Each lane owns its archive-to-shard dependency, so its
 shards can start while the other lane is still building. Private archives begin
 after path routing, alongside the candidate and Clippy jobs. PRs use the existing private archive calls. Main's shared graph owns both
 archives and their shards, including main cache writes; the legacy private
@@ -141,7 +156,7 @@ for the successful release and its full compatibility gates.
 ## Required GitHub Secrets
 
 The public repository (`flapjackhq/flapjack`) and private main caller
-(`flapjackhq/flapjack_dev`) both require these reference integration inputs in
+(the private development repository) both require these reference integration inputs in
 Actions secrets. Existing fixtures fail closed when they are absent:
 
 - `ALGOLIA_APP_ID` - For integration tests
@@ -227,3 +242,38 @@ platform finishes; inspect the target's attachment job before announcing its
 artifact. Late attachment verifies that the existing tag points at this exact
 source and preserves the published title and notes. A failed attachment can be
 rerun against the same workflow source and version.
+
+
+### Shared HA engine and PR timing
+
+The private workflow builds the fault-test engine once on a standard runner with
+two compiler jobs. A dedicated test-profile dependency cache is written only by
+main pushes.
+The artifact records the executed build identity and SHA-256; each consumer checks
+both against its exact workflow source before the protocol suite runs. Eight independent local
+stores run disjoint round-robin portions of the complete HTTP test list. Offline
+transport tests run once, on shard one. No test retries or changed time limits are
+used. The fault engine includes vector search, matching the published feature and
+covering vector-aware HA paths; the default core and separate Rust feature lanes
+remain in place.
+
+The topology and fixture capacity are described in the private CI section above.
+A validated contiguous partition list and exhaustive, disjoint binary inventory
+drive the matrix; missing, repeated or malformed assignments refuse execution.
+Compiler profiles, assertions and execution deadlines are unchanged. Merge queues retain the focused candidate graph; exact main
+pushes retain the complete shared publication graph and warm the HA build cache.
+Grouped test programs are compacted after compilation using nextest's complete
+binary inventory, including the standalone fixture and non-test tools. Transport
+omits non-runtime symbol tables and debug sections; loaded instructions and data,
+test names, panic source locations, compiler settings and fixture optimization
+remain unchanged. Symbolic native backtraces require an unstripped local rebuild.
+A local archive round-trip checks that Cargo preserves the compact programs and
+that normal and expected-panic tests plus the fixture still execute.
+
+Monolithic shard cleanup starts as a detached job while the archive downloads.
+Its atomic completion status must report success before tool installation,
+extraction or tests. Grouped consumers use the measured capacity check and the
+same cleanup commands as a fallback; an unsuccessful check or cleanup fails the job.
+
+Manual dispatch of private-ci.yml executes the same full PR graph for controlled
+first-attempt timing samples, including all HA and Rust shards.

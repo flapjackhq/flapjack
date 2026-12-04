@@ -329,10 +329,63 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+tokio::task_local! { static WRITE_TIMING_TASKS: Vec<String>; }
+
+/// Opt-in, per-operation timing events. No record bodies or credentials are logged.
+pub fn trace_write_phase(phase: &str, elapsed: Duration, tasks: &[String]) {
+    tracing::debug!(target: "flapjack_write_timing", phase,
+        elapsed_ms = elapsed.as_secs_f64() * 1000.0,
+        task_ids = ?tasks, "write phase");
+}
+
+/// Measures a synchronous lock scope or an asynchronous storage attempt, including
+/// error/cancellation exits. Inactive unless the dedicated debug target is enabled.
+#[cfg(feature = "s3-snapshots")]
+pub(crate) struct WritePhaseTimer {
+    phase: &'static str,
+    started: Option<Instant>,
+    tasks: Vec<String>,
+}
+#[cfg(feature = "s3-snapshots")]
+impl WritePhaseTimer {
+    pub(crate) fn for_tasks(phase: &'static str, tasks: impl Iterator<Item = String>) -> Self {
+        let enabled = tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG);
+        let mut ids = if enabled {
+            tasks.collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        ids.sort();
+        ids.dedup();
+        Self {
+            phase,
+            started: enabled.then(Instant::now),
+            tasks: ids,
+        }
+    }
+}
+#[cfg(feature = "s3-snapshots")]
+impl Drop for WritePhaseTimer {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            trace_write_phase(self.phase, started.elapsed(), &self.tasks);
+        }
+    }
+}
+
 pub(super) fn observe_write_queue_phase(phase: &str, started_at: Instant) {
     WRITE_QUEUE_PHASE_SECONDS
         .with_label_values(&[phase])
         .observe(started_at.elapsed().as_secs_f64());
+    if tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG) {
+        let elapsed = started_at.elapsed();
+        if WRITE_TIMING_TASKS
+            .try_with(|tasks| trace_write_phase(phase, elapsed, tasks))
+            .is_err()
+        {
+            trace_write_phase(phase, elapsed, &[]);
+        }
+    }
     #[cfg(test)]
     record_write_queue_phase_for_test(phase);
 }
@@ -394,6 +447,7 @@ pub(super) fn observe_write_queue_writer_merge_wait(
     WRITE_QUEUE_WRITER_MERGE_WAIT_SECONDS
         .with_label_values(&[tenant_id, reason])
         .observe(merge_wait.as_secs_f64());
+    tracing::debug!(target: "flapjack_snapshot_timing", tenant_id, reason, ?merge_wait);
 }
 
 pub(super) fn observe_write_queue_segment_health(
@@ -1895,6 +1949,28 @@ async fn commit_batch(
     ops: &mut Vec<WriteOp>,
     writer: &mut crate::index::ManagedIndexWriter,
 ) -> crate::error::Result<()> {
+    if tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG) {
+        let mut tasks: Vec<_> = ops.iter().map(|op| op.task_id.clone()).collect();
+        tasks.sort();
+        tasks.dedup();
+        let numbers: Vec<_> = tasks
+            .iter()
+            .filter_map(|id| ctx.tasks.get(id).map(|task| task.numeric_id))
+            .collect();
+        tracing::debug!(target: "flapjack_write_timing", phase="batch_map", task_ids=?tasks, task_numbers=?numbers);
+        WRITE_TIMING_TASKS
+            .scope(tasks, commit_batch_inner(ctx, ops, writer))
+            .await
+    } else {
+        commit_batch_inner(ctx, ops, writer).await
+    }
+}
+
+async fn commit_batch_inner(
+    ctx: &WriteQueueContext,
+    ops: &mut Vec<WriteOp>,
+    writer: &mut crate::index::ManagedIndexWriter,
+) -> crate::error::Result<()> {
     let phase_start = Instant::now();
     tracing::warn!(
         "[WQ {}] commit_batch: {} operations",
@@ -1908,6 +1984,7 @@ async fn commit_batch(
         Some(oplog) => Some(oplog.acquire_finalization().await?),
         None => None,
     };
+    let preparation_started = Instant::now();
     let settings = match load_write_settings(&ctx.base_path, &ctx.tenant_id) {
         Ok(settings) => settings,
         Err(error) => {
@@ -1952,6 +2029,8 @@ async fn commit_batch(
                 ));
             }
         };
+
+    observe_write_queue_phase("prepare_batch", preparation_started);
 
     #[cfg(any(debug_assertions, test, feature = "test-support"))]
     if let Some(delay) = write_queue_test_commit_delay(ctx.tenant_id.as_str()) {
@@ -2095,7 +2174,7 @@ fn load_write_settings(
 /// Deserialize embedder configurations from index settings JSON, skipping null
 /// or malformed entries with a warning log.
 #[cfg(feature = "vector-search")]
-fn parse_embedder_configs(
+pub(crate) fn parse_embedder_configs(
     settings: Option<&crate::index::settings::IndexSettings>,
     tenant_id: &str,
 ) -> Vec<(String, crate::vector::config::EmbedderConfig)> {

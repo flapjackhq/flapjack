@@ -8,6 +8,8 @@ use usearch::Index;
 
 use super::{VectorError, VectorSearchResult};
 
+const SAVE_TEMP_PREFIX: &str = ".tmp-index-usearch-";
+
 /// Bidirectional mapping between string document IDs and usearch u64 keys.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct IdMap {
@@ -249,14 +251,25 @@ impl VectorIndex {
     pub fn save(&self, dir: &Path) -> Result<(), VectorError> {
         std::fs::create_dir_all(dir)?;
 
-        let index_path = dir.join("index.usearch");
-        let index_path_str = index_path
+        // Native usearch saves by pathname. Publish a new inode so readers and
+        // snapshot hard links never observe a truncated or subsequently changed file.
+        let temporary = tempfile::Builder::new()
+            .prefix(SAVE_TEMP_PREFIX)
+            .tempfile_in(dir)?;
+        let temporary_path = temporary
+            .path()
             .to_str()
-            .ok_or_else(|| VectorError::InvalidPath(format!("{}", index_path.display())))?;
+            .ok_or_else(|| VectorError::InvalidPath(temporary.path().display().to_string()))?;
         self.inner
-            .save(index_path_str)
+            .save(temporary_path)
             .map_err(|e| VectorError::HnswError(e.to_string()))?;
-
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(dir.join("index.usearch"))
+            .map_err(|e| e.error)?;
+        // Publish the ID map before the directory sync. Its atomic write
+        // syncs this directory for both replacements; an earlier sync refusal
+        // would leave new native keys paired with the previous ID map.
         let meta = PersistenceMeta {
             id_map: &self.id_map,
             dimensions: self.dimensions,
@@ -266,6 +279,30 @@ impl VectorIndex {
         crate::index::atomic_write_file(&dir.join("id_map.json"), meta_json.as_bytes())?;
 
         Ok(())
+    }
+
+    /// Startup only, before any save can own a temporary in this directory.
+    pub(crate) fn cleanup_abandoned_saves(dir: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let owned = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(SAVE_TEMP_PREFIX))
+                .is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+                });
+            if owned && entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        crate::index::utils::sync_directory(dir)
     }
 
     /// Load a previously saved vector index from disk.
@@ -409,6 +446,29 @@ mod tests {
     }
 
     #[test]
+    fn test_directory_sync_refusal_keeps_vector_save_retryable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vectors = VectorIndex::new(2, cos_metric()).unwrap();
+        vectors.add("stored", &[1., 0.]).unwrap();
+        vectors.save(root.path()).unwrap();
+        vectors.add("tail", &[0., 1.]).unwrap();
+        let fault = crate::index::fail_next_directory_sync_for_test(root.path());
+        assert!(vectors.save(root.path()).is_err());
+        assert!(fault.was_triggered());
+        drop(fault);
+        let mut retry = VectorIndex::load(root.path(), cos_metric()).unwrap();
+        retry.add("tail", &[0.5, 0.5]).unwrap();
+        assert_eq!(retry.get("stored").unwrap(), Some(vec![1., 0.]));
+        assert_eq!(retry.get("tail").unwrap(), Some(vec![0.5, 0.5]));
+        assert_eq!(retry.len(), 2);
+        retry.save(root.path()).unwrap();
+        let reopened = VectorIndex::load(root.path(), cos_metric()).unwrap();
+        assert_eq!(reopened.get("stored").unwrap(), Some(vec![1., 0.]));
+        assert_eq!(reopened.get("tail").unwrap(), Some(vec![0.5, 0.5]));
+        assert_eq!(reopened.len(), 2);
+    }
+
+    #[test]
     fn test_new_creates_empty_index() {
         let idx = VectorIndex::new(3, cos_metric()).unwrap();
         assert!(idx.is_empty());
@@ -529,6 +589,98 @@ mod tests {
         let results = loaded.search(&[1.0, 0.0, 0.0], 1).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, "doc1");
+    }
+
+    #[test]
+    fn saved_vectors_remain_whole_for_concurrent_and_pinned_readers() {
+        use std::sync::{Arc, Barrier};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("index/vectors");
+        let pinned = tmp.path().join("pinned");
+        std::fs::create_dir(&pinned).unwrap();
+        let mut index = VectorIndex::new(3, cos_metric()).unwrap();
+        index.add("doc", &[1.0, 0.0, 0.0]).unwrap();
+        index.save(&dir).unwrap();
+        for name in ["index.usearch", "id_map.json"] {
+            std::fs::hard_link(dir.join(name), pinned.join(name)).unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut observed = Vec::new();
+                for _ in 0..64 {
+                    barrier.wait();
+                    observed.push(
+                        VectorIndex::load(&dir, cos_metric()).and_then(|loaded| loaded.get("doc")),
+                    );
+                    barrier.wait();
+                }
+                observed
+            });
+            let mut pinned_vectors = Vec::new();
+            for i in 0..64 {
+                let vector = if i % 2 == 0 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                index.add("doc", &vector).unwrap();
+                barrier.wait();
+                index.save(&dir).unwrap();
+                barrier.wait();
+                pinned_vectors.push(
+                    VectorIndex::load(&pinned, cos_metric())
+                        .unwrap()
+                        .get("doc")
+                        .unwrap(),
+                );
+            }
+            for vector in reader.join().unwrap() {
+                let vector = vector.unwrap().unwrap();
+                assert!(vector == [1.0, 0.0, 0.0] || vector == [0.0, 1.0, 0.0]);
+            }
+            for vector in pinned_vectors {
+                assert_eq!(
+                    vector,
+                    Some(vec![1.0, 0.0, 0.0]),
+                    "a saved inode must never be overwritten"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn abandoned_vector_save_is_excluded_from_staging_and_cleaned_at_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tmp.path().join("index");
+        let dir = tenant.join("vectors");
+        let mut index = VectorIndex::new(3, cos_metric()).unwrap();
+        index.add("doc", &[1.0, 0.0, 0.0]).unwrap();
+        index.save(&dir).unwrap();
+        let leftover = dir.join(".tmp-index-usearch-Ab12Cd");
+        std::fs::write(&leftover, b"incomplete").unwrap();
+        let unrelated = dir.join(".tmp-index-usearch-not-owned");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&unrelated, dir.join(".tmp-index-usearch-Ef34Gh")).unwrap();
+        let stage = crate::index::snapshot::stage_ha_snapshot(&tenant).unwrap();
+        assert!(!stage
+            .path()
+            .join("vectors/.tmp-index-usearch-Ab12Cd")
+            .exists());
+        assert!(leftover.exists(), "staging does not own live temporaries");
+        crate::index::snapshot::cleanup_ha_work_files(tmp.path()).unwrap();
+        assert!(!leftover.exists());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        #[cfg(unix)]
+        assert!(dir.join(".tmp-index-usearch-Ef34Gh").is_symlink());
+        assert_eq!(
+            VectorIndex::load(&dir, cos_metric())
+                .unwrap()
+                .get("doc")
+                .unwrap(),
+            Some(vec![1.0, 0.0, 0.0])
+        );
     }
 
     #[test]

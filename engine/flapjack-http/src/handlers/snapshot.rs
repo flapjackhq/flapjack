@@ -194,6 +194,9 @@ pub async fn export_snapshot(
     State(state): State<Arc<AppState>>,
     ValidatedIndexName(index_name): ValidatedIndexName,
 ) -> Response {
+    if state.manager.ha_log().is_some() {
+        return crate::ha_log::fixed_refusal().into_response();
+    }
     let index_path = match index_path_or_404(state.as_ref(), &index_name) {
         Ok(path) => path,
         Err(response) => return *response,
@@ -203,16 +206,9 @@ pub async fn export_snapshot(
     // quiesced generation rather than a mid-commit snapshot. The guard stays held
     // across the blocking read so no replacement writer can commit into the tree
     // while it is being packed.
-    let (ha_guard, _ordinary_guard) = if let Some(log) = state.manager.ha_log() {
-        match log.snapshot_boundary(&state.manager, &index_name).await {
-            Ok((_, guard)) => (Some(guard), None),
-            Err(error) => return internal_error("HA checkpoint failed", error),
-        }
-    } else {
-        match state.manager.quiesce_tenant(&index_name).await {
-            Ok(guard) => (None, Some(guard)),
-            Err(error) => return internal_error("Export quiesce failed", error),
-        }
+    let _ordinary_guard = match state.manager.quiesce_tenant(&index_name).await {
+        Ok(guard) => guard,
+        Err(error) => return internal_error("Export quiesce failed", error),
     };
 
     // Synchronous gzip+tar I/O is moved off the tokio worker pool so it
@@ -220,18 +216,10 @@ pub async fn export_snapshot(
     // CPU-constrained runners. Stage 1 RCA:
     // engine/docs/research/jun02_snapshot_flake_stage1.md (defect 1).
     let export_index_name = index_name.clone();
-    let export_result = if let Some(guard) = ha_guard {
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            crate::snapshot_byte_ops::export_snapshot_bytes(&index_path, &export_index_name)
-        })
-        .await
-    } else {
-        tokio::task::spawn_blocking(move || {
-            crate::snapshot_byte_ops::export_snapshot_bytes(&index_path, &export_index_name)
-        })
-        .await
-    };
+    let export_result = tokio::task::spawn_blocking(move || {
+        crate::snapshot_byte_ops::export_snapshot_bytes(&index_path, &export_index_name)
+    })
+    .await;
 
     match export_result {
         Ok(Ok(bytes)) => {
@@ -334,7 +322,9 @@ pub async fn snapshot_to_s3(
             Ok(value) => Json(value).into_response(),
             Err(
                 error @ (flapjack::error::FlapjackError::InvalidDocument(_)
-                | flapjack::error::FlapjackError::Forbidden(_)),
+                | flapjack::error::FlapjackError::Forbidden(_)
+                | flapjack::error::FlapjackError::IndexPaused(_)
+                | flapjack::error::FlapjackError::SnapshotAlreadyRunning),
             ) => error.into_response(),
             Err(error) => internal_error("HA snapshot failed", error),
         };
@@ -998,7 +988,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn slice2_cancelled_ha_exports_keep_quiesce_until_blocking_copy_finishes() {
+    async fn slice2_cancelled_ha_snapshot_keeps_hold_until_blocking_copy_finishes() {
         struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
         impl Drop for ReleaseOnDrop {
             fn drop(&mut self) {
@@ -1047,105 +1037,88 @@ mod tests {
         let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
         let _identities =
             EnvVarRestoreGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"docs":"copy-cancel"}"#);
-        for (method_name, route) in [("GET", "export"), ("POST", "snapshot"), ("GET", "internal")] {
-            let _prefix = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_PREFIX", route);
-            let tmp = TempDir::new().unwrap();
-            let state = TestStateBuilder::new(&tmp).build_shared();
-            state.manager.create_tenant("docs").unwrap();
-            state
-                .manager
-                .enable_ha_log(
-                    flapjack::index::ha_log::HaLogConfig::from_env()
-                        .unwrap()
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert!(state
-                .manager
-                .ha_log()
-                .unwrap()
-                .promote(&state.manager, "docs", 1)
-                .await
-                .unwrap());
-            state
-                .manager
-                .add_documents_durable("docs", vec![test_document("before", "before")])
-                .await
-                .unwrap();
-            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-            let entered_tx = std::sync::Mutex::new(Some(entered_tx));
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let release = ReleaseOnDrop(Some(release_tx));
-            let release_rx = std::sync::Mutex::new(release_rx);
-            let _hook = flapjack::index::snapshot::set_ha_copy_hook_for_test(
-                state.manager.base_path.join("docs"),
-                Arc::new(move || {
-                    let _ = entered_tx.lock().unwrap().take().unwrap().send(());
-                    release_rx.lock().unwrap().recv().unwrap();
-                }),
-            );
-            let app = Router::new()
-                .route("/1/indexes/:indexName/export", get(export_snapshot))
-                .route("/1/indexes/:indexName/snapshot", post(snapshot_to_s3))
-                .route(
-                    "/internal/snapshot/:tenantId",
-                    get(crate::handlers::internal::internal_snapshot),
-                )
-                .with_state(Arc::clone(&state));
-            let task = tokio::spawn(
-                app.oneshot(
-                    Request::builder()
-                        .method(method_name)
-                        .uri(if route == "internal" {
-                            "/internal/snapshot/docs".to_owned()
-                        } else {
-                            format!("/1/indexes/docs/{route}")
-                        })
-                        .body(Body::empty())
-                        .unwrap(),
-                ),
-            );
-            tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
-                .await
-                .unwrap()
-                .unwrap();
-            task.abort();
-            let _ = task.await;
-            let target =
-                flapjack::index::manager::publication::PublicationTarget::new("docs").unwrap();
-            let blocked = flapjack::index::manager::publication::publication_admission_is_fenced(
-                &state.manager.base_path,
-                &target,
-            );
-            drop(release);
-            let after = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    match state
-                        .manager
-                        .add_documents("docs", vec![test_document("after", "after")])
-                    {
-                        Ok(task) => break task,
-                        Err(flapjack::FlapjackError::IndexPaused(_)) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await
-                        }
-                        Err(error) => panic!("{error}"),
-                    }
-                }
-            })
+        let _prefix = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_PREFIX", "snapshot");
+        let tmp = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        state.manager.create_tenant("docs").unwrap();
+        state
+            .manager
+            .enable_ha_log(
+                flapjack::index::ha_log::HaLogConfig::from_env()
+                    .unwrap()
+                    .unwrap(),
+            )
             .await
             .unwrap();
-            state
-                .manager
-                .wait_for_write_durable(&after.id)
-                .await
-                .unwrap();
-            state.manager.graceful_shutdown().await;
-            assert!(
-                blocked,
-                "{route}: request cancellation released a still-copying checkpoint"
-            );
-        }
+        assert!(state
+            .manager
+            .ha_log()
+            .unwrap()
+            .promote(&state.manager, "docs", 1)
+            .await
+            .unwrap());
+        state
+            .manager
+            .add_documents_durable("docs", vec![test_document("before", "before")])
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = ReleaseOnDrop(Some(release_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let _hook = flapjack::index::snapshot::set_ha_copy_hook_for_test(
+            state.manager.base_path.join("docs"),
+            Arc::new(move || {
+                let _ = entered_tx.lock().unwrap().take().unwrap().send(());
+                release_rx.lock().unwrap().recv().unwrap();
+            }),
+        );
+        let app = Router::new()
+            .route("/1/indexes/:indexName/snapshot", post(snapshot_to_s3))
+            .with_state(Arc::clone(&state));
+        let task = tokio::spawn(
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/1/indexes/docs/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(state
+            .manager
+            .get_oplog("docs")
+            .unwrap()
+            .finalization_held_for_test());
+        // Cancellation must not release the blocking capture's permit.
+        // Admission stays open: the new write queues behind the capture.
+        let after = state
+            .manager
+            .add_documents("docs", vec![test_document("after", "after")])
+            .unwrap();
+        let durable = {
+            let manager = Arc::clone(&state.manager);
+            tokio::spawn(async move { manager.wait_for_write_durable(&after.id).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !durable.is_finished(),
+            "cancellation released the still-copying checkpoint"
+        );
+        drop(release);
+        tokio::time::timeout(std::time::Duration::from_secs(10), durable)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        state.manager.graceful_shutdown().await;
     }
 
     #[allow(clippy::await_holding_lock)]

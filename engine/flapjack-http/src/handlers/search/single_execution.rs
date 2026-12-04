@@ -189,6 +189,28 @@ fn search_single_sync(
         hybrid_params,
     } = context;
 
+    // Keep both the native query and vector-only document fetches on the same
+    // replacement generation. Ordinary and keyword-only requests keep their path.
+    let snapshot_lock = if state.manager.ha_log().is_some() && query_vector.is_some() {
+        // Cold recovery may apply a replacement. Finish it before taking a
+        // read guard; later runtime reloads share the same tenant boundary.
+        state.manager.get_or_load(&effective_index)?;
+        Some(state.manager.ha_record_snapshot_lock(&effective_index))
+    } else {
+        None
+    };
+    let _record_snapshot = snapshot_lock
+        .as_ref()
+        .map(|lock| {
+            lock.read()
+                .map_err(|_| FlapjackError::Io("HA record snapshot lock poisoned".into()))
+        })
+        .transpose()?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if snapshot_lock.is_some() {
+        record_query_checkpoint()?;
+    }
+
     let queue_wait = enqueue_time.elapsed();
     let start = Instant::now();
 
@@ -273,4 +295,26 @@ fn search_single_sync(
             is_virtual_replica_search,
         },
     )
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn record_query_checkpoint() -> Result<(), FlapjackError> {
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_QUERY_RECORD_SNAPSHOT_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.with_extension("armed").exists() {
+        return Ok(());
+    }
+    std::fs::write(path.with_extension("reached"), b"record snapshot acquired")?;
+    let deadline = Instant::now() + std::time::Duration::from_secs(120);
+    while !path.with_extension("release").exists() {
+        if Instant::now() >= deadline {
+            return Err(FlapjackError::Io(
+                "query checkpoint was not released".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }

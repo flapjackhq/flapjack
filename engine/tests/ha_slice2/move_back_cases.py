@@ -17,7 +17,7 @@ class MoveBackCases:
         self.assertEqual(self.promote(other,2)[0],200)
         self.wait_fenced(old)
         self.assertTrue((self.root/'data/.ha-rebuild-docs.json').exists())
-        self.assertEqual(self.batch(old,[{'objectID':'refused'}])[0],403)
+        self.assertEqual(self.batch(old,[{'objectID':'refused'}])[0],503)
         self.assertEqual(self.batch(other,[{'objectID':'new','marker':'new'}])[0],200)
         old.process.kill();old.process.wait()
         resumed=self.engine(promote=False)

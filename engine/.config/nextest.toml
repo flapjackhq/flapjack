@@ -35,3 +35,15 @@ archive.include = [{ path = "debug/flapjack", relative-to = "target", on-missing
 [[profile.ci.overrides]]
 filter = 'binary(crash_durability_test) | test(analytics::query::concurrency_tests::) | test(index::ha_log::roles::tests::)'
 threads-required = "num-test-threads"
+
+# This child-server privacy specimen retains a 5 s first-write transport cap.
+# Its independent server must not compete with unrelated native server fixtures.
+[[profile.ci.overrides]]
+filter = 'test(served_search_persists_only_minimized_client_ip)'
+threads-required = "num-test-threads"
+
+# The same phase budgets run in the archive lanes. Reserve the complete
+# scheduler rather than allowing unrelated library tests to consume their core.
+[[profile.ci.overrides]]
+filter = 'test(query::executor::metrics_tests::)'
+threads-required = "num-test-threads"

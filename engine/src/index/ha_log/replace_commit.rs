@@ -144,11 +144,15 @@ pub(crate) fn checkpoint(sequence: u64, phase: &str) -> Result<()> {
     let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE") else {
         return Ok(());
     };
-    if std::env::var("FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE").as_deref() != Ok(phase) {
-        return Ok(());
-    }
     let path = std::path::PathBuf::from(path);
     if !path.with_extension("armed").exists() {
+        return Ok(());
+    }
+    std::fs::write(
+        path.with_extension(format!("{phase}.seen")),
+        sequence.to_string(),
+    )?;
+    if std::env::var("FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE").as_deref() != Ok(phase) {
         return Ok(());
     }
     std::fs::write(path.with_extension("reached"), sequence.to_string())?;
@@ -174,6 +178,7 @@ mod tests {
             id: "first".into(),
             part: 0,
             records: vec![json!({"objectID":"one"})],
+            vectors: vec![None],
         };
         stage.apply_at(temp.path(), 1).unwrap();
         let commit = Commit {
@@ -223,6 +228,7 @@ mod tests {
             id: "missing".into(),
             part: 0,
             records: vec![json!({"objectID":"one"})],
+            vectors: vec![None],
         };
         stage.apply_at(temp.path(), 1).unwrap();
         let commit = Commit {
@@ -246,6 +252,7 @@ mod tests {
             id: "kept".into(),
             part: 0,
             records: vec![json!({"objectID":"one"})],
+            vectors: vec![None],
         }
         .apply_at(&outside, 1)
         .unwrap();

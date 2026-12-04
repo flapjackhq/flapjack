@@ -615,10 +615,10 @@ assert_wrong_job_same_name_fixture
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Build candidate core test binary" 'exec python3 tests/extract_candidate_binary.py --build candidate_build.json "$GITHUB_OUTPUT"' "30"
 assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Build candidate core test binary" 'exec python3 tests/extract_candidate_binary.py --build candidate_build.json "$GITHUB_OUTPUT"' "30"
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate test-tier inventory" "python3 tests/test_ci_test_tiers.py --verify" "10"
-assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s "${{ steps.candidate-build.outputs.executable }}"' "6"
-assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s "${{ steps.candidate-build.outputs.executable }}"' "6"
+assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"' "6"
+assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"' "6"
 assert_job_contains_pattern "$PRIVATE_WORKFLOW" "private-ci.yml" "candidate" '^    timeout-minutes:[[:space:]]*40$' "private candidate job allows setup and cleanup outside compilation and execution caps"
-assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Run the complete shard from the archive" 'cargo nextest run --config-file "$RUNNER_TEMP/nextest.toml" -P ci --no-fail-fast --archive-file tests.tar.zst --workspace-remap "$PWD" --extract-to "$PWD" --partition "hash:${SHARD}/4"' '${{ !inputs.workspace && inputs.lane == '\''remaining'\'' && 10 || inputs.workspace && 45 || 20 }}'
+assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Run the complete shard from the archive" 'cargo nextest run --config-file "$RUNNER_TEMP/nextest.toml" -P ci --no-fail-fast --archive-file tests.tar.zst --workspace-remap "$PWD" --extract-to "$PWD" --partition "hash:${SHARD}/${SHARD_COUNT}"' '${{ !inputs.workspace && inputs.lane == '\''remaining'\'' && 10 || inputs.workspace && 45 || 20 }}'
 for caller in "$CI_WORKFLOW:rust-tests-all" "$NIGHTLY_WORKFLOW:rust-all-tests" "$PRIVATE_WORKFLOW:rust-all"; do
   workflow="${caller%:*}"
   job="${caller##*:}"
@@ -628,10 +628,14 @@ assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "build" '^  
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "build" '^        timeout-minutes:[[:space:]]*60$' "archive construction retains its bounded 60-minute cold-build budget"
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^    needs:[[:space:]]*build$' "shards wait for successful archive construction"
 for job in build test; do
-  assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: rust-tests-\$\{\{ inputs\.workspace && '\''workspace'\'' \|\| inputs\.lane \}\}$' "archive producer and consumer bind the same feature-lane artifact in '$job'"
+  if [ "$job" = build ]; then
+    assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: rust-tests-\$\{\{ inputs\.workspace && '\''workspace'\'' \|\| inputs\.lane \}\}$' "monolithic producer retains the complete feature-lane artifact"
+  else
+    assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]*name: \$\{\{ inputs\.group-binaries && format\(.*matrix\.slot\) \|\| format\(.*inputs\.lane\) \}\}$' "consumer binds its validated physical slot or the complete monolithic feature lane"
+  fi
   assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "$job" '^[[:space:]]+sudo apt-get clean$' "'$job' retains its conditional free-disk command"
 done
-assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^        if: inputs.workspace \|\| inputs.lane == .vector.$' "vector and workspace shards retain required free-disk setup"
+assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^        if: \(inputs.workspace \|\| inputs.lane == .vector.\) && !inputs.group-binaries$' "monolithic vector and workspace shards retain required free-disk setup"
 for caller in "$PRIVATE_WORKFLOW:rust-all" "$CI_WORKFLOW:rust-validation"; do
   workflow="${caller%:*}"
   job="${caller##*:}"
@@ -639,6 +643,10 @@ for caller in "$PRIVATE_WORKFLOW:rust-all" "$CI_WORKFLOW:rust-validation"; do
 done
 assert_job_contains_pattern "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" '^[[:space:]]*tool:[[:space:]]*cargo-audit,cargo-deny[[:space:]]*$' "shards install cargo-audit and cargo-deny before security tests"
 assert_named_step_order_in_job "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" "Install audit tools used by security tests" "Run the complete shard from the archive"
+assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Verify and run the complete executable group" 'python3 "$RUNNER_TEMP/group_test_archives.py" run group-plan.json "$SHARD" "$RUNNER_TEMP/nextest.toml"' '${{ !inputs.workspace && inputs.lane == '\''remaining'\'' && 10 || inputs.workspace && 45 || 20 }}'
+assert_named_step_order_in_job "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" "Install audit tools used by security tests" "Verify and run the complete executable group"
+assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Ensure capacity for the selected executable group" 'status=0 python3 "$RUNNER_TEMP/group_test_archives.py" capacity group-plan.json "$SHARD" || status=$? if [ "$status" = 3 ]; then sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache sudo apt-get clean df -h . python3 "$RUNNER_TEMP/group_test_archives.py" capacity group-plan.json "$SHARD" else test "$status" = 0 fi' "5"
+assert_named_step_order_in_job "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "test" "Ensure capacity for the selected executable group" "Install audit tools used by security tests"
 
 section "Playwright browser install timeout contract"
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Install console Playwright browser" "npx playwright install chromium" "5"

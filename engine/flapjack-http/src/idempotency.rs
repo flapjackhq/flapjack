@@ -498,6 +498,7 @@ impl IdempotencyStore for DeferredSqliteStore {
 }
 
 pub struct IdempotencyCache {
+    pub(crate) retry_adoption: std::sync::Arc<crate::retry_adoption::Cache>,
     store: Box<dyn IdempotencyStore>,
     ttl: Duration,
     sqlite_path: Option<PathBuf>,
@@ -511,6 +512,7 @@ impl IdempotencyCache {
     pub fn memory(ttl: Duration) -> Self {
         Self {
             store: Box::new(MemoryStore::new()),
+            retry_adoption: Default::default(),
             ttl,
             sqlite_path: None,
         }
@@ -521,6 +523,7 @@ impl IdempotencyCache {
         let persisted_path = store.path().to_path_buf();
         Ok(Self {
             store: Box::new(store),
+            retry_adoption: Default::default(),
             ttl,
             sqlite_path: Some(persisted_path),
         })
@@ -559,6 +562,7 @@ impl IdempotencyCache {
             let path = Self::canonical_db_path(data_dir);
             Self {
                 store: Box::new(DeferredSqliteStore::new(path.clone())),
+                retry_adoption: Default::default(),
                 ttl,
                 sqlite_path: Some(path),
             }

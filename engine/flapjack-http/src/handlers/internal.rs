@@ -1497,6 +1497,10 @@ pub async fn internal_snapshot(
 ) -> Result<impl IntoResponse, crate::error_response::HandlerError> {
     use crate::error_response::HandlerError;
 
+    if state.manager.ha_log().is_some() {
+        return Err(crate::ha_log::fixed_refusal());
+    }
+
     let release_transfer =
         strict_release_request(&headers, &tenant_id, ReleaseRequestMode::Snapshot)
             .map_err(HandlerError::bad_request)?;
@@ -1509,13 +1513,7 @@ pub async fn internal_snapshot(
     // A replica catching up from these bytes must not inherit a mid-commit
     // generation, so this takes the same quiesce and the same blocking byte seam as
     // every other snapshot producer. The guard is held across the read.
-    let (ha_guard, _ordinary_guard) = if let Some(log) = state.manager.ha_log() {
-        let (_, guard) = log.snapshot_boundary(&state.manager, &tenant_id).await?;
-        (Some(guard), None)
-    } else {
-        let guard = state.manager.quiesce_tenant(&tenant_id).await?;
-        (None, Some(guard))
-    };
+    let _ordinary_guard = state.manager.quiesce_tenant(&tenant_id).await?;
     let through_seq = if release_transfer.is_some() {
         state
             .manager
@@ -1532,7 +1530,6 @@ pub async fn internal_snapshot(
     };
     let export_tenant_id = tenant_id.clone();
     let bytes = tokio::task::spawn_blocking(move || {
-        let _ha_guard = ha_guard;
         crate::snapshot_byte_ops::export_snapshot_bytes(&tenant_path, &export_tenant_id)
     })
     .await

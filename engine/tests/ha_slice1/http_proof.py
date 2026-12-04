@@ -247,6 +247,11 @@ class Proof(unittest.TestCase):
             raise RuntimeError("harness cleanup failed: " + ", ".join(errors))
 
     def setUp(self):
+        original_request = self.store.request
+        def restore_request():
+            if getattr(type(self), 'safety_stop', None) is None:
+                self.store.request = original_request
+        self.addCleanup(restore_request)
         Path(self.work_dir).mkdir(parents=True, exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(prefix="ha-http-proof-", dir=self.work_dir)
         self.root = Path(self.tmp.name)
@@ -518,7 +523,7 @@ class Proof(unittest.TestCase):
         foreign = b'{"record_type":"takeover","promotion_number":1}'
         self.assertEqual(self.remote(key, "PUT", foreign, {"If-None-Match": "*"})[0], 200)
         self.assertEqual(self.batch(engine, [{"objectID": "fenced", "marker": "fenced"}])[0], 503)
-        self.assertEqual(self.batch(engine, [{"objectID": "still-fenced", "marker": "still-fenced"}])[0], 403)
+        self.assertEqual(self.batch(engine, [{"objectID": "still-fenced", "marker": "still-fenced"}])[0], 503)
         self.assertEqual(self.remote(key)[1], foreign)
         self.assertEqual(self.remote(key[:-20] + f"{3:020}")[0], 404)
         self.assertEqual(self.batch(engine, [{"objectID": "second", "marker": "second"}], "second")[0], 200)

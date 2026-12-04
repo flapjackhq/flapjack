@@ -1,9 +1,137 @@
 """Client task numbers identify one operation on one exact HA index."""
-import json,threading,time,uuid
+import http.client,json,os,shutil,subprocess,sys,threading,time,uuid
+from urllib.parse import urlsplit
 from step1_probe import request
 
 
+def capture_prefix_follower_stack(fixture, follower):
+    """Read only this fixture's failed follower; never dump arguments or data."""
+    destination=fixture.output/fixture._testMethodName/'follower-stack.txt'
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    with destination.open('w') as log:
+        debugger=shutil.which('gdb')
+        timeout=shutil.which('timeout') or shutil.which('gtimeout')
+        if not debugger or not timeout or follower.process.poll() is not None:
+            log.write('native follower stack unavailable (debugger absent or process exited)\n')
+            return
+        # Hosted Linux ptrace restricts sibling processes; the already-failed
+        # fixture owns this exact, unreaped child. No provider/server is targeted.
+        sudo=shutil.which('sudo') if sys.platform.startswith('linux') and os.geteuid()!=0 else None
+        # Put the deadline INSIDE sudo, so its root-owned debugger group is
+        # terminated even if the outer monitor is killed by Python's backstop.
+        # Initialization precedes target attachment; ordinary -ex would leave
+        # its initial stop frame and symbol loading outside these restrictions.
+        command=([sudo,'-n'] if sudo else [])+[timeout,'--signal=TERM','--kill-after=1s','3s',debugger,'--batch','--nx',
+            '-iex','set auto-load off','-iex','set debuginfod enabled off',
+            '-iex','set print frame-arguments none','-iex','set print entry-values no',
+            '-ex','thread apply all bt 32','-ex','detach','-p',str(follower.process.pid)]
+        subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=5,check=False)
+
+
 class TaskCases:
+    def test_ha_sorted_view_task_position_uses_primary_status_namespace(self):
+        writer=self.engine();follower=self.engine('position-follower',promote=False)
+        self.configure_ha_views(writer)
+        changed=self.metadata_call(writer,'PUT','settings',{'hitsPerPage':7})
+        self.wait_settings_published(writer,changed['taskID'])
+        self.wait_replica_task_published(follower,changed['taskID'])
+        for copy in [writer,follower]:
+            code,raw,_=request(copy.base+f'/1/indexes/price-a/task/{changed["taskID"]}')
+            self.assertEqual(code,200,raw);required=json.loads(raw)['sourceSeq']
+            primary=self.status(copy)
+            code,raw,_=request(copy.base+'/internal/ha/status?tenant_id=price-a')
+            self.assertEqual(code,200,raw);view=json.loads(raw)
+            self.assertEqual(view['identity'],primary['identity'])
+            self.assertEqual(view['source_seq'],primary['source_seq'])
+            self.assertGreaterEqual(view['source_seq'],required)
+            self.assertEqual(request(copy.base+'/internal/ha/status?tenant_id=unregistered')[0],404)
+
+    def test_ha_task_source_sequence_covers_rows_and_noop_acceptance(self):
+        writer=self.engine()
+        code,raw,_=request(writer.base+'/1/indexes/docs/batch','POST',{'requests':[]})
+        self.assertEqual(code,200,raw);empty=json.loads(raw)['taskID']
+        self.wait_settings_published(writer,empty)
+        code,raw,_=request(writer.base+f'/1/indexes/docs/task/{empty}')
+        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),0)
+        # The seed is the state a zero-row task must make visible on a read copy.
+        code,raw,_=self.batch(writer,[{'objectID':'before','counter':1}])
+        self.assertEqual(code,200,raw);seed=json.loads(raw)['taskID']
+        self.wait_settings_published(writer,seed)
+        code,raw,_=request(writer.base+f'/1/indexes/docs/task/{seed}')
+        self.assertEqual(code,200,raw);seed_status=json.loads(raw)
+        self.assertEqual(seed_status['status'],'published')
+        self.assertEqual(seed_status.get('sourceSeq'),1,seed_status)
+        code,raw,_=request(writer.base+'/1/indexes/docs/batch','POST',{'requests':[]})
+        self.assertEqual(code,200,raw);noop=json.loads(raw)['taskID']
+        self.wait_settings_published(writer,noop)
+        # An unrelated later write must not move the no-op's captured position.
+        code,raw,_=self.batch(writer,[{'objectID':'after','counter':2},{'objectID':'also-after','counter':3}])
+        self.assertEqual(code,200,raw);later=json.loads(raw)['taskID']
+        self.wait_settings_published(writer,later)
+        for prefix in ['/1/indexes/docs/task/','/1/task/']:
+            code,raw,_=request(writer.base+prefix+str(noop))
+            self.assertEqual(code,200,raw);status=json.loads(raw)
+            self.assertEqual(status['status'],'published')
+            self.assertEqual(status.get('sourceSeq'),1,status)
+        code,raw,_=request(writer.base+f'/1/indexes/docs/task/{later}')
+        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),3)
+        settings=self.metadata_call(writer,'PUT','settings',{'hitsPerPage':7})
+        self.wait_settings_published(writer,settings['taskID'])
+        code,raw,_=request(writer.base+f'/1/indexes/docs/task/{settings["taskID"]}')
+        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),4)
+        self.assertEqual(self.status(writer)['source_seq'],4)
+
+    def no_row_refuses_superseded_writer(self, suffix, body):
+        # Keep the idle observer outside this bounded schedule: confirmation
+        # itself must discover the takeover, with no earlier background probe.
+        writer = self.engine(extra_env={'FLAPJACK_HA_POLL_INTERVAL_MS': '600000'})
+        code, raw, _ = self.batch(writer, [{'objectID': 'seed', 'marker': 'kept'}])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        follower = self.engine('successor', promote=False)
+        self.wait_document(follower, 'seed', {'objectID': 'seed', 'marker': 'kept'})
+        self.assertEqual(self.promote(follower, 2)[0], 200)
+        self.assertTrue(self.status(writer)['writable'], 'fixture already observed takeover')
+        code, raw, _ = request(writer.base+'/1/indexes/docs/'+suffix, 'POST', body)
+        self.assertEqual(code, 503, (suffix, code, raw))
+        self.assertFalse(self.status(writer)['writable'])
+
+    def test_zero_row_delete_query_probes_before_success(self):
+        self.no_row_refuses_superseded_writer('deleteByQuery', {'filters': 'objectID:missing'})
+
+    def test_zero_row_empty_batch_probes_before_success(self):
+        self.no_row_refuses_superseded_writer('batch', {'requests': []})
+
+    def test_zero_row_missing_partial_batch_probes_before_success(self):
+        self.no_row_refuses_superseded_writer('batch', {'requests': [
+            {'action': 'partialUpdateObjectNoCreate', 'body': {'objectID': 'missing', 'value': 1}}]})
+
+    def test_zero_row_confirmation_waits_for_earlier_local_rows(self):
+        proxy = self.proxy()
+        writer = self.engine(proxy=proxy, extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS': '500'})
+        code, raw, _ = self.batch(writer, [{'objectID': 'seed', 'marker': 'kept'}])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        proxy.mode = 'interrupt'
+        code, raw, _ = request(writer.base+'/1/indexes/docs/seed', 'DELETE')
+        self.assertEqual(code, 503, raw)
+        # DELETE is deliberately unconfirmed; inspect the local application as
+        # part of the fault setup rather than treating its503 as a publication.
+        deadline = time.monotonic()+5
+        while request(writer.base+'/1/indexes/docs/seed')[0] != 404:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        code, raw, _ = request(writer.base+'/1/indexes/docs/batch', 'POST', {'requests': []})
+        self.assertEqual(code, 503, raw)
+        proxy.mode = 'normal'
+        deadline = time.monotonic()+5
+        while self.status(writer)['source_seq'] < self.committed_rows()[-1]['seq']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        code, raw, _ = request(writer.base+'/1/indexes/docs/batch', 'POST', {'requests': []})
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+
     def test_ha_document_task_is_published_on_new_writer_after_takeover(self):
         writer=self.engine()
         follower=self.engine('follower',promote=False)
@@ -135,8 +263,9 @@ class TaskCases:
         self.unlogged_task_counter_case(False)
 
     def test_ha_task_split_across_log_objects_is_not_published_from_a_prefix(self):
-        proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS':'350','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1'})
-        follower=self.engine('follower',promote=False)
+        tracing={'RUST_LOG':'warn,flapjack_write_timing=debug','FLAPJACK_LOG_FORMAT':'json'}
+        proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={**tracing,'FLAPJACK_HA_ACK_TIMEOUT_MS':'350','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1'})
+        follower=self.engine('follower',promote=False,extra_env=tracing)
         original=self.store.request;entered,release=threading.Event(),threading.Event();held=[]
         def hold(path,method='GET',body=None,headers=None):
             if method=='PUT' and '/log/' in path:
@@ -151,7 +280,11 @@ class TaskCases:
             code,raw,_=self.batch(writer,docs);self.assertEqual(code,503,raw)
             self.assertTrue(entered.wait(10),'task did not span two capped log objects')
             number=held[0]['entries'][0]['payload']['_flapjack_ha_task']['number']
-            self.wait_document(follower,'row-0',docs[0])
+            try:self.wait_document(follower,'row-0',docs[0])
+            except AssertionError:
+                try:capture_prefix_follower_stack(self,follower)
+                except Exception as error:print('prefix stack capture failed: '+type(error).__name__,file=sys.stderr)
+                raise
             for engine in (writer,follower):
                 status,reply,_=request(engine.base+f'/1/indexes/docs/task/{number}')
                 self.assertIn(status,(200,404),reply)
@@ -173,3 +306,113 @@ class TaskCases:
         writer.process.kill();writer.process.wait()
         self.restore_matches_acks(follower,{d['objectID']:d for d in docs})
         self.measurements['split_task']={'documents':200,'log_objects':len(rows),'premature_published':0}
+
+    def test_ha_disconnected_document_retry_joins_original_task(self):
+        proxy=self.proxy();writer=self.engine(proxy=proxy,io_timeout=30000)
+        self.assertEqual(self.batch(writer,[{'objectID':'counter','counter':0}])[0],200)
+        before=self.status(writer)['source_seq']
+        original=self.store.request;entered,release=threading.Event(),threading.Event()
+        tasks=[]
+        def hold(path,method='GET',body=None,headers=None):
+            if method=='PUT' and '/log/' in path:
+                obj=json.loads(body)
+                if obj.get('record_type')=='batch':
+                    tasks.extend(e['payload']['_flapjack_ha_task']['number'] for e in obj['entries'])
+                    entered.set()
+                    if not release.wait(15):raise TimeoutError('retry control never released')
+            return original(path,method,body,headers)
+        self.store.request=hold
+        body={'requests':[{'action':'partialUpdateObject','body':{'objectID':'counter','counter':{'_operation':'Increment','value':1}}}]}
+        target=urlsplit(writer.base)
+        connection=http.client.HTTPConnection(target.hostname,target.port,timeout=10)
+        # Match the fixture's normal authentication without logging it.
+        from step1_probe import _ENGINE_HEADERS
+        headers={**_ENGINE_HEADERS[writer.base],'Content-Type':'application/json'}
+        replies=[]
+        try:
+            connection.request('POST','/1/indexes/docs/batch',json.dumps(body),headers)
+            self.assertTrue(entered.wait(10),'first task did not reach remote confirmation')
+            connection.close()
+            # A closed socket cancels the HTTP handler, not its queued operation.
+            time.sleep(.1)
+            retry=threading.Thread(target=lambda:replies.append(request(writer.base+'/1/indexes/docs/batch','POST',body)))
+            retry.start();time.sleep(.1);release.set();retry.join(10)
+            self.assertFalse(retry.is_alive())
+            self.assertEqual(len(replies),1)
+            code,raw,_=replies[0];self.assertEqual(code,200,raw)
+            number=json.loads(raw)['taskID']
+            self.assertEqual(set(tasks),{number})
+            self.assertEqual(self.status(writer)['source_seq'],before+1)
+            self.assertEqual(json.loads(request(writer.base+'/1/indexes/docs/counter')[1])['counter'],1)
+            self.assertEqual(json.loads(request(writer.base+f'/1/indexes/docs/task/{number}')[1])['status'],'published')
+            self.measurements['disconnected_retry']={'original_and_retry_tasks':len(set(tasks)),'counter':1,'extra_log_rows':1}
+        finally:
+            connection.close();release.set();self.store.request=original
+
+    def test_ha_two_connected_identical_senders_remain_two_tasks(self):
+        import concurrent.futures
+        proxy=self.proxy();writer=self.engine(proxy=proxy,io_timeout=30000)
+        original=self.store.request;entered,release=threading.Event(),threading.Event()
+        def hold(path,method='GET',body=None,headers=None):
+            if method=='PUT' and '/log/' in path and json.loads(body).get('record_type')=='batch':
+                entered.set()
+                if not release.wait(15):raise TimeoutError('connected senders never released')
+            return original(path,method,body,headers)
+        self.store.request=hold
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                first=pool.submit(self.batch,writer,[{'objectID':'same','marker':'same'}])
+                self.assertTrue(entered.wait(10))
+                second=pool.submit(self.batch,writer,[{'objectID':'same','marker':'same'}])
+                try:
+                    deadline=time.monotonic()+10
+                    while len(self.committed_rows())<2:
+                        self.assertLess(time.monotonic(),deadline,'second connected sender was adopted instead of admitted')
+                        time.sleep(.01)
+                    self.assertFalse(first.done());self.assertFalse(second.done())
+                finally:release.set()
+                replies=[first.result(10),second.result(10)]
+                for code,raw,_ in replies:self.assertEqual(code,200,raw)
+                numbers=[json.loads(raw)['taskID'] for _,raw,_ in replies]
+                self.assertEqual(len(set(numbers)),2)
+                self.assertEqual(self.status(writer)['source_seq'],2)
+                self.measurements['connected_identical_senders']={'tasks':2,'log_rows':2}
+        finally:release.set();self.store.request=original
+
+    def test_ha_write_phase_timers_cover_slow_remote_confirmation(self):
+        from pathlib import Path
+        proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={'RUST_LOG':'warn,flapjack_write_timing=debug','FLAPJACK_LOG_FORMAT':'json'})
+        original=self.store.request
+        def delayed(path,method='GET',body=None,headers=None):
+            if method=='PUT' and '/log/' in path and json.loads(body).get('record_type')=='batch':time.sleep(.25)
+            return original(path,method,body,headers)
+        self.store.request=delayed
+        try:
+            code,raw,_=self.batch(writer,[{'objectID':f'row-{i}','payload':'x'*16000} for i in range(32)])
+            self.assertEqual(code,200,raw)
+        finally:self.store.request=original
+        required={'http_preflight','prepare_batch','oplog_append','writer_commit','ha_s3_create_confirm','oplog_read_segment_hold'}
+        deadline=time.monotonic()+5
+        while True:
+            events=[]
+            for line in Path(writer.log.name).read_text().splitlines(keepends=True):
+                if not line.startswith('{') or not line.endswith('\n'):continue
+                event=json.loads(line)
+                if event.get('target')=='flapjack_write_timing':events.append(event['fields'])
+            phases={event['phase'] for event in events}
+            if required<=phases:break
+            self.assertLess(time.monotonic(),deadline,{'missing':sorted(required-phases)})
+            time.sleep(.01) # Observe asynchronous event publication; never resend the write.
+        remote=[event for event in events if event['phase']=='ha_s3_create_confirm' and event.get('task_ids') not in (None,'[]')]
+        self.assertTrue(remote)
+        self.assertGreaterEqual(max(event['elapsed_ms'] for event in remote),250)
+        tasks=[event.get('task_ids') for event in events if event['phase']=='writer_commit']
+        self.assertTrue(any(task in tasks for task in (event.get('task_ids') for event in remote)))
+        self.assertTrue(all(event['elapsed_ms']>=0 for event in events if 'elapsed_ms' in event))
+        mappings=[event for event in events if event['phase']=='batch_map']
+        self.assertTrue(any(json.loads(event['task_numbers'])==[json.loads(raw)['taskID']] for event in mappings))
+        mapping=next(event for event in mappings if json.loads(event['task_numbers'])==[json.loads(raw)['taskID']])
+        confirmed=next(event for event in remote if event['task_ids']==mapping['task_ids'])
+        holds=[event for event in events[events.index(mapping):events.index(confirmed)+1] if event['phase']=='oplog_read_segment_hold']
+        self.assertEqual(len(holds),1,'the task uploader, not just startup recovery, must measure its lock hold')
+        self.measurements['write_phase_timers']={'phases':sorted(phases),'remote_delay_ms':250,'remote_observed_ms':max(event['elapsed_ms'] for event in remote)}
