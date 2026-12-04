@@ -225,26 +225,17 @@ impl super::IndexManager {
         &self,
         tenant_id: &str,
         index: Arc<Index>,
+        participation: Option<&publication::PublicationUnfencedOperation>,
     ) -> Result<Arc<Index>> {
-        let Ok(target) = publication::PublicationTarget::new(tenant_id) else {
+        if participation.is_none() {
             return Ok(index);
-        };
-        let runtime_index = Arc::clone(&index);
-        match publication::run_if_publication_admission_unfenced(&self.base_path, &target, || {
-            #[cfg(test)]
-            Self::run_load_write_queue_checkpoint_for_test(tenant_id);
-            self.get_or_create_write_queue(tenant_id, &runtime_index)?;
-            #[cfg(feature = "vector-search")]
-            self.load_vector_index(tenant_id, &self.base_path.join(tenant_id));
-            Ok(self.cache_loaded_index(tenant_id, runtime_index))
-        }) {
-            Some(result) => result,
-            None => {
-                #[cfg(feature = "vector-search")]
-                self.load_vector_index(tenant_id, &self.base_path.join(tenant_id));
-                Ok(index)
-            }
         }
+        #[cfg(test)]
+        Self::run_load_write_queue_checkpoint_for_test(tenant_id);
+        self.get_or_create_write_queue(tenant_id, &index)?;
+        #[cfg(feature = "vector-search")]
+        self.load_vector_index(tenant_id, &self.base_path.join(tenant_id));
+        Ok(self.cache_loaded_index(tenant_id, index))
     }
 
     /// Get or create a write queue for the given tenant.
@@ -832,6 +823,22 @@ impl super::IndexManager {
         self.await_task_terminal(task_id, None).await
     }
 
+    /// Exercise admission with a view opened before a test-controlled fence ends.
+    #[cfg(test)]
+    pub(super) fn admit_loaded_documents_for_test(
+        &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        documents: Vec<Document>,
+    ) -> Result<TaskInfo> {
+        self.admit_write_actions(
+            tenant,
+            index,
+            documents.into_iter().map(WriteAction::Upsert).collect(),
+            WriteAdmissionMode::Live,
+        )
+    }
+
     /// TODO: Document IndexManager.admit_write_actions.
     fn admit_write_actions(
         &self,
@@ -984,7 +991,10 @@ impl super::IndexManager {
                 .get(tenant)
                 .is_some_and(|current| Arc::ptr_eq(current.value(), index))
             {
-                return Err(FlapjackError::WriteAckTimeout);
+                // The read may have begun fenced and outlived quiesce. No
+                // ticket or effect exists yet: require a fresh canonical load,
+                // with the same typed refusal as a stale publication epoch.
+                return Err(FlapjackError::IndexPaused(tenant.to_owned()));
             }
         }
         #[cfg(not(feature = "s3-snapshots"))]
@@ -1273,7 +1283,7 @@ impl super::IndexManager {
 
     /// Persist the write-admission record and enqueue the documents without
     /// waiting for the worker's terminal acknowledgement.
-    pub(super) fn admit_documents_durable(
+    pub fn admit_documents_durable(
         &self,
         tenant_id: &str,
         docs: Vec<Document>,

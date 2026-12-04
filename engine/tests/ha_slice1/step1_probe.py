@@ -35,8 +35,20 @@ def request(url, method="GET", body=None, headers=None, timeout=60):
         return e.code, e.read(), dict(e.headers)
 
 
+def request_snapshot(url, body=None, timeout=60):
+    deadline = time.monotonic() + 60
+    while True:
+        result = request(url, "POST", body, timeout=timeout)
+        if result[0] not in (409, 503) or time.monotonic() >= deadline:
+            return result
+        time.sleep(.1)
+
+
 def api(base, path, method="GET", body=None):
-    status, data, _ = request(base + path, method, body)
+    if method == "POST" and path.split('?', 1)[0].endswith('/snapshot'):
+        status, data, _ = request_snapshot(base + path, body)
+    else:
+        status, data, _ = request(base + path, method, body)
     assert status == 200, (path, status, data[:1000])
     return json.loads(data)
 

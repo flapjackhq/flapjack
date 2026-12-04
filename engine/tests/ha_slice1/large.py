@@ -12,7 +12,7 @@ import math
 import time
 
 from memory import PeakMemory
-from step1_probe import Engine, api, request, ensure_writer
+from step1_probe import Engine, api, request, request_snapshot, ensure_writer
 
 VOCABULARY = tuple(f"word{i:04x}" for i in range(4096))
 
@@ -31,6 +31,14 @@ def document(number, size):
     return doc
 
 
+def wait_for_published(base, task):
+    deadline = time.monotonic() + 120
+    while api(base, f"/1/indexes/docs/task/{task}")['status'] != 'published':
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"task {task} did not publish before the dependent read")
+        time.sleep(.02)
+
+
 def confirmed_batch(base, body, refusals):
     # Existing segment backpressure can temporarily pause a large ingest. Retry
     # the identical IDs/payload, counting it accepted only after a confirmed 200.
@@ -39,6 +47,7 @@ def confirmed_batch(base, body, refusals):
     while True:
         status, data, headers = request(base + "/1/indexes/docs/batch", "POST", body, timeout=180)
         if status == 200:
+            wait_for_published(base, json.loads(data)['taskID'])
             return
         lowered={k.lower():v for k,v in headers.items()}
         kind = "ambiguous_ack" if lowered.get("x-flapjack-write-ambiguous")=="true" else ("index_paused" if b"Index is temporarily unavailable" in data else "other_503")
@@ -58,6 +67,8 @@ def loaded_write_latency(base, size, observations):
         elapsed = (time.perf_counter()-started)*1000
         observations.append({"status": status, "elapsed_ms": elapsed})
         if status == 200:
+            # Publication wait is deliberately outside response-latency samples.
+            wait_for_published(base, json.loads(data)['taskID'])
             if successes >= 20:
                 samples.append(elapsed)
             successes += 1
@@ -146,23 +157,27 @@ def run_large(binary, store, output, count=16384, size=65536, peak_method="kerne
                 while not stopped.is_set():
                     started = time.monotonic()
                     try:
-                        status = request(engine.base + "/1/indexes/docs/batch", "POST", {"requests": [{"action":"addObject","body":document(0,size)}]})[0]
+                        status, raw, _ = request(engine.base + "/1/indexes/docs/batch", "POST", {"requests": [{"action":"addObject","body":document(0,size)}]})
+                        task = json.loads(raw)['taskID'] if status == 200 else None
                     except OSError:
-                        status = "transport-error"
-                    observations.append({"started":started,"finished":time.monotonic(),"status":status})
+                        status, task = "transport-error", None
+                    observations.append({"started":started,"finished":time.monotonic(),"status":status,"task_id":task})
                     stopped.wait(.02)
             probe = threading.Thread(target=probe_loop)
             if probe_writes: probe.start()
             try:
                 with (engine.memory_window() if peak_method=="cgroup" else PeakMemory(engine.process.pid, peak_method)) as peak:
                     snapshot_start = time.perf_counter()
-                    status, payload, _ = request(engine.base + "/1/indexes/docs/snapshot", "POST", {}, timeout=3600)
+                    status, payload, _ = request_snapshot(engine.base + "/1/indexes/docs/snapshot", {}, timeout=3600)
                     snapshot_http_ms = (time.perf_counter() - snapshot_start) * 1000
             finally:
                 stopped.set()
                 if probe_writes: probe.join(timeout=65)
                 if probe_writes and probe.is_alive():
                     raise RuntimeError("snapshot write probe failed to stop")
+                tasks = [row['task_id'] for row in observations if row['status'] == 200]
+                if tasks:
+                    wait_for_published(engine.base, tasks[-1])
                 (output / "snapshot-write-probes.json").write_text(json.dumps(observations, indent=2)+"\n")
             (output / "snapshot-attempt.json").write_text(json.dumps({"status":status,"http_ms":snapshot_http_ms,"memory":peak.result()},indent=2)+"\n")
             if status != 200:
@@ -177,6 +192,8 @@ def run_large(binary, store, output, count=16384, size=65536, peak_method="kerne
                 confirmed_batch(engine.base,{"requests":[{"action":"addObject","body":document(0,size)}]},refusals)
             elif first_status!=200:
                 raise RuntimeError(f"first post-snapshot write returned {first_status}")
+            else:
+                wait_for_published(engine.base, json.loads(first_body)['taskID'])
             snapshot = json.loads(payload)
             (output / "snapshot.json").write_text(json.dumps(snapshot,indent=2)+"\n")
             # A real nonempty tail distinguishes replay from snapshot-only recovery.
@@ -204,7 +221,8 @@ def run_large(binary, store, output, count=16384, size=65536, peak_method="kerne
                 expected_count = count - sum(value is None for value in overrides.values())
             else:
                 tail = {"objectID": "tail-after-snapshot", "marker": "tail-after-snapshot", "payload": "tail"}
-                api(engine.base, "/1/indexes/docs/tail-after-snapshot", "PUT", tail)
+                task = api(engine.base, "/1/indexes/docs/tail-after-snapshot", "PUT", tail)['taskID']
+                wait_for_published(engine.base, task)
                 expected_count = count+1
             primary_count = api(engine.base, "/1/indexes/docs/query", "POST", {"query":"","hitsPerPage":0})["nbHits"]
             (output / "primary-final-count.json").write_text(json.dumps({"actual":primary_count,"expected":expected_count})+"\n")
@@ -263,7 +281,7 @@ def run_large(binary, store, output, count=16384, size=65536, peak_method="kerne
                 "ingest_seconds": ingest_seconds, "ingest_refusal_counts":ingest_refusal_counts, "ingest_tail_refusals": refusals, "refusal_counts":{kind:sum(row["kind"]==kind for row in refusals) for kind in ("ambiguous_ack","index_paused","other_503")}, "accepted_documents": accepted, "restored_documents": actual_count, "primary_documents": primary_count,
                 "all_document_payloads_match": True, "replay_tail_writes": tail_writes if small_records else 1,
                 "small_record_mode": small_records, "loaded_single_write_latency": loaded_latency,
-                "snapshot_write_quiesce_ms": snapshot["write_quiesce_ms"],
+                "snapshot_write_quiesce_ms": snapshot["write_quiesce_ms"], "snapshot_contents_seq": snapshot["contents_seq"],
                 "snapshot_write_probe_statuses": {str(value):sum(row["status"]==value for row in observations) for value in set(row["status"] for row in observations)}, "index_bytes_before_snapshot": index_bytes_before_snapshot,
                 "restored_index_bytes": sum(p.stat().st_size for p in (root / "fresh/docs").rglob("*") if p.is_file()),
                 "snapshot_bytes": snapshot["size_bytes"], "snapshot_upload_ms": snapshot["snapshot_upload_ms"],

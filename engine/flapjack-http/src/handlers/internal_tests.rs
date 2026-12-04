@@ -9380,7 +9380,7 @@ async fn storage_ownership_inventory_refuses_ambiguous_and_damaged_roots() {
 #[tokio::test]
 #[serial_test::serial]
 #[allow(clippy::await_holding_lock)]
-async fn ha_storage_inventory_reads_follower_while_snapshot_boundary_unloads_runtime() {
+async fn ha_storage_inventory_reads_follower_while_snapshot_capture_keeps_runtime_loaded() {
     use crate::test_helpers::{EnvVarRestoreGuard, TestStateBuilder, ENV_MUTEX};
     use axum::response::IntoResponse;
     use wiremock::matchers::{method, query_param};
@@ -9415,13 +9415,15 @@ async fn ha_storage_inventory_reads_follower_while_snapshot_boundary_unloads_run
     state.manager.enable_ha_log(config).await.unwrap();
     let log = state.manager.ha_log().unwrap();
     let context = log.index_context("docs").unwrap();
-    let (_note, checkpoint) = log
-        .snapshot_boundary_context(&state.manager, &context)
+    let mut metrics = flapjack::index::ha_log::SnapshotMetrics::default();
+    let checkpoint = log
+        .capture_snapshot_context(&state.manager, &context, &mut metrics)
         .await
         .unwrap();
-    assert!(
-        state.manager.loaded_tenant_ids().is_empty(),
-        "fixture must hold the real unloaded snapshot boundary"
+    assert_eq!(
+        state.manager.loaded_tenant_ids(),
+        vec!["docs".to_string()],
+        "capture must retain the live follower runtime"
     );
     let response = match storage_all(State(Arc::clone(&state))).await {
         Ok(body) => body.into_response(),
@@ -9437,7 +9439,7 @@ async fn ha_storage_inventory_reads_follower_while_snapshot_boundary_unloads_run
     assert_eq!(body["tenants"].as_array().unwrap().len(), 1);
     assert_eq!(body["tenants"][0]["id"], "docs");
     assert_eq!(body["tenants"][0]["doc_count"], 0);
-    // A genuine extra loaded tenant remains a mismatch even during HA quiesce.
+    // A genuine extra loaded tenant remains a mismatch during capture.
     state.manager.create_tenant("ghost").unwrap();
     std::fs::remove_dir_all(temp.path().join("ghost")).unwrap();
     let mismatch = match storage_all(State(Arc::clone(&state))).await {

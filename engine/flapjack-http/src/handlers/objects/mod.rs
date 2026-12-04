@@ -1,5 +1,5 @@
 //! Stub summary for engine/flapjack-http/src/handlers/objects/mod.rs.
-pub(super) mod batch;
+pub(crate) mod batch;
 
 use axum::{
     extract::{Path, Query, State},
@@ -613,6 +613,7 @@ async fn run_add_documents(
     let task = state
         .manager
         .add_documents(index_name, vec![document.clone()])?;
+    crate::retry_adoption::track(&task);
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
             task.numeric_id,
@@ -627,6 +628,17 @@ async fn run_add_documents(
     })
 }
 
+pub(super) async fn add_documents_tracked(
+    state: &Arc<AppState>,
+    index: &str,
+    docs: Vec<Document>,
+) -> Result<TaskInfo, FlapjackError> {
+    let task = state.manager.admit_documents_durable(index, docs)?;
+    crate::retry_adoption::track(&task);
+    state.manager.wait_for_write_durable(&task.id).await?;
+    Ok(task)
+}
+
 /// Queue deletes and preserve the accepted-write task metadata on durable commit
 /// failures so handlers can return Algolia-compatible error payloads.
 pub(super) async fn delete_documents_durable_task_aware(
@@ -636,6 +648,7 @@ pub(super) async fn delete_documents_durable_task_aware(
 ) -> Result<TaskInfo, AddDocumentsError> {
     crate::ha_log::admit_document_index(&state.manager, index_name)?;
     let task = state.manager.delete_documents(index_name, object_ids)?;
+    crate::retry_adoption::track(&task);
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
             task.numeric_id,
@@ -824,6 +837,7 @@ pub async fn put_object(
             let task = state
                 .manager
                 .add_documents(&index_name, vec![document.clone()])?;
+            crate::retry_adoption::track(&task);
             if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
                 return Ok(
                     AddDocumentsError::durable_commit_failed(task.numeric_id, source)
@@ -1015,7 +1029,7 @@ pub async fn delete_by_query(
     }
 
     if all_ids.is_empty() {
-        let task = state.manager.make_noop_task(&index_name)?;
+        let task = state.manager.make_noop_task_durable(&index_name).await?;
         return Ok(Json(serde_json::json!({
             "taskID": task.numeric_id,
             "deletedAt": chrono::Utc::now().to_rfc3339()
@@ -1150,10 +1164,7 @@ pub async fn add_record_auto_id(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
-    let task = state
-        .manager
-        .add_documents_durable(&index_name, vec![document.clone()])
-        .await?;
+    let task = add_documents_tracked(&state, &index_name, vec![document.clone()]).await?;
     sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
     batch::trigger_replication(&state, &index_name, pre_seq, true);
 
@@ -1247,6 +1258,7 @@ pub async fn partial_update_object(
             Some(document) => state.manager.add_documents(&index_name, vec![document])?,
             None => state.manager.make_noop_task(&index_name)?,
         };
+        crate::retry_adoption::track(&task);
         if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
             return Ok(
                 AddDocumentsError::durable_commit_failed(task.numeric_id, source).into_response(),
@@ -1307,6 +1319,10 @@ pub async fn partial_update_object(
 #[serde(rename_all = "camelCase")]
 pub struct PartialUpdateParams {
     pub create_if_not_exists: Option<bool>,
+}
+
+pub(crate) fn retry_task_error(task: i64, error: FlapjackError) -> axum::response::Response {
+    AddDocumentsError::durable_commit_failed(task, error).into_response()
 }
 
 #[cfg(test)]

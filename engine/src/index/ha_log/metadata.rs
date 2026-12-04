@@ -23,7 +23,7 @@ pub fn is_metadata(operation: &str) -> bool {
     matches!(
         operation,
         "settings"
-            | "replace_stage"
+            | "replace_stage_vectors"
             | "replace_commit"
             | "clear_index"
             | "save_rule"
@@ -73,7 +73,7 @@ impl Plan {
                 .ok_or_else(|| invalid("metadata delete has no objectID"))
         };
         Ok(match operation {
-            "replace_stage" => {
+            "replace_stage_vectors" => {
                 let stage: super::replace_stage::Stage = serde_json::from_value(payload.clone())?;
                 stage.validate()?;
                 Self::ReplaceStage(stage)

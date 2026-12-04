@@ -40,11 +40,25 @@ pub(super) async fn apply(
                 .validate_admission_generation(&ctx.tenant_id, generation)?;
         }
         let path = ctx.base_path.join(&ctx.tenant_id);
-        let plan = Plan::prepare(&path, &action.operation, &action.payload)?;
+        #[allow(unused_mut)]
+        let mut plan = Plan::prepare(&path, &action.operation, &action.payload)?;
         if let Plan::Settings(settings) = &plan {
             manager.prepare_ha_replica_settings(&ctx.tenant_id, settings.as_ref().clone())?;
         }
         let duplicate = plan.prior_stage_sequence(&path, action.replay.is_some())?;
+        #[cfg(feature = "vector-search")]
+        if action.replay.is_none() && duplicate.is_none() {
+            if let Plan::ReplaceStage(stage) = &mut plan {
+                let settings = load_write_settings(&ctx.base_path, &ctx.tenant_id)?;
+                super::ha_replace::resolve_vectors(
+                    &ctx.index,
+                    settings.as_ref(),
+                    &ctx.tenant_id,
+                    stage,
+                )
+                .await?;
+            }
+        }
         if matches!(&plan, Plan::Clear | Plan::ReplaceCommit(_)) {
             // Acquire before append: native lock refusal must leave no clear row.
             writer_lifecycle::writer_for_queue(ctx, writer).await?;
@@ -77,7 +91,10 @@ pub(super) async fn apply(
         finish_duplicate(ctx, op, sequence)?;
         return Ok(());
     }
-    let mut payload = action.payload.clone();
+    let mut payload = match &plan {
+        Plan::ReplaceStage(stage) if action.replay.is_none() => serde_json::to_value(stage)?,
+        _ => action.payload.clone(),
+    };
     if action.replay.is_none() {
         let number = match &action.client {
             Some(client) => client.number,
@@ -141,16 +158,15 @@ pub(super) async fn apply(
                 .ok_or_else(|| crate::FlapjackError::Io("replacement writer missing".into()))?;
             let settings = load_write_settings(&ctx.base_path, &ctx.tenant_id)?;
             super::ha_replace::apply(
+                &manager,
                 &ctx.index,
                 active,
                 settings.as_ref(),
                 &ctx.tenant_id,
-                &ctx.base_path.join(&ctx.tenant_id),
                 commit,
                 entry.seq,
             )?;
             manager.invalidate_facet_cache(&ctx.tenant_id);
-            manager.clear_ha_record_vectors(&ctx.tenant_id)?;
         } else if let Plan::Settings(settings) = &plan {
             if rebuild_settings {
                 let active = writer

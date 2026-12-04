@@ -11,6 +11,41 @@ from step1_probe import api, request
 
 
 class RegistrationCases:
+    def test_registry_status_list_covers_every_registered_copy(self):
+        engine = self.engine(promote=False)
+        body = self.registration_body('other', self.identities['docs']+'-other')
+        self.assertEqual(self.register(engine, body)[0], 202)
+        self.wait_registered(engine, 'other')
+        code, raw, _ = request(engine.base+'/internal/ha/indexes')
+        self.assertEqual(code, 200, raw)
+        rows = json.loads(raw)['indexes']
+        self.assertEqual([row['tenant_id'] for row in rows], sorted([*self.identities, 'other']))
+        for row in rows:
+            expected = self.registered_status(engine, row['tenant_id'])
+            self.assertEqual(set(row)-{'tenant_id'}, set(expected))
+            for key, value in expected.items():
+                if key not in ('last_applied_age_ms', 's3'):
+                    self.assertEqual(row[key], value, (row['tenant_id'], key))
+        # Removing an idle follower must remove it from the census as well.
+        code, raw, _ = request(engine.base+'/internal/ha/indexes', 'DELETE',
+                               {'tenant_id': 'other', 'identity': body['identity']})
+        self.assertEqual(code, 200, raw)
+        code, raw, _ = request(engine.base+'/internal/ha/indexes')
+        self.assertEqual(code, 200, raw)
+        self.assertEqual([row['tenant_id'] for row in json.loads(raw)['indexes']], sorted(self.identities))
+
+    def test_registry_status_list_requires_admin_and_is_off_by_default(self):
+        bootstrap = self.engine(enabled=False)
+        key = api(bootstrap.base, '/1/keys', 'POST', {'acl': ['search'], 'indexes': ['*']})['key']
+        bootstrap.close()
+        engine = self.engine(promote=False)
+        code, raw, _ = request(engine.base+'/internal/ha/indexes', headers={'X-Algolia-API-Key': key})
+        self.assertEqual(code, 403, raw)
+        off = self.engine('off', enabled=False)
+        code, raw, _ = request(off.base+'/internal/ha/indexes')
+        self.assertEqual(code, 404, raw)
+        self.assertFalse((self.root/'off'/'.ha-indexes.json').exists())
+
     def registration_body(self, tenant='docs', identity=None, snapshots=False):
         return {'tenant_id': tenant, 'identity': identity or self.identities[tenant],
                 'bucket': self.bucket, 'region': self.store.region,
@@ -46,7 +81,7 @@ class RegistrationCases:
         self.assertFalse(state['snapshots'])
         self.assertEqual(state['last_applied_slot'], 0)
         self.assertIsNone(state['takeover_slot'])
-        self.assertEqual(self.batch(engine, [{'objectID': 'refused'}], 'other')[0], 403)
+        self.assertEqual(self.batch(engine, [{'objectID': 'refused'}], 'other')[0], 503)
 
     def test_empty_identity_configuration_starts_and_registration_survives_restart(self):
         env = {'FLAPJACK_HA_INDEX_IDENTITIES': None}
@@ -142,7 +177,7 @@ class RegistrationCases:
             self.assertEqual(state['state'], 'restoring')
             self.assertFalse(state['writable'])
             self.assertIsNone(state['end_confirmed_at_ms'])
-            self.assertEqual(self.batch(follower, [{'objectID': 'refused'}])[0], 403)
+            self.assertEqual(self.batch(follower, [{'objectID': 'refused'}])[0], 503)
         finally:
             proxy.download_release.set()
         self.wait_registered(follower)
@@ -199,7 +234,7 @@ class RegistrationCases:
         settings_path = self.root/'data/docs/settings.json'
         before = settings_path.read_bytes() if settings_path.exists() else None
         code, raw, _ = request(engine.base+'/1/indexes/docs/settings', 'PUT', {})
-        self.assertEqual(code, 403, raw)
+        self.assertEqual(code, 503, raw)
         self.assertNotIn('taskID', json.loads(raw))
         self.assertEqual(settings_path.read_bytes() if settings_path.exists() else None, before)
         self.assertEqual(api(engine.base, '/internal/application-configuration'), snapshot)

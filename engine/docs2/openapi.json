@@ -6793,6 +6793,15 @@
           "pendingTask": {
             "type": "boolean"
           },
+          "sourceSeq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last source row, or the log tail captured when a no-row HA task was accepted.",
+            "minimum": 0
+          },
           "status": {
             "type": "string"
           }

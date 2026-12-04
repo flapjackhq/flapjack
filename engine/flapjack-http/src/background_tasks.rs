@@ -294,7 +294,7 @@ pub(crate) async fn scheduled_s3_backups(
     interval_secs: u64,
 ) {
     let data_path = std::path::PathBuf::from(data_dir);
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
+    let mut interval = scheduled_snapshot_interval(tokio::time::Duration::from_secs(interval_secs));
     interval.tick().await;
     loop {
         interval.tick().await;
@@ -306,6 +306,12 @@ pub(crate) async fn scheduled_s3_backups(
             tracing::debug!("[BACKUP] Release mutation fence active; scheduled snapshot skipped");
         }
     }
+}
+
+fn scheduled_snapshot_interval(period: tokio::time::Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
 }
 
 async fn run_background_mutation_if_admitted<Run, RunFuture>(
@@ -465,7 +471,17 @@ async fn backup_ha_tenant_to_s3(manager: &Arc<flapjack::IndexManager>, tenant: &
         }
     }
     if let Err(error) = crate::ha_log::snapshot_context_to_s3(manager, &context).await {
-        tracing::error!(tenant, %error, "HA scheduled snapshot failed");
+        report_ha_snapshot_failure(tenant, &error);
+    }
+}
+
+fn report_ha_snapshot_failure(tenant: &str, error: &flapjack::error::FlapjackError) {
+    match error {
+        flapjack::error::FlapjackError::IndexPaused(_)
+        | flapjack::error::FlapjackError::SnapshotAlreadyRunning => {
+            tracing::warn!(tenant, %error, "HA scheduled snapshot gave up");
+        }
+        _ => tracing::error!(tenant, %error, "HA scheduled snapshot failed"),
     }
 }
 

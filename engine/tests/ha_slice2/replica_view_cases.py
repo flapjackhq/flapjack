@@ -201,10 +201,16 @@ class ReplicaViewCases:
         self.wait_registered(target)
         self.wait_ha_view_family(target, ['docs', 'price-a', 'price-b'], 3)
         self.assert_view_hits(target, ['docs', 'price-a', 'price-b'], ['high', 'mid', 'low'])
+        registry=json.loads((self.root/'view-live-registration'/'.ha-indexes.json').read_text())
+        self.assertEqual(set(registry['indexes']),{'docs'})
+        primary=self.status(target)
         for name in ['price-a', 'price-b']:
             self.assertEqual({p.name for p in (self.root / 'view-live-registration' / name).iterdir()},
                              {'settings.json'})
-            self.assertEqual(request(target.base + '/internal/ha/status?tenant_id=' + name)[0], 404)
+            # Status resolves the view owner without creating another HA index.
+            view=api(target.base, '/internal/ha/status?tenant_id=' + name)
+            for field in ['identity','source_seq','last_applied_slot','role','writable']:
+                self.assertEqual(view[field],primary[field])
 
     def test_ha_replica_views_rebuild_startup_and_leave_with_primary(self):
         writer = self.engine()

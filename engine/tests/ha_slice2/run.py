@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ha_slice1'))
 from run import binary_info, local_store
 from stores import S3Store
 from proof import Slice2Proof
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ha_shards import select_tests
 
 
 def main():
@@ -21,9 +23,17 @@ def main():
     parser.add_argument('--work-dir', type=Path, required=True)
     parser.add_argument('--store', choices=('seaweedfs', 's3'), default='seaweedfs')
     parser.add_argument('--tests', nargs='+', help='default: the complete HA HTTP suite')
+    parser.add_argument('--shard', help='run INDEX/COUNT of the complete ordered test list')
     parser.add_argument('--large-documents',type=int,default=0)
     parser.add_argument('--large-document-bytes',type=int,default=65536)
     args = parser.parse_args()
+    names = args.tests or unittest.defaultTestLoader.getTestCaseNames(Slice2Proof)
+    try:
+        names = select_tests(names, args.shard)
+    except ValueError as error:
+        parser.error(str(error))
+    if not names:
+        parser.error('shard selects no tests')
     if args.output.resolve().is_relative_to(Path(__file__).resolve().parents[3]):
         raise ValueError('evidence must be outside the repository')
     args.output.mkdir(parents=True, exist_ok=False)
@@ -39,10 +49,11 @@ def main():
         cls.live_engines, cls.live_proxies = [], []
         cls.large_documents, cls.large_document_bytes = args.large_documents, args.large_document_bytes
         cls.safety_stop, cls.preserved_cases = None, []
-        (args.output / 'run.json').write_text(json.dumps({'build_info': info, 'store': args.store}, indent=2)+'\n')
+        (args.output / 'run.json').write_text(json.dumps({'build_info': info, 'store': args.store,
+            'shard': args.shard, 'tests': names}, indent=2)+'\n')
         try:
             with (args.output / 'tests.txt').open('w') as log:
-                result = unittest.TextTestRunner(stream=log, verbosity=2).run(unittest.TestSuite(cls(n) for n in (args.tests or unittest.defaultTestLoader.getTestCaseNames(cls))))
+                result = unittest.TextTestRunner(stream=log, verbosity=2).run(unittest.TestSuite(cls(n) for n in names))
         finally:
             if cls.safety_stop is not None:
                 print('SAFETY STOP: resources preserved; see STOP.json', flush=True)

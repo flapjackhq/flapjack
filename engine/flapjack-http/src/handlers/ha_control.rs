@@ -49,6 +49,9 @@ pub async fn promote(
                 "Mutations are fenced".to_owned(),
             ))
         })?;
+    // Entry and Drop also invalidate scopes admitted while promotion was waiting
+    // for the uploader. No HTTP retry reference crosses a takeover or cancellation.
+    let _retry_epoch = state.idempotency_cache.retry_adoption.promotion();
     match log
         .promote_with_permit(
             &state.manager,
@@ -84,10 +87,30 @@ pub async fn status(
         .manager
         .ha_log()
         .ok_or_else(|| HandlerError::not_found("HA log is disabled"))?;
-    if !log.contains_index(&query.tenant_id) {
+    // Sorted views use their registered primary's data and source positions,
+    // just as the public task lookup resolves the canonical HA view owner.
+    let tenant = if log.contains_index(&query.tenant_id) {
+        query.tenant_id
+    } else {
+        state
+            .manager
+            .ha_replica_primary(&query.tenant_id)?
+            .unwrap_or(query.tenant_id)
+    };
+    if !log.contains_index(&tenant) {
         return Err(HandlerError::not_found("HA identity is not configured"));
     }
-    Ok(Json(log.status(&query.tenant_id).await?))
+    Ok(Json(log.status(&tenant).await?))
+}
+
+pub async fn list_indexes(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, HandlerError> {
+    let log = state
+        .manager
+        .ha_log()
+        .ok_or_else(|| HandlerError::not_found("HA log is disabled"))?;
+    Ok(Json(serde_json::json!({"indexes": log.statuses().await?})))
 }
 
 pub async fn register_index(

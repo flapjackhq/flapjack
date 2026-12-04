@@ -3,7 +3,9 @@ use super::*;
 use crate::analytics::collector::AnalyticsCollector;
 use crate::analytics::schema::{InsightEvent, SearchEvent};
 use crate::analytics::seed::clear_analytics;
-use crate::analytics::writer::{flush_rollup_window, search_events_to_batch, write_parquet_file};
+use crate::analytics::writer::{
+    flush_rollup_window, insight_events_to_batch, search_events_to_batch, write_parquet_file,
+};
 use std::collections::BTreeSet;
 use tempfile::TempDir;
 
@@ -116,8 +118,8 @@ fn date_to_start_ms_wrong_format() {
 #[test]
 fn date_to_end_ms_valid() {
     let ms = date_to_end_ms("2024-01-15").unwrap();
-    // 2024-01-15 23:59:59 UTC
-    assert_eq!(ms, 1705363199000);
+    // 2024-01-15 23:59:59.999 UTC
+    assert_eq!(ms, 1705363199999);
 }
 
 #[test]
@@ -125,13 +127,101 @@ fn date_to_end_ms_after_start() {
     let start = date_to_start_ms("2024-01-15").unwrap();
     let end = date_to_end_ms("2024-01-15").unwrap();
     assert!(end > start);
-    // Difference should be 23h59m59s = 86399 seconds
-    assert_eq!(end - start, 86399000);
+    // An inclusive UTC day ends one millisecond before the next midnight.
+    assert_eq!(end - start, 86399999);
 }
 
 #[test]
 fn date_to_end_ms_invalid() {
     assert!(date_to_end_ms("garbage").is_err());
+}
+
+#[test]
+fn date_to_end_ms_is_the_last_millisecond_before_the_next_utc_day() {
+    for (date, next) in [
+        ("2024-01-15", "2024-01-16"),
+        ("2024-02-29", "2024-03-01"),
+        ("2024-12-31", "2025-01-01"),
+    ] {
+        assert_eq!(
+            date_to_end_ms(date).unwrap() + 1,
+            date_to_start_ms(next).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn utc_day_includes_last_millisecond_and_excludes_adjacent_days() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = test_analytics_config(&temp_dir);
+    let date = "2024-01-15";
+    let start = date_to_start_ms(date).unwrap();
+    let next = date_to_start_ms("2024-01-16").unwrap();
+    let mut searches = Vec::new();
+    let mut events = Vec::new();
+    for (i, (timestamp, value)) in [
+        (start - 1, 1000.0),
+        (start, 4.0),
+        (next - 1000, 1.0),
+        (next - 500, 2.0),
+        (next - 1, 3.0),
+        (next, 1000.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut search =
+            search_event_with_hits("products", "boundary", 1, true, timestamp, "user-1");
+        search.query_id = Some(format!("query-{i}"));
+        searches.push(search);
+        let mut event = click_event("products", &format!("object-{i}"));
+        event.timestamp = Some(timestamp);
+        event.event_type = "conversion".into();
+        event.event_subtype = Some("purchase".into());
+        event.value = Some(value);
+        event.currency = Some("USD".into());
+        events.push(event);
+    }
+    // A flush may contain events on both sides of midnight. The timestamp
+    // predicate must decide the window even when they share a physical file.
+    for (dir, batch) in [
+        (
+            config.searches_dir("products"),
+            search_events_to_batch(&searches, &crate::analytics::schema::search_event_schema())
+                .unwrap(),
+        ),
+        (
+            config.events_dir("products"),
+            insight_events_to_batch(&events, &crate::analytics::schema::insight_event_schema())
+                .unwrap(),
+        ),
+    ] {
+        let partition = dir.join(format!("date={date}"));
+        std::fs::create_dir_all(&partition).unwrap();
+        write_parquet_file(&partition.join("boundary.parquet"), batch).unwrap();
+    }
+    let engine = AnalyticsQueryEngine::new(config);
+    let searches = engine.search_count("products", date, date).await.unwrap();
+    let purchases = engine
+        .conversion_rate_for_subtype("products", date, date, "purchase")
+        .await
+        .unwrap();
+    let revenue = engine.revenue("products", date, date).await.unwrap();
+    assert_eq!(searches["count"], 4, "{searches}");
+    assert_eq!(purchases["purchaseCount"], 4, "{purchases}");
+    assert_eq!(purchases["trackedSearchCount"], 4, "{purchases}");
+    assert_eq!(revenue["currencies"]["USD"]["revenue"], 10.0, "{revenue}");
+    assert_eq!(revenue["dates"].as_array().unwrap().len(), 1);
+    assert_eq!(revenue["dates"][0]["date"], date);
+    for outside in ["2024-01-14", "2024-01-16"] {
+        assert_eq!(
+            engine
+                .search_count("products", outside, outside)
+                .await
+                .unwrap()["count"],
+            1
+        );
+    }
 }
 
 // ── ms_to_date_string ──

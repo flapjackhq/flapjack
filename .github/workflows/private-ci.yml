@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
   merge_group:
     types: [checks_requested]
 
@@ -56,6 +57,10 @@ jobs:
         run: python3 engine/tests/test_ci_test_tiers.py
       - name: CI execution budget contracts
         run: bash engine/tests/ci_test_timeout_cap_acceptance.sh
+      - name: HA shard and artifact contracts
+        run: |
+          python3 engine/tests/test_ha_shards.py
+          python3 engine/tests/test_verify_ha_artifact.py
       - name: Candidate binary handoff contract
         run: python3 engine/tests/test_extract_candidate_binary.py
       - name: Backend environment contracts
@@ -114,7 +119,7 @@ jobs:
         if: needs.paths.outputs.rust-needed == 'true'
         timeout-minutes: 6
         working-directory: engine
-        run: timeout --kill-after=60s 300s "${{ steps.candidate-build.outputs.executable }}"
+        run: timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"
 
   clippy:
     name: Clippy
@@ -167,12 +172,12 @@ jobs:
           -W clippy::cognitive_complexity
 
 
-  ha:
-    name: HA local protocol suite
+  ha-build:
+    name: Build shared HA fault engine
     needs: paths
-    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'pull_request' && needs.paths.outputs.rust-needed == 'true'
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name != 'merge_group' && needs.paths.outputs.rust-needed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 40
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
@@ -181,6 +186,8 @@ jobs:
       AWS_EC2_METADATA_DISABLED: "true"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - name: Read pinned Rust toolchain
         id: rust-toolchain
         run: |
@@ -190,33 +197,97 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+      - name: Normalize pinned Rust cache toolchains
+        working-directory: .
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        id: ha-cache
+        # A successful main HA build must retain its server-only dependencies.
+        # Keep compilation concurrency out of the dependency-cache identity.
+        env:
+          CARGO_BUILD_JOBS: 2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          workspaces: engine
+          shared-key: ha-fault-test-profile-v2
+      - name: Prime uncached HA dependencies from candidate
+        if: steps.ha-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        env:
+          CARGO_BUILD_JOBS: 2
         with:
           save-if: false
           workspaces: engine
           shared-key: check
-      - name: Install protocol harness dependencies
-        run: python3 -m pip install -r engine/tests/ha_slice1/requirements-s3.txt
       - name: Build fault-test engine
         working-directory: engine
         run: |
           mkdir -p dashboard/dist/assets
           echo '<html></html>' > dashboard/dist/index.html
-          cargo build --locked --profile test -p flapjack-server --features fault-injection
+          cargo build --locked --profile test -p flapjack-server --features fault-injection,vector-search
+          mkdir -p "$RUNNER_TEMP/ha-engine"
+          cp target/debug/flapjack "$RUNNER_TEMP/ha-engine/flapjack"
+          python3 tests/verify_ha_artifact.py "$RUNNER_TEMP/ha-engine" "$GITHUB_SHA" --record
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name != 'push'
+        with:
+          name: ha-fault-engine
+          path: ${{ runner.temp }}/ha-engine
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  ha:
+    name: HA local protocol suite (${{ matrix.shard }}/8)
+    needs: [paths, ha-build]
+    if: github.repository == 'gridl-dev/flapjack_dev' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.paths.outputs.rust-needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ha-fault-engine
+          path: ${{ runner.temp }}/ha-engine
+      - name: Verify shared engine bytes and source
+        run: |
+          echo "HA_TEST_BINARY=$RUNNER_TEMP/ha-engine/flapjack" >> "$GITHUB_ENV"
+          chmod +x "$RUNNER_TEMP/ha-engine/flapjack"
+          python3 engine/tests/verify_ha_artifact.py "$RUNNER_TEMP/ha-engine" "${{ github.sha }}"
+      - name: Restore dashboard runtime fixture
+        # Debug rust-embed reads the same fixture used by the shared builder.
+        run: |
+          mkdir -p engine/dashboard/dist/assets
+          echo '<html></html>' > engine/dashboard/dist/index.html
+      - name: Install protocol harness dependencies
+        run: python3 -m pip install -r engine/tests/ha_slice1/requirements-s3.txt
       - name: Offline transport regressions
+        if: matrix.shard == 1
         run: |
           python3 engine/tests/ha_slice1/test_support.py
           python3 engine/tests/ha_slice2/test_support.py
       - name: Complete HA HTTP suite on the local store
         working-directory: engine
         run: >-
-          python3 tests/ha_slice2/run.py target/debug/flapjack
+          python3 tests/ha_slice2/run.py "$HA_TEST_BINARY"
+          --shard "${{ matrix.shard }}/8"
           --output "$RUNNER_TEMP/ha-protocol-evidence"
           --work-dir "$RUNNER_TEMP/ha-protocol-work"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: ha-protocol-evidence
+          name: ha-protocol-evidence-${{ matrix.shard }}
           path: ${{ runner.temp }}/ha-protocol-evidence
           retention-days: 7
 
@@ -239,7 +310,7 @@ jobs:
   check:
     name: Private candidate gate
     if: always() && github.repository == 'gridl-dev/flapjack_dev'
-    needs: [paths, candidate, clippy]
+    needs: [paths, candidate, clippy, ha-build, ha, rust-all]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -250,11 +321,12 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           RUST_NEEDED: ${{ needs.paths.outputs.rust-needed }}
+          EVENT_NAME: ${{ github.event_name }}
         run: python3 .github/scripts/private_gate.py
 
   rust-all:
     needs: paths
-    if: github.event_name == 'pull_request' && needs.paths.outputs.rust-needed == 'true'
+    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.paths.outputs.rust-needed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -262,5 +334,7 @@ jobs:
     uses: ./.github/workflows/rust-tests.yml
     with:
       lane: ${{ matrix.lane }}
+      group-binaries: true
       archive-runner: ${{ matrix.lane == 'vector' && 'flapjack-archive-8' || 'ubuntu-latest' }}
+      partitions: ${{ matrix.lane == 'vector' && '[1,2,3,4,5,6,7,8,9,10,11,12]' || '[1,2,3,4]' }}
       run-tests: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}

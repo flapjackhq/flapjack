@@ -18,6 +18,26 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def test_large_confirmed_batch_waits_for_publication_before_returning(self):
+        import large
+        with patch('large.request', return_value=(200,b'{"taskID":17}',{})), \
+             patch('large.wait_for_published', create=True) as wait:
+            large.confirmed_batch('http://local', {'requests': []}, [])
+            wait.assert_called_once_with('http://local', 17)
+
+    def test_snapshot_api_retries_busy_and_give_up_but_other_calls_do_not(self):
+        from step1_probe import api
+        replies = [(409, b'busy', {}), (503, b'capture gave up', {}), (200, b'{"source_seq":3}', {})]
+        with patch('step1_probe.request', side_effect=replies) as send, patch('step1_probe.time.sleep'):
+            self.assertEqual(api('http://local-engine', '/1/indexes/docs/snapshot', 'POST', {}), {'source_seq': 3})
+            self.assertEqual(send.call_count, 3)
+            self.assertTrue(all(call.args == send.call_args_list[0].args for call in send.call_args_list))
+        with patch('step1_probe.request', return_value=(503,b'busy',{})) as send:
+            with self.assertRaises(AssertionError):
+                api('http://local-engine', '/1/indexes/docs/query', 'POST', {})
+            send.assert_called_once()
+
+
     def test_local_store_cases_fit_one_collection_without_prefix_crossover(self):
         from stores import LocalStore
         store=LocalStore('http://local.invalid','run-only')
@@ -140,7 +160,7 @@ class HarnessTests(unittest.TestCase):
     def test_review_loaded_latency_keeps_503_separate_from_success_samples(self):
         from large import loaded_write_latency
         observations = []
-        with patch("large.request", side_effect=[(503, b"paused", {})]+[(200, b"{}", {})]*120) as send, patch("large.time.sleep"):
+        with patch("large.request", side_effect=[(503, b"paused", {})]+[(200, b'{"taskID":1}', {})]*120) as send, patch("large.time.sleep"), patch('large.wait_for_published'):
             result = loaded_write_latency("http://local", 1024, observations)
         self.assertEqual(send.call_count, 121)
         self.assertEqual(result["samples"], 100)
@@ -152,11 +172,12 @@ class HarnessTests(unittest.TestCase):
         from large import confirmed_batch
         body = {"requests": [{"action": "addObject", "body": document(1, 1024)}]}
         refusals = []
-        with patch("large.request", side_effect=[(503, b"Index is temporarily unavailable", {}), (200, b"{}", {})]) as send, patch("large.time.sleep"):
+        with patch("large.request", side_effect=[(503, b"Index is temporarily unavailable", {}), (200, b'{"taskID":1}', {})]) as send, patch("large.time.sleep"), patch('large.wait_for_published') as wait:
             confirmed_batch("http://local", body, refusals)
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args_list[0], send.call_args_list[1])
         self.assertEqual(refusals[0]["status"], 503)
+        wait.assert_called_once_with('http://local', 1)
 
     def test_revision_large_mode_can_disable_snapshot_probe_writes(self):
         import large
@@ -168,7 +189,7 @@ class HarnessTests(unittest.TestCase):
                 log=Path(str(folder)+'.log').open('wb')
                 return SimpleNamespace(base='http://local',process=Mock(),log=log,close=log.close)
             snapshot=json.dumps({'size_bytes':1,'write_quiesce_ms':1}).encode()
-            with patch('large.Engine',side_effect=engine), patch('large.ensure_writer') as promote, patch('large.PeakMemory') as peak, patch('large.loaded_write_latency',return_value={}), patch('large.confirmed_batch',side_effect=[None,StopAfterFirstWrite()]), patch('large.request',side_effect=[(200,snapshot,{}),(200,b'{}',{})]), patch('large.threading.Thread') as thread:
+            with patch('large.Engine',side_effect=engine), patch('large.ensure_writer') as promote, patch('large.PeakMemory') as peak, patch('large.loaded_write_latency',return_value={}), patch('large.confirmed_batch',side_effect=[None,StopAfterFirstWrite()]), patch('large.request_snapshot',return_value=(200,snapshot,{})), patch('large.request',return_value=(200,b'{"taskID":1}',{})), patch('large.wait_for_published'), patch('large.threading.Thread') as thread:
                 peak.return_value.__enter__.return_value.result.return_value={}
                 thread.return_value.is_alive.return_value=False
                 with self.assertRaises(StopAfterFirstWrite):
@@ -210,9 +231,10 @@ class HarnessTests(unittest.TestCase):
         refusals=[]
         with patch("large.request", side_effect=[
             (503,b'{"message":"HA write confirmation deadline expired"}',{'x-flapjack-write-ambiguous':'true'}),
-            (503,b'{"message":"Index is temporarily unavailable"}',{}),(200,b'{}',{})]), patch("large.time.sleep"):
+            (503,b'{"message":"Index is temporarily unavailable"}',{}),(200,b'{"taskID":1}',{})]), patch("large.time.sleep"), patch('large.wait_for_published') as wait:
             confirmed_batch('http://local',{},refusals)
         self.assertEqual([row['kind'] for row in refusals],['ambiguous_ack','index_paused'])
+        wait.assert_called_once_with('http://local',1)
 
     def test_review_small_record_mode_and_disk_work_directory(self):
         args = parse_args(['--small-records'])
@@ -386,6 +408,73 @@ class HarnessTests(unittest.TestCase):
                     store.request(path,method,b"fixture",{"If-None-Match":"*"})
         self.assertEqual(store.client.mock_calls, [])
 
+    def test_snapshot_timeout_fixture_seeds_and_publishes_before_timed_subject(self):
+        import inspect
+        from unittest.mock import call
+        engines = []
+        seeded = published = uploaded = False
+        task_reads = 0
+        proxy = SimpleNamespace(base='http://proxy', mode='normal', close=Mock())
+
+        def make_engine(binary, folder, env):
+            self.assertTrue(binary.is_absolute())
+            if env.get('FLAPJACK_REQUEST_TIMEOUT_SECS') == '1':
+                self.assertTrue(published, 'seed must publish before starting the one-second subject')
+                self.assertTrue(engines[0].closed, 'setup must stop before the subject starts')
+            engine = SimpleNamespace(base=f'http://fixture-{len(engines)}', env=env.copy(),
+                                     closed=False, process=Mock())
+            def close():
+                engine.closed = True
+            engine.close = close
+            engines.append(engine)
+            return engine
+
+        def api(base, path, method='GET', body=None):
+            nonlocal seeded, published, uploaded, task_reads
+            engine = next(e for e in engines if e.base == base)
+            if path == '/internal/ha/promote':
+                return {}
+            if path == '/1/indexes/docs/batch':
+                self.assertNotEqual(engine.env.get('FLAPJACK_REQUEST_TIMEOUT_SECS'), '1',
+                                    'unrelated seed must not consume the snapshot HTTP budget')
+                self.assertFalse(seeded, 'seed must not be retried')
+                seeded = True
+                return {'taskID': 7}
+            if path == '/1/indexes/docs/task/7':
+                task_reads += 1
+                published = task_reads == 2
+                return {'status': 'published' if published else 'notPublished'}
+            if path == '/1/indexes/docs/snapshot':
+                self.assertEqual(engine.env['FLAPJACK_REQUEST_TIMEOUT_SECS'], '1')
+                self.assertEqual(proxy.mode, 'snapshot_delay')
+                self.assertTrue(published)
+                proxy.store.client.put_object(Bucket='test-bucket', Key='ha/run/case/snapshot.tar.gz',
+                                              Body=b'saved-snapshot', IfNoneMatch='*', ContentType='application/gzip')
+                uploaded = True
+                return {'write_quiesce_ms': 1, 'source_seq': 1, 'contents_seq': 1}
+            self.assertEqual(path, '/1/indexes/docs/one')
+            self.assertTrue(uploaded)
+            return {'marker': 'saved'}
+
+        def make_proxy(store):
+            proxy.store = store
+            return proxy
+
+        case = HarnessTests('test_native_presigned_snapshot_delay_and_restore_through_offline_sdk_proxy')
+        self.addCleanup(case.doCleanups)
+        native = inspect.unwrap(type(case).test_native_presigned_snapshot_delay_and_restore_through_offline_sdk_proxy)
+        with patch.dict(os.environ, {'HA_TEST_BINARY': '/fixture/engine'}), \
+             patch('step1_probe.Engine', side_effect=make_engine), patch('step1_probe.api', side_effect=api), \
+             patch('http_proof.Proxy', side_effect=make_proxy), \
+             patch('time.monotonic', side_effect=range(0, 100, 2)), patch('time.sleep'):
+            native(case)
+        self.assertEqual(len(engines), 3, 'setup, timed snapshot subject, fresh restore')
+        self.assertEqual(task_reads, 2)
+        self.assertTrue(all(e.closed for e in engines))
+        self.assertEqual(proxy.store.client.put_object.call_args_list,
+                         [call(Bucket='test-bucket', Key='ha/run/case/snapshot.tar.gz', Body=b'saved-snapshot',
+                               IfNoneMatch='*', ContentType='application/gzip')])
+
     @unittest.skipUnless(os.environ.get("HA_TEST_BINARY"), "set HA_TEST_BINARY for native snapshot SDK-proxy coverage")
     def test_native_presigned_snapshot_delay_and_restore_through_offline_sdk_proxy(self):
         from botocore.exceptions import ClientError
@@ -421,15 +510,28 @@ class HarnessTests(unittest.TestCase):
                  'FLAPJACK_HA_S3_LOG':'1','FLAPJACK_HA_S3_PREFIX':'ha/run/case',
                  'FLAPJACK_HA_INDEX_IDENTITIES':'{"docs":"unique-docs"}',
                  'FLAPJACK_SNAPSHOT_INTERVAL':'0','FLAPJACK_REQUEST_TIMEOUT_SECS':'1'}
-            engine=Engine(Path(os.environ['HA_TEST_BINARY']).resolve(),root/'data',env)
+            binary=Path(os.environ['HA_TEST_BINARY']).resolve()
+            # Seed publication is setup, not the one-second snapshot timeout subject.
+            setup_env={k:v for k,v in env.items() if k!='FLAPJACK_REQUEST_TIMEOUT_SECS'}
+            setup=Engine(binary,root/'data',setup_env)
             try:
-                api(engine.base,'/internal/ha/promote','POST',{'tenant_id':'docs','promotion_number':1})
-                api(engine.base,'/1/indexes/docs/batch','POST',{'requests':[{'action':'addObject','body':{'objectID':'one','marker':'saved'}}]})
+                api(setup.base,'/internal/ha/promote','POST',{'tenant_id':'docs','promotion_number':1})
+                task=api(setup.base,'/1/indexes/docs/batch','POST',{'requests':[{'action':'addObject','body':{'objectID':'one','marker':'saved'}}]})
+                deadline=time.monotonic()+10
+                while api(setup.base,f"/1/indexes/docs/task/{task['taskID']}")['status']!='published':
+                    self.assertLess(time.monotonic(),deadline,'snapshot seed task did not publish')
+                    time.sleep(.02)
+            finally:setup.close()
+            engine=Engine(binary,root/'data',env)
+            try:
+                api(engine.base,'/internal/ha/promote','POST',{'tenant_id':'docs','promotion_number':2})
                 proxy.mode='snapshot_delay'
                 started=time.monotonic()
                 snapshot=api(engine.base,'/1/indexes/docs/snapshot','POST',{})
                 self.assertGreater(time.monotonic()-started,1.1)
                 self.assertGreater(snapshot['write_quiesce_ms'],0)
+                self.assertLessEqual(snapshot['write_quiesce_ms'],2000)
+                self.assertGreaterEqual(snapshot['contents_seq'],snapshot['source_seq'])
                 uploads=[c.kwargs for c in store.client.put_object.call_args_list if c.kwargs['Key'].endswith('.tar.gz')]
                 self.assertEqual(len(uploads),1)
                 self.assertEqual(uploads[0]['IfNoneMatch'],'*')
@@ -498,8 +600,12 @@ class HarnessTests(unittest.TestCase):
                     stub.add_client_error("get_object", "NoSuchKey", http_status_code=404,
                         expected_params={"Bucket": "test-bucket", "Key": "ha/run/case/log/unique-docs/00000000000000000001"})
                     for prefix in ("snapshots/unique-docs/","log/unique-docs/"):
-                        stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": []},
-                            {"Bucket": "test-bucket", "Prefix": "ha/run/case/"+prefix,"MaxKeys":1000})
+                        expected = {"Bucket": "test-bucket", "Prefix": "ha/run/case/"+prefix, "MaxKeys":1000}
+                        if prefix.startswith("log/"):
+                            # The bounded gap check starts strictly after the
+                            # current slot, including the initial zero cursor.
+                            expected["StartAfter"] = "ha/run/case/log/unique-docs/00000000000000000000"
+                        stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": []}, expected)
                 proxy = Proxy(store)
                 proxy.data_root = Path(tmp) / "data"
                 engine = Engine(Path(os.environ["HA_TEST_BINARY"]).resolve(), proxy.data_root,
@@ -515,6 +621,57 @@ class HarnessTests(unittest.TestCase):
             if proxy:
                 proxy.close()
             client.close()
+
+
+class RequestHookIsolationTests(unittest.TestCase):
+    def test_safety_stop_keeps_the_fault_hook_and_resources_preserved(self):
+        import io
+        import tempfile
+        from unittest.mock import Mock
+        from http_proof import Proof
+        store = Mock()
+        store.case.return_value = ('local-bucket', 'local-prefix')
+        fault = Mock(name='preserved-fault')
+        def hold(case):
+            case.store.request = fault
+        with tempfile.TemporaryDirectory() as folder:
+            cases = type('PreservedHookCase', (Proof,), {
+                'store': store, 'output': Path(folder) / 'output',
+                'work_dir': Path(folder) / 'work', 'safety_stop': {'synthetic': True},
+                'test_hold': hold})
+            result = unittest.TextTestRunner(stream=io.StringIO()).run(cases('test_hold'))
+            self.assertTrue(result.wasSuccessful())
+            self.assertIs(store.request, fault)
+
+    def test_failed_case_restores_store_request_before_the_next_case(self):
+        import io
+        import tempfile
+        from unittest.mock import Mock
+        from http_proof import Proof
+
+        original = Mock(name='original-request')
+        store = Mock()
+        store.case.return_value = ('local-bucket', 'local-prefix')
+        store.request = original
+
+        def mutate_and_fail(case):
+            case.store.request = Mock(name='one-case-fault')
+            case.fail('deliberate fixture failure')
+
+        def check_next_case(case):
+            case.assertIs(case.store.request, original)
+
+        with tempfile.TemporaryDirectory() as folder:
+            cases = type('HookCases', (Proof,), {
+                'store': store, 'output': Path(folder) / 'output',
+                'work_dir': Path(folder) / 'work',
+                'test_mutate': mutate_and_fail, 'test_next': check_next_case})
+            output = io.StringIO()
+            result = unittest.TextTestRunner(stream=output).run(unittest.TestSuite([
+                cases('test_mutate'), cases('test_next')]))
+            self.assertEqual(len(result.errors), 0, output.getvalue())
+            self.assertEqual(len(result.failures), 1, output.getvalue())
+            self.assertIn('deliberate fixture failure', result.failures[0][1])
 
 
 if __name__ == "__main__":

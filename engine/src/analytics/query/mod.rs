@@ -1047,7 +1047,7 @@ fn date_to_end_ms(date: &str) -> Result<i64, String> {
     let dt = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
         .map_err(|e| format!("Invalid date '{}': {}", date, e))?;
     Ok(dt
-        .and_hms_opt(23, 59, 59)
+        .and_hms_milli_opt(23, 59, 59, 999)
         .unwrap()
         .and_utc()
         .timestamp_millis())

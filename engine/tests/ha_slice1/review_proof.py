@@ -208,21 +208,26 @@ class ReviewProof(Proof):
         proxy.mode = 'normal'
         self.restore_equals_primary(engine)
 
-    def test_review_snapshot_uses_own_timeout_and_reports_refusal_window(self):
+    def test_review_snapshot_uses_own_timeout_and_reports_bounded_hold(self):
         proxy = self.proxy()
         engine = self.engine(proxy=proxy, extra_env={'FLAPJACK_REQUEST_TIMEOUT_SECS':'1'})
-        self.assertEqual(self.batch(engine, [{'objectID':'snapshot', 'marker':'data'}])[0],200)
+        code,raw,_=self.batch(engine, [{'objectID':'snapshot', 'marker':'data'}]);self.assertEqual(code,200,raw)
+        deadline=time.monotonic()+15
+        while api(engine.base,f"/1/indexes/docs/task/{json.loads(raw)['taskID']}")['status']!='published':
+            self.assertLess(time.monotonic(),deadline);time.sleep(.02)
         proxy.mode = 'snapshot_delay'
         started = time.monotonic()
         snapshot = api(engine.base, '/1/indexes/docs/snapshot', 'POST', {})
         elapsed = time.monotonic()-started
         self.assertGreater(snapshot['write_quiesce_ms'],0)
+        self.assertLessEqual(snapshot['write_quiesce_ms'],2000)
+        self.assertGreaterEqual(snapshot['contents_seq'],snapshot['source_seq'])
         self.assertGreater(elapsed, 1, 'snapshot did not outlive the ordinary HTTP timeout')
-        self.measurements['snapshot_timeout_and_refusal_window'] = {
+        self.measurements['snapshot_timeout_and_hold'] = {
             'ordinary_http_timeout_seconds': 1,
             'snapshot_timeout_seconds': 1800,
             'elapsed_seconds': elapsed,
-            'write_refusal_window_seconds': snapshot['write_quiesce_ms']/1000,
+            'snapshot_hold_seconds': snapshot['write_quiesce_ms']/1000,
             'snapshot_export_seconds': snapshot['snapshot_export_ms']/1000,
             'snapshot_upload_seconds': snapshot['snapshot_upload_ms']/1000,
             'status': 200,

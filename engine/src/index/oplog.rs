@@ -956,6 +956,26 @@ impl OpLog {
         })
     }
 
+    /// Read-only checkpoint ownership; dropping it never marks recovery required.
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) async fn acquire_snapshot(&self) -> crate::error::Result<OwnedSemaphorePermit> {
+        self.finalization_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Self::recovery_required_error())
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn recovery_required(&self) -> bool {
+        self.recovery_required.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finalization_held_for_test(&self) -> bool {
+        self.finalization_gate.available_permits() == 0
+    }
+
     pub(crate) async fn acquire_finalization(
         self: &std::sync::Arc<Self>,
     ) -> crate::error::Result<OpLogFinalizationPermit> {
@@ -1632,7 +1652,37 @@ impl OpLog {
         max_bytes: usize,
         committed_only: bool,
     ) -> crate::error::Result<Vec<OpLogEntry>> {
+        let waiting = tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG)
+            .then(std::time::Instant::now);
         let mut segment = self.segment.lock().unwrap();
+        let acquired = waiting.map(|_| std::time::Instant::now());
+        let result = self.read_bounded_locked(&mut segment, since, max_bytes, committed_only);
+        drop(segment);
+        if let (Some(waiting), Some(acquired)) = (waiting, acquired) {
+            let released = std::time::Instant::now();
+            // Emit only after unlocking: log-sink contention must neither extend
+            // the segment critical section nor escape its measured hold interval.
+            crate::index::write_queue::trace_write_phase(
+                "oplog_read_segment_wait",
+                acquired.duration_since(waiting),
+                &[],
+            );
+            crate::index::write_queue::trace_write_phase(
+                "oplog_read_segment_hold",
+                released.duration_since(acquired),
+                &[],
+            );
+        }
+        result
+    }
+
+    fn read_bounded_locked(
+        &self,
+        segment: &mut ActiveSegment,
+        since: u64,
+        max_bytes: usize,
+        committed_only: bool,
+    ) -> crate::error::Result<Vec<OpLogEntry>> {
         segment.writer.flush()?;
         let committed = if committed_only {
             self.committed_seq()?.unwrap_or(0).min(self.current_seq())

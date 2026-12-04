@@ -648,21 +648,72 @@ def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=Non
     if len(public_clippy) != 2 or clippy_commands(jobs[".github/workflows/private-ci.yml#clippy"]) != public_clippy:
         raise ContractError("private Clippy must match both public commands and all flags")
     private_gate = jobs[".github/workflows/private-ci.yml#check"]
-    if (_job_needs(private_gate) != {"paths", "candidate", "clippy"}
+    if (_job_needs(private_gate) != {"paths", "candidate", "clippy", "ha-build", "ha", "rust-all"}
             or "name: Private candidate gate" not in private_gate
             or "if: always()" not in private_gate
             or "python3 .github/scripts/private_gate.py" not in private_gate):
-        raise ContractError("the protected private gate must require routing, candidate tests and Clippy")
-    for fragment in ("--no-fail-fast", '--partition "hash:${SHARD}/4"', "shard: [1, 2, 3, 4]", "--workspace-remap", "--extract-to", "fail-fast: false"):
+        raise ContractError("the protected private gate must require routing, candidate, Clippy, shared HA build, HA shards and broad Rust tests")
+    for fragment in ("id: partitions", "python3 .github/scripts/rust_partitions.py", "RUST_TEST_PARTITIONS: ${{ inputs.partitions }}", "partitions: ${{ steps.partitions.outputs.partitions }}", "partition-count: ${{ steps.partitions.outputs.count }}"):
+        if fragment not in archive:
+            raise ContractError(f"Rust partition plan is not validated and bound: {fragment}")
+    for fragment in ("--no-fail-fast", '--partition "hash:${SHARD}/${SHARD_COUNT}"', "shard: ${{ fromJSON(needs.build.outputs.partitions) }}", "SHARD_COUNT: ${{ needs.build.outputs.partition-count }}", "--workspace-remap", "--extract-to", "fail-fast: false"):
         if fragment not in shards:
             raise ContractError(f"Rust shard coverage is missing required fragment: {fragment}")
+    verify_grouped_archives(jobs)
+
+
+def verify_grouped_archives(jobs):
+    archive = jobs[".github/workflows/rust-tests.yml#build"]
+    shards = jobs[".github/workflows/rust-tests.yml#test"]
+    private = jobs[".github/workflows/private-ci.yml#rust-all"]
+    for owner, fragments in (
+        (private, ("group-binaries: true",)),
+        (archive, ('python3 "$RUNNER_TEMP/group_test_archives.py" build',
+                   "groups: ${{ steps.archive.outputs.groups }}", "id: archive")),
+        (shards, ("include: ${{ fromJSON(needs.build.outputs.groups || '[]') }}",
+                  'python3 "$RUNNER_TEMP/group_test_archives.py" run group-plan.json "$SHARD"',
+                  'python3 "$RUNNER_TEMP/group_test_archives.py" capacity group-plan.json "$SHARD"',
+                  "if: inputs.group-binaries", "if: ${{ !inputs.group-binaries }}")),
+    ):
+        for fragment in fragments:
+            if fragment not in owner:
+                raise ContractError(f"Grouped archive coverage is missing required binding: {fragment}")
+    # Every bounded physical slot has a separate artifact. Consumers must not
+    # download one aggregate artifact containing all the executable groups.
+    for slot in range(9):
+        if (f"name: rust-tests-${{{{ inputs.lane }}}}-{slot}" not in archive
+                or f"engine/archive-{slot}.tar.zst" not in archive):
+            raise ContractError("Grouped archive coverage omits a physical upload slot")
+    if "format('rust-tests-{0}-{1}', inputs.lane, matrix.slot)" not in shards:
+        raise ContractError("Grouped archive coverage must download only its selected slot")
 
 
 class TestTierContract(unittest.TestCase):
+    def test_grouped_shards_cannot_bypass_inventory_verification(self):
+        jobs = workflow_job_blocks()
+        owner = ".github/workflows/rust-tests.yml#test"
+        jobs[owner] = jobs[owner].replace('group_test_archives.py" run', 'group_test_archives.py" unchecked')
+        with self.assertRaisesRegex(ContractError, "Grouped archive coverage"):
+            verify_grouped_archives(jobs)
+
+    def test_rust_shards_cannot_use_a_fixed_denominator_for_a_dynamic_plan(self):
+        jobs = workflow_job_blocks()
+        owner = ".github/workflows/rust-tests.yml#test"
+        jobs[owner] = jobs[owner].replace('hash:${SHARD}/${SHARD_COUNT}', 'hash:${SHARD}/4')
+        with self.assertRaisesRegex(ContractError, "Rust shard coverage"):
+            verify(jobs=jobs)
+
+    def test_rust_shards_cannot_skip_partition_plan_validation(self):
+        jobs = workflow_job_blocks()
+        owner = ".github/workflows/rust-tests.yml#build"
+        jobs[owner] = jobs[owner].replace('python3 .github/scripts/rust_partitions.py', 'true')
+        with self.assertRaisesRegex(ContractError, "Rust partition plan"):
+            verify(jobs=jobs)
+
     def test_private_gate_cannot_drop_clippy(self):
         jobs = workflow_job_blocks()
         owner = ".github/workflows/private-ci.yml#check"
-        jobs[owner] = jobs[owner].replace("needs: [paths, candidate, clippy]", "needs: [paths, candidate]")
+        jobs[owner] = jobs[owner].replace("needs: [paths, candidate, clippy, ha-build, ha, rust-all]", "needs: [paths, candidate, ha-build, ha, rust-all]")
         with self.assertRaisesRegex(ContractError, "protected private gate"):
             verify(jobs=jobs)
 

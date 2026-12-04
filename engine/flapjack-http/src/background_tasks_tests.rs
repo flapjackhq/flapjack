@@ -31,6 +31,19 @@
     use tracing_subscriber::prelude::*;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_snapshots_skip_missed_policy_ticks() {
+        let mut interval = super::scheduled_snapshot_interval(Duration::from_secs(1));
+        let start = interval.tick().await;
+        // One snapshot occupies more than three policy-check periods.
+        tokio::time::advance(Duration::from_millis(3500)).await;
+        interval.tick().await;
+        let checks = 1 + usize::from(timeout(Duration::from_millis(1), interval.tick()).await.is_ok());
+        assert_eq!(checks, 1, "missed policy checks must not burst after a long snapshot");
+        assert_eq!(interval.tick().await, start + Duration::from_secs(4),
+            "the next check keeps the timer's original cadence");
+    }
+
     async fn metrics_text(state: Arc<crate::handlers::AppState>) -> String {
         let app = Router::new()
             .route("/metrics", get(crate::handlers::metrics::metrics_handler))

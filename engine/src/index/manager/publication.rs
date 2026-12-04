@@ -60,10 +60,13 @@ pub(crate) use snapshot_adoption::{adopt_fenced_publication, adopt_snapshot_publ
 mod scanner_tests;
 pub use digest::canonical_tenant_tree_digest;
 #[cfg(test)]
+pub(crate) use epoch::run_if_publication_admission_unfenced;
+#[cfg(test)]
 pub(crate) use epoch::set_publication_epoch_open_lock_file_checkpoint_hook_for_test;
 pub(crate) use epoch::{
-    capture_publication_epoch, run_if_publication_admission_unfenced,
+    capture_publication_epoch, reserve_unfenced_publication_operation,
     try_lock_publication_observation, try_validate_publication_epoch_admission,
+    PublicationUnfencedOperation,
 };
 pub use epoch::{
     compare_and_advance_publication_epoch, fence_publication_admission,

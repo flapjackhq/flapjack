@@ -692,6 +692,7 @@ fn build_internal_routes(
                     .route(
                         "/internal/ha/indexes",
                         post(handlers::ha_control::register_index)
+                            .get(handlers::ha_control::list_indexes)
                             .delete(handlers::ha_control::remove_index),
                     )
                     .with_state(state.clone()),
@@ -1154,6 +1155,11 @@ fn apply_middleware(
             }
         },
     );
+
+    let app = app.layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        crate::retry_adoption::middleware,
+    ));
 
     // Auth layer — only applied when authentication is enabled (KeyStore present).
     // In open mode (--no-auth), the layer is omitted entirely so requests never

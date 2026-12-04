@@ -39,7 +39,7 @@ class ReplaceStageCases:
 
     def replacement_rows(self):
         return [row for obj in self.logs() for row in obj['entries']
-                if row['op_type'] == 'replace_stage']
+                if row['op_type'] == 'replace_stage_vectors']
 
     def test_ha_replace_stage_leaves_5000_records_and_restores_exact_parts(self):
         writer = self.engine()
@@ -73,7 +73,7 @@ class ReplaceStageCases:
         code, raw, _ = self.replace_stage_call(follower, 'stage-a', 3, [{'objectID': 'refused'}])
         if code == 200:
             self.stop_for_safety('success from a stale writer', {'response': raw.decode()})
-        self.assertIn(code, (403, 503), raw)
+        self.assertEqual(code, 503, raw)
         self.assertEqual(self.replacement_parts('stage-follower'), before)
 
     def test_ha_replace_stage_replays_kill_after_file_before_watermark(self):
@@ -132,7 +132,7 @@ class ReplaceStageCases:
         code, raw, _ = self.replace_stage_call(writer, 'retry', 0, body)
         if code == 200:
             self.stop_for_safety('success from a stale writer', {'response': raw.decode()})
-        self.assertIn(code, (403, 503), raw)
+        self.assertEqual(code, 503, raw)
         self.assertEqual(self.replacement_parts('data'), before)
         self.assertEqual(len(self.replacement_rows()), 1)
 

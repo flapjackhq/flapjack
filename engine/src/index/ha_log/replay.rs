@@ -107,9 +107,7 @@ pub(super) async fn apply_group(
     task_numbers::publish_replayed(manager, tenant, upload, &group.entries)?;
     upload.note_object();
     if journal.promotion_intent.is_none() {
-        upload
-            .confirmed
-            .store(journal.cursor.source_seq, Ordering::Release);
+        upload.record_confirmed(journal);
     }
     Ok(())
 }

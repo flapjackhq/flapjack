@@ -6,6 +6,7 @@ use flapjack::index::ha_log::{
 };
 use flapjack::IndexManager;
 use std::sync::Arc;
+use tracing::Instrument;
 
 /// Supported mutations enter the ordered HA log. Permanently unsupported
 /// shapes receive the fixed refusal; POST searches retain the read policy.
@@ -121,10 +122,17 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
                 "HA replicas are read-only; write to the primary index".into(),
             ));
         }
-        log.admit(tenant).map_err(|_| {
-            FlapjackError::Forbidden(
-                "HA writes are not configured or are stopped for this index".into(),
-            )
+        if !log.contains_index(tenant) {
+            return Err(FlapjackError::Forbidden(
+                "HA writes are not configured for this index".into(),
+            ));
+        }
+        // Membership is permission; readiness/leadership is transient. A
+        // superseded writer must refuse without making the client's failure
+        // permanent or opening a new local tenant.
+        log.admit(tenant).map_err(|error| match error {
+            FlapjackError::WriteAckTimeout => FlapjackError::IndexPaused(tenant.to_owned()),
+            other => other,
         })?;
         // A previous failed worker may have left durable admission for startup
         // replay. Its synchronous writer acquisition can fail before a task is
@@ -328,7 +336,7 @@ async fn restore_one_attempt(
             || embedded.floor != note.floor
             || embedded.leadership() != note.leadership()
             || flapjack::index::oplog::read_committed_seq(&staging.path().join(tenant))
-                != note.cursor.source_seq
+                < note.cursor.source_seq
         {
             return Err(invalid("snapshot state and log position disagree"));
         }
@@ -368,6 +376,9 @@ async fn restore_one_attempt(
         } else {
             false
         };
+        let before = flapjack::index::oplog::read_committed_seq(&staging.path().join(tenant));
+        // Even an entirely covered group raises the client task-number floor.
+        // The applier itself skips rows already present in the archive.
         staged.replay_ha_entries(tenant, &group.entries).await?;
         let seq = staged
             .get_existing_oplog(tenant)?
@@ -375,7 +386,7 @@ async fn restore_one_attempt(
             .transpose()?
             .flatten()
             .unwrap_or(0);
-        if seq != group.cursor.source_seq {
+        if seq != before.max(group.cursor.source_seq) {
             return Err(invalid("replay changed source sequence coordinates"));
         }
         replayed_objects += group.objects;
@@ -387,6 +398,10 @@ async fn restore_one_attempt(
         if complete {
             break;
         }
+    }
+    if flapjack::index::oplog::read_committed_seq(&staging.path().join(tenant)) != cursor.source_seq
+    {
+        return Err(invalid("snapshot contents exceed the confirmed log tail"));
     }
     let log_replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
     let publish_started = std::time::Instant::now();
@@ -491,8 +506,7 @@ async fn read_restore_position(
     }
 }
 
-/// Quiesce through drain, exact log confirmation, checkpoint write and staging.
-/// Compress and upload from immutable input after write admission is reopened.
+/// Capture immutable committed input under a bounded hold, then confirm, archive and upload.
 pub(crate) async fn snapshot_to_s3(
     manager: &Arc<IndexManager>,
     tenant: &str,
@@ -521,10 +535,53 @@ pub(crate) async fn snapshot_context_to_s3(
     let (send, receive) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _lifetime = lifetime;
-        let result = snapshot_owned_to_s3(&manager, &context).await;
+        let span = tracing::debug_span!(target: "flapjack_snapshot_timing", "snapshot",
+            timing_id = %uuid::Uuid::new_v4());
+        let result = snapshot_owned_to_s3(&manager, &context)
+            .instrument(span)
+            .await;
         let _ = send.send(result);
     });
     receive.await.map_err(|error| invalid(error.to_string()))?
+}
+
+fn snapshot_disk_shape(path: &std::path::Path) -> serde_json::Value {
+    fn bytes(path: &std::path::Path) -> Option<u64> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Some(meta.len()),
+            Ok(meta) if meta.is_dir() => {
+                std::fs::read_dir(path).ok()?.try_fold(0u64, |sum, entry| {
+                    sum.checked_add(bytes(&entry.ok()?.path())?)
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
+            _ => None,
+        }
+    }
+    let segments = std::fs::read(path.join("meta.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|meta| {
+            meta.get("segments")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len())
+        });
+    serde_json::json!({"segments": segments, "oplog_bytes": bytes(&path.join("oplog")),
+        "version_store_bytes": bytes(&path.join("version_store"))})
+}
+
+async fn observe_snapshot_start(tenant: &str, path: &std::path::Path) -> Option<serde_json::Value> {
+    let before = if tracing::enabled!(target: "flapjack_snapshot_timing", tracing::Level::DEBUG) {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || snapshot_disk_shape(&path))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    tracing::debug!(target: "flapjack_snapshot_timing", tenant, phase = "snapshot_start",
+        before = %before.as_ref().unwrap_or(&serde_json::Value::Null));
+    before
 }
 
 async fn snapshot_owned_to_s3(
@@ -534,33 +591,51 @@ async fn snapshot_owned_to_s3(
     let log = manager
         .ha_log()
         .ok_or_else(|| invalid("HA log is disabled"))?;
+    let mut metrics = flapjack::index::ha_log::SnapshotMetrics::default();
+    let result = snapshot_attempt_to_s3(manager, context, &mut metrics).await;
+    log.finish_snapshot_attempt(context, &metrics, &result);
+    result
+}
+
+async fn snapshot_attempt_to_s3(
+    manager: &Arc<IndexManager>,
+    context: &HaIndexContext,
+    metrics: &mut flapjack::index::ha_log::SnapshotMetrics,
+) -> Result<serde_json::Value> {
+    let log = manager
+        .ha_log()
+        .ok_or_else(|| invalid("HA log is disabled"))?;
     let registration = context.registration();
     let tenant = registration.tenant_id.as_str();
     let config = context.config();
-    let quiesce_started = std::time::Instant::now();
-    let (mut note, guard) = log.snapshot_boundary_context(manager, context).await?;
-    let export_started = std::time::Instant::now();
-    let path = manager.base_path.join(tenant);
-    let (archive, write_quiesce_ms) = tokio::task::spawn_blocking(move || {
-        let staged = flapjack::index::snapshot::stage_ha_snapshot(&path)?;
-        // The immutable stage owns every file compression will read. Release
-        // refusal here, in this same blocking owner, before any gzip work.
-        drop(guard);
-        let write_quiesce_ms = quiesce_started.elapsed().as_secs_f64() * 1000.0;
-        #[cfg(any(test, feature = "fault-injection"))]
-        flapjack::index::snapshot::ha_snapshot_checkpoint_for_test("STAGE")?;
-        let archive = staged.archive()?;
-        Ok::<_, FlapjackError>((archive, write_quiesce_ms))
+    let _before = observe_snapshot_start(tenant, &manager.base_path.join(tenant)).await;
+    let flapjack::index::ha_log::SnapshotCapture {
+        mut note,
+        contents_seq,
+        stage,
+        writer,
+        guard: _capture_guard,
+    } = log
+        .capture_snapshot_context(manager, context, metrics)
+        .await?;
+    let write_quiesce_ms = metrics.hold_ms;
+    #[cfg(any(test, feature = "fault-injection"))]
+    tokio::task::spawn_blocking(|| {
+        flapjack::index::snapshot::ha_snapshot_checkpoint_for_test("STAGE")
     })
     .await
-    .map_err(|e| invalid(e.to_string()))??;
-    let snapshot_export_ms = export_started.elapsed().as_secs_f64() * 1000.0;
-    tracing::info!(
-        tenant,
-        write_quiesce_ms,
-        snapshot_export_ms,
-        "HA snapshot write admission reopened"
-    );
+    .map_err(|error| invalid(error.to_string()))??;
+    metrics.step = "upload confirmation";
+    if writer {
+        log.wait_snapshot_publish(context, contents_seq).await?;
+    }
+    metrics.step = "archive";
+    let archive_started = std::time::Instant::now();
+    let archive = tokio::task::spawn_blocking(move || stage.archive())
+        .await
+        .map_err(|error| invalid(error.to_string()))??;
+    let snapshot_export_ms = write_quiesce_ms + archive_started.elapsed().as_secs_f64() * 1000.0;
+    metrics.step = "upload";
     let timestamp = chrono::Utc::now()
         .timestamp_nanos_opt()
         .ok_or_else(|| invalid("snapshot clock out of range"))?;
@@ -613,7 +688,7 @@ async fn snapshot_owned_to_s3(
         .retain_two_snapshots(tenant, &registration.identity)
         .await?;
     Ok(
-        serde_json::json!({"status": "uploaded", "key": key, "size_bytes": size, "upload_mode": config.snapshot_upload_mode(size), "log_number": note.cursor.slot, "source_seq": note.cursor.source_seq, "floor": 0, "write_quiesce_ms": write_quiesce_ms, "snapshot_export_ms": snapshot_export_ms, "snapshot_upload_ms": snapshot_upload_ms}),
+        serde_json::json!({"status": "uploaded", "key": key, "size_bytes": size, "upload_mode": config.snapshot_upload_mode(size), "log_number": note.cursor.slot, "source_seq": note.cursor.source_seq, "contents_seq": contents_seq, "floor": 0, "write_quiesce_ms": write_quiesce_ms, "snapshot_export_ms": snapshot_export_ms, "snapshot_upload_ms": snapshot_upload_ms}),
     )
 }
 
@@ -675,4 +750,69 @@ async fn settings_payload_guard(
         parts,
         axum::body::Body::from(bytes),
     ))
+}
+
+#[cfg(test)]
+mod snapshot_capture_tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::test_helpers::{EnvVarRestoreGuard, TestStateBuilder, ENV_MUTEX};
+    use axum::{http::StatusCode, response::IntoResponse};
+    use tempfile::TempDir;
+    use wiremock::{
+        matchers::{method, query_param},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[allow(clippy::await_holding_lock)]
+    async fn superseded_writer_refuses_with_retryable_status_without_opening_tenant() {
+        let _env = ENV_MUTEX.lock().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(query_param("list-type", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<ListBucketResult><Name>admission</Name><IsTruncated>false</IsTruncated></ListBucketResult>"))
+            .with_priority(1).mount(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let _ha = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_LOG", "1");
+        let _bucket = EnvVarRestoreGuard::set("FLAPJACK_S3_BUCKET", "admission");
+        let _region = EnvVarRestoreGuard::set("FLAPJACK_S3_REGION", "us-east-1");
+        let _endpoint = EnvVarRestoreGuard::set("FLAPJACK_S3_ENDPOINT", &server.uri());
+        let _access = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "local-test");
+        let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
+        let _identities =
+            EnvVarRestoreGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", r#"{"docs":"move-back"}"#);
+        let temp = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&temp).build_shared();
+        state.manager.create_tenant("docs").unwrap();
+        let mut config = HaLogConfig::from_env().unwrap().unwrap();
+        config.prepare_registrations(temp.path()).unwrap();
+        state.manager.enable_ha_log(config).await.unwrap();
+        let log = state.manager.ha_log().unwrap();
+        let context = log.index_context("docs").unwrap();
+        context.fail("superseded during move-back");
+        let loaded_before = state.manager.loaded_tenant_ids();
+        assert!(log.admit("docs").is_err());
+        let response = admit_document_index(&state.manager, "docs")
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+        assert!(!response
+            .headers()
+            .contains_key("x-flapjack-write-ambiguous"));
+        assert_eq!(state.manager.loaded_tenant_ids(), loaded_before);
+        let unconfigured = admit_document_index(&state.manager, "unlisted")
+            .unwrap_err()
+            .into_response();
+        assert_eq!(unconfigured.status(), StatusCode::FORBIDDEN);
+        assert!(!temp.path().join("unlisted").exists());
+        state.manager.graceful_shutdown().await;
+    }
 }

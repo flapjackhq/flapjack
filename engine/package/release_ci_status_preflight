@@ -170,9 +170,9 @@ if [ -n "$acknowledged_run_id" ]; then
   [ "$live_acknowledged_id" = "$resolved_run_id" ] && [ "$acknowledged_event" = "push" ] || \
     fail_with 3 "CI status is not success: ${resolved_run_state}; acknowledged run ${acknowledged_run_id} is not resolved push CI run ${resolved_run_id}"
 
-  if ! failing_jobs="$(gh api --paginate \
-    "repos/${repository}/actions/runs/${acknowledged_run_id}/jobs?per_page=100" \
-    --jq '.jobs[] | select(.conclusion == "failure") | .name')"; then
+  if ! failing_jobs="$(python3 "$(dirname "${BASH_SOURCE[0]}")/release_job_evidence.py" \
+    "$repository" "$acknowledged_run_id" "$resolved_head_sha" \
+    --conclusion failure --failed-names)"; then
     fail_with 2 "could not determine CI status: ${resolved_run_state}; failing jobs for acknowledged run ${acknowledged_run_id} could not be read"
   fi
   [ -n "$failing_jobs" ] || \

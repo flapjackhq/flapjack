@@ -329,6 +329,9 @@ pub struct TaskInfo {
     pub(crate) committed_oplog_seqs: Option<std::sync::Arc<[u64]>>,
     #[serde(skip)]
     pub(crate) ha_registration_generation: Option<uuid::Uuid>,
+    // The local log tail observed when an issuer-only no-row task was accepted.
+    #[serde(skip)]
+    pub(crate) ha_noop_source_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -348,6 +351,14 @@ pub struct DocFailure {
 }
 
 impl TaskInfo {
+    /// Read-after-write position for an HA task, including issuer-only no-ops.
+    pub fn ha_source_seq(&self) -> Option<u64> {
+        self.committed_oplog_seqs
+            .as_ref()
+            .and_then(|seqs| seqs.last().copied())
+            .or(self.ha_noop_source_seq)
+    }
+
     pub fn new(id: String, numeric_id: i64, received_documents: usize) -> Self {
         TaskInfo {
             id,
@@ -362,6 +373,7 @@ impl TaskInfo {
             document_write_delete_term_count: 0,
             committed_oplog_seqs: None,
             ha_registration_generation: None,
+            ha_noop_source_seq: None,
         }
     }
 }

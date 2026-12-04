@@ -668,10 +668,40 @@ async fn test_delete_object_replica_queue_full_preserves_task_id_and_retry_after
         "seed write should commit before replica QueueFull probe, got {seed_status:?}"
     );
 
+    let replica_seed_tasks = manager.tenant_tasks_snapshot_for_test(replica);
     assert!(
-        manager.abort_tenant_write_task_for_test(replica),
-        "replica write task should be abortable before forcing QueueFull"
+        !replica_seed_tasks.is_empty(),
+        "seed must reach the replica"
     );
+    for task in replica_seed_tasks {
+        let status =
+            wait_for_task_terminal(&manager, task.numeric_id, Duration::from_secs(5)).await;
+        assert!(
+            matches!(status, TaskStatus::Succeeded),
+            "replica seed must commit"
+        );
+    }
+
+    // A stopped writer drops its receiver: that tests a closed queue, not saturation.
+    // Park the live receiver at a controlled boundary before filling its queue.
+    let (resume_replica, resume_rx) = std::sync::mpsc::channel::<()>();
+    let resume_rx = std::sync::Mutex::new(resume_rx);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let hook_entered = Arc::clone(&entered);
+    let pause_hook = manager.set_before_tantivy_commit_hook_for_test(
+        replica,
+        Arc::new(move |_| {
+            hook_entered.notify_one();
+            // Dropping the sender also releases this hook during assertion unwinding.
+            let _ = resume_rx.lock().expect("resume lock").recv();
+        }),
+    );
+    manager
+        .add_documents(replica, vec![make_doc(usize::MAX)])
+        .expect("live replica must admit the hook probe");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("replica writer must reach the controlled commit boundary");
 
     let error = enqueue_until_queue_full(&manager, replica, "replica queue full probe");
     assert!(
@@ -710,4 +740,6 @@ async fn test_delete_object_replica_queue_full_preserves_task_id_and_retry_after
         Some(accepted_primary_delete_task_id),
         "accepted delete must preserve the exact primary taskID when replica QueueFull occurs after primary accept"
     );
+    drop(pause_hook);
+    drop(resume_replica);
 }

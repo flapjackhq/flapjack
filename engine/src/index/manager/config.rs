@@ -26,11 +26,16 @@ impl super::IndexManager {
             return Some(Arc::clone(&cached));
         }
         let path = self.tenant_dir_if_valid(tenant_id)?.join(SETTINGS_FILE);
+        let participation = self.reserve_runtime_load(tenant_id);
         if path.exists() {
             if let Ok(s) = IndexSettings::load(&path) {
                 let arc = Arc::new(s);
-                self.settings_cache
-                    .insert(tenant_id.to_string(), Arc::clone(&arc));
+                #[cfg(test)]
+                self.cache_load_checkpoint(tenant_id, "settings");
+                if participation.is_some() {
+                    self.settings_cache
+                        .insert(tenant_id.to_string(), Arc::clone(&arc));
+                }
                 return Some(arc);
             }
         }
@@ -55,11 +60,16 @@ impl super::IndexManager {
             return Some(Arc::clone(&cached));
         }
         let path = self.tenant_dir_if_valid(tenant_id)?.join(RULES_FILE);
+        let participation = self.reserve_runtime_load(tenant_id);
         if path.exists() {
             if let Ok(s) = RuleStore::load(&path) {
                 let arc = Arc::new(s);
-                self.rules_cache
-                    .insert(tenant_id.to_string(), Arc::clone(&arc));
+                #[cfg(test)]
+                self.cache_load_checkpoint(tenant_id, "rules");
+                if participation.is_some() {
+                    self.rules_cache
+                        .insert(tenant_id.to_string(), Arc::clone(&arc));
+                }
                 return Some(arc);
             }
         }
@@ -84,11 +94,16 @@ impl super::IndexManager {
             return Some(Arc::clone(&cached));
         }
         let path = self.tenant_dir_if_valid(tenant_id)?.join(SYNONYMS_FILE);
+        let participation = self.reserve_runtime_load(tenant_id);
         if path.exists() {
             if let Ok(s) = SynonymStore::load(&path) {
                 let arc = Arc::new(s);
-                self.synonyms_cache
-                    .insert(tenant_id.to_string(), Arc::clone(&arc));
+                #[cfg(test)]
+                self.cache_load_checkpoint(tenant_id, "synonyms");
+                if participation.is_some() {
+                    self.synonyms_cache
+                        .insert(tenant_id.to_string(), Arc::clone(&arc));
+                }
                 return Some(arc);
             }
         }

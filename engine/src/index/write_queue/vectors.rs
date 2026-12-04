@@ -105,7 +105,7 @@ fn collect_embedder_workload(
 /// lacking user-supplied vectors. Returns `None` on embedder creation or
 /// embedding failure (logged as warnings, does not block the Tantivy commit).
 #[cfg(feature = "vector-search")]
-async fn generate_embedder_vectors(
+pub(super) async fn generate_embedder_vectors(
     tenant_id: &str,
     embedder_name: &str,
     config: &crate::vector::config::EmbedderConfig,

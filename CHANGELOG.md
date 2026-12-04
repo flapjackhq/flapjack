@@ -7,6 +7,27 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.27] - 2026-12-03
+
+### Added
+
+- Expose HA task source positions and a complete internal HA registry/status list.
+
+### Fixed
+
+- Preserve replacement vectors on writers, followers and restores without regenerating embeddings during replay.
+- Keep vector-save retries coherent when the directory sync refuses.
+- Adopt disconnected HA retries safely and return retryable refusals when a configured writer loses admission.
+- Confirm the preceding log tail and probe writer ownership before acknowledging HA operations that produce no rows.
+- Bound follower log trimming by its durable replay cursor.
+- Upgrade the dashboard sanitizer to DOMPurify 3.5.0.
+
+### Changed
+
+- Add opt-in write and snapshot phase timing events for diagnosis.
+- Build the fault-test engine once, run the full local HA protocol suite in parallel shards, and isolate strict timing checks. Keep readiness and publication barriers in affected fixtures.
+- HA remains behind `FLAPJACK_HA_S3_LOG`, disabled by default. No deployment is included.
+
 ## [1.0.26] - 2026-12-03
 
 ### Added

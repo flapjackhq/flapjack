@@ -51,9 +51,10 @@ pub async fn replace(
         .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
     let _pin = context.pin(&state.manager, log)?;
     let (operation, payload) = match request {
-        ReplaceRequest::Stage(request) => {
-            ("replace_stage", prepare_stage(&state, &tenant, request)?)
-        }
+        ReplaceRequest::Stage(request) => (
+            "replace_stage_vectors",
+            prepare_stage(&state, &tenant, request)?,
+        ),
         ReplaceRequest::Commit(request) => (
             "replace_commit",
             serde_json::to_value(Commit {
@@ -70,6 +71,16 @@ pub async fn replace(
             return Err((
                 StatusCode::CONFLICT,
                 "Replacement conflicts with its staged or committed state".to_owned(),
+            )
+                .into());
+        }
+        if error
+            .to_string()
+            .contains(flapjack::index::ha_log::replace_stage::EMBEDDING_UNAVAILABLE)
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Replacement embedding unavailable; repeat the identical request".to_owned(),
             )
                 .into());
         }
@@ -98,6 +109,7 @@ fn prepare_stage(
     let mut stage = Stage {
         id: request.id,
         part: request.part,
+        vectors: vec![None; request.records.len()],
         records: request.records,
     };
     stage.validate_limits()?;

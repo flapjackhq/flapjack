@@ -137,7 +137,7 @@ class MutationCases:
                 with self.subTest(retired=retired,method=method,suffix=suffix,body=body):
                     before=tree()
                     code,raw,_=request(follower.base+'/1/indexes/docs/'+suffix,method,body)
-                    self.assertEqual(code,403,raw)
+                    self.assertEqual(code,403 if retired else 503,raw)
                     self.assertNotIn('taskID',json.loads(raw))
                     self.assertEqual(tree(),before)
             if retired:self.assertFalse((self.root/'data/docs').exists())

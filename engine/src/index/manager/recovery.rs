@@ -183,7 +183,7 @@ impl IndexManager {
                     Self::is_document_recovery_op(entry.op_type.as_str())
                         || (matches!(
                             entry.op_type.as_str(),
-                            "clear_index" | "replace_stage" | "replace_commit"
+                            "clear_index" | "replace_stage_vectors" | "replace_commit"
                         ) && self.ha_recovery_enabled(tenant_path))
                 })
                 .cloned()
@@ -296,7 +296,7 @@ impl IndexManager {
                 // completed their native rebuild under the recovery permit.
                 if !matches!(
                     entry.op_type.as_str(),
-                    "clear_index" | "settings" | "replace_stage" | "replace_commit"
+                    "clear_index" | "settings" | "replace_stage_vectors" | "replace_commit"
                 ) {
                     crate::index::ha_log::metadata::Plan::prepare(
                         tenant_path,
@@ -401,17 +401,26 @@ impl IndexManager {
         context.index.reader().reload()?;
         context.index.invalidate_searchable_paths_cache();
 
-        #[cfg(feature = "s3-snapshots")]
+        #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
+        if self.ha_recovery_enabled(context.tenant_path) {
+            self.rebuild_ha_vector_tail(
+                context.tenant_id,
+                context.tenant_path,
+                context.settings,
+                &selected_vector_ops,
+            )?;
+        } else {
+            self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);
+        }
+        #[cfg(all(feature = "vector-search", not(feature = "s3-snapshots")))]
+        self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);
+        #[cfg(all(feature = "s3-snapshots", not(feature = "vector-search")))]
         if ops
             .iter()
             .any(|entry| matches!(entry.op_type.as_str(), "clear_index" | "replace_commit"))
         {
-            // Only HA recovery admits this alias into the document pass. Remove
-            // persisted vectors even in a build without vector-search enabled.
             self.clear_ha_record_vectors(context.tenant_id)?;
         }
-        #[cfg(feature = "vector-search")]
-        self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);
 
         let receipts = plans
             .into_iter()
@@ -442,7 +451,7 @@ impl IndexManager {
         for entry in ops {
             if matches!(
                 entry.op_type.as_str(),
-                "clear" | "clear_index" | "replace_stage" | "replace_commit"
+                "clear" | "clear_index" | "replace_stage_vectors" | "replace_commit"
             ) {
                 if matches!(entry.op_type.as_str(), "clear_index" | "replace_commit") {
                     planned_versions.clear();
@@ -565,7 +574,7 @@ impl IndexManager {
                 context.writer.delete_all_documents()?;
             }
             #[cfg(feature = "s3-snapshots")]
-            "replace_stage" => {
+            "replace_stage_vectors" => {
                 crate::index::ha_log::metadata::Plan::prepare(
                     &self.base_path.join(context.tenant_id),
                     &entry.op_type,
@@ -577,16 +586,15 @@ impl IndexManager {
             "replace_commit" => {
                 let commit = serde_json::from_value(entry.payload.clone())?;
                 crate::index::write_queue::ha_replace::apply(
+                    self,
                     context.index,
                     context.writer,
                     context.settings,
                     context.tenant_id,
-                    &self.base_path.join(context.tenant_id),
                     &commit,
                     entry.seq,
                 )?;
                 self.invalidate_facet_cache(context.tenant_id);
-                self.clear_ha_record_vectors(context.tenant_id)?;
             }
             _ => {
                 return Err(FlapjackError::Tantivy(format!(
@@ -696,6 +704,72 @@ impl IndexManager {
             "[RECOVERY {tenant_id}] {} at seq {} is missing required {missing_field}",
             entry.op_type, entry.seq
         ))
+    }
+
+    /// Keep the final replacement's persisted vectors (or the snapshot baseline)
+    /// and replay only the selected tail after that replacement, in order.
+    #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
+    fn rebuild_ha_vector_tail(
+        &self,
+        tenant: &str,
+        path: &Path,
+        settings: Option<&IndexSettings>,
+        ops: &[OpLogEntry],
+    ) -> Result<()> {
+        use crate::vector::index::VectorIndex;
+        let boundary = ops
+            .iter()
+            .rposition(|entry| matches!(entry.op_type.as_str(), "clear_index" | "replace_commit"));
+        let starts_empty = boundary.is_some_and(|i| ops[i].op_type == "clear_index");
+        let folder = path.join(crate::index::write_queue::PERSISTED_VECTORS_DIR);
+        let effect_error = |e| FlapjackError::Tantivy(format!("HA vector recovery failed: {e}"));
+        let mut vectors = if !starts_empty && folder.join("id_map.json").exists() {
+            Some(VectorIndex::load(&folder, usearch::ffi::MetricKind::Cos).map_err(effect_error)?)
+        } else {
+            None
+        };
+        for entry in &ops[boundary.map_or(0, |i| i + 1)..] {
+            match entry.op_type.as_str() {
+                "upsert" | "delete" => {
+                    let id = Self::recovery_object_id(entry)
+                        .ok_or_else(|| FlapjackError::Io("HA vector row has no objectID".into()))?;
+                    // Match ordinary best-effort upserts: when the writer could
+                    // not embed, its row has no new vector and retains the old
+                    // one. An explicit delete removes it; an add replaces it.
+                    if entry.op_type == "delete" {
+                        if let Some(index) = vectors.as_mut() {
+                            if index.get(id).map_err(effect_error)?.is_some() {
+                                index.remove(id).map_err(effect_error)?;
+                            }
+                        }
+                    }
+                    if entry.op_type == "upsert" {
+                        for vector in Self::recovered_vectors(entry) {
+                            if vectors.is_none() {
+                                vectors = Some(
+                                    VectorIndex::new(vector.len(), usearch::ffi::MetricKind::Cos)
+                                        .map_err(effect_error)?,
+                                );
+                            }
+                            vectors
+                                .as_mut()
+                                .unwrap()
+                                .add(id, &vector)
+                                .map_err(effect_error)?;
+                        }
+                    }
+                }
+                "clear" => vectors = None,
+                _ => {}
+            }
+        }
+        let configs = crate::index::write_queue::parse_embedder_configs(settings, tenant);
+        crate::index::write_queue::ha_replace::persist_vectors(path, vectors.as_ref(), &configs)?;
+        match vectors {
+            Some(vectors) => self.set_vector_index(tenant, vectors),
+            None => self.clear_ha_record_vectors(tenant)?,
+        }
+        Ok(())
     }
 
     /// Rebuild the in-memory VectorIndex by replaying all oplog entries (upsert, delete,
@@ -1373,6 +1447,41 @@ mod tests {
             "sequence failure must identify the exact missing local sequence: {error}"
         );
     }
+    #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
+    #[tokio::test]
+    async fn replacement_vector_tail_retains_best_effort_upsert_without_vectors() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("docs");
+        std::fs::create_dir(&path).unwrap();
+        let mut vectors =
+            crate::vector::index::VectorIndex::new(3, usearch::ffi::MetricKind::Cos).unwrap();
+        vectors.add("same", &[1., 0., 0.]).unwrap();
+        vectors.add("untouched", &[0., 1., 0.]).unwrap();
+        vectors.save(&path.join("vectors")).unwrap();
+        let manager = IndexManager::new(root.path());
+        let row = OpLogEntry {
+            seq: 7,
+            timestamp_ms: 7,
+            node_id: "fixture".into(),
+            tenant_id: "docs".into(),
+            op_type: "upsert".into(),
+            payload: serde_json::json!({"objectID":"same","body":{"_id":"same","title":"writer retained the old vector after provider failure"}}),
+        };
+        manager
+            .rebuild_ha_vector_tail("docs", &path, None, &[row])
+            .unwrap();
+        let rebuilt = manager.get_vector_index("docs").unwrap();
+        assert_eq!(
+            rebuilt.read().unwrap().get("same").unwrap(),
+            Some(vec![1., 0., 0.])
+        );
+        assert_eq!(
+            rebuilt.read().unwrap().get("untouched").unwrap(),
+            Some(vec![0., 1., 0.])
+        );
+        manager.graceful_shutdown().await;
+    }
+
     #[cfg(feature = "vector-search")]
     #[tokio::test]
     async fn slice4_a4_ordinary_vector_rebuild_ignores_clear_index_alias() {

@@ -18,6 +18,39 @@ fn target(name: &str) -> PublicationTarget {
     PublicationTarget::new(name).unwrap()
 }
 
+/// Moves must share the lexical fence order used by cross-index copies.
+#[tokio::test]
+#[serial_test::serial(publication_epoch_advance_checkpoint_hook)]
+async fn move_does_not_hold_higher_source_fence_while_acquiring_lower_destination() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let tmp = TempDir::new().unwrap();
+    let manager = crate::IndexManager::new(tmp.path());
+    let source = format!("z{}", uuid::Uuid::new_v4().simple());
+    let destination = format!("a{}", uuid::Uuid::new_v4().simple());
+    manager.create_tenant(&source).unwrap();
+    let source_target = target(&source);
+    let destination_target = target(&destination);
+    let base = tmp.path().to_owned();
+    let reached = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&reached);
+    let _hook = set_publication_epoch_advance_checkpoint_hook_for_test(move |target, _| {
+        if target != &destination_target {
+            return;
+        }
+        // A competing A->Z operation may already own A and need Z. Owning Z
+        // here would make the reverse move wait in a cyclic lock dependency.
+        let epoch = capture_publication_epoch(&base, &source_target).unwrap();
+        assert!(try_validate_publication_epoch_admission(&base, &source_target, epoch).is_ok());
+        observed.store(true, Ordering::SeqCst);
+    });
+    manager.move_index(&source, &destination).await.unwrap();
+    assert!(reached.load(Ordering::SeqCst));
+    manager.graceful_shutdown().await;
+}
+
 #[test]
 fn matching_observation_holds_admission_guard_until_dropped() {
     let tmp = TempDir::new().unwrap();

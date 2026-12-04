@@ -2076,6 +2076,68 @@ async fn move_index_creates_destination_when_none_existed() {
     );
 }
 
+/// A peer polling during a move must not cache the soon-to-be-removed source.
+#[tokio::test]
+#[serial_test::serial(replacement_reopen_proof_hook)]
+async fn move_source_read_during_publication_cannot_survive_source_removal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("source").unwrap();
+    std::fs::write(
+        root.path().join("source/settings.json"),
+        r#"{"hitsPerPage":7}"#,
+    )
+    .unwrap();
+    manager
+        .add_documents_sync(
+            "source",
+            vec![Document::from_json(&serde_json::json!({
+                "objectID":"kept", "title":"accepted source record"
+            }))
+            .unwrap()],
+        )
+        .await
+        .unwrap();
+    let observed = Arc::new(AtomicBool::new(false));
+    let reached = Arc::clone(&observed);
+    let owned_root = root.path().to_owned();
+    let _hook =
+        IndexManager::set_replacement_reopen_proof_hook_for_test(move |manager, target, _| {
+            if manager.base_path != owned_root || target != "destination" {
+                return;
+            }
+            // Deterministically make the same read as the two-node HTTP poll,
+            // after initial cache eviction and before source-directory removal.
+            assert_eq!(
+                manager.search("source", "", None, None, 10).unwrap().total,
+                1
+            );
+            assert_eq!(manager.get_settings("source").unwrap().hits_per_page, 7);
+            reached.store(true, Ordering::SeqCst);
+        });
+    manager.move_index("source", "destination").await.unwrap();
+    assert!(observed.load(Ordering::SeqCst));
+    assert_eq!(
+        manager
+            .search("destination", "", None, None, 10)
+            .unwrap()
+            .total,
+        1
+    );
+    assert!(!root.path().join("source").exists());
+    assert!(matches!(
+        manager.search("source", "", None, None, 10),
+        Err(FlapjackError::TenantNotFound(name)) if name == "source"
+    ));
+    manager.create_tenant("source").unwrap();
+    assert_eq!(
+        manager.get_settings("source").unwrap().hits_per_page,
+        crate::index::settings::IndexSettings::default().hits_per_page
+    );
+    manager.graceful_shutdown().await;
+}
+
 /// TODO: Document move_index_precommit_faults_preserve_source_and_destination_without_task.
 #[tokio::test]
 async fn move_index_precommit_faults_preserve_source_and_destination_without_task() {
@@ -8839,6 +8901,112 @@ async fn review_ha_reopen_after_quiesce_uses_single_load_owner() {
         !bypassed_owner,
         "HA create reopened and published a reader outside the canonical load lock"
     );
+}
+
+#[cfg(feature = "s3-snapshots")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn ha_fenced_cold_read_finishing_after_quiesce_refuses_admission_as_paused() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    crate::index::ha_log::tests::mock_empty_listing(&server).await;
+    let objects = Arc::new(std::sync::Mutex::new(HashMap::<String, Vec<u8>>::new()));
+    let put_objects = Arc::clone(&objects);
+    Mock::given(method("PUT"))
+        .respond_with(move |request: &wiremock::Request| {
+            let mut objects = put_objects.lock().unwrap();
+            if objects.contains_key(request.url.path()) {
+                return ResponseTemplate::new(412);
+            }
+            objects.insert(request.url.path().to_owned(), request.body.clone());
+            ResponseTemplate::new(200)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(move |request: &wiremock::Request| {
+            match objects.lock().unwrap().get(request.url.path()) {
+                Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+                None => ResponseTemplate::new(404),
+            }
+        })
+        .with_priority(10)
+        .mount(&server)
+        .await;
+    let _env = [
+        ("AWS_ACCESS_KEY_ID", "local-test"),
+        ("AWS_SECRET_ACCESS_KEY", "local-test"),
+        ("FLAPJACK_HA_S3_LOG", "1"),
+        (
+            "FLAPJACK_HA_INDEX_IDENTITIES",
+            r#"{"docs":"cold-admission"}"#,
+        ),
+        ("FLAPJACK_S3_BUCKET", "local-test"),
+        ("FLAPJACK_S3_REGION", "us-east-1"),
+        ("FLAPJACK_HA_S3_PREFIX", ""),
+    ]
+    .into_iter()
+    .map(|(key, value)| TestEnvVarGuard::set(key, value))
+    .collect::<Vec<_>>();
+    let _endpoint = TestEnvVarGuard::set("FLAPJACK_S3_ENDPOINT", &server.uri());
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    manager
+        .enable_ha_log(
+            crate::index::ha_log::HaLogConfig::from_env()
+                .unwrap()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(manager
+        .ha_log()
+        .unwrap()
+        .promote(&manager, "docs", 1)
+        .await
+        .unwrap());
+    let quiesce = manager.quiesce_tenant(&"docs".to_owned()).await.unwrap();
+    let stale_read = manager.get_or_load("docs").unwrap();
+    assert!(!manager.loaded.contains_key("docs"));
+    drop(quiesce);
+    let tasks_before = manager.tasks.len();
+    let error = manager
+        .admit_loaded_documents_for_test(
+            "docs",
+            &stale_read,
+            vec![Document::from_json(&serde_json::json!({"objectID":"not-admitted"})).unwrap()],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, FlapjackError::IndexPaused(ref name) if name == "docs"),
+        "{error}"
+    );
+    assert_eq!(
+        manager.tasks.len(),
+        tasks_before,
+        "a stale read must not allocate an admission ticket"
+    );
+    assert!(!manager.write_queues.contains_key("docs"));
+    let task = manager
+        .add_documents_durable(
+            "docs",
+            vec![Document::from_json(&serde_json::json!({"objectID":"accepted"})).unwrap()],
+        )
+        .await
+        .unwrap();
+    manager
+        .ha_log()
+        .unwrap()
+        .confirm_task(&manager, &task.id)
+        .await
+        .unwrap();
+    assert_eq!(manager.search("docs", "", None, None, 10).unwrap().total, 1);
+    assert!(manager
+        .get_document("docs", "not-admitted")
+        .unwrap()
+        .is_none());
+    manager.graceful_shutdown().await;
 }
 
 #[tokio::test]

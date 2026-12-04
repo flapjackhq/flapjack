@@ -23,7 +23,7 @@ class ProtocolCases:
         self.assertEqual(self.status(fresh)['source_seq'],2)
         self.assertEqual(self.status(fresh)['role'],'follower')
         self.assert_acknowledged_documents(fresh,{'same':{'marker':'tail'}})
-        self.assertEqual(self.batch(fresh,[{'objectID':'refused'}])[0],403)
+        self.assertEqual(self.batch(fresh,[{'objectID':'refused'}])[0],503)
 
     def test_fresh_restore_persistent_read_error_never_publishes_partial_index(self):
         writer=self.engine()
@@ -58,7 +58,7 @@ class ProtocolCases:
     def test_fresh_engine_is_follower_and_refuses_before_admission(self):
         engine=self.engine(promote=False)
         status,body,headers=self.batch(engine,[{'objectID':'refused','marker':'not-admitted'}])
-        self.assertEqual(status,403,body)
+        self.assertEqual(status,503,body)
         self.assertNotIn('x-flapjack-write-ambiguous',{k.lower():v for k,v in headers.items()})
         state=self.status(engine)
         self.assertEqual(state['role'],'follower')
@@ -100,7 +100,7 @@ class ProtocolCases:
         self.assertEqual(batch['previous_hash'],hashlib.sha256(raw).hexdigest())
         candidate=self.engine('candidate',promote=False)
         self.assertEqual(self.promote(candidate,1)[0],409)
-        self.assertEqual(self.batch(candidate,[{'objectID':'stale','marker':'refused'}])[0],403)
+        self.assertEqual(self.batch(candidate,[{'objectID':'stale','marker':'refused'}])[0],503)
 
     def test_follower_tails_search_and_refuses_its_own_writes(self):
         writer=self.engine()
@@ -115,7 +115,7 @@ class ProtocolCases:
         self.assertEqual(state['promotion_number'],1)
         self.assertGreaterEqual(state['last_applied_slot'],2)
         self.assertIsInstance(state['last_applied_age_ms'],int)
-        self.assertEqual(self.batch(follower,[{'objectID':'forbidden'}])[0],403)
+        self.assertEqual(self.batch(follower,[{'objectID':'forbidden'}])[0],503)
         self.assert_acknowledged_documents(writer,{d['objectID']:d for d in docs})
         self.assert_acknowledged_documents(follower,{d['objectID']:d for d in docs})
 
@@ -132,7 +132,7 @@ class ProtocolCases:
         self.assertEqual(state['role'],'follower')
         self.assertEqual(state['promotion_number'],1)
         self.assertEqual(state['own_writer_id'],follower_state['own_writer_id'])
-        self.assertEqual(self.batch(resumed,[{'objectID':'refused'}])[0],403)
+        self.assertEqual(self.batch(resumed,[{'objectID':'refused'}])[0],503)
         writer.process.kill();writer.process.wait()
         resumed_writer=self.engine(promote=False)
         state=self.status(resumed_writer)
@@ -213,7 +213,7 @@ class ProtocolCases:
         status,body,_=self.promote(engine,1)
         self.assertEqual(status,409,body)
         self.assertEqual(self.remote(key[:-20]+f'{1:020}')[0],404)
-        self.assertEqual(self.batch(engine,[{'objectID':'refused'}])[0],403)
+        self.assertEqual(self.batch(engine,[{'objectID':'refused'}])[0],503)
         state=self.status(engine)
         self.assertEqual(state['role'],'follower')
         self.assertGreater(state['s3']['list_requests'],0)
@@ -302,7 +302,7 @@ class ProtocolCases:
             state=self.status(candidate)
             if occupant=='newer-takeover':
                 self.assertFalse(state['writable'])
-                self.assertEqual(self.batch(candidate,[{'objectID':'forbidden'}])[0],403)
+                self.assertEqual(self.batch(candidate,[{'objectID':'forbidden'}])[0],503)
                 self.assertEqual(state['promotion_number'],4)
             else:
                 self.assertEqual(state['promotion_number'],3)
@@ -334,8 +334,8 @@ class ProtocolCases:
         self.assertEqual(self.batch(candidates[1],[{'objectID':'newer','marker':'accepted'}])[0],200)
         status,body,_=self.batch(candidates[0],[{'objectID':'older','marker':'never-accepted'}])
         if status==200:self.stop_for_safety('200 from stale writer',{'status':status,'body':body.decode()})
-        self.assertIn(status,(403,503),body)
-        self.assertEqual(self.batch(candidates[0],[{'objectID':'older-again'}])[0],403)
+        self.assertEqual(status,503,body)
+        self.assertEqual(self.batch(candidates[0],[{'objectID':'older-again'}])[0],503)
         objects=self.logs(include_takeovers=True)
         newest=next(o for o in objects if o['record_type']=='takeover' and o['promotion_number']==3)
         self.assertTrue(all(o['promotion_number']==3 for o in objects if o['slot']>newest['slot']))
@@ -426,7 +426,7 @@ class ProtocolCases:
         wire=journal['pending_wire'].encode()
         pending=json.loads(wire)
         self.assertEqual((pending['record_type'],pending['slot']),('takeover',1))
-        self.assertEqual(self.batch(engine,[{'objectID':'not-admitted'}])[0],403)
+        self.assertEqual(self.batch(engine,[{'objectID':'not-admitted'}])[0],503)
         attempts=len(proxy.takeovers)
         time.sleep(2.2)
         self.assertEqual(len(proxy.takeovers),attempts,'failed GET authorized resend')

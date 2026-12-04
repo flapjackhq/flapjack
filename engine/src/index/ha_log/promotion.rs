@@ -423,9 +423,7 @@ async fn apply_plan(
         // spurious refusal after this engine has already won the slot.
         let mut live = upload.journal.lock().await;
         *live = journal.clone();
-        upload
-            .confirmed
-            .store(journal.cursor.source_seq, Ordering::Release);
+        upload.record_confirmed(journal);
         upload.writable.store(won, Ordering::Release);
     }
     upload.note_object();

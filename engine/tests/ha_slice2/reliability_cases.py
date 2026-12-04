@@ -28,12 +28,18 @@ class ReliabilityCases:
         env={'FLAPJACK_HA_INDEX_IDENTITIES': json.dumps({'docs': self.identities['docs']})}
         engine=self.engine(enabled=enabled, extra_env=env)
         if not enabled:
-            self.assertEqual(self.batch(engine,[{'objectID':'seed'}])[0],200)
+            code,raw,_=self.batch(engine,[{'objectID':'seed'}]);self.assertEqual(code,200,raw)
+            self.wait_settings_published(engine,json.loads(raw)['taskID'])
             engine.close()
             engine=self.engine(enabled=False)
         if seeded:
-            self.assertEqual(self.batch(engine,[{'objectID':'seed','marker':'previously-accepted'}])[0],200)
+            code,raw,_=self.batch(engine,[{'objectID':'seed','marker':'previously-accepted'}]);self.assertEqual(code,200,raw)
+            self.wait_settings_published(engine,json.loads(raw)['taskID'])
             api(engine.base,'/1/indexes/docs/snapshot','POST',{})
+            # Captures leave the live writer open. Restart the same durable
+            # tree before injecting a lock into the next cold writer open.
+            engine.close()
+            engine=self.engine(promote=False,extra_env=env)
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if method=='BATCH':
@@ -52,7 +58,8 @@ class ReliabilityCases:
         if checkpoint:
             code,raw,_=request(engine.base+'/1/indexes/docs/snapshot','POST',{})
             self.assertEqual(code,200,raw)
-        self.assertEqual(self.batch(engine,[{'objectID':'retry','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(engine,[{'objectID':'retry','marker':'accepted'}]);self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
         expected={'retry':{'marker':'accepted'}}
         if seeded:expected['seed']={'marker':'previously-accepted'}
         self.assert_acknowledged_documents(engine,expected)

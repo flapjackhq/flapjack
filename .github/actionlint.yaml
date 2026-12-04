@@ -1,0 +1,4 @@
+# Existing repository larger-runner label, also used by the Rust archive owner.
+self-hosted-runner:
+  labels:
+    - flapjack-archive-8

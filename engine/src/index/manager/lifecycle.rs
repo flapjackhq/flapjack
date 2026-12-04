@@ -120,6 +120,21 @@ impl PublicationArtifactMode {
 }
 
 impl super::IndexManager {
+    pub(super) fn is_task_terminal(status: &TaskStatus) -> bool {
+        !matches!(status, TaskStatus::Enqueued | TaskStatus::Processing)
+    }
+
+    /// One boundary across cached, fenced and reopened Index instances.
+    /// Runtime eviction never removes it; ordinary paths never initialize it.
+    #[cfg(feature = "s3-snapshots")]
+    pub fn ha_record_snapshot_lock(&self, tenant: &str) -> Arc<std::sync::RwLock<()>> {
+        self.ha_record_snapshot_locks
+            .get_or_init(DashMap::new)
+            .entry(tenant.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::RwLock::new(())))
+            .clone()
+    }
+
     fn finish_pending_analytics_deletion(&self, target: &PublicationTarget) -> Result<()> {
         let collector = self.analytics_collector.get().ok_or_else(|| {
             FlapjackError::Config(
@@ -272,6 +287,7 @@ impl super::IndexManager {
                 return Ok(());
             }
 
+            let participation = self.reserve_runtime_load(tenant_id);
             let index_languages = Self::read_index_languages(&path);
             let indexed_separators = Self::read_indexed_separators(&path);
             let keep_diacritics_on_characters = Self::read_keep_diacritics_on_characters(&path);
@@ -286,7 +302,11 @@ impl super::IndexManager {
                     &custom_normalization,
                 )?,
             );
-            self.publish_loaded_runtime_state_if_unfenced(tenant_id, index)?;
+            self.publish_loaded_runtime_state_if_unfenced(
+                tenant_id,
+                index,
+                participation.as_ref(),
+            )?;
             if let Some(collector) = self.analytics_collector.get() {
                 collector.activate_index(tenant_id);
             }
@@ -833,6 +853,14 @@ impl super::IndexManager {
             return self.make_noop_task(source);
         }
 
+        // A search between draining and removal can otherwise reopen a writer
+        // and cache the source again. Fence both move participants in name
+        // order, as copies do, so reverse operations cannot wait cyclically.
+        // Replacement callers retain their existing staging ownership.
+        let mut source_quiesce = None;
+        if artifact_mode == PublicationArtifactMode::MoveWithSource && source < destination {
+            source_quiesce = Some(self.quiesce_tenant(&source.to_string()).await?);
+        }
         let target = PublicationTarget::new(destination)?;
         let destination_publication_fence = match artifact_mode {
             PublicationArtifactMode::MoveWithSource => DestinationPublicationFence::Move(
@@ -846,9 +874,14 @@ impl super::IndexManager {
             }
         };
 
-        self.drain_target_write_queue(&source.to_string()).await?;
-        self.invalidate_facet_cache(source);
-        self.clear_tenant_runtime_state(&source.to_string());
+        if artifact_mode == PublicationArtifactMode::MoveWithSource && source_quiesce.is_none() {
+            source_quiesce = Some(self.quiesce_tenant(&source.to_string()).await?);
+        }
+        if source_quiesce.is_none() {
+            self.drain_target_write_queue(&source.to_string()).await?;
+            self.invalidate_facet_cache(source);
+            self.clear_tenant_runtime_state(&source.to_string());
+        }
         if artifact_mode == PublicationArtifactMode::MoveWithSource {
             self.drain_target_write_queue(&destination.to_string())
                 .await?;
@@ -928,6 +961,8 @@ impl super::IndexManager {
             artifacts.remove_source()?;
         }
         std::fs::remove_dir_all(&src_path)?;
+        // Reads made before removal can also have populated resource caches.
+        self.clear_tenant_runtime_state(&source.to_string());
         drop(destination_publication_fence);
         self.make_noop_task(destination)
     }
