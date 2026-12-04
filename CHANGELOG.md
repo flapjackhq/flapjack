@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.28] - 2026-12-03
+
+### Fixed
+
+- Apply hidden-attribute policies from both a replica and its primary to restricted reads, including geo ranking details.
+- Release unused SSTable boundary-key capacity during indexing and merging to bound memory for long record values.
+- Allow HA retirement to settle uncertain upload barriers after a bounded grace period.
+
+### Changed
+
+- HA remains behind `FLAPJACK_HA_S3_LOG`, disabled by default. No deployment is included.
+
 ## [1.0.27] - 2026-12-03
 
 ### Added

@@ -607,14 +607,20 @@ A timed-out or cancelled remote create may still reach storage after its caller
 has gone. Before dispatch, each attempt therefore records a durable barrier
 outside the index folder. A clean 200 (or a completed log-create 412) clears only
 that attempt's barrier; a later GET or successful resend cannot erase uncertainty
-about an earlier attempt. Retirement returns retryable 503 with a plain held
-message if any such barrier remains. It also holds for history created before
-attempt tracking, or when its pending journal cannot be recovered. These are
-conservative refusal limits: the engine cannot prove that a delayed request will
-never arrive after another component deletes the remote prefix. Automatic repair
-or manual barrier removal is not implemented. Upgrading an existing HA registry
-therefore does not make its old remote history safe to retire. Older strict HA
-registry readers may refuse the upgraded registry; ordinary indexes are unaffected.
+about an earlier attempt. After joining workers and waiting for snapshot lifetimes,
+retirement records the first observed end time of every matching leftover attempt.
+It returns retryable 503 while an attempt's uncertainty grace remains, then removes
+expired barriers on the next retirement call. File age never shortens this grace;
+a timestamp more than one grace in the future is restamped. A different tenant
+or identity is neither counted nor changed, and vanished files are skipped.
+
+`FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS` defaults to 900 seconds. Serving builds
+refuse values below 60 at startup; unit/fault-injection builds allow positive
+short values for tests. No status classification or remote call is added, a
+successful resend never clears an earlier attempt, and the engine deletes no
+remote archive. History predating attempt tracking and an unrecoverable pending
+journal still hold retirement; their separate repairs are not part of this
+barrier settlement. Ordinary indexes are unaffected.
 
 No snapshot-note fields are added. The new row task annotation is an optional
 payload field, read by this slice; older readers cannot reconstruct its client

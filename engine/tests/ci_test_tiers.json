@@ -208,6 +208,7 @@
     {"id": "private_candidate", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#candidate"], "required_fragments": ["name: Private candidate tests", "exec python3 tests/extract_candidate_binary.py --build candidate_build.json", "python3 engine/tests/test_extract_candidate_binary.py", "timeout --kill-after=60s 300s", "bash engine/tests/ci_test_timeout_cap_acceptance.sh"], "risks": ["core_search_index", "durability", "test_harness_integrity"]}
   ],
   "ignored_tests": [
+    {"source": "engine/flapjack-http/src/handlers/search/tests/key_replica_restrictions.rs", "name": "key_header_ha_replica_child", "minimum_tier": "public_complete"},
     {"source": "engine/flapjack-replication/src/config_bootstrap_tests.rs", "name": "managed_fleet_ha_provisioning_fixture_verdict", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/integ_tests/test_perf.rs", "name": "facet_p95_meets_frozen_per_query_gate_on_local_standard_specimen_very_slow", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/integ_tests/test_perf.rs", "name": "result_cache_disabled_still_meets_scale_gate_very_slow", "minimum_tier": "manual_evidence"},

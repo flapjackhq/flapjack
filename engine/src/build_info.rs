@@ -25,6 +25,7 @@ pub(crate) const WORKSPACE_DIGEST_FILES: &[&str] = &[
     "flapjack-replication/Cargo.toml",
     "flapjack-server/Cargo.toml",
     "flapjack-ssl/Cargo.toml",
+    "vendor/tantivy-sstable/Cargo.toml",
 ];
 
 pub(crate) const WORKSPACE_DIGEST_RUST_DIRS: &[&str] = &[
@@ -33,6 +34,7 @@ pub(crate) const WORKSPACE_DIGEST_RUST_DIRS: &[&str] = &[
     "flapjack-replication/src",
     "flapjack-server/src",
     "flapjack-ssl/src",
+    "vendor/tantivy-sstable/src",
 ];
 
 pub(crate) const CORE_FEATURES: &[(&str, &str)] = &[

@@ -10,6 +10,30 @@ use support::{
     flapjack_cmd, http_request, http_request_with_headers, unique_suffix, RunningServer, TempDir,
 };
 
+#[cfg(not(feature = "fault-injection"))]
+#[test]
+fn ha_upload_outcome_grace_refuses_under_sixty_seconds_in_a_serving_build() {
+    for (seconds, expected) in [
+        ("59", "FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS"),
+        ("60", "S3 configuration is required"),
+    ] {
+        let root = TempDir::new("fj_ha_upload_grace");
+        flapjack_cmd()
+            .env_clear()
+            .env("FLAPJACK_ENV", "production")
+            .env("FLAPJACK_ADMIN_KEY", "synthetic-grace-test-admin")
+            .env("FLAPJACK_HA_S3_LOG", "1")
+            .env("FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS", seconds)
+            .arg("--data-dir")
+            .arg(root.path())
+            .current_dir(root.root())
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(contains(expected));
+    }
+}
+
 fn authenticated_replication_status(server: &RunningServer, admin_key: &str) -> (bool, u64) {
     let response = http_request_with_headers(
         server.bind_addr(),

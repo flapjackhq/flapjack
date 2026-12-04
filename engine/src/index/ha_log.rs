@@ -83,6 +83,7 @@ impl HaLogConfig {
             Ok("1") => (),
             _ => return Err(invalid("FLAPJACK_HA_S3_LOG must be 0 or 1")),
         }
+        retirement::upload_outcome_grace()?;
         crate::index::snapshot::validate_ha_encryption_config()?;
         let s3 = S3Config::from_env().ok_or_else(|| invalid("S3 configuration is required"))?;
         crate::index::s3::upload_encryption_headers()?;

@@ -23,6 +23,7 @@ COPY engine/Cargo.toml engine/Cargo.lock engine/rust-toolchain.toml ./
 COPY engine/build.rs ./build.rs
 
 # Copy workspace crates
+COPY engine/vendor ./vendor
 COPY engine/src ./src
 COPY engine/flapjack-http ./flapjack-http
 COPY engine/flapjack-server ./flapjack-server

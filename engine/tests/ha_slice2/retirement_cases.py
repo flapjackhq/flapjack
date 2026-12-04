@@ -65,8 +65,10 @@ class RetirementCases:
 
     def test_ha_retire_holds_historical_uncertain_put_after_same_slot_success(self):
         proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={
-            'FLAPJACK_HA_IO_TIMEOUT_MS':'3000','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1'})
-        self.assertEqual(self.batch(writer,[{'objectID':'seed','marker':'kept'}])[0],200)
+            'FLAPJACK_HA_IO_TIMEOUT_MS':'3000','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS':'900'})
+        code,raw,_=self.batch(writer,[{'objectID':'seed','marker':'kept'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         original=self.store.request;entered,release,stored=threading.Event(),threading.Event(),threading.Event()
         lock=threading.Lock();held={}
         def hold(path,method='GET',body=None,headers=None):
@@ -83,6 +85,7 @@ class RetirementCases:
         try:
             code,raw,_=self.batch(writer,[{'objectID':'confirmed-by-resend','marker':'accepted'}])
             self.assertEqual(code,200,raw)
+            self.wait_settings_published(writer,json.loads(raw)['taskID'])
             self.assertTrue(entered.is_set())
             self.assertFalse(stored.is_set(),'original request must remain before storage')
             self.assertEqual(original(held['path'],'GET')[0],200,'resend must have confirmed the same slot')
@@ -119,7 +122,7 @@ class RetirementCases:
 
     def test_ha_retire_holds_uncertainty_created_while_settling_journal(self):
         proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={
-            'FLAPJACK_HA_IO_TIMEOUT_MS':'3000','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1',
+            'FLAPJACK_HA_IO_TIMEOUT_MS':'3000','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS':'900',
             'FLAPJACK_HA_ACK_TIMEOUT_MS':'350','FLAPJACK_HA_TEST_PAUSE_AFTER_JOURNAL_SYNC':'docs'})
         original=self.store.request;entered,release,stored=threading.Event(),threading.Event(),threading.Event()
         lock=threading.Lock();held={}
@@ -224,9 +227,11 @@ class RetirementCases:
         self.assertTrue((self.root/'data/docs').exists())
 
     def uncertain_retire_owner_case(self,plain_remove):
-        proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={'FLAPJACK_HA_IO_TIMEOUT_MS':'3000','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1'})
+        proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={'FLAPJACK_HA_IO_TIMEOUT_MS':'3000','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS':'900'})
         follower=self.engine('follower',promote=False) if plain_remove else None
-        self.assertEqual(self.batch(writer,[{'objectID':'seed','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(writer,[{'objectID':'seed','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         original=self.store.request;entered,release,stored=threading.Event(),threading.Event(),threading.Event();lock=threading.Lock();held=[]
         def hold(path,method='GET',body=None,headers=None):
             first=False
@@ -240,7 +245,9 @@ class RetirementCases:
             return original(path,method,body,headers)
         self.store.request=hold
         try:
-            self.assertEqual(self.batch(writer,[{'objectID':'confirmed','marker':'resend'}])[0],200)
+            code,raw,_=self.batch(writer,[{'objectID':'confirmed','marker':'resend'}])
+            self.assertEqual(code,200,raw)
+            self.wait_settings_published(writer,json.loads(raw)['taskID'])
             self.assertTrue(entered.is_set());self.assertFalse(stored.is_set())
             if plain_remove:
                 self.wait_document(follower,'confirmed',{'marker':'resend'})
@@ -251,7 +258,7 @@ class RetirementCases:
                 code,raw,_=request(writer.base+'/internal/ha/indexes','DELETE',{'tenant_id':'docs','identity':self.identities['docs'],'retire':True})
                 self.assertEqual(code,503,raw)
             writer.process.kill();writer.process.wait()
-            resumed=self.engine(proxy=proxy,promote=False)
+            resumed=self.engine(proxy=proxy,promote=False,extra_env={'FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS':'900'})
             deadline=time.monotonic()+15
             while True:
                 code,raw,_=request(resumed.base+'/internal/ha/indexes','DELETE',{'tenant_id':'docs','identity':self.identities['docs'],'retire':True})

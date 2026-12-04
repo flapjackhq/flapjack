@@ -101,9 +101,7 @@ pub async fn search_facet_values_inline(
         .join(index_name)
         .join("settings.json");
     let settings = if request.hide_unretrievable {
-        state
-            .manager
-            .try_get_settings(index_name)?
+        super::restrictions::settings_for_read(&state, index_name)?
             .map(|settings| (*settings).clone())
     } else if settings_path.exists() {
         Some(IndexSettings::load(&settings_path)?)
@@ -143,13 +141,15 @@ pub async fn search_facet_values_inline(
         value_query: (!facet_query.is_empty()).then(|| facet_query.to_string()),
     };
 
+    let target = super::replicas::resolve_search_target(&state, index_name);
     let result = state.manager.search_with_options(
-        index_name,
+        &target.data_index,
         "",
         &SearchOptions {
             filter: filter.as_ref(),
             forced_filter: request.forced_filter.as_ref(),
             facets: Some(&[facet_request]),
+            settings_override: target.settings_override.as_ref(),
             max_values_per_facet: Some(1000),
             ..Default::default()
         },
@@ -328,13 +328,15 @@ pub async fn search_facet_values(
         value_query: (!req.facet_query.is_empty()).then(|| req.facet_query.clone()),
     };
 
+    let target = super::replicas::resolve_search_target(&state, &index_name);
     let result = state.manager.search_with_options(
-        &index_name,
+        &target.data_index,
         "",
         &SearchOptions {
             filter: filter.as_ref(),
             forced_filter: restrictions.forced_filter.as_ref(),
             facets: Some(&[facet_request]),
+            settings_override: target.settings_override.as_ref(),
             max_values_per_facet: Some(1000),
             ..Default::default()
         },
