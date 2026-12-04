@@ -554,3 +554,30 @@ fn write_file(root: &Path, relative_path: &str, contents: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
+
+#[test]
+fn workspace_digest_includes_vendored_runtime_dependency() {
+    let fixture = TempDir::new().unwrap();
+    write_fixture(fixture.path(), false);
+    let original = workspace_digest(fixture.path()).unwrap();
+    write_file(
+        fixture.path(),
+        "vendor/tantivy-sstable/src/lib.rs",
+        b"pub fn boundary() {}\n",
+    );
+    let with_code = workspace_digest(fixture.path()).unwrap();
+    assert_ne!(
+        original, with_code,
+        "vendored runtime code must participate in build identity"
+    );
+    write_file(
+        fixture.path(),
+        "vendor/tantivy-sstable/Cargo.toml",
+        b"[package]\nname='tantivy-sstable'\n",
+    );
+    let with_manifest = workspace_digest(fixture.path()).unwrap();
+    assert_ne!(
+        with_code, with_manifest,
+        "the dependency manifest must participate too"
+    );
+}

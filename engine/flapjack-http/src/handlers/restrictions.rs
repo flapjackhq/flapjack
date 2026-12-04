@@ -6,6 +6,7 @@ use axum::{
 use base64::Engine as _;
 use flapjack::{error::FlapjackError, index::settings::IndexSettings, types::Filter};
 use serde_json::Value;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct ReadRestrictions {
@@ -79,6 +80,64 @@ impl ReadRestrictions {
     }
 }
 
+/// Combine policies from the requested index and its linked primary.
+/// Keep the requested query settings; only hidden attributes are additive.
+pub(crate) fn settings_for_read(
+    state: &crate::handlers::AppState,
+    requested: &str,
+) -> Result<Option<Arc<IndexSettings>>, FlapjackError> {
+    let named = state.manager.try_get_settings(requested)?;
+    // A standard replica keeps its own records, but the trusted hide policy
+    // still includes its primary, just as it does for a virtual or HA view.
+    let owner = named
+        .as_ref()
+        .and_then(|settings| settings.primary.as_deref())
+        .unwrap_or(requested);
+    if owner == requested {
+        return Ok(named);
+    }
+    let source = state
+        .manager
+        .try_get_settings(owner)
+        .map_err(|error| FlapjackError::Config(format!("Cannot read primary settings: {error}")))?;
+    Ok(union_hidden_settings(named, source.as_deref()))
+}
+
+/// A single-index experiment may select another index before execution.
+/// Its query settings still win, while the originally named policy also applies.
+pub(crate) fn settings_for_search_read(
+    state: &crate::handlers::AppState,
+    requested: &str,
+    effective: &str,
+) -> Result<Option<Arc<IndexSettings>>, FlapjackError> {
+    let settings = settings_for_read(state, effective)?;
+    if requested == effective {
+        return Ok(settings);
+    }
+    let named = settings_for_read(state, requested)?;
+    Ok(union_hidden_settings(settings, named.as_deref()))
+}
+
+fn union_hidden_settings(
+    base: Option<Arc<IndexSettings>>,
+    policy: Option<&IndexSettings>,
+) -> Option<Arc<IndexSettings>> {
+    let Some(attributes) = policy
+        .and_then(|settings| settings.unretrievable_attributes.as_ref())
+        .filter(|attributes| !attributes.is_empty())
+    else {
+        return base;
+    };
+    let mut combined = base.as_deref().cloned().unwrap_or_default();
+    let hidden = combined
+        .unretrievable_attributes
+        .get_or_insert_with(Vec::new);
+    hidden.extend(attributes.iter().cloned());
+    hidden.sort_unstable();
+    hidden.dedup();
+    Some(Arc::new(combined))
+}
+
 pub(crate) fn and_forced(filter: Option<Filter>, forced: Option<&Filter>) -> Option<Filter> {
     match (filter, forced) {
         (Some(filter), Some(forced)) => Some(Filter::And(vec![filter, forced.clone()])),
@@ -117,6 +176,11 @@ fn remove_path(value: &mut Value, path: &str) {
 
 pub(crate) fn hide_record(value: &mut Value, settings: &IndexSettings) {
     for path in settings.unretrievable_attributes.iter().flatten() {
+        if path == "_geoloc" || path.starts_with("_geoloc.") {
+            if let Some(Value::Object(info)) = value.get_mut("_rankingInfo") {
+                info.remove("matchedGeoLocation");
+            }
+        }
         remove_path(value, path);
         for metadata in ["_highlightResult", "_snippetResult"] {
             if let Some(result) = value.get_mut(metadata) {

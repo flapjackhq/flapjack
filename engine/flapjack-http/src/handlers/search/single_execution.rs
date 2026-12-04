@@ -65,7 +65,11 @@ pub(super) async fn search_single_with_secured_hits_per_page_cap(
         ));
     }
     let index_settings = if req.hide_unretrievable {
-        state.manager.try_get_settings(&effective_index)?
+        crate::handlers::restrictions::settings_for_search_read(
+            &state,
+            &index_name,
+            &effective_index,
+        )?
     } else {
         state.manager.get_settings(&effective_index)
     };
@@ -93,6 +97,7 @@ pub(super) async fn search_single_with_secured_hits_per_page_cap(
             effective_index,
             dictionary_application_id,
             req,
+            index_settings,
             secured_hits_per_page_cap,
             can_see_unretrievable_attributes: can_see_unretrievable,
             enqueue_time,
@@ -115,6 +120,7 @@ fn prepare_search_params(
     effective_index: &str,
     req: &mut SearchRequest,
     has_personalization: bool,
+    admitted_settings: Option<Arc<flapjack::index::settings::IndexSettings>>,
 ) -> Result<PreparedSearchParams, FlapjackError> {
     let filter = crate::handlers::restrictions::and_forced(
         req.build_combined_filter()?,
@@ -122,7 +128,7 @@ fn prepare_search_params(
     );
     let sort = resolve_search_sort(req)?;
     let loaded_settings = if req.hide_unretrievable {
-        state.manager.try_get_settings(effective_index)?
+        admitted_settings
     } else {
         state.manager.get_settings(effective_index)
     };
@@ -185,6 +191,7 @@ struct SearchSyncContext {
     effective_index: String,
     dictionary_application_id: String,
     req: SearchRequest,
+    index_settings: Option<Arc<flapjack::index::settings::IndexSettings>>,
     secured_hits_per_page_cap: Option<usize>,
     can_see_unretrievable_attributes: bool,
     enqueue_time: Instant,
@@ -207,6 +214,7 @@ fn search_single_sync(
         effective_index,
         dictionary_application_id,
         mut req,
+        index_settings,
         secured_hits_per_page_cap,
         can_see_unretrievable_attributes,
         enqueue_time,
@@ -248,6 +256,7 @@ fn search_single_sync(
         &effective_index,
         &mut req,
         personalization_ctx.is_some(),
+        index_settings,
     )?;
 
     let (mut result, experiment_ctx, is_interleaving) = execute_core_search(CoreSearchContext {
@@ -373,4 +382,52 @@ pub(in crate::handlers) fn reject_forced_non_keyword(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod policy_read_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn key_header_search_reuses_its_admitted_settings_policy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
+        state.manager.create_tenant("second-read").unwrap();
+        let path = tmp.path().join("second-read/settings.json");
+        flapjack::index::settings::IndexSettings {
+            unretrievable_attributes: Some(vec!["secret".into()]),
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let first = state
+            .manager
+            .try_get_settings("second-read")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.unretrievable_attributes.as_deref(),
+            Some(["secret".to_string()].as_slice())
+        );
+        std::fs::write(&path, "{invalid").unwrap();
+        state.manager.invalidate_settings_cache("second-read");
+        let mut req = SearchRequest {
+            hide_unretrievable: true,
+            ..Default::default()
+        };
+        let params =
+            prepare_search_params(&state, "second-read", &mut req, false, Some(first)).unwrap();
+        assert_eq!(
+            params
+                .loaded_settings
+                .unwrap()
+                .unretrievable_attributes
+                .as_deref(),
+            Some(["secret".to_string()].as_slice())
+        );
+        assert!(
+            state.manager.try_get_settings("second-read").is_err(),
+            "the file is unreadable but the admitted policy is retained"
+        );
+    }
 }

@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/tantivy-sstable"]
 members = [
     ".",
     "flapjack-ssl",
@@ -9,7 +10,7 @@ members = [
 
 [package]
 name = "flapjack"
-version = "1.0.27"
+version = "1.0.28"
 edition = "2021"
 build = "build.rs"
 description = "Full-text search engine library with typo tolerance, faceting, and Algolia-compatible conventions"
@@ -83,9 +84,11 @@ fastembed = { version = "5", optional = true, default-features = false, features
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"], optional = true }
 
 [patch.crates-io]
+tantivy-sstable = { path = "vendor/tantivy-sstable" }
 paste = { git = "https://github.com/esrauch/paste", tag = "1.0.15" }
 
 [dev-dependencies]
+sstable = { package = "tantivy-sstable", version = "0.7.0" }
 assert_cmd = "2.0"
 predicates = "3.0"
 tempfile = "3.0"

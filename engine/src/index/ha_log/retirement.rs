@@ -1,6 +1,10 @@
 //! Retirement owns every in-flight remote effect before local removal is done.
 use super::*;
 
+#[cfg(test)]
+#[path = "retirement_tests.rs"]
+mod tests;
+
 type Pending =
     Arc<Mutex<Option<tokio::task::JoinHandle<std::result::Result<RemovalOutcome, String>>>>>;
 pub(super) type Slots = std::sync::Mutex<BTreeMap<(String, String), Pending>>;
@@ -322,24 +326,123 @@ pub fn finish_snapshot_upload(manager: &IndexManager, barrier: &Path) -> Result<
 }
 
 fn has_uncertain_remote_upload(base: &Path, tenant: &str, identity: &str) -> Result<bool> {
-    for entry in std::fs::read_dir(base)? {
-        let entry = entry?;
+    scan_uncertain_remote_upload(std::fs::read_dir(base)?, tenant, identity)
+}
+
+const UPLOAD_OUTCOME_GRACE_ENV: &str = "FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS";
+
+pub(super) fn upload_outcome_grace() -> Result<Duration> {
+    let seconds = match std::env::var(UPLOAD_OUTCOME_GRACE_ENV) {
+        Ok(value) => value
+            .parse::<u64>()
+            .map_err(|_| invalid(format!("invalid {UPLOAD_OUTCOME_GRACE_ENV}")))?,
+        Err(std::env::VarError::NotPresent) => 900,
+        Err(_) => return Err(invalid(format!("invalid {UPLOAD_OUTCOME_GRACE_ENV}"))),
+    };
+    let minimum = if cfg!(any(test, feature = "fault-injection")) {
+        1
+    } else {
+        60
+    };
+    if seconds < minimum {
+        return Err(invalid(format!(
+            "{UPLOAD_OUTCOME_GRACE_ENV} must be at least {minimum} seconds"
+        )));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn present<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn settle_upload_barrier(
+    path: &Path,
+    mut value: serde_json::Value,
+    now: u64,
+    grace_ms: u128,
+) -> Result<bool> {
+    let ended = value
+        .get("ended_at_ms")
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| invalid("invalid upload barrier ended_at_ms"))
+        })
+        .transpose()?;
+    if ended.is_none_or(|ended| u128::from(ended) > u128::from(now) + grace_ms) {
+        value["ended_at_ms"] = serde_json::json!(now);
+        atomic_write(path, &serde_json::to_vec(&value)?)?;
+        return Ok(true);
+    }
+    if u128::from(now.saturating_sub(ended.unwrap())) >= grace_ms {
+        if present(std::fs::remove_file(path))?.is_some() {
+            std::fs::File::open(
+                path.parent()
+                    .ok_or_else(|| invalid("upload barrier has no parent"))?,
+            )?
+            .sync_all()?;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn scan_uncertain_remote_upload(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    tenant: &str,
+    identity: &str,
+) -> Result<bool> {
+    let grace_ms = upload_outcome_grace()?.as_millis();
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| invalid(error.to_string()))?
+            .as_millis(),
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    let mut uncertain = false;
+    for entry in entries {
+        let Some(entry) = present(entry)? else {
+            continue;
+        };
         if entry.file_name().to_str().is_some_and(|name| {
             (name.starts_with(".ha-snapshot-upload-") || name.starts_with(".ha-log-put-"))
                 && name.ends_with(".json")
         }) {
-            if !entry.file_type()?.is_file() || entry.metadata()?.len() > 4096 {
+            let Some(kind) = present(entry.file_type())? else {
+                continue;
+            };
+            if !kind.is_file() {
                 return Err(invalid("invalid snapshot upload barrier"));
             }
-            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(entry.path())?)?;
+            let Some(metadata) = present(entry.metadata())? else {
+                continue;
+            };
+            if metadata.len() > 4096 {
+                return Err(invalid("invalid snapshot upload barrier"));
+            }
+            let Some(bytes) = present(std::fs::read(entry.path()))? else {
+                continue;
+            };
+            if bytes.len() > 4096 {
+                return Err(invalid("invalid snapshot upload barrier"));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             if value.get("tenant").and_then(|v| v.as_str()) == Some(tenant)
                 && value.get("identity").and_then(|v| v.as_str()) == Some(identity)
             {
-                return Ok(true);
+                // Always settle every matching attempt, even after finding a
+                // held one, so many leftovers still consume just one grace.
+                uncertain |= settle_upload_barrier(&entry.path(), value, now, grace_ms)?;
             }
         }
     }
-    Ok(false)
+    Ok(uncertain)
 }
 
 impl HaLogConfig {

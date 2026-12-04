@@ -24,6 +24,7 @@ from metadata_cases import MetadataCases
 from mutation_cases import MutationCases
 from task_cases import TaskCases
 from retirement_cases import RetirementCases
+from retirement_barrier_probe import RetirementBarrierCases
 from snapshot_stage_cases import SnapshotStageCases
 from restore_integrity_cases import RestoreIntegrityCases
 from language_cases import LanguageCases
@@ -35,7 +36,7 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(ReplaceVectorCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(RetirementBarrierCases, ReplaceVectorCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
 
     safety_stop = None
     preserved_cases = []

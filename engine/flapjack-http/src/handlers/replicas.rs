@@ -124,7 +124,7 @@ pub(crate) struct ResolvedSearchTarget {
 /// A `ResolvedSearchTarget` with the physical `data_index` to read from and
 /// an optional `settings_override` when the request targeted a virtual replica.
 pub(crate) fn resolve_search_target(
-    state: &Arc<AppState>,
+    state: &AppState,
     requested_index: &str,
 ) -> ResolvedSearchTarget {
     let Some(settings) = state.manager.get_settings(requested_index) else {

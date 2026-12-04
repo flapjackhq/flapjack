@@ -936,3 +936,6 @@ async fn key_header_genuine_settings_absence_is_not_a_load_failure() {
     ack(&response, "hide-unretrievable");
     assert_eq!(body_json(response).await["secret"], "hidden trail");
 }
+
+#[path = "key_replica_restrictions.rs"]
+mod replica_policy_tests;

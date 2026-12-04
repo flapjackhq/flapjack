@@ -204,7 +204,7 @@ pub async fn browse_index(
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let privacy_settings = if restrictions.hide {
-        state.manager.try_get_settings(&index_name)?
+        super::restrictions::settings_for_read(&state, &index_name)?
     } else {
         None
     };
