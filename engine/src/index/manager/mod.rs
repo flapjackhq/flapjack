@@ -701,32 +701,6 @@ impl IndexManager {
         self.acquire_oplog_result(tenant_id, false)
     }
 
-    fn acquire_oplog_result(&self, tenant_id: &str, existing_only: bool) -> Result<Arc<OpLog>> {
-        if let Err(error) = validate_index_name(tenant_id) {
-            tracing::warn!("[OPLOG {}] invalid tenant id: {}", tenant_id, error);
-            return Err(error);
-        }
-        let entry = self
-            .oplogs
-            .entry(tenant_id.to_string())
-            .or_try_insert_with(|| {
-                let oplog_dir = self.base_path.join(tenant_id).join("oplog");
-                let opened = if existing_only {
-                    OpLog::open_existing(&oplog_dir, tenant_id, &self.node_id)
-                } else {
-                    OpLog::open(&oplog_dir, tenant_id, &self.node_id)
-                };
-                opened.map(Arc::new).map_err(|e| {
-                    tracing::error!("[OPLOG {}] open failed: {}", tenant_id, e);
-                    e
-                })
-            });
-        match entry {
-            Ok(e) => Ok(Arc::clone(&e)),
-            Err(error) => Err(error.clone()),
-        }
-    }
-
     /// Retrieve a single document by object ID via a Tantivy term query. Returns
     /// `None` if no document matches.
     pub fn get_document(&self, tenant_id: &str, object_id: &str) -> Result<Option<Document>> {

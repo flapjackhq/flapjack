@@ -26,7 +26,9 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 mod algolia_ranking;
+mod filter_nesting;
 mod ha_parity_view_gate;
+mod key_header_restrictions;
 mod multiword_recall;
 mod numeric_sort_paths;
 mod rule_counts;

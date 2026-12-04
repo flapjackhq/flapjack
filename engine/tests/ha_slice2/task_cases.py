@@ -266,13 +266,15 @@ class TaskCases:
         tracing={'RUST_LOG':'warn,flapjack_write_timing=debug','FLAPJACK_LOG_FORMAT':'json'}
         proxy=self.proxy();writer=self.engine(proxy=proxy,extra_env={**tracing,'FLAPJACK_HA_ACK_TIMEOUT_MS':'350','FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1'})
         follower=self.engine('follower',promote=False,extra_env=tracing)
-        original=self.store.request;entered,release=threading.Event(),threading.Event();held=[]
+        original=self.store.request;entered,release=threading.Event(),threading.Event();held=[];prefix=[]
         def hold(path,method='GET',body=None,headers=None):
             if method=='PUT' and '/log/' in path:
                 obj=json.loads(body)
-                if obj.get('record_type')=='batch' and obj['entries'][0]['payload'].get('_flapjack_ha_task',{}).get('ordinal',0)>0:
-                    held.append(obj);entered.set()
-                    if not release.wait(30):raise TimeoutError('second task object not released')
+                if obj.get('record_type')=='batch':
+                    if obj['entries'][0]['payload'].get('_flapjack_ha_task',{}).get('ordinal',0)>0:
+                        held.append(obj);entered.set()
+                        if not release.wait(30):raise TimeoutError('second task object not released')
+                    else:prefix.append(obj)
             return original(path,method,body,headers)
         self.store.request=hold
         docs=[{'objectID':f'row-{i}','padding':'x'*45000} for i in range(200)]
@@ -280,7 +282,12 @@ class TaskCases:
             code,raw,_=self.batch(writer,docs);self.assertEqual(code,503,raw)
             self.assertTrue(entered.wait(10),'task did not span two capped log objects')
             number=held[0]['entries'][0]['payload']['_flapjack_ha_task']['number']
-            try:self.wait_document(follower,'row-0',docs[0])
+            # HTTP batch collection may reorder unrelated IDs. Observe a row
+            # from the actual first object, not an input-order assumption.
+            self.assertTrue(prefix,'first task object was not observed')
+            first_id=prefix[0]['entries'][0]['payload']['objectID']
+            expected=next(doc for doc in docs if doc['objectID']==first_id)
+            try:self.wait_document(follower,first_id,expected)
             except AssertionError:
                 try:capture_prefix_follower_stack(self,follower)
                 except Exception as error:print('prefix stack capture failed: '+type(error).__name__,file=sys.stderr)

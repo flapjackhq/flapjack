@@ -761,6 +761,7 @@ struct IndexUpload {
     stop_wake: tokio::sync::Notify,
     held: std::sync::Mutex<Option<String>>,
     verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
+    snapshot_archive_size: std::sync::Mutex<Option<(String, u64)>>,
     task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
     retired: std::sync::atomic::AtomicBool,
     snapshot_lifetime: Arc<tokio::sync::RwLock<()>>,
@@ -1182,7 +1183,7 @@ async fn upload_once(
             return Ok(false);
         };
         // Idle indexes must not rescan the growing, unretired log on every tick.
-        let committed = oplog.committed_seq()?.unwrap_or(0).min(oplog.current_seq());
+        let committed = oplog.committed_read_ceiling()?;
         if committed == journal.cursor.source_seq {
             return Ok(false);
         }
@@ -1683,7 +1684,7 @@ pub(crate) mod tests {
         assert_eq!(base.prefix, "global");
     }
 
-    pub(super) fn config(endpoint: &str) -> HaLogConfig {
+    pub(crate) fn config(endpoint: &str) -> HaLogConfig {
         HaLogConfig {
             prefix: String::new(),
             s3: S3Config {
@@ -1705,9 +1706,9 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) struct Credentials(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    pub(crate) struct Credentials(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Credentials {
-        pub(super) fn local() -> Self {
+        pub(crate) fn local() -> Self {
             Self(
                 [
                     ("AWS_ACCESS_KEY_ID", "local-test"),
@@ -1932,6 +1933,133 @@ pub(crate) mod tests {
         log.confirm_task(&manager, &task.numeric_id.to_string())
             .await
             .unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn snapshot_policy_ratio_rejects_zero_negative_and_nonfinite() {
+        let name = "FLAPJACK_HA_SNAPSHOT_LOG_RATIO";
+        let _restore = Credentials(vec![(name, std::env::var_os(name))]);
+        for value in ["0", "-1", "NaN", "inf", "not-a-number"] {
+            std::env::set_var(name, value);
+            assert!(
+                snapshot_policy::Policy::from_env().is_err(),
+                "accepted ratio {value}"
+            );
+        }
+        for value in ["0.5", "1", "2"] {
+            std::env::set_var(name, value);
+            assert!(snapshot_policy::Policy::from_env().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn snapshot_policy_scales_bytes_with_latest_archive_and_keeps_floor() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        let mib = 1024 * 1024;
+        let fixture = Arc::new(std::sync::Mutex::new((
+            String::new(),
+            Some(256 * mib),
+            64 * mib + 1,
+        )));
+        let replies = Arc::clone(&fixture);
+        Mock::given(method("GET")).respond_with(move |request: &wiremock::Request| {
+            let (key, archive_size, log_size) = replies.lock().unwrap().clone();
+            let prefix = request.url.query_pairs().find(|(key, _)| key == "prefix").map(|(_, value)| value.into_owned());
+            if let Some(prefix) = prefix {
+                let contents = if prefix.starts_with("snapshots/") {
+                    let archive = archive_size.map(|size| format!("<Contents><Key>{key}</Key><Size>{size}</Size><LastModified>2026-12-03T00:00:00Z</LastModified></Contents>")).unwrap_or_default();
+                    format!("{archive}<Contents><Key>{key}.json</Key><Size>512</Size><LastModified>2026-12-03T00:00:00Z</LastModified></Contents>")
+                } else {
+                    format!("<Contents><Key>log/unique-docs/00000000000000000002</Key><Size>{log_size}</Size><LastModified>2026-12-03T00:00:00Z</LastModified></Contents>")
+                };
+                return ResponseTemplate::new(200).set_body_string(format!("<ListBucketResult><Name>test</Name><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"));
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "format":1,"tenant_id":"docs","index_identity":"unique-docs",
+                "cursor":{"slot":1,"source_seq":1,"hash":"boundary"},"floor":0,
+                "snapshot_key":key,"snapshot_sha256":"0".repeat(64),
+                "promotion_number":1,"writer_id":"source"
+            }))
+        }).mount(&server).await;
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.registration.write().unwrap().snapshots = true;
+        upload.journal.lock().await.cursor.slot = 2;
+        let log = membership_log(cfg, Arc::clone(&upload));
+        let context = log.index_context("docs").unwrap();
+        for (archive, tail, expected) in [
+            (Some(256 * mib), 64 * mib + 1, false),
+            (Some(256 * mib), 256 * mib - 1, false),
+            (Some(256 * mib), 256 * mib, true),
+            (Some(mib), 64 * mib - 1, false),
+            (Some(mib), 64 * mib, true),
+            (None, 64 * mib, true),
+        ] {
+            let key = format!(
+                "snapshots/unique-docs/{:020}-{}-{}.tar.gz",
+                1,
+                chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+                uuid::Uuid::new_v4()
+            );
+            *fixture.lock().unwrap() = (key, archive, tail);
+            assert_eq!(
+                log.scheduled_snapshot_due(&context).await.unwrap(),
+                expected,
+                "archive={archive:?},tail={tail}"
+            );
+        }
+        // Cache only this immutable archive key; ordinary note/tail reads remain.
+        let key = format!(
+            "snapshots/unique-docs/{:020}-{}-cache.tar.gz",
+            1,
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        );
+        *fixture.lock().unwrap() = (key, Some(256 * mib), 256 * mib);
+        assert!(log.scheduled_snapshot_due(&context).await.unwrap());
+        let before = server.received_requests().await.unwrap().len();
+        assert!(log.scheduled_snapshot_due(&context).await.unwrap());
+        assert_eq!(
+            server.received_requests().await.unwrap().len() - before,
+            3,
+            "cached size needs only note LIST/GET and tail LIST"
+        );
+        // Existing independent object and age conditions must still win.
+        fixture.lock().unwrap().2 = 0;
+        upload.journal.lock().await.cursor.slot = 5002;
+        assert!(log.scheduled_snapshot_due(&context).await.unwrap());
+        upload.journal.lock().await.cursor.slot = 2;
+        fixture.lock().unwrap().0 = format!(
+            "snapshots/unique-docs/{:020}-{}-old.tar.gz",
+            1,
+            (chrono::Utc::now() - chrono::Duration::hours(7))
+                .timestamp_nanos_opt()
+                .unwrap()
+        );
+        assert!(log.scheduled_snapshot_due(&context).await.unwrap());
+        let name = "FLAPJACK_HA_SNAPSHOT_LOG_RATIO";
+        let _restore = Credentials(vec![(name, std::env::var_os(name))]);
+        std::env::set_var(name, "2");
+        let mut cfg = config(&server.uri());
+        cfg.io_timeout = Duration::from_secs(2);
+        cfg.snapshot_policy = snapshot_policy::Policy::from_env().unwrap();
+        let upload = Arc::new(pending_upload(&cfg));
+        upload.registration.write().unwrap().snapshots = true;
+        upload.journal.lock().await.cursor.slot = 2;
+        let log = membership_log(cfg, upload);
+        let context = log.index_context("docs").unwrap();
+        fixture.lock().unwrap().0 = format!(
+            "snapshots/unique-docs/{:020}-{}-ratio2.tar.gz",
+            1,
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        );
+        fixture.lock().unwrap().2 = 256 * mib;
+        assert!(!log.scheduled_snapshot_due(&context).await.unwrap());
+        fixture.lock().unwrap().2 = 512 * mib;
+        assert!(log.scheduled_snapshot_due(&context).await.unwrap());
     }
 
     #[tokio::test]
@@ -2412,6 +2540,7 @@ pub(crate) mod tests {
             stop_wake: tokio::sync::Notify::new(),
             held: std::sync::Mutex::new(None),
             verified_snapshot: std::sync::Mutex::new(None),
+            snapshot_archive_size: Default::default(),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
             retired: std::sync::atomic::AtomicBool::new(false),
             snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
@@ -3163,6 +3292,53 @@ pub(crate) mod tests {
             cfg.bucket().unwrap().request_timeout(),
             Some(cfg.snapshot_timeout)
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pipeline_ha_uploader_waits_for_published_ceiling_before_creating_slot() {
+        let _credentials = Credentials::local();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let oplog = manager.get_or_create_oplog_result("docs").unwrap();
+        oplog.enable_ha_append_checks().unwrap();
+        oplog
+            .append_batch(&[("delete".into(), serde_json::json!({"objectID":"one"}))])
+            .unwrap();
+        // Deterministically hold the exact interval after durable watermark
+        // persistence and before advance_committed_seq publishes its ceiling.
+        crate::index::oplog::write_committed_seq(&root.path().join("docs"), 1).unwrap();
+        assert_eq!(oplog.ha_upload_ceiling(), 0);
+        let cfg = config(&server.uri());
+        let upload = pending_upload(&cfg);
+        {
+            let mut journal = upload.journal.lock().await;
+            journal.pending = None;
+            journal.pending_wire = None;
+        }
+        assert!(!upload_once(&manager, &cfg, "docs", &upload).await.unwrap());
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(upload.confirmed.load(Ordering::Acquire), 0);
+        assert!(upload.held.lock().unwrap().is_none());
+        let mut permit = oplog.acquire_finalization().await.unwrap();
+        permit.advance_committed_seq(1, [1]).unwrap();
+        permit.mark_safe();
+        drop(permit);
+        assert!(!upload_once(&manager, &cfg, "docs", &upload).await.unwrap());
+        assert_eq!(upload.confirmed.load(Ordering::Acquire), 1);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "PUT");
+        let stored: LogObject = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(stored.entries.len(), 1);
+        assert_eq!(stored.entries[0].payload["objectID"], "one");
+        manager.graceful_shutdown().await;
     }
 
     #[tokio::test]

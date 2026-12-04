@@ -429,6 +429,7 @@ struct RuleEffectsResult {
 }
 
 struct RuleEffectsContext<'a> {
+    forced_filter: Option<&'a crate::types::Filter>,
     counts: Option<RuleCountContext<'a>>,
     geo: Option<&'a crate::query::geo::GeoSearchInfo>,
 }
@@ -534,6 +535,7 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
     let SearchOptions {
         geo: _,
         filter: _,
+        forced_filter: _,
         sort: _,
         limit: _,
         offset: _,
@@ -662,6 +664,7 @@ fn apply_rule_effects(
 ) -> Result<RuleEffectsResult> {
     let RuleEffectsContext {
         counts: count_context,
+        forced_filter,
         geo,
     } = context;
     let Some(effects) = prepared.rule_effects.as_ref() else {
@@ -698,6 +701,7 @@ fn apply_rule_effects(
         all_results,
         effects,
         prepared.effective_params.filter.as_ref(),
+        forced_filter,
     )?;
 
     if let Some(geo) = geo {

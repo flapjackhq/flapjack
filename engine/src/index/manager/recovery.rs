@@ -9,6 +9,8 @@ use crate::index::oplog::{
 pub(super) struct RecoverySeqWindow {
     pub(super) committed_seq: u64,
     pub(super) final_seq: u64,
+    #[cfg(feature = "s3-snapshots")]
+    pub(super) row_count: usize,
 }
 
 pub(super) struct RecoveryDocumentContext<'a> {
@@ -192,6 +194,8 @@ impl IndexManager {
             let seq_window = RecoverySeqWindow {
                 committed_seq: through,
                 final_seq,
+                #[cfg(feature = "s3-snapshots")]
+                row_count: ops.len(),
             };
             if document_ops.is_empty() {
                 self.finish_config_only_recovery(tenant_id, tenant_path, seq_window)?;
@@ -380,6 +384,46 @@ impl IndexManager {
             .filter_map(|(entry, plan)| plan.apply_effect.then_some(entry.clone()))
             .collect::<Vec<_>>();
         let mut writer = context.index.writer()?;
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_recovery_enabled(context.tenant_path) {
+            use crate::index::write_queue::ha_rows::{apply_rows, ApplyRowsContext};
+            #[cfg(not(feature = "vector-search"))]
+            let selected_vector_ops = ops
+                .iter()
+                .zip(&plans)
+                .filter_map(|(entry, plan)| plan.apply_effect.then_some(entry.clone()))
+                .collect::<Vec<_>>();
+            return apply_rows(
+                ApplyRowsContext {
+                    manager: self,
+                    index: context.index,
+                    writer: &mut writer,
+                    tenant: context.tenant_id,
+                    path: context.tenant_path,
+                    settings: context.settings,
+                },
+                &selected_vector_ops,
+                || {
+                    let actual = read_checked_committed_seq(context.tenant_path)?.unwrap_or(0);
+                    if actual != context.seq_window.committed_seq
+                        || actual.checked_add(context.seq_window.row_count as u64)
+                            != Some(context.seq_window.final_seq)
+                        || context.seq_window.final_seq <= actual
+                    {
+                        return Err(FlapjackError::Io(
+                            "HA recovery watermark changed outside its permit".into(),
+                        ));
+                    }
+                    // The caller validated the whole contiguous window, including
+                    // metadata rows, before selecting these document effects.
+                    version_store.apply_receipts(
+                        &plans.iter().map(|p| p.receipt.clone()).collect::<Vec<_>>(),
+                    )?;
+                    write_committed_seq(context.tenant_path, context.seq_window.final_seq)?;
+                    Ok(())
+                },
+            );
+        }
         let schema = context.index.inner().schema();
         let id_field = schema.get_field("_id").unwrap();
         {
@@ -401,26 +445,8 @@ impl IndexManager {
         context.index.reader().reload()?;
         context.index.invalidate_searchable_paths_cache();
 
-        #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
-        if self.ha_recovery_enabled(context.tenant_path) {
-            self.rebuild_ha_vector_tail(
-                context.tenant_id,
-                context.tenant_path,
-                context.settings,
-                &selected_vector_ops,
-            )?;
-        } else {
-            self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);
-        }
-        #[cfg(all(feature = "vector-search", not(feature = "s3-snapshots")))]
+        #[cfg(feature = "vector-search")]
         self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);
-        #[cfg(all(feature = "s3-snapshots", not(feature = "vector-search")))]
-        if ops
-            .iter()
-            .any(|entry| matches!(entry.op_type.as_str(), "clear_index" | "replace_commit"))
-        {
-            self.clear_ha_record_vectors(context.tenant_id)?;
-        }
 
         let receipts = plans
             .into_iter()
@@ -704,72 +730,6 @@ impl IndexManager {
             "[RECOVERY {tenant_id}] {} at seq {} is missing required {missing_field}",
             entry.op_type, entry.seq
         ))
-    }
-
-    /// Keep the final replacement's persisted vectors (or the snapshot baseline)
-    /// and replay only the selected tail after that replacement, in order.
-    #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
-    fn rebuild_ha_vector_tail(
-        &self,
-        tenant: &str,
-        path: &Path,
-        settings: Option<&IndexSettings>,
-        ops: &[OpLogEntry],
-    ) -> Result<()> {
-        use crate::vector::index::VectorIndex;
-        let boundary = ops
-            .iter()
-            .rposition(|entry| matches!(entry.op_type.as_str(), "clear_index" | "replace_commit"));
-        let starts_empty = boundary.is_some_and(|i| ops[i].op_type == "clear_index");
-        let folder = path.join(crate::index::write_queue::PERSISTED_VECTORS_DIR);
-        let effect_error = |e| FlapjackError::Tantivy(format!("HA vector recovery failed: {e}"));
-        let mut vectors = if !starts_empty && folder.join("id_map.json").exists() {
-            Some(VectorIndex::load(&folder, usearch::ffi::MetricKind::Cos).map_err(effect_error)?)
-        } else {
-            None
-        };
-        for entry in &ops[boundary.map_or(0, |i| i + 1)..] {
-            match entry.op_type.as_str() {
-                "upsert" | "delete" => {
-                    let id = Self::recovery_object_id(entry)
-                        .ok_or_else(|| FlapjackError::Io("HA vector row has no objectID".into()))?;
-                    // Match ordinary best-effort upserts: when the writer could
-                    // not embed, its row has no new vector and retains the old
-                    // one. An explicit delete removes it; an add replaces it.
-                    if entry.op_type == "delete" {
-                        if let Some(index) = vectors.as_mut() {
-                            if index.get(id).map_err(effect_error)?.is_some() {
-                                index.remove(id).map_err(effect_error)?;
-                            }
-                        }
-                    }
-                    if entry.op_type == "upsert" {
-                        for vector in Self::recovered_vectors(entry) {
-                            if vectors.is_none() {
-                                vectors = Some(
-                                    VectorIndex::new(vector.len(), usearch::ffi::MetricKind::Cos)
-                                        .map_err(effect_error)?,
-                                );
-                            }
-                            vectors
-                                .as_mut()
-                                .unwrap()
-                                .add(id, &vector)
-                                .map_err(effect_error)?;
-                        }
-                    }
-                }
-                "clear" => vectors = None,
-                _ => {}
-            }
-        }
-        let configs = crate::index::write_queue::parse_embedder_configs(settings, tenant);
-        crate::index::write_queue::ha_replace::persist_vectors(path, vectors.as_ref(), &configs)?;
-        match vectors {
-            Some(vectors) => self.set_vector_index(tenant, vectors),
-            None => self.clear_ha_record_vectors(tenant)?,
-        }
-        Ok(())
     }
 
     /// Rebuild the in-memory VectorIndex by replaying all oplog entries (upsert, delete,
@@ -1452,13 +1412,14 @@ mod tests {
     async fn replacement_vector_tail_retains_best_effort_upsert_without_vectors() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("docs");
-        std::fs::create_dir(&path).unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let index = manager.get_or_load("docs").unwrap();
         let mut vectors =
             crate::vector::index::VectorIndex::new(3, usearch::ffi::MetricKind::Cos).unwrap();
         vectors.add("same", &[1., 0., 0.]).unwrap();
         vectors.add("untouched", &[0., 1., 0.]).unwrap();
         vectors.save(&path.join("vectors")).unwrap();
-        let manager = IndexManager::new(root.path());
         let row = OpLogEntry {
             seq: 7,
             timestamp_ms: 7,
@@ -1467,9 +1428,21 @@ mod tests {
             op_type: "upsert".into(),
             payload: serde_json::json!({"objectID":"same","body":{"_id":"same","title":"writer retained the old vector after provider failure"}}),
         };
-        manager
-            .rebuild_ha_vector_tail("docs", &path, None, &[row])
-            .unwrap();
+        let mut writer = index.writer().unwrap();
+        crate::index::write_queue::ha_rows::apply_rows(
+            crate::index::write_queue::ha_rows::ApplyRowsContext {
+                manager: &manager,
+                index: &index,
+                writer: &mut writer,
+                tenant: "docs",
+                path: &path,
+                settings: None,
+            },
+            &[row],
+            || Ok(()),
+        )
+        .unwrap();
+        drop(writer);
         let rebuilt = manager.get_vector_index("docs").unwrap();
         assert_eq!(
             rebuilt.read().unwrap().get("same").unwrap(),
@@ -1521,3 +1494,7 @@ mod tests {
         manager.graceful_shutdown().await;
     }
 }
+
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+#[path = "recovery_ha_rows_tests.rs"]
+mod ha_rows_tests;

@@ -1,0 +1,122 @@
+//! HA append fencing and the upload frontier; no early acknowledgement path.
+use super::*;
+
+impl OpLog {
+    /// Bind an existing handle when its namespace is registered as HA. New
+    /// handles also infer this mode from the startup flag and durable journal.
+    pub(crate) fn enable_ha_append_checks(&self) -> crate::error::Result<()> {
+        if self.ha_append_checks_enabled() {
+            return Ok(());
+        }
+        self.raise_ha_upload_ceiling(self.committed_seq()?.unwrap_or(0))?;
+        self.ha_append_checks.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn ha_append_checks_enabled(&self) -> bool {
+        self.ha_append_checks.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ha_upload_ceiling(&self) -> u64 {
+        self.ha_upload_ceiling.load(Ordering::Acquire)
+    }
+
+    pub(super) fn raise_ha_upload_ceiling(&self, through: u64) -> crate::error::Result<()> {
+        let current = self.current_seq();
+        if through > current || self.ha_upload_ceiling() > current {
+            self.recovery_required.store(true, Ordering::Release);
+            return Err(crate::FlapjackError::Io(format!(
+                "HA upload ceiling cannot exceed oplog tail {current} (requested={through})"
+            )));
+        }
+        self.ha_upload_ceiling.fetch_max(through, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub(super) fn check_applied_span(
+        &self,
+        previous: u64,
+        requested: u64,
+        applied: impl IntoIterator<Item = u64>,
+    ) -> crate::error::Result<()> {
+        if requested <= previous {
+            return Ok(()); // Idempotent certification does not advance the mark.
+        }
+        let mut through = previous;
+        for sequence in applied {
+            if sequence <= previous && through == previous {
+                continue;
+            }
+            if through.checked_add(1) != Some(sequence) {
+                self.recovery_required.store(true, Ordering::Release);
+                return Err(crate::FlapjackError::Io(format!(
+                    "HA committed sequence gap after {through}: found {sequence}"
+                )));
+            }
+            through = sequence;
+        }
+        if through != requested {
+            self.recovery_required.store(true, Ordering::Release);
+            return Err(crate::FlapjackError::Io(format!(
+                "HA applied range ends at {through}, requested committed sequence {requested}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append several tasks under one segment lock and one data fsync. Task
+    /// boundaries are preserved in the returned receipt groups and row tags.
+    /// Rotation happens only after every group's row is durable, so a torn
+    /// group remains in the active segment for the existing startup repair.
+    pub fn append_task_group(
+        &self,
+        tasks: Vec<(String, Vec<OpLogOperation>)>,
+    ) -> crate::error::Result<Vec<Vec<OpLogReceipt>>> {
+        #[cfg(test)]
+        run_after_batch_sequence_snapshot_hook_for_test();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut segment = self.segment.lock().unwrap();
+        self.check_append_allowed(&segment)?;
+        let mut groups = Vec::with_capacity(tasks.len());
+        let mut through = self.current_seq();
+        let initial = through;
+        for (task, operations) in tasks {
+            let result = self.append_entries_locked(
+                &mut segment,
+                Some(&task),
+                operations,
+                now,
+                AppendDurability::Buffered,
+                through,
+            );
+            match result {
+                Ok((receipts, last)) => {
+                    groups.push(receipts);
+                    through = last;
+                }
+                Err(error) => return self.finish_failed_append(&mut segment, None, error),
+            }
+        }
+        if through == initial {
+            return Ok(groups);
+        }
+        if let Err(error) = self.sync_row_segment(&segment) {
+            return self.finish_failed_append(&mut segment, None, error);
+        }
+        self.segment_maxima
+            .lock()
+            .unwrap()
+            .insert(segment.id, through);
+        self.current_seq.store(through, Ordering::SeqCst);
+        if segment.size >= self.segment_max_bytes.load(Ordering::Relaxed) {
+            if let Err(error) = self.rotate_segment_locked(&mut segment) {
+                return self.finish_failed_append(&mut segment, None, error);
+            }
+        }
+        // Only committed/recovered rows raise the ceiling in this slice.
+        Ok(groups)
+    }
+}

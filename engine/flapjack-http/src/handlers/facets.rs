@@ -82,12 +82,16 @@ fn sort_facet_counts(counts: &mut Vec<&FacetCount>, sort_alpha: bool) {
 pub async fn search_facet_values_inline(
     state: Arc<AppState>,
     index_name: &str,
-    facet_name: &str,
-    facet_query: &str,
-    max_facet_hits: usize,
-    filters: Option<&str>,
-    sort_facet_values_by: Option<&str>,
+    request: &crate::dto::SearchRequest,
 ) -> Result<serde_json::Value, FlapjackError> {
+    let facet_name = request.facet.as_deref().unwrap_or_default();
+    let facet_query = request.facet_query.as_deref().unwrap_or_default();
+    let max_facet_hits = request.max_facet_hits.unwrap_or(10);
+    let filters = request.filters.as_deref();
+    let sort_facet_values_by = request.sort_facet_values_by.as_deref();
+    if request.forced_filter.is_some() {
+        super::search::single_execution::reject_forced_non_keyword(&state, index_name, request)?;
+    }
     let start = Instant::now();
     flapjack::index::manager::validate_index_name(index_name)?;
 
@@ -96,14 +100,20 @@ pub async fn search_facet_values_inline(
         .base_path
         .join(index_name)
         .join("settings.json");
-    let settings = if settings_path.exists() {
-        IndexSettings::load(&settings_path)?
+    let settings = if request.hide_unretrievable {
+        state
+            .manager
+            .try_get_settings(index_name)?
+            .map(|settings| (*settings).clone())
+    } else if settings_path.exists() {
+        Some(IndexSettings::load(&settings_path)?)
     } else {
-        // Return empty facet hits for missing index (don't fail the batch)
+        None
+    };
+    let Some(settings) = settings else {
+        // Return empty facet hits for missing index (don't fail the batch).
         return Ok(serde_json::json!({
-            "facetHits": [],
-            "exhaustiveFacetsCount": true,
-            "processingTimeMS": 0
+            "facetHits": [], "exhaustiveFacetsCount": true, "processingTimeMS": 0
         }));
     };
 
@@ -125,6 +135,8 @@ pub async fn search_facet_values_inline(
         None
     };
 
+    let filter = super::restrictions::and_forced(filter, request.forced_filter.as_ref());
+
     let facet_request = FacetRequest {
         field: facet_name.to_string(),
         path: format!("/{}", facet_name),
@@ -136,6 +148,7 @@ pub async fn search_facet_values_inline(
         "",
         &SearchOptions {
             filter: filter.as_ref(),
+            forced_filter: request.forced_filter.as_ref(),
             facets: Some(&[facet_request]),
             max_values_per_facet: Some(1000),
             ..Default::default()
@@ -210,8 +223,10 @@ pub async fn search_facet_values_inline(
 pub async fn search_facet_values(
     State(state): State<Arc<AppState>>,
     Path((index_name, facet_name)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
-) -> Result<Json<SearchFacetValuesResponse>, FlapjackError> {
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let start = Instant::now();
 
     let body_str = String::from_utf8_lossy(&body);
@@ -292,6 +307,21 @@ pub async fn search_facet_values(
         None
     };
 
+    if restrictions.forced_filter.is_some() {
+        let mut mode_request: crate::dto::SearchRequest = if body.is_empty() {
+            Default::default()
+        } else {
+            serde_json::from_slice(&body).map_err(|e| FlapjackError::InvalidQuery(e.to_string()))?
+        };
+        mode_request.apply_params_string();
+        super::search::single_execution::reject_forced_non_keyword(
+            &state,
+            &index_name,
+            &mode_request,
+        )?;
+    }
+    let filter = super::restrictions::and_forced(filter, restrictions.forced_filter.as_ref());
+
     let facet_request = FacetRequest {
         field: facet_name.clone(),
         path: format!("/{}", facet_name),
@@ -303,6 +333,7 @@ pub async fn search_facet_values(
         "",
         &SearchOptions {
             filter: filter.as_ref(),
+            forced_filter: restrictions.forced_filter.as_ref(),
             facets: Some(&[facet_request]),
             max_values_per_facet: Some(1000),
             ..Default::default()
@@ -351,11 +382,15 @@ pub async fn search_facet_values(
         })
         .collect();
 
-    Ok(Json(SearchFacetValuesResponse {
-        facet_hits: hits,
-        exhaustive_facets_count: result.exhaustive_facet_values,
-        processing_time_ms: start.elapsed().as_millis() as u64,
-    }))
+    Ok(restrictions.acknowledge(
+        Json(SearchFacetValuesResponse {
+            facet_hits: hits,
+            exhaustive_facets_count: result.exhaustive_facet_values,
+            processing_time_ms: start.elapsed().as_millis() as u64,
+        }),
+        false,
+        true,
+    ))
 }
 
 #[cfg(test)]

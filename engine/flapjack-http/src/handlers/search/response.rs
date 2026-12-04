@@ -595,7 +595,13 @@ fn build_hit_object(
         );
     }
 
-    serde_json::Value::Object(doc_map)
+    let mut hit = serde_json::Value::Object(doc_map);
+    if !can_see_unretrievable_attributes {
+        if let Some(settings) = params.loaded_settings.as_deref() {
+            crate::handlers::restrictions::hide_record(&mut hit, settings);
+        }
+    }
+    hit
 }
 
 /// Builds the `_highlightResult` map for a document's matched attributes.

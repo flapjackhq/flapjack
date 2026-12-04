@@ -1,0 +1,166 @@
+name: Large-index HA nightly
+
+on:
+  schedule:
+    - cron: '29 4 * * *'
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full engine commit SHA (empty uses this main commit)
+        type: string
+        default: ''
+      scenario:
+        description: Case to run with its no-snapshot baseline
+        type: choice
+        options: [replace, vectors, all]
+        default: replace
+
+permissions:
+  contents: read
+
+concurrency:
+  group: large-ha-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build nightly HA engine
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main'
+    runs-on: flapjack-archive-8
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 8
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: -C debuginfo=0
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Select immutable engine commit
+        id: source
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          commit="${REQUESTED_COMMIT:-$GITHUB_SHA}"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full engine commit SHA' >&2; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.source.outputs.commit }}
+          path: engine-source
+      - name: Read pinned Rust toolchain
+        id: rust
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine-source/engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+      - name: Normalize pinned Rust cache toolchains
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust.outputs.toolchain }}'
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: engine-source/engine
+          shared-key: large-ha-release-vector-v1
+      - name: Build release engine for the local gate
+        working-directory: engine-source/engine
+        run: |
+          set -euo pipefail
+          mkdir -p dashboard/dist/assets
+          printf '<html></html>\n' > dashboard/dist/index.html
+          cargo build --locked --release -p flapjack-server --features vector-search
+          mkdir -p "$RUNNER_TEMP/large-ha-engine/release"
+          cp target/release/flapjack "$RUNNER_TEMP/large-ha-engine/release/flapjack"
+          cd "$RUNNER_TEMP/large-ha-engine"
+          git -C "$GITHUB_WORKSPACE/engine-source" rev-parse HEAD > ENGINE_COMMIT
+          sha256sum release/flapjack ENGINE_COMMIT > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: large-ha-nightly-engine
+          path: ${{ runner.temp }}/large-ha-engine
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  gate:
+    name: Large HA (${{ matrix.scenario }})
+    needs: build
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main'
+    runs-on: flapjack-archive-8
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(inputs.scenario == 'replace' && '["replace"]' || inputs.scenario == 'vectors' && '["vectors"]' || '["replace", "vectors"]') }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: large-ha-nightly-engine
+          path: engine/target/large-ha-nightly
+      - name: Verify and restore the local executable
+        working-directory: engine/target/large-ha-nightly
+        run: |
+          sha256sum --check SHA256SUMS
+          chmod +x release/flapjack
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: engine/tests/large_ha_nightly/sdk/package-lock.json
+      - name: Install the measured official client version
+        working-directory: engine/tests/large_ha_nightly/sdk
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check the official client worker
+        run: node engine/tests/large_ha_nightly/client_smoke.mjs
+      - name: Cache pinned Caddy archive
+        id: caddy
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/large-ha-tools/caddy.tar.gz
+          key: large-ha-caddy-2.10.0-linux-amd64-626682d623ca0435
+      - name: Download pinned Caddy
+        if: steps.caddy.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/large-ha-tools"
+          curl --fail --silent --show-error --location --max-time 120 \
+            https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_linux_amd64.tar.gz \
+            --output "$RUNNER_TEMP/large-ha-tools/caddy.tar.gz"
+      - name: Verify and install Caddy
+        run: |
+          printf '%s  %s\n' \
+            626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9 \
+            "$RUNNER_TEMP/large-ha-tools/caddy.tar.gz" | sha512sum --check
+          mkdir -p engine/tests/large_ha_nightly/caddy
+          tar -xzf "$RUNNER_TEMP/large-ha-tools/caddy.tar.gz" \
+            -C engine/tests/large_ha_nightly/caddy caddy
+      - name: Build the pinned local engine runtime
+        run: docker build --tag flapjack-large-ha-nightly:local engine/tests/large_ha_nightly
+      - name: Run the 3 GiB capped gate
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          # Leave time for evidence upload even if the owned process group stalls.
+          timeout --kill-after=30s 10800s python3 engine/tests/large_ha_nightly/snapshot_gate.py \
+            "$GITHUB_WORKSPACE/engine/target/large-ha-nightly/release/flapjack" \
+            --scenario "$SCENARIO" --isolate --captures 20 \
+            --output "$RUNNER_TEMP/large-ha-results/$SCENARIO"
+      - name: Retain small gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: large-ha-nightly-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/large-ha-results
+          if-no-files-found: warn
+          retention-days: 7

@@ -63,6 +63,7 @@ impl QueryExecutor {
         mut documents: Vec<ScoredDocument>,
         effects: &RuleEffects,
         active_filter: Option<&Filter>,
+        forced_filter: Option<&Filter>,
     ) -> Result<Vec<ScoredDocument>> {
         if !effects.hidden.is_empty() {
             documents.retain(|doc| !effects.hidden.contains(&doc.document.id));
@@ -72,16 +73,17 @@ impl QueryExecutor {
             return Ok(documents);
         }
 
-        let compiled_filter_query = if effects.filter_promotes == Some(true) {
+        let promotion_filter = if effects.filter_promotes == Some(true) {
             active_filter
-                .map(|filter| {
-                    self.filter_compiler
-                        .compile(filter, self.settings.as_deref())
-                })
-                .transpose()?
         } else {
-            None
+            forced_filter
         };
+        let compiled_filter_query = promotion_filter
+            .map(|filter| {
+                self.filter_compiler
+                    .compile(filter, self.settings.as_deref())
+            })
+            .transpose()?;
 
         let schema = searcher.schema();
         let id_field = schema

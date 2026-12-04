@@ -11,27 +11,40 @@ use nom::{
     IResult,
 };
 
+// Bound parser and resulting AST recursion on ordinary worker stacks. Parentheses
+// inside quoted values are data and do not consume this recursion budget.
+const MAX_FILTER_NESTING: usize = 64;
+
 /// Parse a filter expression string into a Filter AST.
 ///
 /// # Errors
 /// Returns error string if input is malformed or contains unexpected tokens.
 pub fn parse_filter(input: &str) -> Result<Filter, String> {
-    match filter(input.trim()) {
+    match filter(input.trim(), 0) {
         Ok(("", f)) => Ok(f),
         Ok((remaining, _)) => Err(format!("Unexpected input after filter: '{}'", remaining)),
+        Err(nom::Err::Failure(error)) if error.code == nom::error::ErrorKind::TooLarge => Err(
+            format!("Filter nesting exceeds maximum of {MAX_FILTER_NESTING}"),
+        ),
         Err(e) => Err(format!("Parse error: {}", e)),
     }
 }
 
-fn filter(input: &str) -> IResult<&str, Filter> {
-    or_filter(input)
+fn filter(input: &str, depth: usize) -> IResult<&str, Filter> {
+    if depth > MAX_FILTER_NESTING {
+        return Err(nom::Err::Failure(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TooLarge,
+        )));
+    }
+    or_filter(input, depth)
 }
 
-fn or_filter(input: &str) -> IResult<&str, Filter> {
-    let (input, first) = and_filter(input)?;
+fn or_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
+    let (input, first) = and_filter(input, depth)?;
     let (input, rest) = nom::multi::many0(preceded(
         delimited(multispace0, keyword("OR"), multispace0),
-        cut(and_filter),
+        cut(|input| and_filter(input, depth)),
     ))(input)?;
 
     if rest.is_empty() {
@@ -43,11 +56,11 @@ fn or_filter(input: &str) -> IResult<&str, Filter> {
     }
 }
 
-fn and_filter(input: &str) -> IResult<&str, Filter> {
-    let (input, first) = atom_filter(input)?;
+fn and_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
+    let (input, first) = atom_filter(input, depth)?;
     let (input, rest) = nom::multi::many0(preceded(
         delimited(multispace0, keyword("AND"), multispace0),
-        cut(atom_filter),
+        cut(|input| atom_filter(input, depth)),
     ))(input)?;
 
     if rest.is_empty() {
@@ -82,14 +95,14 @@ fn keyword<'a>(kw: &'static str) -> impl Fn(&'a str) -> IResult<&'a str, &'a str
     }
 }
 
-fn atom_filter(input: &str) -> IResult<&str, Filter> {
+fn atom_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
     alt((
         delimited(
             char('('),
-            delimited(multispace0, filter, multispace0),
+            delimited(multispace0, |input| filter(input, depth + 1), multispace0),
             char(')'),
         ),
-        not_filter,
+        |input| not_filter(input, depth),
         numeric_comparison,
         comparison,
     ))(input)
@@ -99,18 +112,24 @@ fn atom_filter(input: &str) -> IResult<&str, Filter> {
 ///
 /// Requires at least one whitespace character between `NOT` and the inner expression.
 /// The inner expression may be a parenthesized group, another `NOT`, or a colon comparison.
-fn not_filter(input: &str) -> IResult<&str, Filter> {
+fn not_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
     let (input, _) = preceded(multispace0, keyword("NOT"))(input)?;
+    if depth >= MAX_FILTER_NESTING {
+        return Err(nom::Err::Failure(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TooLarge,
+        )));
+    }
 
     let (input, inner) = cut(preceded(
         multispace1,
         alt((
             delimited(
                 char('('),
-                delimited(multispace0, filter, multispace0),
+                delimited(multispace0, |input| filter(input, depth + 1), multispace0),
                 char(')'),
             ),
-            not_filter,
+            |input| not_filter(input, depth + 1),
             comparison,
         )),
     ))(input)?;
@@ -536,5 +555,45 @@ mod tests {
         let condition = parse_filter("brand:Apple").unwrap();
         let search = parse_filter("brand:Apple AND price > 100").unwrap();
         assert!(filter_implies(&condition, &search));
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::*;
+
+    #[test]
+    fn filter_nesting_budget_bounds_groups_not_and_mixed_recursion() {
+        for (open, close) in [("(", ")"), ("NOT ", ""), ("NOT (", ")")] {
+            let allowed = format!(
+                "{}scope:private{}",
+                open.repeat(MAX_FILTER_NESTING),
+                close.repeat(MAX_FILTER_NESTING)
+            );
+            assert!(parse_filter(&allowed).is_ok(), "at the limit: {open}");
+            let refused = format!(
+                "{}scope:private{}",
+                open.repeat(MAX_FILTER_NESTING + 1),
+                close.repeat(MAX_FILTER_NESTING + 1)
+            );
+            assert_eq!(
+                parse_filter(&refused).unwrap_err(),
+                format!("Filter nesting exceeds maximum of {MAX_FILTER_NESTING}")
+            );
+        }
+        assert!(
+            parse_filter(&"(".repeat(2000)).is_err(),
+            "incomplete input is bounded too"
+        );
+    }
+
+    #[test]
+    fn filter_nesting_budget_does_not_count_quoted_parentheses_or_flat_clauses() {
+        let quoted = format!(r#"scope:"{}{}""#, "(".repeat(2000), ")".repeat(2000));
+        assert!(parse_filter(&quoted).is_ok());
+        let flat = std::iter::repeat_n("scope:private", 1000)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        assert!(parse_filter(&flat).is_ok());
     }
 }

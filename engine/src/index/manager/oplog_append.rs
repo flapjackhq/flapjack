@@ -1,4 +1,4 @@
-use super::{publication, IndexManager};
+use super::{publication, validate_index_name, IndexManager};
 use crate::error::{FlapjackError, Result};
 use crate::index::oplog::{AppendDurability, OpLog, OpLogEntry, OpLogFinalizationPermit};
 use std::sync::Arc;
@@ -51,7 +51,8 @@ impl AppendedOperationIdentity {
 impl OpLogAppendReceipt {
     #[cfg(feature = "s3-snapshots")]
     pub(crate) fn commit_effect(&mut self) -> Result<()> {
-        self.finalization.advance_committed_seq(self.sequence)?;
+        self.finalization
+            .advance_committed_seq(self.sequence, std::iter::once(self.sequence))?;
         self.finalization.mark_safe();
         Ok(())
     }
@@ -103,6 +104,44 @@ impl OpLogAppendReceipt {
 }
 
 impl IndexManager {
+    pub(super) fn acquire_oplog_result(
+        &self,
+        tenant_id: &str,
+        existing_only: bool,
+    ) -> Result<Arc<OpLog>> {
+        if let Err(error) = validate_index_name(tenant_id) {
+            tracing::warn!("[OPLOG {}] invalid tenant id: {}", tenant_id, error);
+            return Err(error);
+        }
+        let entry = self
+            .oplogs
+            .entry(tenant_id.to_string())
+            .or_try_insert_with(|| {
+                let oplog_dir = self.base_path.join(tenant_id).join("oplog");
+                let opened = if existing_only {
+                    OpLog::open_existing(&oplog_dir, tenant_id, &self.node_id)
+                } else {
+                    OpLog::open(&oplog_dir, tenant_id, &self.node_id)
+                };
+                opened.map(Arc::new).map_err(|e| {
+                    tracing::error!("[OPLOG {}] open failed: {}", tenant_id, e);
+                    e
+                })
+            });
+        let oplog = match entry {
+            Ok(e) => Arc::clone(&e),
+            Err(error) => return Err(error.clone()),
+        };
+        #[cfg(feature = "s3-snapshots")]
+        if self
+            .ha_log()
+            .is_some_and(|log| log.contains_index(tenant_id))
+        {
+            oplog.enable_ha_append_checks()?;
+        }
+        Ok(oplog)
+    }
+
     /// Append with the operation's durability policy and retain ownership for exact-row readback.
     pub async fn append_oplog(
         &self,
@@ -110,7 +149,19 @@ impl IndexManager {
         op_type: &str,
         payload: serde_json::Value,
     ) -> Result<OpLogAppendReceipt> {
-        self.append_oplog_owned(tenant_id, op_type, payload, None, None, false)
+        self.append_oplog_owned(tenant_id, op_type, payload, None, None)
+            .await
+    }
+
+    /// Append to the same index incarnation a caller already inspected.
+    pub async fn append_oplog_at_epoch(
+        &self,
+        tenant_id: &str,
+        op_type: &str,
+        payload: serde_json::Value,
+        observed: publication::PublicationEpoch,
+    ) -> Result<OpLogAppendReceipt> {
+        self.append_oplog_owned(tenant_id, op_type, payload, None, Some(observed))
             .await
     }
 
@@ -123,7 +174,7 @@ impl IndexManager {
         payload: serde_json::Value,
         replay: Option<&OpLogEntry>,
     ) -> Result<OpLogAppendReceipt> {
-        self.append_oplog_owned(tenant_id, op_type, payload, Some(task), replay, true)
+        self.append_oplog_owned(tenant_id, op_type, payload, Some((task, replay)), None)
             .await
     }
 
@@ -132,13 +183,17 @@ impl IndexManager {
         tenant_id: &str,
         op_type: &str,
         mut payload: serde_json::Value,
-        task: Option<&str>,
-        replay: Option<&OpLogEntry>,
-        deferred: bool,
+        ha_task: Option<(&str, Option<&OpLogEntry>)>,
+        observed: Option<publication::PublicationEpoch>,
     ) -> Result<OpLogAppendReceipt> {
+        let deferred = ha_task.is_some();
+        let (task, replay) = ha_task.map_or((None, None), |(task, replay)| (Some(task), replay));
         let target = publication::PublicationTarget::new(tenant_id)?;
-        let observed = publication::capture_publication_epoch(&self.base_path, &target)
-            .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
+        let observed = match observed {
+            Some(epoch) => epoch,
+            None => publication::capture_publication_epoch(&self.base_path, &target)
+                .map_err(|error| Self::admission_epoch_error(tenant_id, error))?,
+        };
         let oplog = {
             let _admission = self.admit_oplog_generation(&target, observed)?;
             self.get_or_create_oplog_result(tenant_id)?
@@ -207,7 +262,7 @@ impl IndexManager {
             oplog.append(op_type, payload, durability)?
         };
         if immediately_committed && !deferred {
-            permit.advance_committed_seq(sequence)?;
+            permit.advance_committed_seq(sequence, std::iter::once(sequence))?;
         }
         if !deferred {
             permit.mark_safe();

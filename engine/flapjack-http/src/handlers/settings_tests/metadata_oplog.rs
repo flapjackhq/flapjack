@@ -378,7 +378,6 @@ async fn metadata_oplog_resource_clear_requires_durable_parent_sync() {
     .await;
 }
 
-#[cfg(feature = "fault-injection")]
 async fn delete_metadata_resource(
     state: Arc<AppState>,
     tenant_id: &str,
@@ -405,6 +404,37 @@ async fn delete_metadata_resource(
     .unwrap()
 }
 
+async fn assert_published_relevance_delete(
+    state: &AppState,
+    response: axum::http::Response<Body>,
+    resource: &str,
+) {
+    assert_eq!(response.status(), StatusCode::OK, "{resource}");
+    let body = crate::test_helpers::body_json(response).await;
+    let task_id = body["taskID"].as_i64().expect("numeric taskID");
+    let timestamp = if resource == "rules" {
+        "updatedAt"
+    } else {
+        "deletedAt"
+    };
+    assert!(chrono::DateTime::parse_from_rfc3339(body[timestamp].as_str().unwrap()).is_ok());
+    let task = state.manager.get_task(&task_id.to_string()).unwrap();
+    assert_eq!(task.status, flapjack::types::TaskStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn existing_index_missing_relevance_delete_returns_published_task() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let tenant_id = "metadata_existing_index_missing_resource";
+    state.manager.create_tenant(tenant_id).unwrap();
+
+    for resource in ["rules", "synonyms"] {
+        let response = delete_metadata_resource(Arc::clone(&state), tenant_id, resource).await;
+        assert_published_relevance_delete(&state, response, resource).await;
+    }
+}
+
 #[cfg(feature = "fault-injection")]
 async fn seed_delete_retry_resource(state: &Arc<AppState>, tenant_id: &str, resource: &str) {
     let app = replica_sync_router_with_synonyms_rules(Arc::clone(state));
@@ -421,20 +451,6 @@ async fn seed_delete_retry_resource(state: &Arc<AppState>, tenant_id: &str, reso
     .await
     .status()
     .is_success());
-}
-
-#[cfg(feature = "fault-injection")]
-async fn assert_delete_not_found_response(retry: axum::http::Response<Body>, resource: &str) {
-    let json = crate::test_helpers::body_json(retry).await;
-    let kind = if resource == "rules" {
-        "Rule"
-    } else {
-        "Synonym"
-    };
-    assert_eq!(
-        json,
-        serde_json::json!({"message": format!("{kind} retry-item not found"), "status": 404})
-    );
 }
 
 #[cfg(feature = "fault-injection")]
@@ -489,8 +505,7 @@ async fn assert_delete_retry_publication(
     let retry = delete_metadata_resource(Arc::clone(&reopened), tenant_id, resource).await;
     match fault {
         MetadataOplogFault::BeforeRowSync => {
-            assert_eq!(retry.status(), StatusCode::NOT_FOUND);
-            assert_delete_not_found_response(retry, resource).await;
+            assert_published_relevance_delete(&reopened, retry, resource).await;
             assert_eq!(oplog.committed_seq().unwrap(), Some(prior_seq + 1));
         }
         MetadataOplogFault::BeforeWatermark => {
@@ -586,16 +601,17 @@ async fn metadata_oplog_shared_delete_publication_applies_physical_index_policy(
         delete_resource_item_and_publish::<RuleStore>(&state, absent_tenant, "missing-rule")
             .await
             .unwrap();
-    assert!(!removed);
+    assert!(removed.is_none());
     assert!(!tmp.path().join(absent_tenant).exists());
 
     let physical_tenant = "metadata_shared_delete_physical";
     state.manager.create_tenant(physical_tenant).unwrap();
-    let removed =
+    let accepted =
         delete_resource_item_and_publish::<RuleStore>(&state, physical_tenant, "missing-rule")
             .await
             .unwrap();
-    assert!(!removed);
+    assert!(accepted.is_some());
+    drop(accepted);
 
     let oplog = state.manager.get_oplog(physical_tenant).unwrap();
     assert_eq!(oplog.current_seq(), 1);
@@ -606,5 +622,37 @@ async fn metadata_oplog_shared_delete_publication_applies_physical_index_policy(
     assert_eq!(
         rows[0].payload,
         serde_json::json!({"objectID": "missing-rule"})
+    );
+}
+
+#[tokio::test]
+async fn metadata_delete_append_cannot_recreate_erased_index() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let tenant_id = "metadata_delete_race".to_string();
+    state.manager.create_tenant(&tenant_id).unwrap();
+    let admitted_epoch = state.manager.observe_index_epoch(&tenant_id).unwrap();
+    assert!(crate::handlers::replicas::has_physical_index_data(
+        &state, &tenant_id
+    ));
+
+    state.manager.delete_tenant(&tenant_id).await.unwrap();
+
+    let result = state
+        .manager
+        .append_oplog_at_epoch(
+            &tenant_id,
+            "delete_rule",
+            serde_json::json!({"objectID":"absent"}),
+            admitted_epoch,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "an old resource delete cannot append after index deletion"
+    );
+    assert!(
+        !tmp.path().join(&tenant_id).exists(),
+        "resource delete recreated the index path"
     );
 }
