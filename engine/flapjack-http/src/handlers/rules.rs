@@ -141,12 +141,6 @@ pub async fn delete_rule(
     if state.manager.ha_log().is_some() {
         validate_index_http(&index_name)?;
         crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-        if load_existing_store::<RuleStore>(&state.manager, &index_name)
-            .map_err(HandlerError::internal)?
-            .is_none_or(|store| store.get(&object_id).is_none())
-        {
-            return Err(HandlerError::not_found("rule not found"));
-        }
         return crate::ha_log::metadata_write(
             &state,
             &index_name,
@@ -156,16 +150,17 @@ pub async fn delete_rule(
         .await;
     }
     validate_index_http(&index_name)?;
-    let removed = delete_resource_item_and_publish::<RuleStore>(&state, &index_name, &object_id)
-        .await
-        .map_err(HandlerError::internal)?;
-
-    if !removed {
+    // The append receipt retains this generation until its task is registered.
+    let Some(_publication) =
+        delete_resource_item_and_publish::<RuleStore>(&state, &index_name, &object_id)
+            .await
+            .map_err(HandlerError::internal)?
+    else {
         return Err(HandlerError::not_found(format!(
             "Rule {} not found",
             object_id
         )));
-    }
+    };
 
     let task = state
         .manager
@@ -173,7 +168,7 @@ pub async fn delete_rule(
         .map_err(HandlerError::internal)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
-        "deletedAt": chrono::Utc::now().to_rfc3339()
+        "updatedAt": chrono::Utc::now().to_rfc3339()
     })))
 }
 

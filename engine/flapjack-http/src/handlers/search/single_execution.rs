@@ -55,12 +55,34 @@ pub(super) async fn search_single_with_secured_hits_per_page_cap(
     let (effective_index, experiment_ctx) =
         resolve_experiment_context(&state, &index_name, &mut req, &assignment_query_id);
 
+    if req.hide_unretrievable
+        && experiment_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.interleaving_variant_index.is_some())
+    {
+        return Err(FlapjackError::InvalidQuery(
+            "Hidden attributes are unavailable with interleaving".into(),
+        ));
+    }
+    let index_settings = if req.hide_unretrievable {
+        state.manager.try_get_settings(&effective_index)?
+    } else {
+        state.manager.get_settings(&effective_index)
+    };
+    if req.forced_filter.is_some() {
+        reject_forced_non_keyword(&state, &effective_index, &req)?;
+        if let Some(variant) = experiment_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.interleaving_variant_index.as_deref())
+        {
+            reject_forced_non_keyword(&state, variant, &req)?;
+        }
+    }
     let (query_vector, hybrid_params) =
         resolve_hybrid_search_inputs(&state, &effective_index, &req).await;
     let dictionary_application_id = dictionary_application_id
         .unwrap_or_else(|| flapjack::dictionaries::DEFAULT_DICTIONARY_APPLICATION_ID.to_string());
 
-    let index_settings = state.manager.get_settings(&effective_index);
     let personalization_ctx =
         resolve_personalization_context(&state, &req, index_settings.as_deref()).await;
 
@@ -94,9 +116,16 @@ fn prepare_search_params(
     req: &mut SearchRequest,
     has_personalization: bool,
 ) -> Result<PreparedSearchParams, FlapjackError> {
-    let filter = req.build_combined_filter()?;
+    let filter = crate::handlers::restrictions::and_forced(
+        req.build_combined_filter()?,
+        req.forced_filter.as_ref(),
+    );
     let sort = resolve_search_sort(req)?;
-    let loaded_settings = state.manager.get_settings(effective_index);
+    let loaded_settings = if req.hide_unretrievable {
+        state.manager.try_get_settings(effective_index)?
+    } else {
+        state.manager.get_settings(effective_index)
+    };
     if req.hits_per_page.is_none() {
         req.hits_per_page = loaded_settings
             .as_ref()
@@ -315,6 +344,33 @@ fn record_query_checkpoint() -> Result<(), FlapjackError> {
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// Resolve the same physical/virtual settings as execution, before any embedding call.
+pub(in crate::handlers) fn reject_forced_non_keyword(
+    state: &Arc<AppState>,
+    index: &str,
+    req: &SearchRequest,
+) -> Result<(), FlapjackError> {
+    let target = resolve_search_target(state, index);
+    let settings = target
+        .settings_override
+        .or_else(|| {
+            state
+                .manager
+                .get_settings(&target.data_index)
+                .map(|s| (*s).clone())
+        })
+        .unwrap_or_default();
+    if req.hybrid.is_some()
+        || super::request::resolve_search_mode(&req.mode, &settings)
+            != flapjack::index::settings::IndexMode::KeywordSearch
+    {
+        return Err(FlapjackError::InvalidQuery(
+            "Forced filters require keyword search".into(),
+        ));
     }
     Ok(())
 }

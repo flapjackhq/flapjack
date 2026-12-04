@@ -1267,6 +1267,8 @@ impl super::IndexManager {
                 seq_window: RecoverySeqWindow {
                     committed_seq: baseline,
                     final_seq: watermark,
+                    #[cfg(feature = "s3-snapshots")]
+                    row_count: delta.len(),
                 },
                 settings: settings.as_ref(),
             },

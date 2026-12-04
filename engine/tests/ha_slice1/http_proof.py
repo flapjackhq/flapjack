@@ -441,7 +441,11 @@ class Proof(unittest.TestCase):
             def archived(name):
                 return tar.extractfile(next(n for n in tar.getnames() if n.removeprefix("./") == name)).read()
             note = json.loads(archived("ha-snapshot.json"))
-            self.assertEqual(int(archived("committed_seq")), note["cursor"]["source_seq"])
+            # The confirmed replay cursor C may trail captured contents X.
+            # Both exact positions still have to match the snapshot response.
+            self.assertEqual(int(archived("committed_seq")), snap["contents_seq"])
+            self.assertEqual(note["cursor"]["source_seq"], snap["source_seq"])
+            self.assertGreaterEqual(snap["contents_seq"], snap["source_seq"])
             self.assertEqual(note["cursor"]["slot"], snap["log_number"])
         shutil.rmtree(self.root / "data")
         restore_start = time.perf_counter()

@@ -13,6 +13,33 @@ impl super::IndexManager {
         Some(self.base_path.join(tenant_id))
     }
 
+    /// Fallible policy read: only an absent file means no configured settings.
+    /// Restricted reads must never interpret corrupt or unreadable policy as absence.
+    pub fn try_get_settings(&self, tenant_id: &str) -> Result<Option<Arc<IndexSettings>>> {
+        validate_index_name(tenant_id)?;
+        let path = self.base_path.join(tenant_id).join(SETTINGS_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let unavailable =
+            |error| FlapjackError::Config(format!("Cannot read index settings: {error}"));
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_log().is_some() {
+            return self
+                .ha_replica_read_settings(tenant_id)
+                .map_err(unavailable)?
+                .map(|settings| Some(Arc::new(settings)))
+                .ok_or_else(|| {
+                    FlapjackError::Config("Index settings disappeared during policy read".into())
+                });
+        }
+        IndexSettings::load(&path)
+            .map(|settings| Some(Arc::new(settings)))
+            .map_err(unavailable)
+    }
+
     pub fn get_settings(&self, tenant_id: &str) -> Option<Arc<IndexSettings>> {
         // HA metadata is published through atomic files. A cold reader must
         // not reinsert an old snapshot after the writer's invalidation. Reads

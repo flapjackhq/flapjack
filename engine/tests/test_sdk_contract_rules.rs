@@ -170,9 +170,9 @@ async fn get_missing_rule_returns_404() {
 
 // ── Rules: Delete rule ───────────────────────────────────────────────────────
 
-/// DELETE /1/indexes/{index}/rules/{objectID} — delete rule — must return { taskID, deletedAt }.
+/// DELETE /1/indexes/{index}/rules/{objectID} — delete rule — must return { taskID, updatedAt }.
 #[tokio::test]
-async fn delete_rule_returns_task_id_and_deleted_at() {
+async fn delete_rule_returns_task_id_and_updated_at() {
     let (app, _tmp) = common::build_test_app_for_local_requests(Some(ADMIN_KEY));
 
     // Seed data so index exists
@@ -185,7 +185,7 @@ async fn delete_rule_returns_task_id_and_deleted_at() {
     .await;
 
     // Save a rule first
-    common::send_json(
+    let (status, saved) = common::send_json(
         &app,
         Method::PUT,
         "/1/indexes/rules-del-test/rules/to-delete",
@@ -193,6 +193,8 @@ async fn delete_rule_returns_task_id_and_deleted_at() {
         Some(json!({ "objectID": "to-delete", "enabled": true, "consequence": { "params": {} } })),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "unexpected save status: {saved}");
+    common::wait_for_task_local(&app, common::extract_task_id(&saved)).await;
 
     // Delete the rule
     let (status, body) = common::send_json(
@@ -206,8 +208,12 @@ async fn delete_rule_returns_task_id_and_deleted_at() {
 
     assert_eq!(status, StatusCode::OK, "unexpected status: {body}");
 
-    // Must have taskID + deletedAt (uses shared helper for DRY + snake_case rejection)
-    common::assert_write_task_envelope(&body, "deletedAt");
+    // Must have taskID + updatedAt (uses shared helper for DRY + snake_case rejection)
+    common::assert_write_task_envelope(&body, "updatedAt");
+    assert!(
+        body.get("deletedAt").is_none(),
+        "unexpected deletedAt: {body}"
+    );
 }
 
 // ── Rules: Batch save rules ─────────────────────────────────────────────────

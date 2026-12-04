@@ -1416,7 +1416,7 @@
             append_test_row(&reopened, "next", AppendDurability::Synced).unwrap(),
             4
         );
-        assert_eq!(permit.advance_committed_seq(4).unwrap(), 4);
+        assert_eq!(permit.advance_committed_seq(4, std::iter::once(4)).unwrap(), 4);
         permit.mark_safe();
     }
 
@@ -1518,20 +1518,20 @@
         assert_eq!(oplog.committed_seq().unwrap(), None);
 
         let mut initial = oplog.acquire_finalization().await.unwrap();
-        assert!(initial.advance_committed_seq(1).is_err());
+        assert!(initial.advance_committed_seq(1, std::iter::once(1)).is_err());
         for sequence in 1..=5 {
             assert_eq!(
                 append_test_row(&oplog, "committed", AppendDurability::Synced).unwrap(),
                 sequence
             );
         }
-        initial.advance_committed_seq(5).unwrap();
+        initial.advance_committed_seq(5, std::iter::once(5)).unwrap();
         initial.mark_safe();
         drop(initial);
 
         for requested in [3, 5] {
             let mut permit = oplog.acquire_finalization().await.unwrap();
-            permit.advance_committed_seq(requested).unwrap();
+            permit.advance_committed_seq(requested, std::iter::once(requested)).unwrap();
             permit.mark_safe();
         }
 
@@ -1550,7 +1550,7 @@
         assert!(oplog.acquire_finalization().await.is_err());
 
         let mut recovery = oplog.acquire_recovery().unwrap();
-        assert!(recovery.advance_committed_seq(99).is_err());
+        assert!(recovery.advance_committed_seq(99, std::iter::once(99)).is_err());
         assert_eq!(oplog.committed_seq().unwrap(), None);
         recovery.mark_recovered().unwrap();
         drop(recovery);
@@ -1576,7 +1576,7 @@
         );
         assert!(reopened.acquire_finalization().await.is_err());
         let mut recovery = reopened.acquire_recovery().unwrap();
-        assert!(recovery.advance_committed_seq(1).is_err());
+        assert!(recovery.advance_committed_seq(1, std::iter::once(1)).is_err());
         assert!(recovery.mark_recovered().is_err());
         reopened.retract_from(1).unwrap();
         recovery.mark_recovered().unwrap();
@@ -1587,7 +1587,7 @@
             append_test_row(&reopened, "replacement", AppendDurability::Synced).unwrap(),
             1
         );
-        assert_eq!(ordinary.advance_committed_seq(1).unwrap(), 1);
+        assert_eq!(ordinary.advance_committed_seq(1, std::iter::once(1)).unwrap(), 1);
         ordinary.mark_safe();
     }
 
@@ -1621,4 +1621,334 @@
         std::fs::write(tenant_path.join(COMMITTED_SEQ_FILE), "corrupt").unwrap();
 
         assert!(OpLog::open(&tenant_path.join(OPLOG_DIR), "corrupt", "node1").is_err());
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    fn pipeline_ha_log(path: &Path, tenant: &str) -> std::sync::Arc<OpLog> {
+        let log = std::sync::Arc::new(OpLog::open(&path.join(OPLOG_DIR), tenant, "writer").unwrap());
+        // The same per-index binding used by registration, without changing
+        // process-wide environment in parallel tests.
+        log.enable_ha_append_checks().unwrap();
+        log
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    async fn pipeline_ha_append_refuses_after_unsafe_finalization() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "ha-append-guard");
+        drop(log.acquire_finalization().await.unwrap());
+        assert!(
+            log.append_batch_for_task(
+                "must-not-append",
+                &[("delete".into(), serde_json::json!({"objectID":"new"}))]
+            )
+            .is_err(),
+            "HA append allocated a new row while durable recovery is required"
+        );
+        assert!(log.append_batch_for_task("empty-must-hold", &[]).is_err());
+        assert_eq!(log.current_seq(), 0);
+        assert!(log.read_since(0).unwrap().is_empty());
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[test]
+    fn pipeline_ha_failed_append_poison_is_sticky() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "ha-append-failure");
+        let fault = crate::index::write_queue::fail_next_finalization_for_test(
+            "ha-append-failure", crate::index::write_queue::FinalizationFaultPoint::DuringOplogAppendAfterPartialDurableWrite);
+        assert!(log
+            .append_batch_for_task(
+                "uncertain",
+                &[("delete".into(), serde_json::json!({"objectID":"first"}))]
+            )
+            .is_err());
+        assert!(fault.was_triggered());
+        drop(fault);
+        assert!(
+            log.append_batch_for_task(
+                "later",
+                &[("delete".into(), serde_json::json!({"objectID":"second"}))]
+            )
+            .is_err(),
+            "HA appended after an uncertain task-tagged append"
+        );
+        let rows = log.read_since(0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload["objectID"], "first");
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    async fn pipeline_ha_committed_gap_is_refused_and_holds() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "ha-committed-gap");
+        let permit = log.acquire_finalization().await.unwrap();
+        log.append_batch_for_task(
+            "rows",
+            &[
+                ("delete".into(), serde_json::json!({"objectID":"one"})),
+                ("delete".into(), serde_json::json!({"objectID":"two"})),
+                ("delete".into(), serde_json::json!({"objectID":"three"})),
+            ],
+        )
+        .unwrap();
+        {
+            let segment = log.segment.lock().unwrap();
+            let rows = std::fs::read_to_string(&segment.path).unwrap();
+            let kept = rows
+                .lines()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, line)| format!("{line}\n"))
+                .collect::<String>();
+            std::fs::write(&segment.path, kept).unwrap();
+        }
+        assert!(
+            permit
+                .advance_committed_seq(3, log.read_since(0).unwrap().iter().map(|row| row.seq))
+                .is_err(),
+            "HA certified a gap in the rows being applied"
+        );
+        assert_eq!(log.committed_seq().unwrap(), None);
+        drop(permit);
+        assert!(log.acquire_finalization().await.is_err());
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    fn pipeline_task_rows(task: i64, ids: &[&str]) -> Vec<OpLogOperation> {
+        ids.iter()
+            .enumerate()
+            .map(|(ordinal, id)| {
+                let mut payload = serde_json::json!({"objectID":id});
+                crate::index::ha_log::task_numbers::TaskFrame {
+                    number: task,
+                    ordinal,
+                    total: ids.len(),
+                    eligible: true,
+                }
+                .insert(&mut payload)
+                .unwrap();
+                OpLogOperation::local("delete", payload)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    async fn pipeline_ha_group_syncs_once_preserves_tasks_and_rotates_after_group() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "group-order");
+        log.set_segment_max_bytes_for_test(1);
+        let mut permit = log.acquire_finalization().await.unwrap();
+        let groups = log
+            .append_task_group(vec![
+                ("first".into(), pipeline_task_rows(7001, &["a", "b"])),
+                ("empty".into(), vec![]),
+                ("last".into(), pipeline_task_rows(7002, &["c"])),
+            ])
+            .unwrap();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|r| r.iter().map(|r| r.seq).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            vec![vec![1, 2], vec![], vec![3]]
+        );
+        assert_eq!(
+            log.row_syncs.load(Ordering::Relaxed),
+            1,
+            "one row-data fsync for the whole group"
+        );
+        let rows = log.read_since(0).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| payload_task_id(&r.payload).unwrap())
+                .collect::<Vec<_>>(),
+            vec!["first", "first", "last"]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| replication_origin_seq(&r.payload).unwrap().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            crate::index::ha_log::task_numbers::max_number(&rows).unwrap(),
+            7002
+        );
+        let segment1 = root.path().join(OPLOG_DIR).join("segment_0001.jsonl");
+        let segment2 = root.path().join(OPLOG_DIR).join("segment_0002.jsonl");
+        assert_eq!(
+            std::fs::read_to_string(segment1).unwrap().lines().count(),
+            3
+        );
+        assert_eq!(std::fs::metadata(segment2).unwrap().len(), 0);
+        assert_eq!(log.current_seq(), 3);
+        assert_eq!(log.ha_upload_ceiling(), 0);
+        assert!(log
+            .read_committed_bounded(0, usize::MAX)
+            .unwrap()
+            .is_empty());
+        permit.advance_committed_seq(2, [1, 2]).unwrap();
+        assert_eq!(log.ha_upload_ceiling(), 2);
+        assert_eq!(
+            log.read_committed_bounded(0, usize::MAX)
+                .unwrap()
+                .iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        permit.advance_committed_seq(3, [3]).unwrap();
+        assert_eq!(log.ha_upload_ceiling(), 3);
+        permit.mark_safe();
+        drop(permit);
+        drop(log);
+        let reopened = pipeline_ha_log(root.path(), "group-order");
+        assert_eq!(reopened.ha_upload_ceiling(), 3);
+        assert!(reopened.raise_ha_upload_ceiling(4).is_err());
+        assert_eq!(reopened.ha_upload_ceiling(), 3);
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[test]
+    fn pipeline_ha_partial_group_stays_active_and_cannot_publish_or_append_again() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "group-partial");
+        log.set_segment_max_bytes_for_test(1);
+        let invalid = OpLogOperation::replicated(
+            "delete",
+            serde_json::json!({"objectID":"conflict","_flapjack_origin_seq":9}),
+            OpLogOrigin::new(1, "source").with_origin_seq(8),
+        );
+        assert!(log
+            .append_task_group(vec![
+                ("prefix".into(), pipeline_task_rows(7001, &["first"])),
+                ("bad".into(), vec![invalid]),
+                ("later".into(), pipeline_task_rows(7003, &["never"]))
+            ])
+            .is_err());
+        assert_eq!(log.current_seq(), 0);
+        assert_eq!(log.ha_upload_ceiling(), 0);
+        assert_eq!(log.row_syncs.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            log.segment.lock().unwrap().id,
+            1,
+            "rotation must wait for whole-group sync"
+        );
+        assert!(log
+            .read_committed_bounded(0, usize::MAX)
+            .unwrap()
+            .is_empty());
+        let rows = log.read_since(0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload["objectID"], "first");
+        assert!(log
+            .append_task_group(vec![("retry".into(), pipeline_task_rows(7004, &["never"]))])
+            .is_err());
+        assert_eq!(log.read_since(0).unwrap().len(), 1);
+        {
+            let mut recovery = log.acquire_recovery().unwrap();
+            assert!(
+                recovery.mark_recovered().is_err(),
+                "an untracked failed append prefix was certified without reopening and rescanning"
+            );
+        }
+        drop(log);
+        let reopened = pipeline_ha_log(root.path(), "group-partial");
+        assert_eq!(reopened.current_seq(), 1);
+        assert!(reopened
+            .append_task_group(vec![(
+                "after-restart".into(),
+                pipeline_task_rows(7005, &["never"])
+            )])
+            .is_err());
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[test]
+    fn pipeline_ha_empty_group_allocates_no_rows_and_does_not_sync_or_rotate() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "group-empty");
+        log.set_segment_max_bytes_for_test(1);
+        let groups = log
+            .append_task_group(vec![("a".into(), vec![]), ("b".into(), vec![])])
+            .unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(Vec::is_empty));
+        assert_eq!(log.current_seq(), 0);
+        assert_eq!(log.row_syncs.load(Ordering::Relaxed), 0);
+        assert_eq!(log.segment.lock().unwrap().id, 1);
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    async fn pipeline_ha_recovery_raises_ceiling_only_after_recovered_tail_is_certified() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "group-recovery");
+        log.append_task_group(vec![(
+            "before-crash".into(),
+            pipeline_task_rows(7001, &["a", "b"]),
+        )])
+        .unwrap();
+        drop(log);
+        let log = pipeline_ha_log(root.path(), "group-recovery");
+        assert_eq!(log.current_seq(), 2);
+        assert_eq!(log.ha_upload_ceiling(), 0);
+        assert!(log.acquire_finalization().await.is_err());
+        let mut recovery = log.acquire_recovery().unwrap();
+        assert!(recovery.mark_recovered().is_err());
+        let rows = log.read_recovery_bounded(0, usize::MAX).unwrap();
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
+        write_committed_seq(root.path(), 2).unwrap();
+        recovery.mark_recovered().unwrap();
+        drop(recovery);
+        assert_eq!(log.ha_upload_ceiling(), 2);
+        let mut permit = log.acquire_finalization().await.unwrap();
+        log.append_task_group(vec![(
+            "after-recovery".into(),
+            pipeline_task_rows(7002, &["c"]),
+        )])
+        .unwrap();
+        permit.advance_committed_seq(3, [3]).unwrap();
+        permit.mark_safe();
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[test]
+    fn pipeline_ha_reader_never_crosses_ceiling_during_watermark_publication() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "ceiling-window");
+        log.append_task_group(vec![("waiting".into(), pipeline_task_rows(7001, &["a"]))])
+            .unwrap();
+        // Pause at the exact state after the durable watermark rename and
+        // before its in-memory upload-frontier publication.
+        write_committed_seq(root.path(), 1).unwrap();
+        assert_eq!(log.ha_upload_ceiling(), 0);
+        assert!(
+            log.read_committed_bounded(0, usize::MAX)
+                .unwrap()
+                .is_empty(),
+            "uploader read above its published ceiling"
+        );
+        log.raise_ha_upload_ceiling(1).unwrap();
+        assert_eq!(log.read_committed_bounded(0, usize::MAX).unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    async fn pipeline_ha_rejected_commit_bound_holds_before_the_permit_is_dropped() {
+        let root = TempDir::new().unwrap();
+        let log = pipeline_ha_log(root.path(), "commit-bound");
+        let permit = log.acquire_finalization().await.unwrap();
+        assert!(permit.advance_committed_seq(1, [1]).is_err());
+        assert!(
+            log.append_task_group(vec![("must-hold".into(), pipeline_task_rows(7001, &["a"]))])
+                .is_err(),
+            "invalid HA watermark did not hold appends immediately"
+        );
+        assert_eq!(log.current_seq(), 0);
+        assert_eq!(log.ha_upload_ceiling(), 0);
     }

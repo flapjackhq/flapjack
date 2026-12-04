@@ -61,6 +61,7 @@ impl SearchInvocation<'_> {
                 &flapjack::index::SearchOptions {
                     geo: Some(&self.params.geo_params),
                     filter: self.params.filter.as_ref(),
+                    forced_filter: self.req.forced_filter.as_ref(),
                     sort: self.params.sort.as_ref(),
                     limit,
                     offset,

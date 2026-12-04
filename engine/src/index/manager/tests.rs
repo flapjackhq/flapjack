@@ -4701,6 +4701,8 @@ async fn recovery_phase_helpers_are_callable() {
                 seq_window: super::recovery::RecoverySeqWindow {
                     committed_seq: 0,
                     final_seq: ops.last().map(|entry| entry.seq).unwrap_or(0),
+                    #[cfg(feature = "s3-snapshots")]
+                    row_count: ops.len(),
                 },
                 settings: settings.as_ref(),
             },

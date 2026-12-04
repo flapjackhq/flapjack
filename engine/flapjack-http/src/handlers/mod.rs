@@ -45,6 +45,7 @@ pub mod readiness;
 pub mod recommend;
 pub mod recommend_rules;
 pub mod replicas;
+pub(crate) mod restrictions;
 pub mod rules;
 pub mod search;
 pub mod security_sources;

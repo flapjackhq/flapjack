@@ -342,6 +342,7 @@ pub(super) fn finalize_committed_batch(
         finalization_permit,
         context.tenant_id,
         committed_watermark,
+        prepared_ops,
     )?;
     super::observe_write_queue_phase(
         super::PHASE_OPLOG_COMMIT_STATE_PERSISTENCE,
@@ -534,6 +535,7 @@ fn persist_oplog_commit_state(
     finalization_permit: Option<&crate::index::oplog::OpLogFinalizationPermit>,
     tenant_id: &str,
     committed_watermark: Option<u64>,
+    prepared_ops: &[PreparedWriteOperation],
 ) -> crate::error::Result<()> {
     let Some(committed_seq) = committed_watermark else {
         return Ok(());
@@ -548,7 +550,12 @@ fn persist_oplog_commit_state(
             "committed receipts for tenant {tenant_id} have no finalization permit"
         ))
     })?;
-    permit.advance_committed_seq(committed_seq)?;
+    permit.advance_committed_seq(
+        committed_seq,
+        prepared_ops
+            .iter()
+            .flat_map(|prepared| prepared.oplog_receipts.iter().map(|receipt| receipt.seq)),
+    )?;
     #[cfg(any(test, feature = "fault-injection"))]
     inject_finalization_fault(
         tenant_id,

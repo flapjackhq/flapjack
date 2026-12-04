@@ -292,6 +292,7 @@ pub(super) fn execute_ranked_search(
         context.query_text,
         context.max_values_per_facet,
         RuleEffectsContext {
+            forced_filter: context.opts.forced_filter,
             geo: geo.as_ref(),
             counts: count_rules.then_some(RuleCountContext {
                 queries: &query_counts,

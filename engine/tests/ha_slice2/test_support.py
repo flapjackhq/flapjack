@@ -132,6 +132,49 @@ print('bounded-backtrace')
                     try:os.kill(int(pid_file.read_text()),signal.SIGKILL)
                     except ProcessLookupError:pass
 
+    def test_split_prefix_waits_for_an_observed_first_object_row(self):
+        from types import SimpleNamespace
+        from task_cases import TaskCases
+        class PrefixObserved(Exception):
+            pass
+        class ReadyEvent:
+            def __init__(self): self.released=False
+            def wait(self, timeout): return True
+            def set(self): self.released=True
+        class Fixture(TaskCases, unittest.TestCase):
+            def runTest(self): pass
+        # The HTTP batch collector drains a HashMap, so requested row-0 may
+        # belong to the deliberately held second log object.
+        for first_id in ('row-199', 'row-0'):
+            with self.subTest(first_id=first_id):
+                fixture=Fixture()
+                fixture.proxy=Mock()
+                writer,follower=Mock(),Mock()
+                fixture.engine=Mock(side_effect=[writer,follower])
+                fixture.store=SimpleNamespace(request=Mock(return_value=(200,b'',{})))
+                entered,release=ReadyEvent(),ReadyEvent()
+                def batch(engine,documents):
+                    self.assertIs(engine,writer)
+                    self.assertEqual(len(documents),200)
+                    first=next(row for row in documents if row['objectID']==first_id)
+                    fixture.store.request('/log/1','PUT',json.dumps({'record_type':'batch','entries':[
+                        {'payload':{'objectID':first_id,'body':first,
+                                    '_flapjack_ha_task':{'ordinal':0,'number':42}}}]}))
+                    fixture.store.request('/log/2','PUT',json.dumps({'record_type':'batch','entries':[
+                        {'payload':{'_flapjack_ha_task':{'ordinal':1,'number':42}}}]}))
+                    return 503,b'not confirmed',{}
+                def wait_document(engine,object_id,expected):
+                    self.assertIs(engine,follower)
+                    self.assertEqual(object_id,first_id,
+                                     'must observe a row actually present in the persisted prefix')
+                    self.assertEqual(expected,{'objectID':first_id,'padding':'x'*45000})
+                    raise PrefixObserved()
+                fixture.batch=batch;fixture.wait_document=wait_document
+                with patch('task_cases.threading.Event',side_effect=[entered,release]):
+                    with self.assertRaises(PrefixObserved):
+                        fixture.test_ha_task_split_across_log_objects_is_not_published_from_a_prefix()
+                self.assertTrue(release.released)
+
     def test_failed_capture_preserves_original_prefix_assertion_and_releases_put(self):
         import contextlib, io
         from types import SimpleNamespace
@@ -157,6 +200,9 @@ print('bounded-backtrace')
         def batch(engine,documents):
             self.assertIs(engine,writer)
             self.assertEqual(len(documents),200)
+            fixture.store.request('/log/1','PUT',json.dumps({'record_type':'batch','entries':[
+                {'payload':{'objectID':'row-0','body':documents[0],
+                            '_flapjack_ha_task':{'ordinal':0,'number':42}}}]}))
             fixture.store.request('/log/2','PUT',json.dumps({'record_type':'batch','entries':[
                 {'payload':{'_flapjack_ha_task':{'ordinal':1,'number':42}}}]}))
             return 503,b'not confirmed',{}
