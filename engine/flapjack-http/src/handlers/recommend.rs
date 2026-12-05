@@ -507,6 +507,11 @@ fn prepare_recommendations<'a>(
 
     let mut prepared = Vec::with_capacity(requests.len());
     for request in requests {
+        if state.manager.ha_log().is_some() {
+            // Preserve a held primary/view refusal before any cache replay or
+            // model-specific missing-index fallback can answer successfully.
+            state.manager.ha_replica_primary(&request.index_name)?;
+        }
         let target_index = resolve_recommend_data_index(state, &request.index_name);
         // Event storage can outlive an index. Resolve analytics-backed models
         // through the live index owner so deleted targets cannot return stale
@@ -980,17 +985,24 @@ async fn dispatch_looking_similar(
     let index_name = index_name.to_string();
     let seed_id = req.object_id.clone().unwrap_or_default();
     let hits = tokio::task::spawn_blocking(move || {
-        looking_similar::compute_looking_similar(
+        let result = looking_similar::compute_looking_similar(
             &state.manager,
             &index_name,
             &seed_id,
             threshold,
             max_recs,
-        )
+        );
+        if result.is_err() && state.manager.ha_log().is_some() {
+            // A hold can race admission and become a string in the compute
+            // helper. Re-observe typed health before mapping other errors.
+            state.manager.ha_replica_primary(&index_name)?;
+        }
+        result.map_err(FlapjackError::InvalidQuery)
     })
     .await
-    .map_err(|error| FlapjackError::InvalidQuery(format!("spawn_blocking join error: {error}")))?
-    .map_err(FlapjackError::InvalidQuery)?;
+    .map_err(|error| {
+        FlapjackError::InvalidQuery(format!("spawn_blocking join error: {error}"))
+    })??;
 
     Ok(hits
         .into_iter()

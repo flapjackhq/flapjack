@@ -21,8 +21,10 @@ pub(crate) async fn scope_guard(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
         )
-        || crate::auth::route_policy(request.method(), request.uri().path()).effect
-            == crate::auth::RouteEffect::Read
+        || matches!(
+            crate::auth::route_policy(request.method(), request.uri().path()).effect,
+            crate::auth::RouteEffect::Read | crate::auth::RouteEffect::FenceControl
+        )
     {
         return next.run(request).await;
     }
@@ -116,7 +118,23 @@ fn invalid(message: impl Into<String>) -> FlapjackError {
 /// Check write eligibility before a handler creates or loads a tenant. Generic
 /// manager reopening remains usable for reads and maintenance outside this map.
 pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Result<()> {
+    check_document_index(manager, tenant)
+        .map_err(|error| FlapjackError::WriteNotAdmitted(Box::new(error)))
+}
+
+/// Recheck eligibility without claiming the request has no task. Background
+/// settings work already owns its client task when it reaches this boundary.
+pub(crate) fn check_document_index(manager: &IndexManager, tenant: &str) -> Result<()> {
     if let Some(log) = manager.ha_log() {
+        // A known held generation must refuse before interpreting its damaged
+        // settings as a permanent client error. Healthy copies still take the
+        // same replica and policy checks below.
+        if log.contains_index(tenant) {
+            log.admit(tenant).map_err(|error| match error {
+                FlapjackError::WriteAckTimeout => FlapjackError::IndexPaused(tenant.to_owned()),
+                other => other,
+            })?;
+        }
         if manager.ha_replica_primary(tenant)?.is_some() {
             return Err(FlapjackError::InvalidQuery(
                 "HA replicas are read-only; write to the primary index".into(),
@@ -127,13 +145,6 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
                 "HA writes are not configured for this index".into(),
             ));
         }
-        // Membership is permission; readiness/leadership is transient. A
-        // superseded writer must refuse without making the client's failure
-        // permanent or opening a new local tenant.
-        log.admit(tenant).map_err(|error| match error {
-            FlapjackError::WriteAckTimeout => FlapjackError::IndexPaused(tenant.to_owned()),
-            other => other,
-        })?;
         // A previous failed worker may have left durable admission for startup
         // replay. Its synchronous writer acquisition can fail before a task is
         // allocated, so apply the same HA retry contract at this boundary.
@@ -149,71 +160,28 @@ pub(crate) fn admit_document_index(manager: &IndexManager, tenant: &str) -> Resu
     Ok(())
 }
 
-/// Derived standard views are rebuilt from their primary's complete logged settings.
-/// An unfinished ordinary settings operation cannot cross into HA startup.
-pub(crate) fn reject_replica_configuration(manager: &IndexManager) -> Result<()> {
-    for record in manager.settings_task_records()? {
-        if matches!(
-            record.task.status,
-            flapjack::TaskStatus::Enqueued | flapjack::TaskStatus::Processing
-        ) {
-            return Err(FlapjackError::InvalidDocument(format!(
-                "HA cannot reopen unfinished ordinary settings on index {}",
-                record.tenant
-            )));
-        }
-    }
-    let files = ha_settings_files(manager)?;
-    // Prune stale sidecars before validating children, independent of directory order.
-    for (name, settings) in &files {
-        if settings.primary.is_none() {
-            manager.reconcile_ha_replica_views(name)?;
-        }
-    }
-    for (name, settings) in files {
-        if settings.primary.is_some() && manager.base_path.join(&name).exists() {
-            manager.ha_replica_primary(&name)?.ok_or_else(|| {
-                FlapjackError::InvalidDocument(format!(
-                    "HA replica has no canonical primary: {name}"
-                ))
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn ha_settings_files(
-    manager: &IndexManager,
-) -> Result<Vec<(String, flapjack::index::settings::IndexSettings)>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&manager.base_path)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if flapjack::validate_index_name(&name).is_err() {
-            continue;
-        }
-        let file = entry.path().join("settings.json");
-        if file.is_file() {
-            files.push((name, flapjack::index::settings::IndexSettings::load(file)?));
-        }
-    }
-    Ok(files)
-}
+mod startup;
+pub(crate) use startup::{prepare_startup_families, reject_pending_settings};
 
 /// Publish only completely restored trees. A crash during replay leaves the
 /// live index absent, so restart repeats recovery rather than uploading a
 /// partly replayed local oplog as if it were new primary writes.
 pub(crate) async fn restore_empty_indexes(
     manager: &Arc<IndexManager>,
-    config: &HaLogConfig,
+    config: &mut HaLogConfig,
 ) -> Result<()> {
-    for (tenant, identity) in &config.identities {
-        let index_config = config.startup_index_config(tenant)?;
-        flapjack::index::ha_log::quarantine_marked_indexes(&manager.base_path, &index_config)?;
-        restore_one_index(manager, &index_config, tenant, identity, None).await?;
+    for (tenant, identity) in config.identities.clone() {
+        let index_config = config.startup_index_config(&tenant)?;
+        let restored = async {
+            flapjack::index::ha_log::quarantine_marked_indexes(&manager.base_path, &index_config)?;
+            restore_one_index(manager, &index_config, &tenant, &identity, None).await
+        }
+        .await;
+        match restored {
+            Err(error @ FlapjackError::HaStorageUnavailable(_)) => return Err(error),
+            Err(error) => config.hold_startup_index(&tenant, error),
+            Ok(()) => (),
+        }
     }
     Ok(())
 }
@@ -246,7 +214,7 @@ async fn restore_one_index(
 ) -> Result<()> {
     for attempt in 0..3 {
         match restore_one_attempt(manager, config, tenant, identity, generation.clone()).await {
-            Err(FlapjackError::S3(error))
+            Err(FlapjackError::S3(error) | FlapjackError::HaStorageUnavailable(error))
                 if attempt < 2
                     && (error.contains("snapshot file GET HTTP 404")
                         || error.contains("listed snapshot note disappeared")
@@ -349,6 +317,8 @@ async fn restore_one_attempt(
         staged.create_tenant(tenant)?;
         snapshot_install_ms = install_started.elapsed().as_secs_f64() * 1000.0;
     }
+    // Validate snapshot settings even if there is no remaining log suffix.
+    config.prepare_replay_queue(&staged, tenant)?;
     let replay_started = std::time::Instant::now();
     let mut replayed_objects = 0;
     let mut replayed_entries = 0;
@@ -466,7 +436,9 @@ async fn read_restore_group(
             .read_replay_group(tenant, identity, cursor, leadership, first)
             .await
         {
-            Err(FlapjackError::S3(_)) if retries_left > 0 => {
+            Err(FlapjackError::S3(_) | FlapjackError::HaStorageUnavailable(_))
+                if retries_left > 0 =>
+            {
                 retries_left -= 1;
                 tracing::warn!(
                     tenant,
@@ -492,7 +464,9 @@ async fn read_restore_position(
     let mut retries_left = 2;
     loop {
         match config.next_log_object(tenant, identity, cursor).await {
-            Err(FlapjackError::S3(_)) if retries_left > 0 => {
+            Err(FlapjackError::S3(_) | FlapjackError::HaStorageUnavailable(_))
+                if retries_left > 0 =>
+            {
                 retries_left -= 1;
                 tracing::warn!(
                     tenant,
@@ -804,20 +778,44 @@ mod admission_tests {
         let context = log.index_context("docs").unwrap();
         context.fail("superseded during move-back");
         let loaded_before = state.manager.loaded_tenant_ids();
+        let tasks_before = state.manager.tenant_tasks_snapshot_for_test("docs");
         assert!(log.admit("docs").is_err());
         let response = admit_document_index(&state.manager, "docs")
             .unwrap_err()
             .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers().get("retry-after").unwrap(), "1");
-        assert!(!response
-            .headers()
-            .contains_key("x-flapjack-write-ambiguous"));
+        assert_eq!(
+            response
+                .headers()
+                .get("x-flapjack-write-ambiguous")
+                .unwrap(),
+            "false"
+        );
         assert_eq!(state.manager.loaded_tenant_ids(), loaded_before);
+        assert_eq!(
+            state
+                .manager
+                .tenant_tasks_snapshot_for_test("docs")
+                .iter()
+                .map(|task| task.id.clone())
+                .collect::<Vec<_>>(),
+            tasks_before
+                .iter()
+                .map(|task| task.id.clone())
+                .collect::<Vec<_>>()
+        );
         let unconfigured = admit_document_index(&state.manager, "unlisted")
             .unwrap_err()
             .into_response();
         assert_eq!(unconfigured.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            unconfigured
+                .headers()
+                .get("x-flapjack-write-ambiguous")
+                .unwrap(),
+            "false"
+        );
         assert!(!temp.path().join("unlisted").exists());
         state.manager.graceful_shutdown().await;
     }

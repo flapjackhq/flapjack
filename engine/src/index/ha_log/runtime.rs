@@ -52,6 +52,7 @@ impl IndexUpload {
             snapshot_capture: Arc::new(Mutex::new(())),
             snapshot_failures: Default::default(),
             last_confirmed: Default::default(),
+            applied: AtomicU64::new(0),
         }
     }
 }
@@ -140,18 +141,75 @@ impl HaLog {
         let upload = &context.upload;
         let registration = context.registration();
         let tenant = &registration.tenant_id;
-        let path = manager.base_path.join(tenant).join(STATE_FILE);
-        let (journal, legacy) =
-            open_journal(manager, &upload.config, tenant, &registration.identity).await?;
-        let mut task_floor = journal.max_task_number;
-        if let Some(pending) = &journal.pending {
-            task_floor = task_floor.max(task_numbers::max_number(&pending.entries)?);
+        let already_held = upload
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !already_held {
+            let settings_failure =
+                match pipeline::has_provider_settings(&manager.base_path.join(tenant)) {
+                    Ok(false) => None,
+                    Ok(true) => Some(invalid("HA indexes require userProvided embedders")),
+                    Err(error) => Some(invalid(format!(
+                        "HA index settings cannot be loaded: {error}"
+                    ))),
+                };
+            if let Some(error) = settings_failure {
+                context.fail(error);
+            }
         }
+        let held = upload
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if held {
+            // Preserve diagnostic role/cursor from the existing journal only.
+            // No oplog, recovery, native load, reconciliation or journal save.
+            match open_journal(
+                manager,
+                &upload.config,
+                tenant,
+                &registration.identity,
+                true,
+            )
+            .await
+            {
+                Ok((journal, _)) => {
+                    manager.raise_ha_task_floor(journal_task_floor(&journal)?)?;
+                    upload.record_confirmed(&journal);
+                    *upload.journal.lock().await = journal;
+                }
+                Err(error) => {
+                    tracing::warn!(tenant, %error, "held copy has no readable validated local journal")
+                }
+            }
+            return Ok(());
+        }
+        let path = manager.base_path.join(tenant).join(STATE_FILE);
+        let (journal, legacy) = open_journal(
+            manager,
+            &upload.config,
+            tenant,
+            &registration.identity,
+            false,
+        )
+        .await?;
+        if manager.base_path.join(tenant).is_dir() {
+            let oplog = manager.get_or_create_oplog_result(tenant)?;
+            oplog.enable_ha_append_checks()?;
+            context.publish_applied(oplog.committed_seq()?.unwrap_or(0));
+            oplog.bind_ha_pipeline(context.clone());
+        }
+        let mut task_floor = journal_task_floor(&journal)?;
         // A previous boot may have committed local recovery and died before
         // remote confirmation raised the journal's task maximum. Those rows
         // remain beyond the confirmed cursor until upload/snapshot retention.
         if let Some(oplog) = manager.get_existing_oplog(tenant)? {
             oplog.enable_ha_append_checks()?;
+            context.publish_applied(oplog.committed_seq()?.unwrap_or(0));
+            oplog.bind_ha_pipeline(context.clone());
             let mut through = journal.cursor.source_seq;
             while through < oplog.current_seq() {
                 let entries = oplog.read_recovery_bounded(through, MAX_ENTRIES_BYTES)?;
@@ -299,15 +357,25 @@ impl HaLog {
         for handle in handles {
             let _ = handle.await;
         }
-        // The canonical deletion path may wait on a noncancelable publication
-        // owner. Keep that wait off the shared async runtime.
-        let target = tenant.clone();
-        let owner = Arc::clone(manager);
-        let runtime = tokio::runtime::Handle::current();
-        let result =
-            tokio::task::spawn_blocking(move || runtime.block_on(owner.delete_tenant(&target)))
-                .await
-                .map_err(|e| invalid(e.to_string()))?;
+        let prior = manager
+            .write_task_handles
+            .get(tenant)
+            .map(|owner| owner.value().clone());
+        let mut result = delete_local_copy(manager, tenant).await;
+        if result.is_err()
+            && self.owns_context(context)
+            && context.stopped()
+            && context.pipeline_check().is_err()
+            && prior.is_some_and(|owner| {
+                owner.closed_ha_pipeline_generation() == Some(context.generation())
+            })
+            && !manager.write_task_handles.contains_key(tenant)
+        {
+            // The first canonical drain still reported its failure. Only this
+            // exact closed owner was removed; retry local deletion once, under
+            // the same removal operation, without hiding a newer worker/error.
+            result = delete_local_copy(manager, tenant).await;
+        }
         match result {
             Ok(()) | Err(FlapjackError::TenantNotFound(_)) => {}
             Err(e) => return Err(e),
@@ -323,7 +391,11 @@ pub(super) async fn start(
     mut config: HaLogConfig,
 ) -> Result<Arc<HaLog>> {
     config.prepare_registrations(&manager.base_path)?;
+    // Credential and transport construction are engine-wide, even if every
+    // local copy is held. Never conceal them as damaged index files.
+    config.bucket()?;
     let registry = config.startup_registry.take().unwrap();
+    let mut startup_holds = std::mem::take(&mut config.startup_holds);
     let mut indexes = BTreeMap::new();
     for (name, stored) in registry.indexes {
         let generation =
@@ -366,20 +438,40 @@ pub(super) async fn start(
                         && journal.identity == context.registration().identity
                         && journal.prefix == context.upload.config.prefix =>
                 {
-                    manager.raise_ha_task_floor(journal.max_task_number)?;
-                    *context.upload.journal.lock().await = journal;
+                    match manager.raise_ha_task_floor(journal.max_task_number) {
+                        Ok(()) => *context.upload.journal.lock().await = journal,
+                        Err(error) => context.hold(error),
+                    }
                 }
-                _ => context.fail(invalid(
+                _ => context.hold(invalid(
                     "retired identity has no recoverable journal; retirement is held",
                 )),
             }
             continue;
         }
-        log.activate_index(manager, &context)
-            .await
-            .map_err(|error| invalid(format!("activate {tenant}: {error}")))?;
+        if let Some(reason) = startup_holds.remove(&tenant) {
+            context.fail(reason);
+            if !manager.base_path.join(&tenant).is_dir() {
+                continue; // An uninstalled restore must not create an empty copy.
+            }
+        }
+        match log.activate_index(manager, &context).await {
+            Err(error @ FlapjackError::HaStorageUnavailable(_)) => return Err(error),
+            Err(error) => context.fail(format!("activate {tenant}: {error}")),
+            Ok(()) => (),
+        }
     }
     Ok(log)
+}
+
+fn journal_task_floor(journal: &Journal) -> Result<i64> {
+    let pending = journal
+        .pending
+        .as_ref()
+        .map(|batch| task_numbers::max_number(&batch.entries))
+        .transpose()?
+        .unwrap_or(0);
+    Ok(journal.max_task_number.max(pending))
 }
 
 async fn open_journal(
@@ -387,11 +479,15 @@ async fn open_journal(
     config: &HaLogConfig,
     tenant: &str,
     identity: &str,
+    read_only: bool,
 ) -> Result<(Journal, bool)> {
     let path = manager.base_path.join(tenant).join(STATE_FILE);
     let mut journal = match std::fs::read(&path) {
         Ok(bytes) => Journal::load(&bytes)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if read_only {
+                return Err(invalid("held index has no local journal"));
+            }
             if manager
                 .get_existing_oplog(tenant)?
                 .is_some_and(|log| log.current_seq() != 0)
@@ -408,14 +504,21 @@ async fn open_journal(
     }
     let legacy = journal.requires_legacy_reconcile || journal.own_writer_id.is_empty();
     if legacy {
+        if read_only {
+            return Err(invalid(
+                "held journal requires authoritative reconciliation",
+            ));
+        }
         if journal.own_writer_id.is_empty() {
             journal.own_writer_id = uuid::Uuid::new_v4().to_string();
         }
         journal.role = Role::Follower;
         journal.requires_legacy_reconcile = true;
     }
-    roles::validate_confirmed_cursor(manager, config, tenant, identity, &mut journal, legacy)
-        .await?;
+    if !read_only {
+        roles::validate_confirmed_cursor(manager, config, tenant, identity, &mut journal, legacy)
+            .await?;
+    }
     if journal.role == Role::Writer
         && (journal.leadership.promotion_number == 0
             || journal.leadership.writer_id != journal.own_writer_id)
@@ -444,7 +547,8 @@ async fn open_journal(
             return Err(invalid("pending wire header mismatch"));
         }
     }
-    if journal.role == Role::Writer
+    if !read_only
+        && journal.role == Role::Writer
         && journal.promotion_intent.is_none()
         && journal.takeover_slot.is_none()
     {
@@ -460,7 +564,9 @@ async fn open_journal(
     }) {
         return Err(invalid("own takeover slot is outside the applied journal"));
     }
-    journal.save(&path)?;
+    if !read_only {
+        journal.save(&path)?;
+    }
     Ok((journal, legacy))
 }
 
@@ -496,4 +602,15 @@ async fn discover_takeover(
         }
     }
     Err(invalid("own permanent takeover was not found"))
+}
+
+// Canonical deletion may wait for a noncancelable publication owner. Keep that
+// wait off the shared async runtime; completion still comes from delete_tenant.
+async fn delete_local_copy(manager: &Arc<IndexManager>, tenant: &str) -> Result<()> {
+    let target = tenant.to_owned();
+    let owner = Arc::clone(manager);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(owner.delete_tenant(&target)))
+        .await
+        .map_err(|error| invalid(error.to_string()))?
 }

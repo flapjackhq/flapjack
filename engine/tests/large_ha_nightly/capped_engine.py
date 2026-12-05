@@ -5,6 +5,7 @@ import subprocess
 import shutil
 import time
 import uuid
+from memory_samples import MemorySamples
 from step1_probe import request, _TEST_ADMIN_KEY, register_engine_auth, release_engine_auth
 
 class ContainerProcess:
@@ -35,6 +36,7 @@ class ContainerEngine:
     network=None
     output=None
     memory_limit='1500m'
+    cpu_limit=None
     data_volume=False
     reuse_volume=None
     live=[]
@@ -42,6 +44,7 @@ class ContainerEngine:
         self.binary,self.folder,self.env=binary,Path(folder),dict(env)
         self.phase=phase or ('restore' if self.folder.name=='fresh' else 'ingest')
         self.closed=False
+        self.output=type(self).output
         self.name='fj-ha-slice1c-engine-'+uuid.uuid4().hex[:12]
         self.folder.parent.mkdir(parents=True,exist_ok=True)
         suffix=uuid.uuid4().hex[:8]
@@ -69,6 +72,7 @@ class ContainerEngine:
         arguments=['docker','run','-d','--name',self.name,'--memory='+self.memory_limit,'--memory-swap='+self.memory_limit,
             '--network',self.network,'-p','127.0.0.1::7700','-v',str(self.folder.parent)+':/ha-run',
             '-v',self.target_volume+':/ha-target:ro']
+        if self.cpu_limit is not None:arguments+=['--cpus='+str(self.cpu_limit)]
         if self.volume_name:arguments+=['-v',self.volume_name+':/ha-data']
         for key,value in environment.items():arguments+=['-e',key+'='+str(value)]
         arguments += ['--entrypoint','bash',self.image,'-c',command]
@@ -77,6 +81,7 @@ class ContainerEngine:
             if self.volume_name:subprocess.run(['docker','volume','rm',self.volume_name],check=True,stdout=subprocess.DEVNULL)
             self.log.close();raise
         self.live.append(self)
+        self.memory_samples=MemorySamples(self)
         binding=subprocess.check_output(['docker','port',self.name,'7700/tcp'],text=True).strip()
         self.base='http://'+binding
         self._auth_headers=register_engine_auth(self.base)
@@ -95,12 +100,21 @@ class ContainerEngine:
             self.close();raise
     def capture_memory(self,label):
         raw=subprocess.check_output(['docker','exec',self.name,'sh','-c',
-            'cat /sys/fs/cgroup/memory.peak; cat /sys/fs/cgroup/memory.events; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/memory.swap.max'],text=True).splitlines()
+            'cat /sys/fs/cgroup/memory.peak; cat /sys/fs/cgroup/memory.events; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/memory.swap.max; cat /sys/fs/cgroup/cpu.max'],text=True).splitlines()
         (self.output/(label+'-cgroup-raw.txt')).write_text('\n'.join(raw)+'\n')
-        values={'phase':self.phase,'peak_memory_bytes':int(raw[0]),'memory_events':{},'method':'cgroup_v2_memory.peak at phase boundary; cumulative since container start; same engine for ingest and snapshot','exact_kernel_high_water':True,'memory_max':int(raw[-2]),'memory_swap_max':int(raw[-1])}
-        for line in raw[1:-2]:
+        values={'phase':self.phase,'peak_memory_bytes':int(raw[0]),'memory_events':{},'method':'cgroup_v2_memory.peak at phase boundary; cumulative since container start; same engine for ingest and snapshot','exact_kernel_high_water':True,'memory_max':int(raw[-3]),'memory_swap_max':int(raw[-2]),'cpu_max':raw[-1]}
+        for line in raw[1:-3]:
             key,value=line.split();values['memory_events'][key]=int(value)
+        values['shapeErrors']=[]
+        if self.memory_limit.endswith('m') and values['memory_max'] != int(self.memory_limit[:-1])*1024**2:
+            values['shapeErrors'].append('kernel memory cap differs from the measured shape')
+        if self.cpu_limit is not None:
+            quota,period=values['cpu_max'].split()
+            if quota=='max' or int(quota)/int(period)!=float(self.cpu_limit):
+                values['shapeErrors'].append('kernel CPU cap differs from the measured shape')
+        values['sampled']=self.memory_samples.summary()
         (self.output/(label+'-cgroup.json')).write_text(json.dumps(values,indent=2)+'\n')
+        if values['shapeErrors']:raise RuntimeError('; '.join(values['shapeErrors']))
         return values
     def memory_window(self):return CgroupWindow(self)
     def start_snapshot_phase(self):
@@ -109,13 +123,21 @@ class ContainerEngine:
         return self
     def close(self):
         if self.closed:return
-        self.capture_memory(self.phase+'-final')
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:self.process.wait(20)
-            except subprocess.TimeoutExpired:self.process.kill();self.process.wait(10)
-        subprocess.run(['docker','rm','-fv',self.name],check=True,stdout=subprocess.DEVNULL)
-        if self.volume_name and not getattr(self,'keep_volume',False):subprocess.run(['docker','volume','rm',self.volume_name],check=True,stdout=subprocess.DEVNULL)
-        self.closed=True;self.log.close()
-        release_engine_auth(self.base,self._auth_headers)
-        shutil.copyfile(self.log.name,self.output/(self.phase+"-"+Path(self.log.name).name))
+        try:
+            self.memory_samples.close()
+            self.capture_memory(self.phase+'-final')
+        finally:
+            try:
+                if self.process.poll() is None:
+                    self.process.terminate()
+                    try:self.process.wait(20)
+                    except subprocess.TimeoutExpired:self.process.kill();self.process.wait(10)
+            finally:
+                try:
+                    subprocess.run(['docker','rm','-fv',self.name],check=True,stdout=subprocess.DEVNULL)
+                    if self.volume_name and not getattr(self,'keep_volume',False):subprocess.run(['docker','volume','rm',self.volume_name],check=True,stdout=subprocess.DEVNULL)
+                    self.closed=True
+                finally:
+                    self.log.close()
+                    release_engine_auth(self.base,self._auth_headers)
+                    shutil.copyfile(self.log.name,self.output/(self.phase+"-"+Path(self.log.name).name))

@@ -195,19 +195,32 @@ fn replace_with_fused_page(
     result.total = total_fused;
 }
 
+#[cfg(feature = "vector-search")]
+enum HybridVectorResults {
+    Hits(Vec<flapjack::vector::VectorSearchResult>),
+    Fallback(String),
+}
+
 /// Executes a vector-only search against the tenant's vector index, returning
 /// ranked results or a fallback message if the vector index is unavailable or empty.
 #[cfg(feature = "vector-search")]
-pub(super) fn hybrid_vector_results(
+fn hybrid_vector_results(
     context: &HybridFusionContext<'_>,
     query_vector: &[f32],
-) -> Result<Vec<flapjack::vector::VectorSearchResult>, String> {
+) -> Result<HybridVectorResults, flapjack::FlapjackError> {
+    #[cfg(feature = "fault-injection")]
+    context
+        .state
+        .manager
+        .vector_read_checkpoint_for_test(context.effective_index, "hybrid")?;
     let Some(vector_index) = context
         .state
         .manager
-        .get_vector_index(context.effective_index)
+        .get_vector_index_for_read(context.effective_index)?
     else {
-        return Err(hybrid_fallback_message("no vector index for this tenant"));
+        return Ok(HybridVectorResults::Fallback(hybrid_fallback_message(
+            "no vector index for this tenant",
+        )));
     };
 
     let Ok(vector_index_guard) = vector_index.read() else {
@@ -215,24 +228,31 @@ pub(super) fn hybrid_vector_results(
             "vector index read lock poisoned for '{}'",
             context.effective_index
         );
-        return Err(hybrid_fallback_message("internal error"));
+        return Ok(HybridVectorResults::Fallback(hybrid_fallback_message(
+            "internal error",
+        )));
     };
 
     if vector_index_guard.is_empty() {
-        return Err(hybrid_fallback_message("vector index is empty"));
+        return Ok(HybridVectorResults::Fallback(hybrid_fallback_message(
+            "vector index is empty",
+        )));
     }
 
     let vector_fetch_limit = hybrid_fetch_window(context.hits_per_page, context.offset);
-    vector_index_guard
-        .search(query_vector, vector_fetch_limit)
-        .map_err(|error| {
-            tracing::warn!(
-                "hybrid search: vector search failed for '{}': {}",
-                context.effective_index,
-                error
-            );
-            hybrid_fallback_message("vector search failed")
-        })
+    Ok(
+        match vector_index_guard.search(query_vector, vector_fetch_limit) {
+            Ok(hits) => HybridVectorResults::Hits(hits),
+            Err(error) => {
+                tracing::warn!(
+                    "hybrid search: vector search failed for '{}': {}",
+                    context.effective_index,
+                    error
+                );
+                HybridVectorResults::Fallback(hybrid_fallback_message("vector search failed"))
+            }
+        },
+    )
 }
 
 /// Determines whether hybrid search is requested (explicit `hybrid` param or
@@ -272,6 +292,27 @@ async fn resolve_hybrid_query_vector(
     hybrid_params: &HybridParams,
 ) -> Option<Vec<f32>> {
     let embedder_name = hybrid_params.embedder.as_str();
+
+    #[cfg(feature = "fault-injection")]
+    if req.query == "semantic-probe" {
+        if let Ok(raw) = std::env::var("FLAPJACK_HA_TEST_QUERY_VECTOR") {
+            let configured = settings?.embedders.as_ref()?.get(embedder_name)?;
+            let config: flapjack::vector::config::EmbedderConfig =
+                serde_json::from_value(configured.clone()).ok()?;
+            if config.source != flapjack::vector::config::EmbedderSource::UserProvided {
+                return None;
+            }
+            if let Ok(vector) = serde_json::from_str::<Vec<f32>>(&raw) {
+                if !vector.is_empty()
+                    && vector.iter().all(|value| value.is_finite())
+                    && config.dimensions == Some(vector.len())
+                {
+                    return Some(vector);
+                }
+            }
+            return None;
+        }
+    }
 
     if let Some(cached_vector) = state
         .embedder_store
@@ -365,17 +406,17 @@ pub(super) async fn resolve_hybrid_search_inputs(
 pub(super) fn apply_hybrid_fusion(
     context: &HybridFusionContext<'_>,
     result: &mut SearchResult,
-) -> Option<String> {
+) -> Result<Option<String>, flapjack::FlapjackError> {
     let Some((query_vector, hybrid_params)) = hybrid_query_inputs(context) else {
-        return missing_hybrid_query_vector_fallback(
+        return Ok(missing_hybrid_query_vector_fallback(
             &context.hybrid_inputs,
             context.is_interleaving,
-        );
+        ));
     };
 
-    let vector_results = match hybrid_vector_results(context, query_vector) {
-        Ok(vector_results) => vector_results,
-        Err(fallback_message) => return Some(fallback_message),
+    let vector_results = match hybrid_vector_results(context, query_vector)? {
+        HybridVectorResults::Hits(vector_results) => vector_results,
+        HybridVectorResults::Fallback(message) => return Ok(Some(message)),
     };
 
     fuse_hybrid_search_results(
@@ -387,7 +428,7 @@ pub(super) fn apply_hybrid_fusion(
         context.hits_per_page,
         context.offset,
     );
-    None
+    Ok(None)
 }
 
 #[cfg(feature = "vector-search")]
@@ -408,6 +449,6 @@ fn hybrid_query_inputs<'a>(
 pub(super) fn apply_hybrid_fusion(
     _context: &HybridFusionContext<'_>,
     _result: &mut SearchResult,
-) -> Option<String> {
-    None
+) -> Result<Option<String>, flapjack::FlapjackError> {
+    Ok(None)
 }

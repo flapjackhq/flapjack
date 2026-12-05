@@ -182,7 +182,7 @@ impl super::IndexManager {
     /// Parse a canonical task key (`task_<tenant>_<suffix>`) and return the tenant id.
     ///
     /// Numeric aliases and malformed IDs return `None`.
-    fn tenant_id_from_task_key(task_id: &str) -> Option<&str> {
+    pub(crate) fn tenant_id_from_task_key(task_id: &str) -> Option<&str> {
         let remainder = task_id.strip_prefix("task_")?;
         let (tenant_id, _) = remainder.rsplit_once('_')?;
         if tenant_id.is_empty() {
@@ -608,6 +608,12 @@ impl super::IndexManager {
         actions: Vec<WriteAction>,
     ) -> Result<TaskInfo> {
         loop {
+            if let Some(context) = self
+                .get_existing_oplog(tenant)?
+                .and_then(|oplog| oplog.ha_index_context())
+            {
+                context.pipeline_check()?;
+            }
             match self.admit_write_actions(
                 tenant,
                 index,
@@ -634,7 +640,21 @@ impl super::IndexManager {
         let Some(owner) = pending.as_ref() else {
             return Ok(());
         };
-        self.await_task_terminal(&owner.id, None).await?;
+        if let Some(context) = self
+            .get_existing_oplog(tenant)?
+            .and_then(|oplog| oplog.ha_index_context())
+        {
+            loop {
+                context.pipeline_check()?;
+                let task = self.get_task(&owner.id)?;
+                if matches!(task.status, TaskStatus::Succeeded | TaskStatus::Failed(_)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } else {
+            self.await_task_terminal(&owner.id, None).await?;
+        }
         let task = self.get_task(&owner.id)?;
         if task.status != TaskStatus::Succeeded || task.rejected_count != 0 {
             return Err(FlapjackError::InvalidDocument(
@@ -957,9 +977,17 @@ impl super::IndexManager {
         let record = match admission_mode {
             WriteAdmissionMode::Live => record,
             #[cfg(feature = "s3-snapshots")]
-            WriteAdmissionMode::HaReplay => self
-                .get_or_create_admission_store(tenant_id)?
-                .append_record(record)?,
+            WriteAdmissionMode::HaReplay => {
+                if self
+                    .get_existing_oplog(tenant_id)?
+                    .is_some_and(|oplog| oplog.ha_pipeline_context().is_some())
+                {
+                    record
+                } else {
+                    self.get_or_create_admission_store(tenant_id)?
+                        .append_record(record)?
+                }
+            }
             WriteAdmissionMode::Durable => self
                 .get_or_create_admission_store(tenant_id)?
                 .append_record(record)?,
@@ -1062,6 +1090,27 @@ impl super::IndexManager {
 
             match &status.status {
                 TaskStatus::Enqueued | TaskStatus::Processing => {
+                    #[cfg(test)]
+                    if let Some(tenant) = Self::tenant_id_from_task_key(task_id) {
+                        self.cache_load_checkpoint(tenant, "pending-write");
+                    }
+                    #[cfg(feature = "s3-snapshots")]
+                    if let Some(context) = status
+                        .ha_registration_generation
+                        .and_then(|_| Self::tenant_id_from_task_key(task_id))
+                        .and_then(|tenant| self.get_oplog(tenant))
+                        .and_then(|oplog| oplog.ha_index_context())
+                        .filter(|context| {
+                            status.ha_registration_generation == Some(context.generation())
+                        })
+                    {
+                        // A held admitted write remains ambiguous and retryable.
+                        // Internal replay diagnostics use the raw hold error;
+                        // client waiters retain the HA 503 refusal contract.
+                        context
+                            .pipeline_check()
+                            .map_err(|_| FlapjackError::WriteAckTimeout)?;
+                    }
                     if let Some(deadline) = idle_deadline {
                         if Instant::now() >= deadline {
                             return self.resolve_durable_write_timeout(&status).await;

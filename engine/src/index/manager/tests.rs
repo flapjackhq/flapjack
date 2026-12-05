@@ -4438,10 +4438,65 @@ async fn assert_boundary_recovered(
     }
 }
 
+// HA configuration tests run in the same libtest process. Supply their
+// process state without mutating this process, then run the ordinary-oplog
+// proof. Its six boundaries must not depend on a neighbour's HA environment.
+#[test]
+fn finalization_boundary_proof_after_ha_environment() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "index::manager::tests::finalization_crash_boundaries_recover_without_early_success",
+            "--nocapture",
+        ])
+        .env("FLAPJACK_HA_S3_LOG", "1")
+        .env("FLAPJACK_OPLOG_RETENTION", "100000")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "HA neighbour contaminated finalization proof:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(write_queue_commit_failure_hook)]
 #[serial_test::serial(flapjack_write_durable_timeout_env)]
 async fn finalization_crash_boundaries_recover_without_early_success() {
+    // This is the ordinary-oplog proof. HA tests change process environment
+    // under a different serial group; own this mode before any worker starts.
+    const CASE: &str =
+        "index::manager::tests::finalization_crash_boundaries_recover_without_early_success";
+    if std::env::var("FLAPJACK_TEST_ISOLATED_CASE").as_deref() != Ok(CASE) {
+        let started = std::time::Instant::now();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env("FLAPJACK_TEST_ISOLATED_CASE", CASE)
+            .env("FLAPJACK_HA_S3_LOG", "0")
+            .env("FLAPJACK_OPLOG_RETENTION", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated proof failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+            "isolated proof must execute exactly one test: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        println!(
+            "{CASE} isolated proof elapsed {:.3} s",
+            started.elapsed().as_secs_f64()
+        );
+        return;
+    }
+
     let _retention_guard = TestEnvVarGuard::set("FLAPJACK_OPLOG_RETENTION", "0");
     let covered_boundaries = finalization_boundary_specs();
     assert_eq!(covered_boundaries.len(), 6, "six boundaries enumerated");

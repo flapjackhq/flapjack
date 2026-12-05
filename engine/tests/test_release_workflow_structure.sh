@@ -1053,7 +1053,12 @@ fi
 section "Exact predecessor compatibility gate"
 assert_contains "$RELEASE_WORKFLOW" '^\s*engine_compatibility_gate:' "release.yml defines the pre-publication engine compatibility gate"
 assert_job_contains "engine_compatibility_gate" '^\s*needs:\s*build\s*$' "engine compatibility gate waits for packaged artifacts"
-assert_job_contains "engine_compatibility_gate" '^\s*timeout-minutes:\s*6\s*$' "engine compatibility gate has a bounded release-only runtime"
+# The accepted gate runs three 90-second smokes and three 240-second HA
+# forward/reverse handoffs. Keep its existing job-level cap exact; a step's
+# timeout must not accidentally satisfy the job budget assertion.
+assert_job_contains "engine_compatibility_gate" '^    timeout-minutes:[[:space:]]*20[[:space:]]*$' "engine compatibility gate keeps its twenty-minute release-only runtime cap"
+assert_job_contains "engine_compatibility_gate" 'timeout --signal=INT --kill-after=30s 240s' "each forward/reverse HA handoff keeps its 240-second hard cap"
+assert_job_contains "engine_compatibility_gate" 'python3 tests/ha_slice1/run\.py' "every declared predecessor runs the two-binary HA handoff owner"
 assert_job_contains "engine_compatibility_gate" 'aarch64-unknown-linux-musl' "engine compatibility gate certifies the production aarch64 target"
 assert_job_contains "engine_compatibility_gate" 'x86_64-unknown-linux-musl' "engine compatibility gate certifies the x86_64 target"
 assert_job_contains "engine_compatibility_gate" 'docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130' "engine compatibility gate enables the pinned arm64 QEMU authority"

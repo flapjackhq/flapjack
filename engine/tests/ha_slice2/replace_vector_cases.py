@@ -1,4 +1,4 @@
-"""Replacement embeddings are resolved once and replayed without a provider."""
+"""HA replacement stores supplied vectors and never calls a provider."""
 import json
 import threading
 import time
@@ -63,7 +63,7 @@ class ReplaceVectorCases:
         return self.vector_published(engine, self.replace_commit_call(engine, identity, parts))
 
     def vector_engine(self, folder='data', **kwargs):
-        env = {'FLAPJACK_AI_ALLOW_LOCAL_URLS': 'true', **kwargs.pop('extra_env', {})}
+        env = {'FLAPJACK_AI_ALLOW_LOCAL_URLS': 'true', 'FLAPJACK_HA_TEST_QUERY_VECTOR': '[1,0,0]', **kwargs.pop('extra_env', {})}
         return self.engine(folder, extra_env=env, **kwargs)
 
     def vector_setup(self, extra_env=None):
@@ -72,11 +72,11 @@ class ReplaceVectorCases:
         initial = self.vector_engine()
         initial.process.kill()
         initial.process.wait()
-        # The HA HTTP policy still refuses embedder configuration. Seed the
-        # configured-index fixture, then exercise all document effects via HTTP.
+        # Seed the configured userProvided fixture, then exercise document
+        # effects and their publication through HTTP.
         settings = self.root / 'data/docs/settings.json'
         value = json.loads(settings.read_text()) if settings.exists() else {}
-        value['embedders'] = {'default': provider.config()}
+        value['embedders'] = {'default': {'source':'userProvided','dimensions':3}}
         settings.write_text(json.dumps(value))
         writer = self.vector_engine(extra_env=extra_env or {})
         api(writer.base, '/1/indexes/docs/snapshot', 'POST', {})
@@ -84,7 +84,7 @@ class ReplaceVectorCases:
                          '_vectors': {'default': [0.0, 1.0, 0.0]}}])[0], 200)
         records = [{'objectID': 'manual', 'title': 'manual-title',
                     '_vectors': {'default': [1.0, 0.0, 0.0]}},
-                   {'objectID': 'automatic', 'title': 'automatic-title'}]
+                   {'objectID': 'automatic', 'title': 'automatic-title', '_vectors': {'default': [1., 0., 0.]}}]
         self.assertEqual(self.vector_stage(writer, 'vectors', 0, records)[0], 200)
         before = list(provider.documents)
         self.assertEqual(self.vector_stage(writer, 'vectors', 0, records)[0], 200)
@@ -103,16 +103,16 @@ class ReplaceVectorCases:
         result = self.vector_query(engine)
         self.assertEqual({hit['objectID'] for hit in result['hits']}, {'manual', 'automatic'}, result)
         self.assertFalse(result.get('message'), result)
-        self.assertEqual(provider.documents, ['automatic-title'])
+        self.assertEqual(provider.documents, [])
         self.assertEqual(provider.refused_documents, [], 'replay called the document embedder')
 
-    def test_ha_replace_commit_preserves_manual_and_automatic_vectors_writer(self):
+    def test_ha_replace_commit_preserves_supplied_vectors_writer(self):
         writer, provider, _ = self.vector_setup()
         provider.allow_documents = False
         self.assertEqual(self.vector_commit(writer, 'vectors', 1)[0], 200)
         self.assert_replacement_vectors(writer, provider)
 
-    def test_ha_replace_commit_preserves_manual_and_automatic_vectors_follower(self):
+    def test_ha_replace_commit_preserves_supplied_vectors_follower(self):
         writer, provider, _ = self.vector_setup()
         follower = self.vector_engine('vector-follower', promote=False)
         self.wait_replacement_parts('vector-follower', self.replacement_parts('data'))
@@ -124,7 +124,7 @@ class ReplaceVectorCases:
             time.sleep(.01)
         self.assert_replacement_vectors(follower, provider)
 
-    def test_ha_replace_commit_preserves_manual_and_automatic_vectors_restore(self):
+    def test_ha_replace_commit_preserves_supplied_vectors_restore(self):
         writer, provider, _ = self.vector_setup()
         api(writer.base, '/1/indexes/docs/snapshot', 'POST', {})
         provider.allow_documents = False
@@ -151,10 +151,10 @@ class ReplaceVectorCases:
             self.assertEqual(set(self.replacement_contents(copy)), {'automatic', 'tail'})
             result = self.vector_query(copy)
             self.assertEqual({hit['objectID'] for hit in result['hits']}, {'automatic', 'tail'}, result)
-        self.assertEqual(provider.documents, ['automatic-title'])
+        self.assertEqual(provider.documents, [])
         self.assertEqual(provider.refused_documents, [])
 
-    def test_ha_replace_vectors_restore_keeps_best_effort_upsert_semantics(self):
+    def test_ha_replace_vectors_restore_keeps_vector_on_vectorless_upsert(self):
         writer, provider, _ = self.vector_setup()
         self.assertEqual(self.vector_commit(writer, 'vectors', 1)[0], 200)
         api(writer.base, '/1/indexes/docs/snapshot', 'POST', {})
@@ -166,33 +166,47 @@ class ReplaceVectorCases:
         self.assert_acknowledged_documents(writer, {'automatic': {'title': changed['title']}})
         calls = list(provider.documents)
         refused = list(provider.refused_documents)
-        self.assertTrue(refused)
+        self.assertEqual(refused, [])
         writer.process.kill()
         writer.process.wait()
         fresh = self.vector_engine('best-effort-restored', promote=False)
         self.assert_acknowledged_documents(fresh, {'automatic': {'title': changed['title']}})
         result = self.vector_query(fresh)
         self.assertEqual({hit['objectID'] for hit in result['hits']}, {'manual', 'automatic'}, result)
-        # Ordinary best-effort upserts retain their existing replay attempt.
-        # The staged replacement tests separately require zero document calls.
-        self.assertEqual(provider.documents, calls + [changed['title']])
-        self.assertEqual(provider.refused_documents, refused + [changed['title']])
+        self.assertEqual(provider.documents, calls)
+        self.assertEqual(provider.refused_documents, refused)
 
-    def test_ha_replace_vectors_provider_failure_has_no_row_and_same_bytes_retry(self):
+    def test_ha_replace_vectors_provider_configuration_refused_without_a_row(self):
         writer, provider, _ = self.vector_setup()
-        provider.allow_documents = False
-        records = [{'objectID': 'retry', 'title': 'retry-title'}]
         before = self.logs()
-        code, raw, _ = self.vector_stage(writer, 'retry-vectors', 0, records)
-        self.assertEqual(code, 503, raw)
-        self.assertEqual(self.logs(), before)
-        self.assert_acknowledged_documents(writer, {'old': {'title': 'old-title'}})
-        provider.allow_documents = True
-        self.assertEqual(self.vector_stage(writer, 'retry-vectors', 0, records)[0], 200)
-        provider.allow_documents = False
-        self.assertEqual(self.vector_commit(writer, 'retry-vectors', 1)[0], 200)
-        result = self.vector_query(writer)
-        self.assertEqual([hit['objectID'] for hit in result['hits']], ['retry'], result)
+        writer.process.kill(); writer.process.wait()
+        settings = self.root/'data/docs/settings.json'
+        original = settings.read_bytes()
+        value = json.loads(original)
+        value['embedders'] = {'default': provider.config()}
+        settings.write_text(json.dumps(value))
+        held = None
+        try:
+            held = self.vector_engine(promote=False)
+            status = self.status(held)
+            self.assertEqual(status['role'], 'writer', status)
+            self.assertEqual(status['state'], 'needs_rebuild', status)
+            self.assertIn('userProvided', status['held'])
+            self.assertEqual(self.vector_stage(held, 'must-refuse', 0, [
+                {'objectID':'refused', 'title':'must-not-embed', '_vectors':{'default':[1.,0.,0.]}}
+            ])[0], 503)
+            self.assertEqual(self.logs(), before)
+            self.assertEqual(provider.documents, [])
+        finally:
+            if held is not None:
+                held.close()
+            settings.write_bytes(original)
+        recovered = self.vector_engine()
+        records = [{'objectID':'retry', 'title':'retry-title', '_vectors':{'default':[1.,0.,0.]}}]
+        self.assertEqual(self.vector_stage(recovered,'retry-vectors',0,records)[0],200)
+        self.assertEqual(self.vector_commit(recovered,'retry-vectors',1)[0],200)
+        result = self.vector_query(recovered)
+        self.assertEqual([hit['objectID'] for hit in result['hits']],['retry'],result)
 
     def test_ha_replace_stage_vectors_are_positional_and_promotion_does_not_embed(self):
         writer, provider, _ = self.vector_setup()
@@ -219,7 +233,7 @@ class ReplaceVectorCases:
                                                       'anchor': {'title': 'anchor'}})
         result = self.vector_query(promoted)
         self.assertEqual([hit['objectID'] for hit in result['hits']], ['anchor', 'duplicate'], result)
-        self.assertEqual(provider.documents, ['automatic-title'])
+        self.assertEqual(provider.documents, [])
         self.assertEqual(provider.refused_documents, [])
 
     def replacement_vectors_crash(self, phase):
@@ -344,3 +358,228 @@ class ReplaceVectorCases:
                 self.vector_published(writer, response)
         self.assertEqual([hit['objectID'] for hit in result['hits']], ['old'], result)
         self.assert_replacement_vectors(writer, provider)
+
+    def cache_read_calls(self):
+        return [
+            ('hybrid', '/1/indexes/docs/query', {
+                'query': 'semantic-probe', 'hybrid': {'embedder': 'default', 'semanticRatio': 1},
+                'hitsPerPage': 10}),
+            ('looking-similar', '/1/indexes/*/recommendations', {'requests': [{
+                'indexName': 'docs', 'model': 'looking-similar', 'objectID': 'manual',
+                'threshold': 0, 'analytics': False}]})]
+
+    def cache_checkpoint(self, path, description):
+        deadline = time.monotonic() + 20
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, description)
+            time.sleep(.01)
+
+    def cache_read_unavailable(self, response):
+        code, raw, headers = response
+        self.assertEqual(code, 503, raw)
+        self.assertIn('retry-after', {key.lower(): value for key, value in headers.items()})
+
+    def cache_failure_fresh_restore(self, writer):
+        import shutil
+        writer.process.kill()
+        writer.process.wait()
+        shutil.rmtree(self.root / 'data')
+        restored = self.vector_engine('cache-failure-fresh')
+        self.assert_acknowledged_documents(restored, {'old': {'title': 'old-title'}})
+        self.assertEqual([hit['objectID'] for hit in self.vector_query(restored)['hits']], ['old'])
+
+    def test_ha_no_vector_reads_keep_fallback(self):
+        initial = self.vector_engine()
+        initial.close()
+        settings = self.root / 'data/docs/settings.json'
+        value = json.loads(settings.read_text())
+        value['embedders'] = {'default': {'source': 'userProvided', 'dimensions': 3}}
+        settings.write_text(json.dumps(value))
+        writer = self.vector_engine()
+        self.assertEqual(self.vector_batch(writer, [
+            {'objectID': 'manual', 'title': 'semantic-probe keyword'},
+            {'objectID': 'automatic', 'title': 'semantic-probe keyword'}])[0], 200)
+        for kind, path, body in self.cache_read_calls():
+            with self.subTest(kind=kind):
+                code, raw, _ = request(writer.base + path, 'POST', body)
+                self.assertEqual(code, 200, raw)
+                result = json.loads(raw)
+                if kind == 'hybrid':
+                    self.assertEqual({hit['objectID'] for hit in result['hits']}, {'manual', 'automatic'})
+                    self.assertIn('Falling back to keyword search', result['message'])
+                else:
+                    self.assertEqual([hit['objectID'] for hit in result['results'][0]['hits']], ['automatic'])
+
+    def test_ha_held_vector_reads_are_retryable(self):
+        import concurrent.futures
+        gate = self.root / 'cache-held'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE': str(gate),
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'never-wait'})
+        provider.allow_documents = False
+        gate.with_suffix('.armed').write_text('arm')
+        gate.with_suffix('.after_reader_before_vectors.seen').mkdir()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            commit = pool.submit(self.replace_commit_call, writer, 'vectors', 1)
+            deadline = time.monotonic() + 20
+            while self.status(writer)['state'] != 'needs_rebuild':
+                self.assertLess(time.monotonic(), deadline, 'failed publication did not hold')
+                time.sleep(.01)
+            for kind, path, body in self.cache_read_calls():
+                with self.subTest(kind=kind):
+                    self.cache_read_unavailable(request(writer.base + path, 'POST', body))
+            # The direct native metadata I/O error remains 500; reads must be 503.
+            self.assertEqual(commit.result(timeout=20)[0], 500)
+        self.cache_failure_fresh_restore(writer)
+
+    def test_ha_failed_vector_publication_releases_parked_reader_with_503(self):
+        import concurrent.futures
+        publication = self.root / 'cache-publication'
+        late = self.root / 'cache-late-cleanup'
+        query_gate = self.root / 'cache-query'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE': str(publication),
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'after_reader_before_vectors',
+            'FLAPJACK_HA_TEST_METADATA_UNCERTAIN_GATE': str(late),
+            'FLAPJACK_HA_TEST_QUERY_RECORD_SNAPSHOT_GATE': str(query_gate),
+            'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        records = [
+            {'objectID': 'old', 'title': 'replacement', '_vectors': {'default': [1., 0., 0.]}},
+            {'objectID': 'new', 'title': 'replacement', '_vectors': {'default': [0., 1., 0.]}}]
+        self.assertEqual(self.vector_stage(writer, 'cache-window', 0, records)[0], 200)
+        for gate in (publication, late, query_gate):
+            gate.with_suffix('.armed').write_text('arm')
+        query_gate.with_suffix('.release').write_text('continue')
+        response = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            commit = pool.submit(self.replace_commit_call, writer, 'cache-window', 1)
+            try:
+                self.cache_checkpoint(publication.with_suffix('.reached'), 'publication did not hold its write guard')
+                _, path, body = self.cache_read_calls()[0]
+                query = pool.submit(request, writer.base + path, 'POST', body)
+                self.cache_checkpoint(query_gate.with_suffix('.waiting'), 'hybrid query did not wait on the write guard')
+                publication.with_suffix('.refuse').write_text('refuse')
+                publication.with_suffix('.release').write_text('continue')
+                self.cache_checkpoint(late.with_suffix('.reached'), 'late cleanup was not parked')
+                # The old cleanup is still parked. Only cleanup under the write
+                # guard can make this reader see the held-generation refusal.
+                response = query.result(timeout=10)
+                # Keep uncertainty cleanup parked until the acknowledgement
+                # deadline refuses the commit. Releasing it first races the
+                # timeout against the direct native error (which returns 500).
+                self.assertEqual(commit.result(timeout=20)[0], 503)
+            finally:
+                publication.with_suffix('.release').write_text('continue')
+                late.with_suffix('.release').write_text('continue')
+                query_gate.with_suffix('.release').write_text('continue')
+        self.measurements['parked_vector_failure'] = {
+            'status': response[0], 'body': json.loads(response[1])}
+        self.cache_failure_fresh_restore(writer)
+        self.cache_read_unavailable(response)
+
+    def test_ha_vector_lookup_rechecks_a_hold_after_read_admission(self):
+        import concurrent.futures
+        gate = self.root / 'cache-inflight-lookup'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE': str(gate), 'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        follower = self.vector_engine('cache-fencing-follower', promote=False)
+        self.wait_document(follower, 'old', {'title': 'old-title'})
+        gate.with_suffix('.armed').write_text('arm')
+        responses = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            calls = self.cache_read_calls()
+            calls[1][2]['requests'][0]['objectID'] = 'old'
+            pending = [pool.submit(request, writer.base + path, 'POST', body)
+                       for _, path, body in calls]
+            try:
+                for kind, _, _ in calls:
+                    self.cache_checkpoint(gate.with_suffix('.' + kind + '.reached'), kind + ' did not reach vector lookup')
+                code, raw, _ = self.promote(follower, 2)
+                self.assertEqual(code, 200, raw)
+                code, raw, _ = self.batch(writer, [{'objectID': 'must-not-ack', 'marker': 'stale'}])
+                if code == 200:
+                    self.stop_for_safety('stale writer accepted write', {'body': raw.decode()})
+                self.assertEqual(code, 503, raw)
+                deadline = time.monotonic() + 20
+                while self.status(writer)['state'] != 'needs_rebuild':
+                    self.assertLess(time.monotonic(), deadline, 'stale generation did not hold')
+                    time.sleep(.01)
+                gate.with_suffix('.release').write_text('continue')
+                responses = [future.result(timeout=10) for future in pending]
+            finally:
+                gate.with_suffix('.release').write_text('continue')
+        self.assert_acknowledged_documents(follower, {'old': {'title': 'old-title'}})
+        for (kind, _, _), response in zip(calls, responses):
+            with self.subTest(kind=kind):
+                self.cache_read_unavailable(response)
+
+    def test_ha_panicked_vector_publication_releases_parked_reader_with_503(self):
+        import concurrent.futures
+        publication = self.root / 'cache-publication-panic'
+        query_gate = self.root / 'cache-panic-query'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE': str(publication),
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'after_reader_before_vectors',
+            'FLAPJACK_HA_TEST_QUERY_RECORD_SNAPSHOT_GATE': str(query_gate),
+            'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        for gate in (publication, query_gate):
+            gate.with_suffix('.armed').write_text('arm')
+        query_gate.with_suffix('.release').write_text('continue')
+        response = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            commit = pool.submit(self.replace_commit_call, writer, 'vectors', 1)
+            try:
+                self.cache_checkpoint(publication.with_suffix('.reached'), 'publication did not hold its write guard')
+                _, path, body = self.cache_read_calls()[0]
+                query = pool.submit(request, writer.base + path, 'POST', body)
+                self.cache_checkpoint(query_gate.with_suffix('.waiting'), 'hybrid query did not wait on the write guard')
+                publication.with_suffix('.panic').write_text('panic')
+                publication.with_suffix('.release').write_text('continue')
+                response = query.result(timeout=10)
+            finally:
+                publication.with_suffix('.release').write_text('continue')
+                query_gate.with_suffix('.release').write_text('continue')
+            self.assertEqual(commit.result(timeout=20)[0], 503)
+        self.measurements['parked_vector_panic'] = {
+            'status': response[0], 'body': json.loads(response[1])}
+        self.cache_failure_fresh_restore(writer)
+        self.cache_read_unavailable(response)
+
+    def test_ha_one_stage_vector_cache_lookup_rechecks_hold_before_fallback(self):
+        import concurrent.futures
+        gate = self.root / 'cache-lookup-health-window'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_PIPELINE': '0',
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE': str(gate),
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE': 'cache-access',
+            'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        gate.with_suffix('.armed').write_text('arm')
+        graph = self.root / 'data/docs/vectors/index.usearch'
+        backup = graph.with_suffix('.original')
+        response = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            _, path, body = self.cache_read_calls()[0]
+            query = pool.submit(request, writer.base + path, 'POST', body)
+            try:
+                self.cache_checkpoint(gate.with_suffix('.cache-access.reached'), 'query did not reach cache access')
+                graph.rename(backup)
+                graph.mkdir()
+                code, raw, _ = self.batch(writer, [{
+                    'objectID': 'unconfirmed-tail', 'title': 'tail',
+                    '_vectors': {'default': [1., 0., 0.]}}])
+                self.assertEqual(code, 503, raw)
+                self.assertEqual(self.status(writer)['state'], 'needs_rebuild')
+            finally:
+                if backup.exists():
+                    graph.rmdir()
+                    backup.rename(graph)
+                gate.with_suffix('.release').write_text('continue')
+            response = query.result(timeout=10)
+        self.measurements['cache_lookup_hold_window'] = {
+            'status': response[0], 'body': json.loads(response[1])}
+        self.cache_failure_fresh_restore(writer)
+        self.cache_read_unavailable(response)

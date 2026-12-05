@@ -293,6 +293,7 @@ impl ImportTestHooks {
 /// that must stay in the same order at every call site.
 #[derive(Clone)]
 pub(super) struct SourceImportRequest {
+    pub(super) profile: crate::api_profile::ApiProfile,
     pub(super) expected_provider: AsyncMigrationSourceProvider,
     pub(super) target_index: String,
     pub(super) publication_mode: MigrationPublicationMode,
@@ -528,6 +529,7 @@ async fn import_accepted_export_inner(
         &publication,
         &export,
         target_index,
+        request.profile,
         #[cfg(test)]
         hooks.clone(),
     )
@@ -663,6 +665,7 @@ async fn stage_import_export(
     publication: &PreStagedPublication,
     export: &AcceptedExport,
     target_index: &str,
+    profile: crate::api_profile::ApiProfile,
     #[cfg(test)] hooks: ImportTestHooks,
 ) -> Result<StagedImport, MigrateError> {
     stage_export(
@@ -673,6 +676,7 @@ async fn stage_import_export(
             source_index_name: &export.source_index_name,
             target_index,
             job_uuid: export.job_uuid,
+            profile,
         },
         #[cfg(test)]
         hooks,
@@ -695,6 +699,7 @@ pub(super) async fn stage_accepted_bulk_replace(
             source_index_name: target_index,
             target_index,
             job_uuid,
+            profile: crate::api_profile::ApiProfile::Full,
         },
         #[cfg(test)]
         ImportTestHooks::default(),
@@ -722,7 +727,7 @@ async fn stage_export(
         .map_err(spool_error)?;
     cancellation.check()?;
     let translated_settings =
-        match translate_accepted_spool_settings(&accepted).map_err(spool_error)? {
+        match translate_accepted_spool_settings(&accepted, input.profile).map_err(spool_error)? {
             SettingsTranslationOutcome::Translated(settings) => settings,
             SettingsTranslationOutcome::Rejected(report) => {
                 return Err(rejected_translation(report));
@@ -746,6 +751,7 @@ async fn stage_export(
         accepted,
         input.source_index_name.to_string(),
         input.target_index.to_string(),
+        input.profile,
         &mut instrumentation,
         || cancellation.cancel_requested(),
         |batch| document_sender.send(batch),
@@ -780,6 +786,7 @@ async fn stage_export(
 }
 
 struct StageExportInput<'a> {
+    profile: crate::api_profile::ApiProfile,
     source_index_name: &'a str,
     target_index: &'a str,
     job_uuid: Uuid,
@@ -1250,6 +1257,8 @@ fn safe_failure_path(entry: &TranslationReportEntry) -> String {
             "$.pagination",
             "$.faceting",
             "$.embedders",
+            "$.mode",
+            "$.semanticSearch",
             "$.stopWords",
             "$.prefixSearch",
             "$.proximityPrecision",

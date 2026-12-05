@@ -66,7 +66,19 @@ pub(crate) fn is_registered_virtual_replica(
     index_name: &str,
 ) -> Result<bool, FlapjackError> {
     validate_index_name(index_name)?;
-    let Some(settings) = manager.get_settings(index_name) else {
+    let settings_for_inventory = |name: &str| -> Result<Option<Arc<IndexSettings>>, FlapjackError> {
+        if manager.ha_log().is_none() {
+            return Ok(manager.get_settings(name));
+        }
+        validate_index_name(name)?;
+        let path = manager.base_path.join(name).join("settings.json");
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(_) => IndexSettings::load(path).map(|value| Some(Arc::new(value))),
+        }
+    };
+    let Some(settings) = settings_for_inventory(index_name)? else {
         return Ok(false);
     };
     let Some(primary_name) = settings.primary.as_deref() else {
@@ -79,7 +91,7 @@ pub(crate) fn is_registered_virtual_replica(
             Err(error) => return Err(error.into()),
         }
     }
-    let Some(primary) = manager.get_settings(primary_name) else {
+    let Some(primary) = settings_for_inventory(primary_name)? else {
         return Ok(false);
     };
     Ok(primary.replicas.as_ref().is_some_and(|entries| {

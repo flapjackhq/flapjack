@@ -98,18 +98,24 @@ pub(crate) async fn apply_settings_op(
     op_entry: &OpLogEntry,
 ) -> Result<(), String> {
     let settings = parse_settings_op(tenant_id, op_entry)?;
-    super::settings::apply_exact_index_settings_no_oplog(state, tenant_id, &settings, true)
-        .await
-        .map(|_| ())
-        .map_err(|error| {
-            let detail = match error {
-                crate::error_response::HandlerError::Core(error) => error.to_string(),
-                crate::error_response::HandlerError::Custom { message, .. }
-                | crate::error_response::HandlerError::Coded { message, .. } => message,
-            };
-            format!(
-                "[REPL {}] settings seq {} failed to apply settings: {}",
-                tenant_id, op_entry.seq, detail
-            )
-        })
+    super::settings::apply_exact_index_settings_no_oplog(
+        state,
+        tenant_id,
+        &settings,
+        true,
+        flapjack::index::manager::CreateCause::Other,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| {
+        let detail = match error {
+            crate::error_response::HandlerError::Core(error) => error.to_string(),
+            crate::error_response::HandlerError::Custom { message, .. }
+            | crate::error_response::HandlerError::Coded { message, .. } => message,
+        };
+        format!(
+            "[REPL {}] settings seq {} failed to apply settings: {}",
+            tenant_id, op_entry.seq, detail
+        )
+    })
 }

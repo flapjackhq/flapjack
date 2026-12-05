@@ -46,6 +46,7 @@ async fn accepted_rows_apply(bodies: Vec<Value>) -> usize {
             tenant: "docs",
             path: &root.path().join("docs"),
             settings: Some(&settings),
+            ha_context: None,
         },
         &rows,
         || {
@@ -153,7 +154,7 @@ async fn ha_rows_ordered_effects_keep_last_document_and_vector() {
     let operations = [
         (
             "upsert",
-            json!({"objectID":"gone","body":{"objectID":"gone","title":"old"}}),
+            json!({"objectID":"gone","body":{"objectID":"gone","title":"old","_vectors":{"default":[0.,0.,1.]}}}),
         ),
         ("delete", json!({"objectID":"gone"})),
         ("delete", json!({"objectID":"kept"})),
@@ -187,6 +188,7 @@ async fn ha_rows_ordered_effects_keep_last_document_and_vector() {
             tenant: "docs",
             path: &root.path().join("docs"),
             settings: Some(&settings),
+            ha_context: None,
         },
         &rows,
         || Ok(()),
@@ -214,6 +216,24 @@ async fn ha_rows_ordered_effects_keep_last_document_and_vector() {
             .unwrap(),
         Some(vec![1., 0., 0.])
     );
+    #[cfg(feature = "vector-search")]
+    {
+        let disk = crate::vector::index::VectorIndex::load(
+            &root.path().join("docs/vectors"),
+            usearch::ffi::MetricKind::Cos,
+        )
+        .unwrap();
+        assert!(disk.get("gone").unwrap().is_none());
+        assert_eq!(disk.get("kept").unwrap(), Some(vec![1., 0., 0.]));
+        assert!(manager
+            .get_vector_index("docs")
+            .unwrap()
+            .read()
+            .unwrap()
+            .get("gone")
+            .unwrap()
+            .is_none());
+    }
     manager.graceful_shutdown().await;
 }
 
@@ -276,6 +296,7 @@ async fn ha_rows_near_limit_nonexact_vectors_remain_repreparable_and_apply() {
             tenant: "docs",
             path: &path,
             settings: Some(&settings),
+            ha_context: None,
         },
         &[row],
         || Ok(()),
@@ -292,6 +313,198 @@ async fn ha_rows_near_limit_nonexact_vectors_remain_repreparable_and_apply() {
             .get("near-limit")
             .unwrap(),
         Some(vec![0.1, 0.2, 0.3])
+    );
+    manager.graceful_shutdown().await;
+}
+
+#[cfg(feature = "vector-search")]
+async fn warm_plain_group_with_nonregular_vector_files(overwrite: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    manager.drain_all_write_queues().await.unwrap();
+    let path = root.path().join("docs");
+    let settings = IndexSettings {
+        embedders: Some(std::collections::HashMap::from([(
+            "default".into(),
+            json!({"source":"userProvided","dimensions":3}),
+        )])),
+        ..Default::default()
+    };
+    settings.save(path.join("settings.json")).unwrap();
+    let row = |seq, id: &str, body| OpLogEntry {
+        seq,
+        timestamp_ms: 1,
+        node_id: "vector-no-io".into(),
+        tenant_id: "docs".into(),
+        op_type: "upsert".into(),
+        payload: json!({"objectID":id,"body":body}),
+    };
+    let mut writer = index.writer().unwrap();
+    apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "docs",
+            path: &path,
+            settings: Some(&settings),
+            ha_context: None,
+        },
+        &[row(
+            1,
+            "seed",
+            json!({"objectID":"seed","marker":"before","_vectors":{"default":[1.,0.,0.]}}),
+        )],
+        || Ok(()),
+    )
+    .unwrap();
+    let cache = manager.get_vector_index("docs").unwrap();
+    let directory = path.join("vectors");
+    let backup = root.path().join("saved-vectors");
+    std::fs::create_dir(&backup).unwrap();
+    let files = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert!(!files.is_empty());
+    // A directory in place of each regular file refuses reads even for root.
+    // Restore every file before any assertion or restart, including on failure.
+    for (name, _) in &files {
+        std::fs::rename(directory.join(name), backup.join(name)).unwrap();
+        std::fs::create_dir(directory.join(name)).unwrap();
+    }
+    let id = if overwrite { "seed" } else { "unrelated" };
+    let mut certified = false;
+    let result = apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "docs",
+            path: &path,
+            settings: Some(&settings),
+            ha_context: None,
+        },
+        &[row(2, id, json!({"objectID":id,"marker":"after"}))],
+        || {
+            certified = true;
+            Ok(())
+        },
+    );
+    for (name, _) in &files {
+        std::fs::remove_dir(directory.join(name)).unwrap();
+        std::fs::rename(backup.join(name), directory.join(name)).unwrap();
+    }
+    drop(writer);
+    let cache_unchanged = Arc::ptr_eq(&cache, &manager.get_vector_index("docs").unwrap());
+    manager.graceful_shutdown().await;
+    assert!(
+        result.is_ok(),
+        "plain group opened a vector file: {result:?}"
+    );
+    assert!(certified && cache_unchanged);
+    for (name, bytes) in &files {
+        assert_eq!(&std::fs::read(directory.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(
+        cache.read().unwrap().get("seed").unwrap(),
+        Some(vec![1., 0., 0.])
+    );
+    drop(manager);
+    let reopened = crate::IndexManager::new(root.path());
+    assert_eq!(
+        reopened
+            .get_document("docs", id)
+            .unwrap()
+            .unwrap()
+            .to_json()["marker"],
+        "after"
+    );
+    assert_eq!(
+        reopened
+            .get_vector_index("docs")
+            .unwrap()
+            .read()
+            .unwrap()
+            .get("seed")
+            .unwrap(),
+        Some(vec![1., 0., 0.])
+    );
+    reopened.graceful_shutdown().await;
+}
+
+#[cfg(feature = "vector-search")]
+#[tokio::test]
+async fn ha_rows_plain_unrelated_upsert_never_reads_nonregular_vector_files() {
+    warm_plain_group_with_nonregular_vector_files(false).await;
+}
+
+#[cfg(feature = "vector-search")]
+#[tokio::test]
+async fn ha_rows_plain_reupsert_keeps_prior_vector_without_reading_files() {
+    warm_plain_group_with_nonregular_vector_files(true).await;
+}
+
+#[cfg(feature = "vector-search")]
+#[tokio::test]
+async fn ha_rows_cold_plain_group_initializes_existing_vector_folder_once() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    manager.drain_all_write_queues().await.unwrap();
+    let path = root.path().join("docs");
+    let mut baseline =
+        crate::vector::index::VectorIndex::new(3, usearch::ffi::MetricKind::Cos).unwrap();
+    baseline.add("stored", &[1., 0., 0.]).unwrap();
+    baseline.save(&path.join("vectors")).unwrap();
+    assert!(manager.get_vector_index("docs").is_none());
+    let before = std::fs::read(path.join("vectors/index.usearch")).unwrap();
+    let row = OpLogEntry {
+        seq: 1,
+        timestamp_ms: 1,
+        node_id: "cold-plain".into(),
+        tenant_id: "docs".into(),
+        op_type: "upsert".into(),
+        payload: json!({"objectID":"plain","body":{"objectID":"plain","marker":"new"}}),
+    };
+    let mut writer = index.writer().unwrap();
+    apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "docs",
+            path: &path,
+            settings: None,
+            ha_context: None,
+        },
+        &[row],
+        || Ok(()),
+    )
+    .unwrap();
+    drop(writer);
+    let loaded = manager.get_vector_index("docs").unwrap();
+    assert_eq!(
+        loaded.read().unwrap().get("stored").unwrap(),
+        Some(vec![1., 0., 0.])
+    );
+    assert_eq!(
+        std::fs::read(path.join("vectors/index.usearch")).unwrap(),
+        before
+    );
+    assert_eq!(
+        manager
+            .get_document("docs", "plain")
+            .unwrap()
+            .unwrap()
+            .to_json()["marker"],
+        "new"
     );
     manager.graceful_shutdown().await;
 }

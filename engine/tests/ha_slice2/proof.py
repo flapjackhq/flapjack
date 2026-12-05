@@ -9,6 +9,9 @@ import time
 from pathlib import Path
 from revision_proof import RevisionProof
 from protocol_cases import ProtocolCases
+from admission_cases import AdmissionCases
+from pipeline_cases import PipelineCases
+from startup_isolation_cases import StartupIsolationCases
 from replica_view_cases import ReplicaViewCases
 from replica_read_cases import ReplicaReadCases
 from replace_stage_cases import ReplaceStageCases
@@ -36,7 +39,7 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(RetirementBarrierCases, ReplaceVectorCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(AdmissionCases, StartupIsolationCases, PipelineCases, RetirementBarrierCases, ReplaceVectorCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
 
     safety_stop = None
     preserved_cases = []
@@ -84,7 +87,10 @@ class Slice2Proof(RetirementBarrierCases, ReplaceVectorCases, ReplaceCommitCases
         ]:
             status, raw, headers = request(engine.base + path, method, body)
             self.assertEqual(status, 403, raw.decode())
-            self.assertNotIn('x-flapjack-write-ambiguous', {k.lower(): v for k,v in headers.items()})
+            if not path.endswith('/snapshot'):
+                self.assertEqual(json.loads(raw), {'message': 'HA writes are not configured for this index', 'status': 403})
+            certainty = {k.lower(): v for k,v in headers.items()}.get('x-flapjack-write-ambiguous')
+            self.assertEqual(certainty, None if path.endswith('/snapshot') else 'false')
             self.assertNotIn('taskID', json.loads(raw))
             self.assertFalse((self.root/'data'/'unconfigured').exists())
             statuses[method + ' ' + path] = status

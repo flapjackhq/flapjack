@@ -65,6 +65,10 @@ impl super::IndexManager {
                 Arc::new(settings)
             })
             .or_else(|| self.get_settings(tenant_id));
+        // A hold may race the optional settings reads above. Never execute
+        // with absent policy after a loaded index became unavailable.
+        #[cfg(feature = "s3-snapshots")]
+        self.check_ha_read_health(tenant_id)?;
         // New settings are exposed only after their complete reader reload.
         // Capture settings first so a search cannot pair new facets with an old reader.
         let reader = index.reader();

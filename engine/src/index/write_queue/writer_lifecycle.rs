@@ -34,6 +34,9 @@ static WRITER_LIFECYCLE_TEST_LOG: Lazy<Mutex<WriterLifecycleTestLog>> =
 #[cfg(test)]
 static WRITER_CLOSE_HOOK: Lazy<Mutex<Option<WriterCloseHook>>> = Lazy::new(|| Mutex::new(None));
 
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+static TENANT_WRITER_CLOSE_HOOKS: Lazy<DashMap<String, WriterCloseHook>> = Lazy::new(DashMap::new);
+
 #[derive(Clone)]
 pub(crate) struct WriteTaskHandle {
     inner: Arc<WriteTaskHandleInner>,
@@ -116,6 +119,14 @@ impl WriteTaskHandle {
         }
     }
 
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn closed_ha_pipeline_generation(&self) -> Option<uuid::Uuid> {
+        self.inner
+            .worker_completion
+            .as_ref()
+            .and_then(WriteQueueWorkerCompletion::closed_ha_pipeline_generation)
+    }
+
     pub(crate) async fn drain(&self, tenant_id: TenantId) -> Result<()> {
         self.start_drain_monitor(tenant_id);
         loop {
@@ -193,8 +204,49 @@ pub(crate) fn set_writer_close_hook_for_test(
     }
 }
 
+/// A scoped test gate cannot be consumed or overwritten by another tenant's fixture.
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+pub(crate) struct TenantWriterCloseHookGuard {
+    tenant: String,
+    hook: WriterCloseHook,
+}
+
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+impl Drop for TenantWriterCloseHookGuard {
+    fn drop(&mut self) {
+        TENANT_WRITER_CLOSE_HOOKS.remove_if(&self.tenant, |_, hook| Arc::ptr_eq(hook, &self.hook));
+    }
+}
+
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+pub(crate) fn set_tenant_writer_close_hook_for_test(
+    tenant: &str,
+    hook: WriterCloseHook,
+) -> TenantWriterCloseHookGuard {
+    match TENANT_WRITER_CLOSE_HOOKS.entry(tenant.to_owned()) {
+        Entry::Vacant(entry) => {
+            entry.insert(Arc::clone(&hook));
+        }
+        Entry::Occupied(_) => panic!("native close hook already registered for {tenant}"),
+    }
+    TenantWriterCloseHookGuard {
+        tenant: tenant.to_owned(),
+        hook,
+    }
+}
+
 #[cfg(test)]
 fn run_writer_close_hook_for_test(tenant_id: &str) {
+    #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
+    {
+        let scoped = TENANT_WRITER_CLOSE_HOOKS
+            .get(tenant_id)
+            .map(|entry| Arc::clone(entry.value()));
+        if let Some(hook) = scoped {
+            hook(tenant_id);
+            return;
+        }
+    }
     let hook = WRITER_CLOSE_HOOK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -398,10 +450,26 @@ fn retire_live_queue_metrics_id(tenant_id: &str, queue_metrics_id: u64) -> bool 
 pub(super) async fn writer_for_queue<'a>(
     ctx: &WriteQueueContext,
     writer: &'a mut Option<crate::index::ManagedIndexWriter>,
+    cancellation: &WriteQueueCancellation,
 ) -> crate::error::Result<&'a mut crate::index::ManagedIndexWriter> {
+    #[cfg(not(feature = "s3-snapshots"))]
+    let _ = cancellation;
     if writer.is_none() {
-        let mut opened =
-            acquire_writer_for_queue(&ctx.index, &ctx.tenant_id, ctx.writer_buffer_size).await?;
+        #[cfg(feature = "s3-snapshots")]
+        let pipeline = ctx
+            .oplog
+            .as_ref()
+            .and_then(|oplog| oplog.ha_pipeline_context());
+        let mut opened = {
+            #[cfg(feature = "s3-snapshots")]
+            if let Some(context) = pipeline {
+                super::ha_pipeline::acquire_writer(ctx, &context, cancellation).await?
+            } else {
+                acquire_writer_for_queue(&ctx.index, &ctx.tenant_id, ctx.writer_buffer_size).await?
+            }
+            #[cfg(not(feature = "s3-snapshots"))]
+            acquire_writer_for_queue(&ctx.index, &ctx.tenant_id, ctx.writer_buffer_size).await?
+        };
         // Merge policy is installed once when the tenant worker opens its
         // writer; keeping the writer alive keeps that merge owner alive too.
         configure_merge_policy(ctx, &mut opened);
@@ -632,7 +700,13 @@ pub(super) async fn drain_writer_on_channel_close(
     writer: &mut Option<crate::index::ManagedIndexWriter>,
     pending: &mut Vec<super::WriteOp>,
     cancellation: &WriteQueueCancellation,
+    _completion: &WriteQueueWorkerCompletion,
 ) -> crate::error::Result<()> {
+    #[cfg(feature = "s3-snapshots")]
+    let owner = ctx
+        .oplog
+        .as_ref()
+        .and_then(|oplog| oplog.ha_index_context());
     let flush_result = if pending.is_empty() {
         Ok(())
     } else {
@@ -643,9 +717,25 @@ pub(super) async fn drain_writer_on_channel_close(
         );
         super::flush_pending_batch(ctx, writer, pending, cancellation).await
     };
+    #[cfg(feature = "s3-snapshots")]
+    let had_writer = writer.is_some();
     let close_result =
         close_writer_after_merge_quiescence(ctx, writer, WRITER_CLOSE_REASON_CHANNEL_CLOSED);
 
+    #[cfg(feature = "s3-snapshots")]
+    if had_writer
+        && close_result.is_ok()
+        && flush_result
+            .as_ref()
+            .is_err_and(super::finalization::ha_vector_save_failure)
+    {
+        if let Some(owner) = owner {
+            // This final flush has already closed and taken the writer. Keep
+            // its real successful close proof with this exact worker handle;
+            // the outer worker cannot infer it from an empty writer slot.
+            _completion.mark_ha_pipeline_closed(owner.generation());
+        }
+    }
     flush_result.and(close_result)
 }
 
@@ -812,4 +902,22 @@ pub(super) fn configured_writer_idle_timeout() -> Duration {
         },
         Err(_) => DEFAULT_WRITER_IDLE_TIMEOUT,
     }
+}
+
+/// Observe the actual Pending poll, rather than arrival before a wait.
+#[cfg(test)]
+pub(super) async fn pending_checkpoint<T>(
+    tenant: &str,
+    phase: &'static str,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(future);
+    std::future::poll_fn(|cx| {
+        let outcome = std::future::Future::poll(future.as_mut(), cx);
+        if outcome.is_pending() {
+            record_writer_lifecycle_publication_checkpoint(tenant, phase);
+        }
+        outcome
+    })
+    .await
 }

@@ -10532,6 +10532,13 @@
           "operation": {
             "type": "string"
           },
+          "requireSource": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Keep the destination unchanged if an unscoped copy's source is absent."
+          },
           "scope": {
             "type": [
               "array",

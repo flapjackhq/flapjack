@@ -90,6 +90,7 @@ impl Plan {
                 if settings.primary.is_some() {
                     return Err(invalid("replica settings are unavailable on HA indexes"));
                 }
+                super::validate_user_provided_embedders(&settings)?;
                 settings
                     .validate_embedders()
                     .map_err(FlapjackError::InvalidQuery)?;

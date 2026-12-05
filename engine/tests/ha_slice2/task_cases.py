@@ -108,24 +108,36 @@ class TaskCases:
 
     def test_zero_row_confirmation_waits_for_earlier_local_rows(self):
         proxy = self.proxy()
-        writer = self.engine(proxy=proxy, extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS': '500'})
+        writer = self.engine(proxy=proxy)
         code, raw, _ = self.batch(writer, [{'objectID': 'seed', 'marker': 'kept'}])
         self.assertEqual(code, 200, raw)
-        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        seed_task = json.loads(raw)['taskID']
+        self.wait_settings_published(writer, seed_task)
+        # The short ACK budget belongs to the fault experiment, not initial
+        # indexing on a shared runner. Reopen the same owned, published data.
+        writer.close()
+        writer = self.engine(proxy=proxy, extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS': '500'})
+        # Publication was observed before closing the seed writer. This setup
+        # checks its record after reopen, not a separate task-history contract.
+        self.assert_acknowledged_documents(writer, {'seed': {'marker': 'kept'}})
+        local_tail = self.root / 'data/docs/committed_seq'
+        before = int(local_tail.read_text())
         proxy.mode = 'interrupt'
         code, raw, _ = request(writer.base+'/1/indexes/docs/seed', 'DELETE')
         self.assertEqual(code, 503, raw)
         # DELETE is deliberately unconfirmed; inspect the local application as
         # part of the fault setup rather than treating its503 as a publication.
         deadline = time.monotonic()+5
-        while request(writer.base+'/1/indexes/docs/seed')[0] != 404:
+        while request(writer.base+'/1/indexes/docs/seed')[0] != 404 or int(local_tail.read_text()) <= before:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
+        pending = int(local_tail.read_text())
+        self.assertGreater(pending, self.status(writer)['source_seq'])
         code, raw, _ = request(writer.base+'/1/indexes/docs/batch', 'POST', {'requests': []})
         self.assertEqual(code, 503, raw)
         proxy.mode = 'normal'
         deadline = time.monotonic()+5
-        while self.status(writer)['source_seq'] < self.committed_rows()[-1]['seq']:
+        while self.status(writer)['source_seq'] < pending:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
         code, raw, _ = request(writer.base+'/1/indexes/docs/batch', 'POST', {'requests': []})
@@ -423,3 +435,23 @@ class TaskCases:
         holds=[event for event in events[events.index(mapping):events.index(confirmed)+1] if event['phase']=='oplog_read_segment_hold']
         self.assertEqual(len(holds),1,'the task uploader, not just startup recovery, must measure its lock hold')
         self.measurements['write_phase_timers']={'phases':sorted(phases),'remote_delay_ms':250,'remote_observed_ms':max(event['elapsed_ms'] for event in remote)}
+
+    def test_ha_completed_task_history_is_memory_only_after_same_disk_restart(self):
+        writer=self.engine()
+        kept={'objectID':'before-restart','marker':'acknowledged'}
+        code,raw,_=self.batch(writer,[kept]);self.assertEqual(code,200,raw)
+        old_number=json.loads(raw)['taskID']
+        self.wait_settings_published(writer,old_number)
+        writer.process.kill();writer.process.wait()
+        resumed=self.engine(promote=False)
+        # Publication was observed before shutdown. Records are durable even
+        # though the documented bounded, in-memory task map is not recovered.
+        self.assert_acknowledged_documents(resumed,{kept['objectID']:kept})
+        for path in (f'/1/indexes/docs/task/{old_number}',f'/1/task/{old_number}'):
+            code,raw,_=request(resumed.base+path)
+            self.assertEqual(code,404,raw)
+        after={'objectID':'after-restart','marker':'new-publication'}
+        code,raw,_=self.batch(resumed,[after]);self.assertEqual(code,200,raw)
+        new_number=json.loads(raw)['taskID'];self.assertGreater(new_number,old_number)
+        self.wait_settings_published(resumed,new_number)
+        self.assert_acknowledged_documents(resumed,{doc['objectID']:doc for doc in (kept,after)})

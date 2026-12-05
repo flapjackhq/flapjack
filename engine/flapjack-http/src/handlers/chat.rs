@@ -68,7 +68,15 @@ pub async fn chat_index(
     Json(req): Json<ChatRequest>,
 ) -> Response {
     // Validate index exists and is in NeuralSearch mode.
-    let settings = match state.manager.get_settings(&index_name) {
+    let settings = if state.manager.ha_log().is_some() {
+        match state.manager.try_get_settings(&index_name) {
+            Ok(settings) => settings,
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        state.manager.get_settings(&index_name)
+    };
+    let settings = match settings {
         Some(s) => s,
         None => {
             return json_error(
@@ -124,6 +132,11 @@ pub async fn chat_index(
         can_see_unretrievable_attributes,
     ) {
         Ok(result) => result,
+        Err(error @ flapjack::FlapjackError::IndexPaused(_))
+            if state.manager.ha_log().is_some() =>
+        {
+            return error.into_response();
+        }
         Err(e) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,

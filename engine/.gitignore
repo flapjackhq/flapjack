@@ -42,6 +42,8 @@ _dev/demo-dualclient/public/openapi.json
 
 # PHP / Composer
 **/vendor/
+# Keep the pinned Rust dependency visible, including in the public projection.
+!/vendor/
 *.phpunit.result.cache
 
 # Build output (all subprojects)

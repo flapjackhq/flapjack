@@ -61,7 +61,7 @@ pub(super) async fn apply(
         }
         if matches!(&plan, Plan::Clear | Plan::ReplaceCommit(_)) {
             // Acquire before append: native lock refusal must leave no clear row.
-            writer_lifecycle::writer_for_queue(ctx, writer).await?;
+            writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await?;
         }
         let rebuild_settings = if let Plan::Settings(settings) = &plan {
             let previous = load_write_settings(&ctx.base_path, &ctx.tenant_id)?.unwrap_or_default();
@@ -72,7 +72,7 @@ pub(super) async fn apply(
         };
         if rebuild_settings {
             // Refuse a native lock before append, but apply no native effect yet.
-            writer_lifecycle::writer_for_queue(ctx, writer).await?;
+            writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await?;
         }
         Ok::<_, crate::FlapjackError>((plan, admission, rebuild_settings, duplicate))
     }
@@ -80,6 +80,22 @@ pub(super) async fn apply(
     let (plan, _admission, rebuild_settings, duplicate) = match before {
         Ok(value) => value,
         Err(error) => {
+            if let Some(context) = action.replay.as_ref().and_then(|_| {
+                ctx.oplog
+                    .as_ref()
+                    .and_then(|oplog| oplog.ha_index_context())
+            }) {
+                // The source row already exists on either worker path. Hold
+                // its captured generation; never fail a numbered replay task.
+                context.fail_pipeline(&error);
+                if context.config().pipeline_enabled() {
+                    return Err(error); // Join both pipeline stages and close their writer.
+                }
+                // The original worker parks, with this task nonterminal. Its
+                // replay waiter observes the hold and releases apply_gate; a
+                // later removal uses the normal successful drain/close path.
+                return Ok(());
+            }
             finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
             ctx.admission_store.remove_task(&op.task_id)?;
             return Ok(());
@@ -113,19 +129,50 @@ pub(super) async fn apply(
         }
         .insert(&mut payload)?;
     }
-    let appended = manager
-        .append_ha_metadata_row(
-            &ctx.tenant_id,
-            &op.task_id,
-            &action.operation,
-            payload,
-            action.replay.as_ref(),
-        )
-        .await;
+    let append = manager.append_ha_metadata_row(
+        &ctx.tenant_id,
+        &op.task_id,
+        &action.operation,
+        payload,
+        action.replay.as_ref(),
+    );
+    #[cfg(test)]
+    let append =
+        writer_lifecycle::pending_checkpoint(&ctx.tenant_id, "ha_metadata_append_wait", append);
+    let appended = if ctx
+        .oplog
+        .as_ref()
+        .and_then(|oplog| oplog.ha_pipeline_context())
+        .is_some()
+    {
+        // Cancellation may stop a pending finalization acquisition. Once the
+        // receipt exists, its publication below remains one synchronous effect.
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                let error = super::ha_pipeline::cancelled_error();
+                if action.replay.is_none() {
+                    // This future has only awaited finalization. Once acquired,
+                    // append runs synchronously through its receipt: cancellation
+                    // winning this select proves that no local row was appended.
+                    finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
+                    ctx.admission_store.remove_task(&op.task_id)?;
+                } else {
+                    // A replay's source row already exists; retain its hold and
+                    // ambiguous task evidence even without a new local append.
+                    uncertain(ctx, op, &error);
+                }
+                return Err(error);
+            },
+            receipt = append => receipt,
+        }
+    } else {
+        append.await
+    };
     let mut receipt = match appended {
         Ok(receipt) => receipt,
         Err(error) => {
-            uncertain(ctx, &manager, op, &error);
+            uncertain(ctx, op, &error);
             return Err(error);
         }
     };
@@ -163,8 +210,15 @@ pub(super) async fn apply(
                 active,
                 settings.as_ref(),
                 &ctx.tenant_id,
-                commit,
-                entry.seq,
+                super::ha_replace::RecordedCommit {
+                    commit,
+                    sequence: entry.seq,
+                    context: ctx
+                        .oplog
+                        .as_ref()
+                        .and_then(|oplog| oplog.ha_index_context())
+                        .as_ref(),
+                },
             )?;
             manager.invalidate_facet_cache(&ctx.tenant_id);
         } else if let Plan::Settings(settings) = &plan {
@@ -233,7 +287,7 @@ pub(super) async fn apply(
         Ok(())
     })();
     if let Err(error) = &result {
-        uncertain(ctx, &manager, op, error);
+        uncertain(ctx, op, error);
     }
     result
 }
@@ -262,12 +316,14 @@ fn finish_duplicate(
     Ok(())
 }
 
-fn uncertain(
-    ctx: &WriteQueueContext,
-    manager: &crate::IndexManager,
-    op: &WriteOp,
-    error: &crate::FlapjackError,
-) {
+fn uncertain(ctx: &WriteQueueContext, op: &WriteOp, error: &crate::FlapjackError) {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Err(checkpoint_error) =
+        metadata_named_checkpoint(ctx, "FLAPJACK_HA_TEST_METADATA_UNCERTAIN_GATE", 0)
+    {
+        // The real failure must still hold its generation if a test gate fails.
+        tracing::warn!(%checkpoint_error, "metadata uncertainty test gate failed");
+    }
     // Locally finished, without a publication certificate: wire task polling
     // remains notPublished. Do not block the global settings worker on S3 or
     // claim a failed/no-row outcome after an uncertain append.
@@ -282,16 +338,24 @@ fn uncertain(
             task
         });
     }
-    if let Some(log) = manager.ha_log() {
-        if let Some(context) = log.index_context(&ctx.tenant_id) {
-            context.fail(error);
-        }
+    if let Some(context) = ctx
+        .oplog
+        .as_ref()
+        .and_then(|oplog| oplog.ha_index_context())
+    {
+        // Also owns isolated restore and stopped replay. Never consult a new
+        // registration for this captured worker's uncertain durable effect.
+        context.fail_pipeline(error);
+        // Record publication owns its cache cleanup under the write guard.
+        // Append errors and cancelled appends have not changed vector memory;
+        // other metadata failures either leave it unchanged or clear it. This
+        // captured worker still has not completed; its writer slot may be empty.
     }
 }
 
 /// Hold the exact pending-document/metadata boundary in local fault builds.
 #[cfg(any(test, feature = "fault-injection"))]
-async fn metadata_flush_checkpoint(
+pub(super) async fn metadata_flush_checkpoint(
     ctx: &WriteQueueContext,
     pending: usize,
 ) -> crate::error::Result<()> {
@@ -331,10 +395,19 @@ pub(super) async fn document_checkpoint(ctx: &WriteQueueContext) -> crate::error
 /// A synchronous crash seam inside the synced metadata publication receipt.
 #[cfg(any(test, feature = "fault-injection"))]
 fn metadata_effect_checkpoint(ctx: &WriteQueueContext, seq: u64) -> crate::error::Result<()> {
+    metadata_named_checkpoint(ctx, "FLAPJACK_HA_TEST_METADATA_EFFECT_GATE", seq)
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn metadata_named_checkpoint(
+    ctx: &WriteQueueContext,
+    variable: &str,
+    seq: u64,
+) -> crate::error::Result<()> {
     if ctx.tenant_id != "docs" {
         return Ok(());
     }
-    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_METADATA_EFFECT_GATE") else {
+    let Some(path) = std::env::var_os(variable) else {
         return Ok(());
     };
     let path = std::path::PathBuf::from(path);

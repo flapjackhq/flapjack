@@ -42,6 +42,7 @@
     fn synced_taskless_failure_restores_durable_prefix_and_watermark() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "synced-failure", "node1").unwrap();
         assert_eq!(
@@ -82,6 +83,7 @@
     fn failed_taskless_rollback_is_sticky_and_blocks_watermark_publication() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "rollback-failure", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -110,6 +112,7 @@
     fn malformed_taskless_recovery_evidence_fails_closed_on_reopen_and_publication() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         {
             let oplog = OpLog::open(&oplog_dir, "t1", "node1").unwrap();
@@ -127,6 +130,7 @@
     fn matching_completion_with_invalid_boundary_fails_closed() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         {
             let oplog = OpLog::open(&oplog_dir, "invalid-completed-boundary", "node1").unwrap();
@@ -163,6 +167,7 @@
     fn completed_taskless_append_remains_healthy_after_retention_removes_its_segment() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "completed-retention", "node1").unwrap();
 
@@ -213,6 +218,7 @@
     fn retired_completion_does_not_authorize_an_uncommitted_sequence_floor() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "uncommitted-retention", "node1").unwrap();
         append_test_row(&oplog, "committed", AppendDurability::Buffered).unwrap();
@@ -311,6 +317,7 @@
     fn taskless_intent_failure_writes_no_row() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "intent-failure", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -362,6 +369,7 @@
         for (tenant_id, fault_point) in cases {
             let tmp = TempDir::new().unwrap();
             let tenant_path = tmp.path().join("tenant");
+            fs::create_dir(&tenant_path).unwrap();
             let oplog_dir = tenant_path.join(OPLOG_DIR);
             let oplog = OpLog::open(&oplog_dir, tenant_id, "node1").unwrap();
             append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -382,6 +390,27 @@
             assert_eq!(reopened.read_since(0).unwrap().len(), 1);
             assert_eq!(read_checked_committed_seq(&tenant_path).unwrap(), Some(1));
         }
+    }
+
+    #[test]
+    fn oplog_open_without_index_directory_is_missing_index_and_creates_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let tenant_path = tmp.path().join("deleted-index");
+        let error = OpLog::open(&tenant_path.join(OPLOG_DIR), "deleted-index", "node1")
+            .err()
+            .expect("an oplog cannot be opened for an index whose directory is gone");
+        assert!(
+            matches!(&error, crate::error::FlapjackError::TenantNotFound(name) if name == "deleted-index"),
+            "missing index directory must be the missing-index error, got {error:?}"
+        );
+        assert!(
+            !tenant_path.exists(),
+            "opening an oplog must never recreate the index directory"
+        );
+
+        fs::create_dir(&tenant_path).unwrap();
+        OpLog::open(&tenant_path.join(OPLOG_DIR), "deleted-index", "node1").unwrap();
+        assert!(tenant_path.join(OPLOG_DIR).is_dir());
     }
 
     #[test]
@@ -414,6 +443,7 @@
     fn synced_taskless_append_retries_directory_sync_before_writing() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "append-directory-sync", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -438,6 +468,7 @@
     fn rotation_directory_sync_failure_rolls_back_and_allows_unique_retry() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "rotation-directory-sync", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -578,6 +609,7 @@
     fn intent_publication_sync_failure_writes_no_row_and_recovers_on_reopen() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "intent-directory-sync", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -613,6 +645,7 @@
     fn completion_directory_sync_failure_rolls_back_despite_visible_terminal_bytes() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "completion-directory-sync", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -643,6 +676,7 @@
     fn completion_directory_sync_and_rollback_failure_blocks_watermark_publication() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "completion-rollback-failure", "node1").unwrap();
         append_test_row(&oplog, "retained", AppendDurability::Synced).unwrap();
@@ -707,6 +741,7 @@
     fn committed_snapshot_clamps_rows_and_cursor_to_durable_watermark() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = OpLog::open(&tenant_path.join(OPLOG_DIR), "tenant", "node1").unwrap();
         append_test_row(&oplog, "committed", AppendDurability::Buffered).unwrap();
         write_committed_seq(&tenant_path, 1).unwrap();
@@ -724,6 +759,7 @@
     fn committed_snapshot_clamps_watermark_above_physical_tail() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = OpLog::open(&tenant_path.join(OPLOG_DIR), "tenant", "node1").unwrap();
         append_test_row(&oplog, "only-row", AppendDurability::Buffered).unwrap();
         write_committed_seq(&tenant_path, 99).unwrap();
@@ -739,6 +775,7 @@
     fn committed_snapshot_preserves_gap_boundary_after_full_retention() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = OpLog::open(&tenant_path.join(OPLOG_DIR), "tenant", "node1").unwrap();
         for sequence in 1..=3 {
             assert_eq!(
@@ -761,6 +798,7 @@
     fn committed_snapshot_rejects_nonempty_malformed_retained_row() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "tenant", "node1").unwrap();
         append_test_row(&oplog, "committed", AppendDurability::Buffered).unwrap();
@@ -781,6 +819,7 @@
     fn committed_snapshot_holds_retained_prefix_stable_during_truncation() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = std::sync::Arc::new(
             OpLog::open(&tenant_path.join(OPLOG_DIR), "snapshot-truncate", "node1").unwrap(),
         );
@@ -812,6 +851,7 @@
     fn committed_snapshot_excludes_pending_task_while_retraction_waits() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = std::sync::Arc::new(
             OpLog::open(&tenant_path.join(OPLOG_DIR), "snapshot-retract", "node1").unwrap(),
         );
@@ -853,6 +893,7 @@
     fn committed_snapshot_keeps_captured_bound_during_append_commit_and_rotation() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = std::sync::Arc::new(
             OpLog::open(&tenant_path.join(OPLOG_DIR), "snapshot-append", "node1").unwrap(),
         );
@@ -1394,6 +1435,7 @@
     async fn retention_floor_restores_sequence_after_every_committed_segment_is_removed() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = std::sync::Arc::new(OpLog::open(&oplog_dir, "retained", "node1").unwrap());
         for sequence in 1..=3 {
@@ -1424,6 +1466,7 @@
     async fn retention_floor_does_not_authorize_a_watermark_beyond_removed_rows() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = OpLog::open(&oplog_dir, "retained-gap", "node1").unwrap();
         append_test_row(&oplog, "committed", AppendDurability::Buffered).unwrap();
@@ -1512,6 +1555,7 @@
     async fn finalization_permit_advances_committed_seq_monotonically() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = std::sync::Arc::new(
             OpLog::open(&tenant_path.join(OPLOG_DIR), "monotonic", "node1").unwrap(),
         );
@@ -1542,6 +1586,7 @@
     async fn unsafe_permit_drop_requires_recovery_to_unblock() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog = std::sync::Arc::new(
             OpLog::open(&tenant_path.join(OPLOG_DIR), "poisoned", "node1").unwrap(),
         );
@@ -1562,6 +1607,7 @@
     async fn retained_tail_above_missing_watermark_reopens_recovery_required() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = std::sync::Arc::new(
             OpLog::open(&oplog_dir, "uncommitted-tail", "node1").unwrap(),
@@ -1595,6 +1641,7 @@
     async fn recovery_permit_cannot_certify_an_uncommitted_tail_without_cleanup() {
         let tmp = TempDir::new().unwrap();
         let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
         let oplog_dir = tenant_path.join(OPLOG_DIR);
         let oplog = std::sync::Arc::new(
             OpLog::open(&oplog_dir, "unclean-tail", "node1").unwrap(),

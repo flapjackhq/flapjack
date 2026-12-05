@@ -1,0 +1,11 @@
+{
+  "recordLimitBytes": 100000,
+  "profiles": {
+    "T": { "recordBytes": 2048, "seedBatchSize": 992 },
+    "L": { "recordBytes": 97280, "seedBatchSize": 32 }
+  },
+  "settings": {
+    "searchableAttributes": ["title", "description", "details"],
+    "attributesForFaceting": ["brand", "department"]
+  }
+}

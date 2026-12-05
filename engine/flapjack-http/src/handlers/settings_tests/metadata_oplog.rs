@@ -303,6 +303,30 @@ async fn metadata_oplog_successful_settings_response_is_fully_published() {
 }
 
 #[cfg(feature = "fault-injection")]
+async fn assert_resource_reply_published(state: &AppState, response: axum::http::Response<Body>) {
+    assert!(response.status().is_success());
+    let body = crate::test_helpers::body_json(response).await;
+    assert!(body["taskID"].is_number());
+    let task = state
+        .manager
+        .get_task(&body["taskID"].as_i64().unwrap().to_string())
+        .unwrap();
+    assert_eq!(task.status, flapjack::types::TaskStatus::Succeeded);
+}
+
+#[cfg(feature = "fault-injection")]
+fn assert_resource_clear_log_commit(
+    oplog: &flapjack::index::oplog::OpLog,
+    prior_seq: u64,
+    kind: ResourceClearKind,
+) {
+    assert_eq!(oplog.committed_seq().unwrap(), Some(prior_seq + 1));
+    let rows = oplog.read_since(prior_seq).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].op_type, kind.clear_operation());
+}
+
+#[cfg(feature = "fault-injection")]
 async fn assert_primary_resource_clear_durability(kind: ResourceClearKind, tenant_id: &str) {
     let tmp = TempDir::new().unwrap();
     let state = TestStateBuilder::new(&tmp).build_shared();
@@ -310,10 +334,8 @@ async fn assert_primary_resource_clear_durability(kind: ResourceClearKind, tenan
     let resource = kind.route_segment();
     let batch_uri = format!("/1/indexes/{tenant_id}/{resource}/batch");
     let clear_uri = format!("/1/indexes/{tenant_id}/{resource}/clear");
-    assert!(post_json(&app, &batch_uri, kind.seed_body())
-        .await
-        .status()
-        .is_success());
+    assert_resource_reply_published(&state, post_json(&app, &batch_uri, kind.seed_body()).await)
+        .await;
     assert!(kind.cached_item_exists(&state, tenant_id));
 
     let oplog = state.manager.get_oplog(tenant_id).unwrap();
@@ -341,26 +363,17 @@ async fn assert_primary_resource_clear_durability(kind: ResourceClearKind, tenan
     assert_eq!(std::fs::read(&watermark_path).unwrap(), prior_watermark);
 
     let response = post_json(&app, &clear_uri, "").await;
-    assert!(response.status().is_success());
-    let response_json = crate::test_helpers::body_json(response).await;
-    assert!(response_json["taskID"].is_number());
+    assert_resource_reply_published(&state, response).await;
     assert!(!kind.cached_item_exists(&state, tenant_id));
     assert_eq!(oplog.current_seq(), prior_seq + 1);
-    assert_eq!(oplog.committed_seq().unwrap(), Some(prior_seq + 1));
-    let rows = oplog.read_since(prior_seq).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].op_type, kind.clear_operation());
+    assert_resource_clear_log_commit(&oplog, prior_seq, kind);
 
-    drop(rows);
     drop(oplog);
     drop(app);
     drop(state);
     let reopened = flapjack::IndexManager::new(tmp.path());
     let reopened_oplog = reopened.get_or_create_oplog(tenant_id).unwrap();
-    assert_eq!(reopened_oplog.committed_seq().unwrap(), Some(prior_seq + 1));
-    let rows = reopened_oplog.read_since(prior_seq).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].op_type, kind.clear_operation());
+    assert_resource_clear_log_commit(&reopened_oplog, prior_seq, kind);
 }
 
 #[cfg(feature = "fault-injection")]

@@ -152,11 +152,21 @@ class RevisionProof(ReviewProof):
         segment=sorted((self.root/'data'/'docs'/'oplog').glob('segment_*.jsonl'))[-1]
         with segment.open('ab') as file:
             file.write(b'{"broken":\n');file.flush();os.fsync(file.fileno())
+        corrupt_bytes=segment.read_bytes()
         restarted=self.engine(extra_env=config)
         self.assertEqual(self.batch(restarted,[{'objectID':'unconfirmed'}])[0],503)
-        self.assertEqual(api(restarted.base,'/1/indexes/docs/before')['value'],'retained')
+        code,raw,headers=request(restarted.base+'/1/indexes/docs/before')
+        self.assertEqual(code,503,raw)
+        self.assertIn('retry-after',{key.lower():value for key,value in headers.items()})
+        self.assertEqual(segment.read_bytes()[:len(corrupt_bytes)],corrupt_bytes,
+                         'a complete corrupt prefix was repaired or discarded by the attempted write')
         self.assertFalse(any(e['payload'].get('objectID')=='unconfirmed'
                              for obj in self.logs() for e in obj['entries']))
+        restarted.process.kill();restarted.process.wait()
+        shutil.rmtree(self.root/'data')
+        fresh=self.engine('corrupt-line-restore')
+        self.assertEqual(api(fresh.base,'/1/indexes/docs/before')['value'],'retained')
+        self.assertEqual(request(fresh.base+'/1/indexes/docs/unconfirmed')[0],404)
 
     def test_revision_tail_repair_does_not_touch_an_index_without_ha_journal(self):
         ordinary=self.engine(enabled=False)
@@ -283,7 +293,8 @@ class RevisionProof(ReviewProof):
 
     def test_revision_virtual_replicas_refused_at_startup(self):
         engine=self.engine()
-        self.batch(engine,[{'objectID':'one'}])
+        self.assertEqual(self.batch(engine,[{'objectID':'one'}])[0],200)
+        self.assertEqual(self.batch(engine,[{'objectID':'healthy-before','marker':'kept'}],tenant='second')[0],200)
         code, raw, _ = request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         self.assertEqual(code, 409, raw)
         self.assertEqual(json.loads(raw)['message'], 'This operation is not available on a high-availability index')
@@ -297,8 +308,28 @@ class RevisionProof(ReviewProof):
             time.sleep(.02)
         self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['replicas'],['virtual(docs_replica)'])
         engine.close()
-        with self.assertRaisesRegex(RuntimeError,'HA replica'):
-            self.engine()
+        # Ordinary mode leaves its derived copy in place across the HA restart.
+        derived=self.root/'data/docs_replica'
+        self.assertTrue(derived.is_dir())
+        derived_before={str(path.relative_to(derived)):path.read_bytes() for path in derived.rglob('*') if path.is_file()}
+        file=self.root/'data/docs/settings.json'; before=file.read_bytes()
+        resumed=self.engine(promote=False)
+        state=api(resumed.base,'/internal/ha/status?tenant_id=docs')
+        self.assertEqual(state['state'],'needs_rebuild',state)
+        self.assertFalse(state['writable'],state)
+        self.assertIn('HA replica',state['held'])
+        self.assertEqual(self.batch(resumed,[{'objectID':'must-refuse'}])[0],503)
+        self.assertEqual(file.read_bytes(),before,'held virtual settings must not be rewritten')
+        self.assertTrue(derived.is_dir())
+        self.assertEqual({str(path.relative_to(derived)):path.read_bytes() for path in derived.rglob('*') if path.is_file()},derived_before)
+        code,raw,_=request(resumed.base+'/1/indexes/second/healthy-before')
+        if code==404 or code==200 and json.loads(raw).get('marker')!='kept':
+            if hasattr(self,'stop_for_safety'):
+                self.stop_for_safety('accepted write lost',{'tenant':'second','objectID':'healthy-before'})
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(raw)['marker'],'kept')
+        self.assertEqual(self.batch(resumed,[{'objectID':'healthy-after','marker':'writable'}],tenant='second')[0],200)
+        self.assertEqual(api(resumed.base,'/1/indexes/second/healthy-after')['marker'],'writable')
 
     def test_revision_restore_survives_further_restart_and_writes(self):
         engine=self.engine()

@@ -62,7 +62,18 @@ pub(super) async fn set_settings(
     query_params: HashMap<String, String>,
     payload: SetSettingsRequest,
 ) -> Result<(StatusCode, Json<SetSettingsResponse>), HandlerError> {
-    let primary = self::primary(&state, &index_name)?;
+    // A registered primary must reach write admission before the serving-read
+    // classifier can refuse its held generation. Views still resolve to their
+    // canonical primary before admission.
+    let primary = if state
+        .manager
+        .ha_log()
+        .is_some_and(|log| log.contains_index(&index_name))
+    {
+        index_name.clone()
+    } else {
+        self::primary(&state, &index_name)?
+    };
     crate::ha_log::admit_document_index(&state.manager, &primary)?;
     let log = state.manager.ha_log().unwrap();
     let context = log
@@ -114,7 +125,7 @@ pub(super) async fn set_settings(
                 // Old queued work must never bind itself to a replacement identity.
                 let _admission = context.pin(&owner.manager, log)?;
                 log.task_published(&owner.manager.get_task(&target)?)?;
-                crate::ha_log::admit_document_index(&owner.manager, &name)?;
+                crate::ha_log::check_document_index(&owner.manager, &name)?;
                 let (planned_primary, plan) = self::plan(&owner, &requested, payload, forward)
                     .map_err(background_settings_error)?;
                 if planned_primary != name {

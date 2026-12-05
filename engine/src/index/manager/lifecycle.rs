@@ -1,6 +1,7 @@
 //! Stub summary for engine/src/index/manager/lifecycle.rs.
 use super::recovery::{RecoveryDocumentContext, RecoverySeqWindow};
 mod replica_population;
+mod scoped_configuration;
 use super::*;
 use crate::index::oplog::{read_committed_seq, write_committed_seq, OpLog, OpLogEntry, OPLOG_DIR};
 use crate::index::version_store::{VersionStore, VersionStoreError, VERSION_STORE_DIR};
@@ -258,6 +259,13 @@ impl super::IndexManager {
     ///
     /// Ok(()) if the tenant already exists and is loaded, or if creation succeeds. Errors if tenant ID is invalid or index creation fails.
     pub fn create_tenant(&self, tenant_id: &str) -> Result<()> {
+        self.create_tenant_with_cause(tenant_id, CreateCause::Other)
+    }
+
+    /// Create or load a tenant index for `cause`. A write's own target is not
+    /// created while its name is held after an HTTP DELETE: that answers the
+    /// missing-index error and creates nothing. An existing index always loads.
+    pub fn create_tenant_with_cause(&self, tenant_id: &str, cause: CreateCause) -> Result<()> {
         validate_index_name(tenant_id)?;
         let target = PublicationTarget::new(tenant_id)?;
         if publication::analytics_purge_is_pending(&self.base_path, &target)? {
@@ -326,6 +334,11 @@ impl super::IndexManager {
             observed_epoch,
         )
         .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
+        // Checked under the creation admission guard: a name created and
+        // deleted again before the guard was taken is still caught here.
+        if cause == CreateCause::WriteTarget && self.deleted_names.is_held(tenant_id) {
+            return Err(FlapjackError::TenantNotFound(tenant_id.to_string()));
+        }
         let index = initialize_new_tenant_tree(&path)?;
         // Publish runtime state only after every required on-disk artifact is
         // durable. Otherwise a failed create can make a retry return success
@@ -343,8 +356,18 @@ impl super::IndexManager {
     /// a maintenance writer. Rules, synonyms, metadata and future resources stay
     /// in place, as do the replication history and its clear-boundary evidence.
     pub async fn clear_index_documents(&self, tenant_id: &str) -> Result<()> {
+        self.clear_index_documents_with_cause(tenant_id, CreateCause::Other)
+            .await
+    }
+
+    /// Clear record data, creating a missing index for `cause` first.
+    pub async fn clear_index_documents_with_cause(
+        &self,
+        tenant_id: &str,
+        cause: CreateCause,
+    ) -> Result<()> {
         validate_index_name(tenant_id)?;
-        self.create_tenant(tenant_id)?;
+        self.create_tenant_with_cause(tenant_id, cause)?;
         let tenant = tenant_id.to_string();
         let target = PublicationTarget::new(tenant_id)?;
         let quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
@@ -405,14 +428,21 @@ impl super::IndexManager {
     /// Removes the index from the cache, closing all file handles.
     /// Required before export/migration to ensure clean state.
     fn clear_tenant_runtime_state(&self, tenant_id: &TenantId) {
+        // The tenant's load lock goes only when nobody holds it: a holder clones
+        // it under the same shard lock, and a replacement while a configuration
+        // setter still holds the old one would let the next publisher interleave
+        // with it. Removing it also drops a lock poisoned by a panic.
+        self.tenant_load_locks
+            .remove_if(tenant_id, |_, lock| Arc::strong_count(lock) == 1);
         self.oplogs.remove(tenant_id);
         self.loaded.remove(tenant_id);
-        self.tenant_load_locks.remove(tenant_id);
         self.settings_cache.remove(tenant_id);
         self.rules_cache.remove(tenant_id);
         self.synonyms_cache.remove(tenant_id);
         #[cfg(feature = "vector-search")]
         self.vector_indices.remove(tenant_id);
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "runtime-cleared");
     }
 
     pub fn unload(&self, tenant_id: &TenantId) -> Result<()> {
@@ -437,6 +467,18 @@ impl super::IndexManager {
     ///
     /// Ok(()) on successful deletion, or an error if the tenant doesn't exist or removal fails after retries.
     pub async fn delete_tenant(&self, tenant_id: &TenantId) -> Result<()> {
+        self.delete_tenant_inner(tenant_id, false).await
+    }
+
+    /// Delete a tenant for an HTTP DELETE. When an index existed, its name is
+    /// remembered for the deleted-index hold, so a write through a stale route
+    /// cannot create it again as a side effect. Migration, query suggestions
+    /// and HA share `delete_tenant` and do not record.
+    pub async fn delete_tenant_for_request(&self, tenant_id: &TenantId) -> Result<()> {
+        self.delete_tenant_inner(tenant_id, true).await
+    }
+
+    async fn delete_tenant_inner(&self, tenant_id: &TenantId, record_name: bool) -> Result<()> {
         validate_index_name(tenant_id)?;
         let path = self.base_path.join(tenant_id);
         if !path.exists() {
@@ -465,6 +507,10 @@ impl super::IndexManager {
         }
         self.clear_tenant_runtime_state(tenant_id);
         self.admission_stores.remove(tenant_id);
+        // Recorded before the folder goes and while the quiesce still fences
+        // creation. Any later, a write admitted while the index existed could
+        // reach its create step between the removal and the record.
+        self.deleted_names.record_if(record_name, tenant_id);
 
         #[cfg(any(debug_assertions, feature = "test-support"))]
         crate::index::write_queue::record_writer_lifecycle_publication_checkpoint(
@@ -1382,6 +1428,65 @@ impl super::IndexManager {
         destination: &str,
         scope: Option<&[String]>,
     ) -> Result<TaskInfo> {
+        self.copy_index_inner(source, destination, scope, false)
+            .await
+            .map(|(task, _, _)| task)
+    }
+
+    /// The client-facing copy request. A scoped copy of only settings, rules
+    /// and synonyms onto an existing destination may publish just those files
+    /// and keep the destination's records and writer. Every other case falls
+    /// back to [`Self::copy_index`]. A replicated copy replay calls
+    /// [`Self::copy_index`] directly: its payload, not the local source, carries
+    /// the authoritative configuration, so it always takes the full path.
+    pub async fn copy_index_from_request(
+        &self,
+        source: &str,
+        destination: &str,
+        scope: Option<&[String]>,
+    ) -> Result<TaskInfo> {
+        if let Some(scopes) = scope.filter(|scopes| {
+            !scopes.is_empty()
+                && scopes
+                    .iter()
+                    .all(|scope| matches!(scope.as_str(), "settings" | "rules" | "synonyms"))
+        }) {
+            validate_index_name(source)?;
+            validate_index_name(destination)?;
+            if source != destination {
+                if let Some(task) = self.copy_existing_configuration(source, destination, scopes)? {
+                    return Ok(task);
+                }
+            }
+        }
+        self.copy_index(source, destination, scope).await
+    }
+
+    /// Keep source and destination quiesced until the HTTP copy row is durable.
+    pub async fn copy_index_requiring_source_held(
+        &self,
+        source: &str,
+        destination: &str,
+    ) -> Result<GuardedIndexCopy<'_>> {
+        let (task, copied, guards) = self
+            .copy_index_inner(source, destination, None, true)
+            .await?;
+        Ok(GuardedIndexCopy {
+            manager: self,
+            source: source.to_owned(),
+            task,
+            copied,
+            guards,
+        })
+    }
+
+    async fn copy_index_inner(
+        &self,
+        source: &str,
+        destination: &str,
+        scope: Option<&[String]>,
+        require_source: bool,
+    ) -> Result<(TaskInfo, bool, Vec<TenantQuiesce>)> {
         validate_index_name(source)?;
         validate_index_name(destination)?;
         if source == destination {
@@ -1397,15 +1502,46 @@ impl super::IndexManager {
         // Acquire both admission fences in name order. This makes reverse copies
         // (A->B and B->A) converge on the same lock order instead of deadlocking.
         let mut participants = vec![destination.to_string()];
-        if source_exists {
+        if source_exists || require_source {
             participants.push(source.to_string());
         }
         participants.sort();
         participants.dedup();
         let mut quiesce_guards = Vec::with_capacity(participants.len());
-        for participant in participants {
-            quiesce_guards.push(self.quiesce_tenant(&participant).await?);
-        }
+        let source_exists = if require_source {
+            // Decide under both admission fences before draining either index.
+            // A no-op must not close the destination's writer or clear its runtime.
+            let mut fences = Vec::with_capacity(participants.len());
+            for participant in participants {
+                let target = PublicationTarget::new(&participant)?;
+                let fence = self
+                    .fence_quiesce_publication_admission(&participant, target, true)
+                    .await?;
+                fences.push((participant, fence));
+            }
+            // An oplog-only directory can survive a legacy copy/delete race.
+            // Use the physical-index marker, as Tantivy's index existence check does.
+            if !self.has_physical_index(source) {
+                return self
+                    .make_noop_task(destination)
+                    .map(|task| (task, false, Vec::new()));
+            }
+            for (participant, fence) in fences {
+                quiesce_guards.push(
+                    self.finish_tenant_quiesce(
+                        &participant,
+                        TenantQuiesceFence::Admission { _fence: fence },
+                    )
+                    .await?,
+                );
+            }
+            true
+        } else {
+            for participant in participants {
+                quiesce_guards.push(self.quiesce_tenant(&participant).await?);
+            }
+            source_exists
+        };
 
         let target = PublicationTarget::new(destination)?;
         let publication = PreStagedPublication::prepare(&self.base_path, target)?;
@@ -1446,9 +1582,14 @@ impl super::IndexManager {
             .activate()
             .map_err(pre_staged_activation_error)?;
         self.clear_tenant_runtime_state(&destination.to_string());
-        drop(quiesce_guards);
-
+        if !require_source {
+            drop(quiesce_guards);
+            return self
+                .make_noop_task(destination)
+                .map(|task| (task, true, Vec::new()));
+        }
         self.make_noop_task(destination)
+            .map(|task| (task, true, quiesce_guards))
     }
 
     /// Gracefully shut down all write queues, flushing pending writes.
@@ -1502,7 +1643,25 @@ impl super::IndexManager {
                     .remove_if(tenant_id, |_, current| current.same_handle(&handle));
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                #[cfg(feature = "s3-snapshots")]
+                if self
+                    .ha_log()
+                    .and_then(|log| log.index_context(tenant_id))
+                    .is_some_and(|context| {
+                        context.stopped()
+                            && context.pipeline_check().is_err()
+                            && handle.closed_ha_pipeline_generation() == Some(context.generation())
+                    })
+                {
+                    // Keep reporting the failure on this drain. Its completed,
+                    // generation-matched owner must not poison every later
+                    // local removal after both stages and native merges ended.
+                    self.write_task_handles
+                        .remove_if(tenant_id, |_, current| current.same_handle(&handle));
+                }
+                Err(error)
+            }
         }
     }
 
@@ -1541,7 +1700,7 @@ impl super::IndexManager {
         // in, so an unfenced admission would spawn a replacement writer behind the
         // drain and race the caller's read/replace/remove of the same tree.
         let admission_fence = self
-            .fence_quiesce_publication_admission(tenant_id, target)
+            .fence_quiesce_publication_admission(tenant_id, target, false)
             .await?;
         check()?;
         self.finish_tenant_quiesce(
@@ -1633,11 +1792,17 @@ impl super::IndexManager {
         &self,
         tenant_id: &TenantId,
         target: PublicationTarget,
+        initialize_vacancy: bool,
     ) -> Result<publication::PublicationAdmissionFence> {
         let base_path = self.base_path.clone();
         let fence_tenant_id = tenant_id.clone();
         tokio::task::spawn_blocking(move || {
-            publication::fence_publication_admission(&base_path, &target).map_err(|error| {
+            let fence = if initialize_vacancy {
+                publication::fence_publication_admission_with_vacancy(&base_path, &target)
+            } else {
+                publication::fence_publication_admission(&base_path, &target)
+            };
+            fence.map_err(|error| {
                 FlapjackError::Io(format!(
                     "tenant quiesce admission fence failed for {fence_tenant_id}: {error}"
                 ))
@@ -1743,6 +1908,39 @@ async fn abort_import_after_quiesce_failure(
         Err(join_error) => FlapjackError::Io(format!(
             "tenant import quiesce failed for {tenant_id}: {quiesce_error}; staging cleanup task failed: {join_error}"
         )),
+    }
+}
+
+/// A completed guarded copy retaining its existing lifecycle fences for logging.
+#[must_use = "complete guarded-copy logging before releasing its source fence"]
+pub struct GuardedIndexCopy<'a> {
+    manager: &'a super::IndexManager,
+    source: String,
+    task: TaskInfo,
+    copied: bool,
+    guards: Vec<TenantQuiesce>,
+}
+
+impl GuardedIndexCopy<'_> {
+    pub fn task(&self) -> &TaskInfo {
+        &self.task
+    }
+    pub fn copied(&self) -> bool {
+        self.copied
+    }
+
+    /// Consume this copy while its source still owns the exclusive fence.
+    pub async fn finish_log(self, payload: serde_json::Value) -> Result<Option<OpLogEntry>> {
+        let result = if self.copied {
+            self.manager
+                .append_copy_oplog_while_quiesced(&self.source, payload)
+                .await
+                .map(Some)
+        } else {
+            Ok(None)
+        };
+        drop(self.guards);
+        result
     }
 }
 

@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::Instant;
 use tokio::sync::OwnedMutexGuard;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ConfirmedPosition {
     cursor: Cursor,
     leadership: Leadership,
@@ -44,19 +44,47 @@ pub struct SnapshotCapture {
 }
 
 impl IndexUpload {
+    pub(super) fn prune_confirmed(&self, applied: u64) {
+        let mut positions = self.last_confirmed.lock().unwrap();
+        while positions.len() > 1 && positions[1].cursor.source_seq <= applied {
+            positions.pop_front();
+        }
+    }
+
     pub(super) fn snapshot_give_ups(&self) -> u64 {
         self.snapshot_failures.lock().unwrap().consecutive
     }
 
     /// Both coordinates come from the same durably saved journal value.
     pub(super) fn record_confirmed(&self, journal: &Journal) {
-        let mut position = self.last_confirmed.lock().unwrap();
-        *position = ConfirmedPosition {
+        let mut positions = self.last_confirmed.lock().unwrap();
+        if positions.back().is_some_and(|last| {
+            last.cursor.slot > journal.cursor.slot
+                || last.cursor.source_seq > journal.cursor.source_seq
+        }) {
+            positions.clear();
+        }
+        // A promotion can change the log slot without changing source_seq.
+        // Keep the newest such boundary, with its own matching leadership.
+        if positions
+            .back()
+            .is_some_and(|last| last.cursor.source_seq == journal.cursor.source_seq)
+        {
+            positions.pop_back();
+        }
+        positions.push_back(ConfirmedPosition {
             cursor: journal.cursor.clone(),
             leadership: journal.leadership.clone(),
-        };
+        });
+        drop(positions);
         self.confirmed
             .store(journal.cursor.source_seq, Ordering::Release);
+        let applied = if self.config.pipeline_enabled() {
+            self.applied.load(Ordering::Acquire)
+        } else {
+            journal.cursor.source_seq
+        };
+        self.prune_confirmed(applied);
     }
 }
 
@@ -101,6 +129,7 @@ fn checked_index(
     manager: &IndexManager,
     context: &HaIndexContext,
     oplog: &Arc<crate::index::oplog::OpLog>,
+    writer: bool,
 ) -> Result<(Arc<crate::index::Index>, u64)> {
     let tenant = context.registration().tenant_id;
     let index = manager
@@ -116,7 +145,7 @@ fn checked_index(
         return Err(unavailable(context, "oplog owner or recovery changed"));
     }
     let contents = oplog.committed_seq()?.unwrap_or(0);
-    if oplog.current_seq() != contents {
+    if oplog.current_seq() != contents && !(writer && context.config().pipeline_enabled()) {
         return Err(unavailable(context, "uncommitted local rows"));
     }
     Ok((index, contents))
@@ -201,15 +230,19 @@ impl HaLog {
             };
             metrics.step = "checkpoint";
             let prepared = async {
-                let (index, contents) = checked_index(manager, context, &oplog)?;
+                let (index, contents) = checked_index(manager, context, &oplog, writer)?;
                 let note = if writer {
                     if upload.held.lock().unwrap().is_some() {
                         return Err(unavailable(context, "writer held"));
                     }
-                    let position = upload.last_confirmed.lock().unwrap();
-                    if position.cursor.source_seq > contents {
-                        return Err(unavailable(context, "confirmed position ahead of contents"));
-                    }
+                    let positions = upload.last_confirmed.lock().unwrap();
+                    let position = positions
+                        .iter()
+                        .rev()
+                        .find(|position| position.cursor.source_seq <= contents)
+                        .ok_or_else(|| {
+                            unavailable(context, "no confirmed position at or below contents")
+                        })?;
                     SnapshotNote {
                         format: 1,
                         tenant_id: tenant.clone(),
@@ -302,9 +335,8 @@ impl HaLog {
                 .last_confirmed
                 .lock()
                 .unwrap()
-                .cursor
-                .source_seq
-                >= contents
+                .back()
+                .is_some_and(|position| position.cursor.source_seq >= contents)
             {
                 return Ok(());
             }

@@ -764,3 +764,172 @@ async fn test_mode_b_hybrid_control_stays_keyword_only() {
         "control token must be annotated as control arm"
     );
 }
+
+#[cfg(feature = "vector-search")]
+#[derive(Clone, Copy)]
+enum SettingsCopyRoute {
+    /// The client-facing copy request; the local source carries model Y.
+    Request,
+    /// A peer's replicated copy row; the local source still equals the
+    /// destination (model X) and only the row's payload carries model Y.
+    Replay,
+}
+
+#[cfg(feature = "vector-search")]
+async fn changed_embedder_settings_copy_refuses_old_vectors(route: SettingsCopyRoute) {
+    let root = TempDir::new().unwrap();
+    let state = crate::test_helpers::TestStateBuilder::new(&root).build_shared();
+    let index = "copy-model";
+    state.manager.create_tenant(index).unwrap();
+    state
+        .manager
+        .add_documents_sync(
+            index,
+            vec![
+                make_doc("old-one", "unrelated"),
+                make_doc("old-two", "unrelated"),
+            ],
+        )
+        .await
+        .unwrap();
+    let settings = |model: &str| IndexSettings {
+        embedders: Some(HashMap::from([(
+            "default".to_owned(),
+            serde_json::json!({"source":"userProvided","dimensions":3,"model":model}),
+        )])),
+        ..Default::default()
+    };
+    let old = settings("model-X");
+    save_settings(&state, index, &old);
+    state.manager.invalidate_settings_cache(index);
+    let mut vectors = flapjack::vector::index::VectorIndex::new(3, MetricKind::Cos).unwrap();
+    vectors.add("old-one", &[1.0, 0.0, 0.0]).unwrap();
+    vectors.add("old-two", &[0.9, 0.1, 0.0]).unwrap();
+    let directory = root.path().join(index).join("vectors");
+    vectors.save(&directory).unwrap();
+    let config =
+        serde_json::from_value(old.embedders.as_ref().unwrap()["default"].clone()).unwrap();
+    flapjack::vector::config::EmbedderFingerprint::from_configs(
+        &[("default".to_owned(), config)],
+        3,
+    )
+    .save(&directory)
+    .unwrap();
+    state.manager.set_vector_index(index, vectors);
+    async fn ids(state: &Arc<AppState>, index: &str) -> Vec<String> {
+        cache_query_vector(state, "default", "learning", vec![1.0, 0.0, 0.0]);
+        let request = SearchRequest {
+            query: "learning".into(),
+            hybrid: Some(HybridSearchParams {
+                semantic_ratio: 1.0,
+                embedder: "default".into(),
+            }),
+            ..Default::default()
+        };
+        let result = search_single(State(Arc::clone(state)), index.to_owned(), request)
+            .await
+            .unwrap();
+        result.0["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["objectID"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    assert_eq!(ids(&state, index).await, vec!["old-one", "old-two"]);
+    let next = settings("model-Y");
+    let before_index = state.manager.get_or_load(index).unwrap();
+    state.manager.create_tenant("settings-source").unwrap();
+    match route {
+        SettingsCopyRoute::Request => {
+            save_settings(&state, "settings-source", &next);
+            let task = state
+                .manager
+                .copy_index_from_request("settings-source", index, Some(&["settings".into()]))
+                .await
+                .unwrap();
+            assert!(matches!(task.status, flapjack::TaskStatus::Succeeded));
+        }
+        SettingsCopyRoute::Replay => {
+            save_settings(&state, "settings-source", &old);
+            state.manager.invalidate_settings_cache("settings-source");
+            let row = flapjack::index::oplog::OpLogEntry {
+                seq: 1,
+                timestamp_ms: 2_000,
+                node_id: "peer".into(),
+                tenant_id: "settings-source".into(),
+                op_type: "copy_index".into(),
+                payload: serde_json::json!({
+                    "source": "settings-source",
+                    "destination": index,
+                    "scope": ["settings"],
+                    "source_settings": serde_json::to_value(&next).unwrap(),
+                }),
+            };
+            crate::handlers::internal::apply_ops_to_manager(
+                &state.manager,
+                "settings-source",
+                &[row],
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let after_index = state.manager.get_or_load(index).unwrap();
+    let used_main_path = !Arc::ptr_eq(&before_index, &after_index);
+    let immediately = ids(&state, index).await;
+    let document = Document::from_json(&serde_json::json!({
+        "objectID": "new",
+        "title": "unrelated",
+        "_vectors": {"default": [1.0, 0.0, 0.0]}
+    }))
+    .unwrap();
+    state
+        .manager
+        .add_documents_sync(index, vec![document])
+        .await
+        .unwrap();
+    let after_write = ids(&state, index).await;
+    assert!(state
+        .manager
+        .get_document(index, "old-one")
+        .unwrap()
+        .is_some());
+    state.manager.graceful_shutdown().await;
+    drop(state);
+    let restarted = crate::test_helpers::TestStateBuilder::new(&root).build_shared();
+    let after_restart = ids(&restarted, index).await;
+    restarted.manager.graceful_shutdown().await;
+    assert!(
+        used_main_path,
+        "embedder-changing COPY did not use main's record-generation path"
+    );
+    assert!(
+        immediately.is_empty(),
+        "the old model's vectors remained searchable after settings publication: {immediately:?}"
+    );
+    assert_eq!(
+        after_write,
+        vec!["new"],
+        "the new write reused vectors of the old model"
+    );
+    assert_eq!(
+        after_restart,
+        vec!["new"],
+        "old vectors were relabelled with the new model's fingerprint"
+    );
+}
+
+#[cfg(feature = "vector-search")]
+#[tokio::test]
+async fn scoped_settings_copy_refuses_old_vectors_before_and_after_restart() {
+    changed_embedder_settings_copy_refuses_old_vectors(SettingsCopyRoute::Request).await;
+}
+
+/// A replayed copy always takes main's path, even when the local source and
+/// destination settings are equal and only the row's payload changes the model.
+#[cfg(feature = "vector-search")]
+#[tokio::test]
+async fn replayed_scoped_settings_copy_refuses_old_vectors_before_and_after_restart() {
+    changed_embedder_settings_copy_refuses_old_vectors(SettingsCopyRoute::Replay).await;
+}

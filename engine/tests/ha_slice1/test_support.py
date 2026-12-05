@@ -18,6 +18,33 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def test_handoff_selects_two_release_binaries_without_fault_injection(self):
+        args = parse_args(['candidate', '--predecessor', 'published'])
+        self.assertEqual(args.predecessor, 'published')
+        with patch('run.subprocess.check_output', return_value=json.dumps({'profile':'release','features':['vector-search']})):
+            self.assertEqual(binary_info(Path('candidate'), require_release=True, require_fault_injection=False)['profile'], 'release')
+        with patch('run.subprocess.check_output', return_value=json.dumps({'profile':'debug','features':[]})):
+            with self.assertRaises(ValueError):
+                binary_info(Path('candidate'), require_release=True, require_fault_injection=False)
+
+    def test_handoff_dispatch_uses_the_two_exact_binaries_and_not_the_fault_suite(self):
+        import contextlib
+        from run import run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = SimpleNamespace(run_prefix='local-run', region='us-east-1')
+            with patch('run.binary_info', return_value={'profile':'release'}) as info, \
+                 patch('run.local_store', return_value=contextlib.nullcontext(store)), \
+                 patch('handoff.run_handoff', return_value={'passed':True}) as handoff, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                code = run([str(root/'candidate'), '--predecessor', str(root/'old'),
+                            '--work-dir', str(root/'work'), '--output', str(root/'output')])
+            self.assertEqual(code, 0)
+            handoff.assert_called_once_with(root/'old', root/'candidate', store, root/'output', root/'work')
+            self.assertEqual(len(info.call_args_list), 2)
+            self.assertTrue(all(call.args[1] is True and call.kwargs == {'require_fault_injection':False}
+                                for call in info.call_args_list))
+
     def check_crash_snapshot_archive(self, *, committed=46, cursor=44, response_contents=46, response_cursor=44, slot=8, response_slot=8):
         import ast, tarfile
         source=Path(__file__).with_name('http_proof.py')
@@ -150,8 +177,12 @@ class HarnessTests(unittest.TestCase):
         case.root=Path(folder.name)
         published=False
         enabled=SimpleNamespace(base='http://enabled',close=Mock())
+        class PublishedFixtureClosed(Exception):
+            pass
         def close_disabled():
             self.assertTrue(published,'fixture closed before replica settings published')
+            # This offline control ends at its publication/shutdown boundary.
+            raise PublishedFixtureClosed
         disabled=SimpleNamespace(base='http://disabled',close=close_disabled)
         task_reads=[]
         def api(base,path,method='GET',body=None):
@@ -166,10 +197,12 @@ class HarnessTests(unittest.TestCase):
                 return {'status':'published' if published else 'notPublished'}
             self.assertEqual(path,'/1/indexes/docs/settings')
             return {'replicas':['virtual(docs_replica)']}
-        with patch.object(case,'engine',side_effect=[enabled,disabled,RuntimeError('HA replica: virtual() replicas are unavailable')]), \
-             patch.object(case,'batch'), patch('revision_proof.request',return_value=(409,json.dumps({'message':'This operation is not available on a high-availability index'}).encode(),{})) as refused, \
+        with patch.object(case,'engine',side_effect=[enabled,disabled]) as engines, \
+             patch.object(case,'batch',return_value=(200,b'{"taskID":1}',{})), patch('revision_proof.request',return_value=(409,json.dumps({'message':'This operation is not available on a high-availability index'}).encode(),{})) as refused, \
              patch('revision_proof.api',side_effect=api), patch('revision_proof.time.sleep'):
-            case.test_revision_virtual_replicas_refused_at_startup()
+            with self.assertRaises(PublishedFixtureClosed):
+                case.test_revision_virtual_replicas_refused_at_startup()
+        self.assertEqual(engines.call_count,2)
         refused.assert_called_once_with(enabled.base+'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         enabled.close.assert_called_once()
         self.assertEqual(len(task_reads),2)
@@ -298,7 +331,13 @@ class HarnessTests(unittest.TestCase):
                                      "FLAPJACK_SNAPSHOT_KEY_FILE": "/not-a-test-key", "FLAPJACK_LOG_FORMAT": "json"}), \
              patch("step1_probe.subprocess.Popen") as spawn, \
              patch("step1_probe.request", return_value=(200, b"", {})):
-            spawn.return_value.poll.return_value = None
+            process = spawn.return_value
+            process.poll.return_value = None
+            def start_child(*args, **kwargs):
+                kwargs["stdout"].write(b"Local: http://127.0.0.1:19876\n")
+                kwargs["stdout"].flush()
+                return process
+            spawn.side_effect = start_child
             engine = Engine(Path("unused"), Path(tmp) / "data", {"FLAPJACK_HA_S3_LOG": "1"})
             try:
                 child_env = spawn.call_args.kwargs["env"]
@@ -306,6 +345,8 @@ class HarnessTests(unittest.TestCase):
                 self.assertNotIn("FLAPJACK_DATA_DIR", child_env)
                 self.assertNotIn("FLAPJACK_SNAPSHOT_KEY_FILE", child_env)
                 self.assertEqual(child_env["FLAPJACK_LOG_FORMAT"], "text")
+                self.assertEqual(engine.base, "http://127.0.0.1:19876")
+                self.assertIn("127.0.0.1:0", spawn.call_args.args[0])
             finally:
                 engine.close()
 

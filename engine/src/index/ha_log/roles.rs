@@ -518,6 +518,9 @@ pub(super) async fn catch_up_on_start(
     if upload.journal.lock().await.promotion_intent.is_some() {
         if let Err(error) = super::promotion::drive(manager, config, tenant, upload).await {
             upload.invalidate_end();
+            if matches!(error, FlapjackError::HaStorageUnavailable(_)) {
+                return Err(error);
+            }
             tracing::warn!(tenant,%error,"pending promotion awaits authoritative settlement");
         }
     }

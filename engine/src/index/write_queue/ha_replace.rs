@@ -2,15 +2,25 @@
 use super::*;
 use crate::index::ha_log::replace_commit::Commit;
 
+pub(crate) struct RecordedCommit<'a> {
+    pub(crate) commit: &'a Commit,
+    pub(crate) sequence: u64,
+    pub(crate) context: Option<&'a crate::index::ha_log::HaIndexContext>,
+}
+
 pub(crate) fn apply(
     manager: &crate::IndexManager,
     index: &Arc<crate::index::Index>,
     writer: &mut crate::index::ManagedIndexWriter,
     settings: Option<&crate::index::settings::IndexSettings>,
     tenant: &str,
-    commit: &Commit,
-    sequence: u64,
+    recorded: RecordedCommit<'_>,
 ) -> crate::error::Result<()> {
+    let RecordedCommit {
+        commit,
+        sequence,
+        context,
+    } = recorded;
     let path = manager.base_path.join(tenant);
     #[cfg(feature = "vector-search")]
     let mut replacement_vectors: Option<crate::vector::index::VectorIndex> = None;
@@ -63,25 +73,23 @@ pub(crate) fn apply(
     crate::index::ha_log::replace_commit::checkpoint(sequence, "before_commit")?;
     #[cfg(any(test, feature = "fault-injection"))]
     crate::index::ha_log::replace_commit::checkpoint(sequence, "before_publication")?;
-    let snapshot_lock = manager.ha_record_snapshot_lock(tenant);
-    let publication = snapshot_lock
-        .write()
-        .map_err(|_| crate::FlapjackError::Io("HA record snapshot lock poisoned".into()))?;
-    #[cfg(feature = "vector-search")]
-    persist_vectors(&path, replacement_vectors.as_ref(), &embedders)?;
-    writer.commit()?;
-    index.reader().reload()?;
-    #[cfg(any(test, feature = "fault-injection"))]
-    crate::index::ha_log::replace_commit::checkpoint(sequence, "after_reader_before_vectors")?;
-    #[cfg(feature = "vector-search")]
-    match replacement_vectors {
-        Some(vectors) => manager.set_vector_index(tenant, vectors),
-        None => manager.clear_ha_record_vectors(tenant)?,
-    }
-    #[cfg(not(feature = "vector-search"))]
-    manager.clear_ha_record_vectors(tenant)?;
-    index.invalidate_searchable_paths_cache();
-    drop(publication);
+    ha_publication::publish(manager, tenant, context, || {
+        #[cfg(feature = "vector-search")]
+        persist_vectors(&path, replacement_vectors.as_ref(), &embedders)?;
+        writer.commit()?;
+        index.reader().reload()?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        crate::index::ha_log::replace_commit::checkpoint(sequence, "after_reader_before_vectors")?;
+        #[cfg(feature = "vector-search")]
+        match replacement_vectors {
+            Some(vectors) => manager.set_vector_index(tenant, vectors),
+            None => manager.clear_ha_record_vectors(tenant)?,
+        }
+        #[cfg(not(feature = "vector-search"))]
+        manager.clear_ha_record_vectors(tenant)?;
+        index.invalidate_searchable_paths_cache();
+        Ok(())
+    })?;
     #[cfg(any(test, feature = "fault-injection"))]
     crate::index::ha_log::replace_commit::checkpoint(sequence, "after_commit")?;
     commit.write_marker(&path, sequence)?;
@@ -97,8 +105,10 @@ pub(super) async fn resolve_vectors(
     tenant: &str,
     stage: &mut crate::index::ha_log::replace_stage::Stage,
 ) -> crate::error::Result<()> {
+    if let Some(settings) = settings {
+        crate::index::ha_log::validate_user_provided_embedders(settings)?;
+    }
     let configs = parse_embedder_configs(settings, tenant);
-    let mut accepted = vec![false; stage.records.len()];
     for (position, record) in stage.records.iter().enumerate() {
         let mut document = Document::from_json(record)?;
         let Ok(vectors) = process_doc_vectors(&mut document, record, &configs) else {
@@ -112,53 +122,7 @@ pub(super) async fn resolve_vectors(
         {
             continue;
         }
-        accepted[position] = true;
         stage.vectors[position] = vectors.map(|names| names.into_iter().collect());
-    }
-    for (name, config) in &configs {
-        if config.source == crate::vector::config::EmbedderSource::UserProvided {
-            continue;
-        }
-        let template = config.document_template();
-        let needed = stage
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| {
-                accepted[*position]
-                    && !stage.vectors[*position]
-                        .as_ref()
-                        .is_some_and(|v| v.contains_key(name))
-            })
-            .map(|(position, record)| (position.to_string(), template.render(record)))
-            .collect::<Vec<_>>();
-        let failed = || {
-            crate::FlapjackError::InvalidQuery(format!(
-                "{}{name}",
-                crate::index::ha_log::replace_stage::EMBEDDING_UNAVAILABLE
-            ))
-        };
-        let generated = super::vectors::generate_embedder_vectors(tenant, name, config, &needed)
-            .await
-            .ok_or_else(failed)?;
-        if generated.len() != needed.len() {
-            return Err(failed());
-        }
-        for ((position, _), (key, vector)) in needed.iter().zip(generated) {
-            if *position != key
-                || vector.is_empty()
-                || vector.iter().any(|f| !f.is_finite())
-                || config
-                    .dimensions
-                    .is_some_and(|dimension| vector.len() != dimension)
-            {
-                return Err(failed());
-            }
-            let position: usize = position.parse().map_err(|_| failed())?;
-            stage.vectors[position]
-                .get_or_insert_with(Default::default)
-                .insert(name.clone(), vector);
-        }
     }
     stage.validate()
 }
@@ -271,11 +235,14 @@ mod tests {
             &mut writer,
             Some(&settings),
             "docs",
-            &Commit {
-                id: "persist".into(),
-                parts: 1
-            },
-            2
+            RecordedCommit {
+                commit: &Commit {
+                    id: "persist".into(),
+                    parts: 1
+                },
+                sequence: 2,
+                context: None,
+            }
         )
         .is_err());
         writer.rollback().unwrap();
@@ -345,11 +312,14 @@ mod tests {
                 &mut writer,
                 Some(&settings),
                 "docs",
-                &Commit {
-                    id: "duplicates".into(),
-                    parts: 1,
+                RecordedCommit {
+                    commit: &Commit {
+                        id: "duplicates".into(),
+                        parts: 1,
+                    },
+                    sequence: 2,
+                    context: None,
                 },
-                2,
             )
             .unwrap();
             assert_eq!(

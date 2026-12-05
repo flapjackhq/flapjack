@@ -230,6 +230,27 @@ pub(crate) fn shutdown_timeout_secs_from_env() -> u64 {
     )
 }
 
+/// Environment variable for how long, in seconds, a write may not create an
+/// index again as a side effect after an HTTP DELETE removed it.
+pub(crate) const DELETED_INDEX_HOLD_SECS_ENV: &str = "FLAPJACK_DELETED_INDEX_HOLD_SECS";
+
+/// Parse `FLAPJACK_DELETED_INDEX_HOLD_SECS`. Missing or empty means 0 (off).
+/// Anything but a whole number of seconds is refused, so a typo cannot turn
+/// the hold off silently.
+pub(crate) fn deleted_index_hold_from_value(
+    raw: Option<&str>,
+) -> Result<std::time::Duration, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(std::time::Duration::ZERO),
+        Some(value) => value
+            .parse::<u64>()
+            .map(std::time::Duration::from_secs)
+            .map_err(|_| {
+                format!("{DELETED_INDEX_HOLD_SECS_ENV} must be a whole number of seconds, got {value:?}")
+            }),
+    }
+}
+
 /// Build the fmt layer for the configured `FLAPJACK_LOG_FORMAT`.
 ///
 /// `text_ansi` controls ANSI color for the human-readable text format only;

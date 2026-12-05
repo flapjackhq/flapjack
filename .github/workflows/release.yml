@@ -277,7 +277,8 @@ jobs:
     name: Verify exact engine upgrade compatibility (${{ matrix.target }})
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    # Three predecessor smokes plus bounded forward/reverse HA handoffs.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -438,7 +439,24 @@ jobs:
                 --new-bin "$scratch_dir/new/flapjack" \
                 --new-manifest "$candidate_manifest" \
                 --rollback-mode "$rollback_mode"
+
+            # Plain attested release binaries, using only the production
+            # HTTP paths for predecessor state; no promotion after restart.
+            timeout --signal=INT --kill-after=30s 240s \
+              python3 tests/ha_slice1/run.py "$scratch_dir/new/flapjack" \
+                --predecessor "$old_binary" \
+                --work-dir "$scratch_dir/ha-work/$release_tag" \
+                --output "$RUNNER_TEMP/ha-handoff/$release_tag"
           done <"$predecessors_file"
+
+      - name: Upload HA predecessor handoff results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ha-predecessor-handoff-${{ matrix.target }}
+          path: ${{ runner.temp }}/ha-handoff/
+          if-no-files-found: ignore
+          retention-days: 3
 
   release:
     # All four are irreversibility gates: build proves both Linux artifacts exist,

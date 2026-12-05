@@ -881,6 +881,15 @@ fn migration_job_route_for_provider_with_test_source_factory(
     state: Arc<AppState>,
     test_source_factory: Option<TestMigrationSourceReaderFactory>,
 ) -> MigrationLifecycleRoutes {
+    migration_job_route_for_profile(provider, state, test_source_factory, ApiProfile::Full)
+}
+
+fn migration_job_route_for_profile(
+    provider: &'static str,
+    state: Arc<AppState>,
+    test_source_factory: Option<TestMigrationSourceReaderFactory>,
+    profile: ApiProfile,
+) -> MigrationLifecycleRoutes {
     let mutation_fence = state.global_mutation_fence.clone();
     let provider_routes = Router::new()
         .route("/", post(submit_algolia_migration_http))
@@ -891,9 +900,7 @@ fn migration_job_route_for_provider_with_test_source_factory(
             post(acknowledge_algolia_migration_http),
         )
         .route("/:job_id/cancel", post(cancel_algolia_migration_http))
-        .layer(axum::extract::Extension(
-            crate::api_profile::ApiProfile::Full,
-        ))
+        .layer(axum::extract::Extension(profile))
         .with_state(state);
     let provider_routes = match test_source_factory {
         Some(factory) => provider_routes.layer(axum::extract::Extension(factory)),
@@ -3349,3 +3356,6 @@ where
 
 #[path = "async_status_tests/meilisearch_compat_tests.rs"]
 mod meilisearch_compat;
+
+#[path = "async_status_tests/hosted_settings_tests.rs"]
+mod hosted_settings_tests;

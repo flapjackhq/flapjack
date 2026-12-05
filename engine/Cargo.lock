@@ -3002,7 +3002,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flapjack"
-version = "1.0.28"
+version = "1.0.29"
 dependencies = [
  "aes-gcm-siv",
  "arrow",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-http"
-version = "1.0.28"
+version = "1.0.29"
 dependencies = [
  "aes-gcm-siv",
  "aws-config",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-replication"
-version = "1.0.28"
+version = "1.0.29"
 dependencies = [
  "dashmap",
  "flapjack",
@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-server"
-version = "1.0.28"
+version = "1.0.29"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-ssl"
-version = "1.0.28"
+version = "1.0.29"
 dependencies = [
  "chrono",
  "dashmap",

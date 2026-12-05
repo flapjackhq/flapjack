@@ -1,4 +1,5 @@
 //! Stub summary for engine/flapjack-http/src/handlers/migration/job_runner.rs.
+use crate::api_profile::ApiProfile;
 
 use super::source_reader::MigrationSourceReader;
 use super::spool::{
@@ -195,7 +196,7 @@ impl MigrationJobRunner {
         self.submit_source_import_for_owner(
             AsyncMigrationSourceProvider::Algolia,
             payload,
-            authenticated_app_id,
+            (authenticated_app_id, ApiProfile::Full),
             source_factory,
             mutation_permit,
         )
@@ -224,7 +225,7 @@ impl MigrationJobRunner {
         self.submit_source_import_for_owner(
             AsyncMigrationSourceProvider::Meilisearch,
             payload,
-            authenticated_app_id,
+            (authenticated_app_id, ApiProfile::Full),
             source_factory,
             mutation_permit,
         )
@@ -235,7 +236,7 @@ impl MigrationJobRunner {
         &self,
         source_provider: AsyncMigrationSourceProvider,
         payload: P,
-        authenticated_app_id: Option<String>,
+        (authenticated_app_id, profile): (Option<String>, ApiProfile),
         source_factory: F,
         mutation_permit: crate::pause_registry::MutationPermit,
     ) -> Result<(Uuid, MigrationPhaseRecord), MigrateError>
@@ -269,6 +270,7 @@ impl MigrationJobRunner {
             job_uuid,
             import::SourceImportRequest {
                 expected_provider: source_provider,
+                profile,
                 target_index: admitted.target_index,
                 publication_mode: admitted.publication_mode,
             },
@@ -286,6 +288,7 @@ impl MigrationJobRunner {
         payload: MigrateFromAlgoliaRequest,
         source_factory: F,
         mutation_permit: crate::pause_registry::MutationPermit,
+        profile: ApiProfile,
     ) -> Result<MigrationPhaseRecord, MigrateError>
     where
         F: FnOnce(
@@ -323,6 +326,7 @@ impl MigrationJobRunner {
             job_uuid,
             import::SourceImportRequest {
                 expected_provider,
+                profile,
                 target_index,
                 publication_mode,
             },
@@ -356,6 +360,7 @@ impl MigrationJobRunner {
             payload,
             source_factory,
             mutation_permit,
+            ApiProfile::Full,
         )
         .await
     }
@@ -441,6 +446,7 @@ impl MigrationJobRunner {
             job_uuid,
             import::SourceImportRequest {
                 expected_provider: AsyncMigrationSourceProvider::Algolia,
+                profile: ApiProfile::Full,
                 target_index: admitted.target_index,
                 publication_mode: admitted.publication_mode,
             },

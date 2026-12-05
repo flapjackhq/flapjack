@@ -110,10 +110,25 @@ pub(crate) async fn initialize_infrastructure(
     global_mutation_fence: pause_registry::GlobalMutationFence,
     persistence_mode: StartupPersistenceMode,
 ) -> Result<InfrastructureState, Box<dyn std::error::Error>> {
+    if std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
+        && (!node_config.peers.is_empty() || node_config.bootstrap_peer.is_some())
+    {
+        return Err(
+            std::io::Error::other("HA refuses replication peers and bootstrap peers").into(),
+        );
+    }
     flapjack::dictionaries::persistence::DictionaryStore::validate_data_layout(data_dir)?;
     flapjack::personalization::PersonalizationProfileStore::validate_data_layout(data_dir)
         .map_err(std::io::Error::other)?;
     let manager = IndexManager::new(data_dir);
+    manager.set_deleted_index_hold(
+        crate::startup::deleted_index_hold_from_value(
+            std::env::var(crate::startup::DELETED_INDEX_HOLD_SECS_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(std::io::Error::other)?,
+    );
     let dictionary_manager = Arc::new(flapjack::dictionaries::manager::DictionaryManager::new(
         data_dir,
     ));
@@ -454,13 +469,17 @@ async fn initialize_s3(
         config
             .prepare_registrations(data_dir)
             .map_err(std::io::Error::other)?;
-        flapjack::index::snapshot::cleanup_ha_work_files(data_dir)
-            .map_err(std::io::Error::other)?;
-        crate::ha_log::reject_replica_configuration(manager).map_err(std::io::Error::other)?;
-        crate::ha_log::restore_empty_indexes(manager, &config)
+        for (tenant, error) in flapjack::index::snapshot::cleanup_ha_work_files(data_dir)
+            .map_err(std::io::Error::other)?
+        {
+            config.hold_startup_index(&tenant, error);
+        }
+        crate::ha_log::reject_pending_settings(manager).map_err(std::io::Error::other)?;
+        crate::ha_log::restore_empty_indexes(manager, &mut config)
             .await
             .map_err(std::io::Error::other)?;
-        crate::ha_log::reject_replica_configuration(manager).map_err(std::io::Error::other)?;
+        crate::ha_log::prepare_startup_families(manager, &mut config)
+            .map_err(std::io::Error::other)?;
         let s3 = config.s3.clone();
         manager
             .enable_ha_log(config)
@@ -680,6 +699,9 @@ mod tests {
         let _bucket = EnvVarRestoreGuard::set("FLAPJACK_S3_BUCKET", "local-scheduler-test");
         let _region = EnvVarRestoreGuard::set("FLAPJACK_S3_REGION", "us-east-1");
         let _endpoint = EnvVarRestoreGuard::set("FLAPJACK_S3_ENDPOINT", "http://127.0.0.1:9");
+        // Shared storage credentials are required even before registration.
+        let _access = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "local-test");
+        let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "local-test");
         let _identities = EnvVarRestoreGuard::set("FLAPJACK_HA_INDEX_IDENTITIES", "{}");
         for (configured, expected) in [(None, 60), (Some("0"), 60), (Some("7"), 7)] {
             let _interval = match configured {

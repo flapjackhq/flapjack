@@ -66,7 +66,7 @@ impl IndexManager {
             }
             let target = PublicationTarget::new(name.as_str())?;
             let fence = self
-                .fence_quiesce_publication_admission(name, target.clone())
+                .fence_quiesce_publication_admission(name, target.clone(), false)
                 .await?;
             let current = read_publication_epoch(&self.base_path, &target)
                 .map_err(|error| FlapjackError::Io(error.to_string()))?;

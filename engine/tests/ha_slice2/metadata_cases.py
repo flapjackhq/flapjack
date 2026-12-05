@@ -246,7 +246,7 @@ class MetadataCases:
         gate=self.root/'metadata-flush'
         document_gate=self.root/'document-received'
         completion_gate=self.root/'settings-completion'
-        engine=self.engine(extra_env={'FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(completion_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'100000','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_METADATA_FLUSH_GATE':str(gate)})
+        engine=self.engine(extra_env={'FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS':'2000','FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(completion_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'100000','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_METADATA_FLUSH_GATE':str(gate)})
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -316,7 +316,7 @@ class MetadataCases:
         import fcntl
         gate=self.root/'settings-completion'
         document_gate=self.root/'document-received'
-        engine=self.engine(extra_env={'FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(gate)})
+        engine=self.engine(extra_env={'FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS':'2000','FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(gate)})
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -348,6 +348,15 @@ class MetadataCases:
                 self.assertEqual(code,500,raw)
                 self.assertEqual(self.logs(),[],'queued failed metadata must not append a row')
         self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['hitsPerPage'],20)
-        self.assertEqual(self.batch(engine,[{'objectID':'retry','marker':'accepted'}])[0],200)
+        if engine.ha_pipeline_for_tests:
+            self.assertEqual(self.status(engine)['state'],'needs_rebuild')
+            self.assertEqual(self.batch(engine,[{'objectID':'held-must-refuse'}])[0],503)
+            # Numbered work cannot be retracted or healed in place. Reopen its
+            # retained tail before the original retry/publication assertions.
+            engine.process.kill();engine.process.wait()
+            engine=self.engine()
+        code,raw,_=self.batch(engine,[{'objectID':'retry','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
         self.assertFalse(any(row['op_type']=='settings' for obj in self.logs() for row in obj['entries']))
         self.restore_equals_primary(engine)

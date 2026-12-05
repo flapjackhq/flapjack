@@ -77,6 +77,31 @@ fn sort_facet_counts(counts: &mut Vec<&FacetCount>, sort_alpha: bool) {
     }
 }
 
+/// HA reads use the fallible canonical policy seam, which preserves a held
+/// primary's refusal for direct indexes and sorted views. Ordinary loading stays
+/// on the same file/missing-index path.
+fn facet_settings(
+    state: &AppState,
+    index_name: &str,
+) -> Result<Option<IndexSettings>, FlapjackError> {
+    if state.manager.ha_log().is_some() {
+        return state
+            .manager
+            .try_get_settings(index_name)
+            .map(|settings| settings.map(|settings| (*settings).clone()));
+    }
+    let path = state
+        .manager
+        .base_path
+        .join(index_name)
+        .join("settings.json");
+    if path.exists() {
+        IndexSettings::load(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Search for facet values from a multi-search `type: "facet"` query.
 /// Called by the batch_search handler when a request has `type: "facet"`.
 pub async fn search_facet_values_inline(
@@ -95,18 +120,11 @@ pub async fn search_facet_values_inline(
     let start = Instant::now();
     flapjack::index::manager::validate_index_name(index_name)?;
 
-    let settings_path = state
-        .manager
-        .base_path
-        .join(index_name)
-        .join("settings.json");
     let settings = if request.hide_unretrievable {
         super::restrictions::settings_for_read(&state, index_name)?
             .map(|settings| (*settings).clone())
-    } else if settings_path.exists() {
-        Some(IndexSettings::load(&settings_path)?)
     } else {
-        None
+        facet_settings(&state, index_name)?
     };
     let Some(settings) = settings else {
         // Return empty facet hits for missing index (don't fail the batch).
@@ -278,18 +296,11 @@ pub async fn search_facet_values(
     req.validate()?;
     flapjack::index::manager::validate_index_name(&index_name)?;
 
-    let settings_path = state
-        .manager
-        .base_path
-        .join(&index_name)
-        .join("settings.json");
-    let settings = if settings_path.exists() {
-        IndexSettings::load(&settings_path)?
-    } else {
-        return Err(FlapjackError::InvalidQuery(
+    let settings = facet_settings(&state, &index_name)?.ok_or_else(|| {
+        FlapjackError::InvalidQuery(
             format!("Cannot search in `{}` attribute, you need to add `searchable({})` to attributesForFaceting.", facet_name, facet_name)
-        ));
-    };
+        )
+    })?;
 
     let searchable_facets = settings.searchable_facet_set();
     if !searchable_facets.contains(&facet_name) {

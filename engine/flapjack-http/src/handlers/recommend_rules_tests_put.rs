@@ -85,9 +85,9 @@ async fn put_rule_invalid_model_returns_400() {
     assert_eq!(body["status"], 400);
 }
 
-/// Verify that PUT succeeds even when the target index has never been created, lazily creating storage.
+/// A PUT for a name with no index answers the missing-index 404 and creates no storage.
 #[tokio::test]
-async fn put_rule_nonexistent_index_still_saves() {
+async fn put_rule_on_a_name_with_no_index_answers_404_and_saves_nothing() {
     let tmp = TempDir::new().unwrap();
     let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
     let app = recommend_rules_router(state);
@@ -99,19 +99,18 @@ async fn put_rule_nonexistent_index_still_saves() {
         Some(serde_json::json!({"objectID": "rule-1", "description": "new index rule"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body["taskID"].is_number());
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["message"], "Index 'brand-new-index' does not exist");
+    assert!(!tmp.path().join("brand-new-index").exists());
 
-    let (status, body) = http_request(
+    let (status, _) = http_request(
         &app,
         "GET",
         "/1/indexes/brand-new-index/related-products/recommend/rules/rule-1",
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["objectID"], "rule-1");
-    assert_eq!(body["description"], "new index rule");
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// Verify that `promote`, `hide`, and `params` consequence fields round-trip correctly through PUT then GET.

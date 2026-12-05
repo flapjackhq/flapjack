@@ -33,6 +33,24 @@ pub async fn ready(
             readiness_service_unavailable()
         })?;
 
+    if state.manager.ha_log().is_some() {
+        let mut serving = Vec::new();
+        for name in visible_tenants {
+            if !super::internal::release_inventory_excludes_ha_copy(&state.manager, &name)
+                .map_err(|_| readiness_service_unavailable())?
+            {
+                serving.push(name);
+            }
+        }
+        visible_tenants = serving;
+    }
+    let response = || {
+        let mut body = serde_json::json!({ "ready": true });
+        if let Some(log) = state.manager.ha_log() {
+            body["heldIndexes"] = log.held_index_count().into();
+        }
+        Json(body)
+    };
     visible_tenants.sort();
     for index_id in &visible_tenants {
         state.manager.get_or_load(index_id).map_err(|error| {
@@ -41,7 +59,7 @@ pub async fn ready(
         })?;
     }
     let Some(first_searchable_tenant) = visible_tenants.first() else {
-        return Ok(Json(serde_json::json!({ "ready": true })));
+        return Ok(response());
     };
 
     state
@@ -56,7 +74,7 @@ pub async fn ready(
             readiness_service_unavailable()
         })?;
 
-    Ok(Json(serde_json::json!({ "ready": true })))
+    Ok(response())
 }
 
 #[cfg(test)]

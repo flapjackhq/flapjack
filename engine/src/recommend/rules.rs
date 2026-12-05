@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::error::FlapjackError;
 use crate::index::manager::validate_index_name;
 
 use super::VALID_MODELS;
@@ -137,20 +138,40 @@ pub fn load_rules(
 }
 
 /// Save all rules for a given index and model (overwrites existing).
+///
+/// Rules live inside the index directory and never create it: each level below
+/// it is created on its own, so a save for a name with no index (or one whose
+/// DELETE has just removed it) is the missing-index error and leaves nothing.
 fn save_rules(
     base_path: &Path,
     index_name: &str,
     model: &str,
     rules: &[RecommendRule],
-) -> Result<(), String> {
-    let dir = rules_dir(base_path, index_name, model)?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create rules directory: {}", e))?;
+) -> crate::error::Result<()> {
+    let dir = rules_dir(base_path, index_name, model).map_err(FlapjackError::Io)?;
+    let models_dir = dir
+        .parent()
+        .ok_or_else(|| FlapjackError::Io("recommend rules directory has no parent".to_string()))?;
+    for level in [models_dir, dir.as_path()] {
+        match std::fs::create_dir(level) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FlapjackError::TenantNotFound(index_name.to_string()));
+            }
+            Err(e) => {
+                return Err(FlapjackError::Io(format!(
+                    "Failed to create rules directory: {}",
+                    e
+                )))
+            }
+        }
+    }
     let path = dir.join("rules.json");
     let data = serde_json::to_string_pretty(rules)
-        .map_err(|e| format!("Failed to serialize rules: {}", e))?;
+        .map_err(|e| FlapjackError::Io(format!("Failed to serialize rules: {}", e)))?;
     crate::index::atomic_write_file(&path, data.as_bytes())
-        .map_err(|e| format!("Failed to write rules file: {}", e))
+        .map_err(|e| FlapjackError::Io(format!("Failed to write rules file: {}", e)))
 }
 
 /// Get a single rule by objectID.
@@ -170,8 +191,8 @@ pub fn delete_rule(
     index_name: &str,
     model: &str,
     object_id: &str,
-) -> Result<bool, String> {
-    let mut rules = load_rules(base_path, index_name, model)?;
+) -> crate::error::Result<bool> {
+    let mut rules = load_rules(base_path, index_name, model).map_err(FlapjackError::Io)?;
     let original_len = rules.len();
     rules.retain(|r| r.object_id != object_id);
     if rules.len() == original_len {
@@ -189,11 +210,11 @@ pub fn save_rules_batch(
     model: &str,
     incoming: Vec<RecommendRule>,
     clear_existing: bool,
-) -> Result<(), String> {
+) -> crate::error::Result<()> {
     let mut rules = if clear_existing {
         Vec::new()
     } else {
-        load_rules(base_path, index_name, model)?
+        load_rules(base_path, index_name, model).map_err(FlapjackError::Io)?
     };
 
     for rule in incoming {
@@ -255,7 +276,11 @@ pub fn search_rules(
 }
 
 /// Delete all rules for a given index and model.
-pub fn clear_all_rules(base_path: &Path, index_name: &str, model: &str) -> Result<(), String> {
+pub fn clear_all_rules(
+    base_path: &Path,
+    index_name: &str,
+    model: &str,
+) -> crate::error::Result<()> {
     save_rules(base_path, index_name, model, &[])
 }
 
@@ -265,6 +290,13 @@ pub fn clear_all_rules(base_path: &Path, index_name: &str, model: &str) -> Resul
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Recommend rules are stored inside an existing index directory.
+    fn data_dir_with_index() -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("my-index")).unwrap();
+        tmp
+    }
 
     /// Create a fully-populated RecommendRule with condition, consequence, and description for use in tests.
     fn sample_rule(id: &str) -> RecommendRule {
@@ -324,7 +356,7 @@ mod tests {
     /// Verify that rules saved via batch can be retrieved individually by objectID, returning None if not found.
     #[test]
     fn save_and_get_rule() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         save_rules_batch(
@@ -347,7 +379,7 @@ mod tests {
     /// Verify that delete_rule removes the specified rule, leaves others untouched, and returns false for non-existent rules.
     #[test]
     fn delete_rule_removes_it() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         save_rules_batch(
@@ -377,7 +409,7 @@ mod tests {
     /// Verify that batch saves support upserting existing rules, deleting via _operation='delete', and adding new rules in a single call.
     #[test]
     fn batch_upsert_and_delete_operations() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         // Initial batch
@@ -435,7 +467,7 @@ mod tests {
     /// Verify that batch saves with clear_existing=true remove all previous rules before applying new ones.
     #[test]
     fn batch_with_clear_existing() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         // Save initial rules
@@ -468,7 +500,7 @@ mod tests {
     /// Verify that search_rules correctly matches rules by substring in both objectID and description fields.
     #[test]
     fn search_rules_by_query() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         let mut r1 = sample_rule("nike-rule");
@@ -510,7 +542,7 @@ mod tests {
     /// Verify that search_rules correctly returns paginated results with accurate total count and handles page boundary conditions.
     #[test]
     fn search_rules_pagination() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         let rules: Vec<RecommendRule> = (0..5)
@@ -539,7 +571,7 @@ mod tests {
 
     #[test]
     fn search_rules_pagination_extreme_page_does_not_panic() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
         let rules = (0..5).map(|i| sample_rule(&format!("rule-{i}"))).collect();
 
@@ -553,7 +585,7 @@ mod tests {
 
     #[test]
     fn stage3_load_rules_reports_malformed_json() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
         let dir = rules_dir(base, "my-index", "related-products").unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -569,7 +601,7 @@ mod tests {
 
     #[test]
     fn stage3_rules_preserve_multibyte_object_ids_and_descriptions_in_search() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         let mut cafe = sample_rule("prod-é");
@@ -602,8 +634,44 @@ mod tests {
 
     /// Verify that rules for different models (related-products, bought-together, etc.) remain isolated from each other.
     #[test]
-    fn rules_are_model_scoped() {
+    fn saving_rules_for_a_name_with_no_index_is_missing_index_and_creates_nothing() {
         let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        let error = save_rules_batch(
+            base,
+            "deleted-index",
+            "related-products",
+            vec![sample_rule("rule-1")],
+            false,
+        )
+        .expect_err("a recommend-rules save must not create its index");
+        assert!(
+            matches!(&error, FlapjackError::TenantNotFound(name) if name == "deleted-index"),
+            "expected the missing-index error, got {error:?}"
+        );
+        assert!(!base.join("deleted-index").exists());
+
+        // With only the index directory present, every level below it is made.
+        std::fs::create_dir(base.join("deleted-index")).unwrap();
+        save_rules_batch(
+            base,
+            "deleted-index",
+            "related-products",
+            vec![sample_rule("rule-1")],
+            false,
+        )
+        .unwrap();
+        assert!(
+            get_rule(base, "deleted-index", "related-products", "rule-1")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rules_are_model_scoped() {
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         save_rules_batch(
@@ -649,7 +717,7 @@ mod tests {
 
     #[test]
     fn get_rule_from_empty_index() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
         let result = get_rule(base, "no-index", "related-products", "rule-1").unwrap();
         assert!(result.is_none());
@@ -658,7 +726,7 @@ mod tests {
     /// Verify that storage functions reject path traversal attacks, including ../, backslashes, null bytes, and empty index names in all load/save/get/delete/search operations.
     #[test]
     fn path_traversal_rejected_by_storage() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = data_dir_with_index();
         let base = tmp.path();
 
         // Path traversal in index_name must be rejected

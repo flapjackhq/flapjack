@@ -9,6 +9,20 @@ on:
         description: Full engine commit SHA (empty uses this main commit)
         type: string
         default: ''
+      operation:
+        description: Prepare one retained seed, or reuse it for the measured gate
+        type: choice
+        options: [gate, prepare-seed]
+        default: gate
+      seed_run_id:
+        description: Seed producer run ID (empty selects the unique named fixture)
+        type: string
+        default: ''
+      fixture_profile:
+        description: Production fixture T (typical) or L (largest legal); run T before L
+        type: choice
+        options: [T, L]
+        default: T
       scenario:
         description: Case to run with its no-snapshot baseline
         type: choice
@@ -91,11 +105,14 @@ jobs:
           retention-days: 1
 
   gate:
-    name: Large HA (${{ matrix.scenario }})
+    name: Large HA (${{ matrix.scenario }}, ${{ inputs.fixture_profile || 'T' }}, 3400 MiB)
     needs: build
     if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main'
     runs-on: flapjack-archive-8
     timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -104,6 +121,25 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
+      - name: Select the immutable hard seed
+        id: seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCENARIO: ${{ matrix.scenario }}
+          OPERATION: ${{ inputs.operation || 'gate' }}
+          SEED_RUN_ID: ${{ inputs.seed_run_id }}
+          FIXTURE_PROFILE: ${{ inputs.fixture_profile || 'T' }}
+        run: |
+          python3 .github/scripts/large_ha_fixture.py select --scenario "$SCENARIO" --operation "$OPERATION" --seed-run-id "$SEED_RUN_ID" --fixture-profile "$FIXTURE_PROFILE"
+      - name: Download the exact retained seed
+        if: inputs.operation != 'prepare-seed'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ steps.seed.outputs.artifact-id }}
+          run-id: ${{ steps.seed.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/large-ha-fixtures/${{ matrix.scenario }}-${{ inputs.fixture_profile || 'T' }}
+          merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: large-ha-nightly-engine
@@ -149,18 +185,31 @@ jobs:
       - name: Run the 3 GiB capped gate
         env:
           SCENARIO: ${{ matrix.scenario }}
+          OPERATION: ${{ inputs.operation || 'gate' }}
+          FIXTURE_PROFILE: ${{ inputs.fixture_profile || 'T' }}
         run: |
           set -euo pipefail
-          # Leave time for evidence upload even if the owned process group stalls.
-          timeout --kill-after=30s 10800s python3 engine/tests/large_ha_nightly/snapshot_gate.py \
-            "$GITHUB_WORKSPACE/engine/target/large-ha-nightly/release/flapjack" \
-            --scenario "$SCENARIO" --isolate --captures 20 \
-            --output "$RUNNER_TEMP/large-ha-results/$SCENARIO"
+          # Fixture data stays outside the small-evidence tree. The driver
+          # verifies every retained object and refuses a changed seed.
+          python3 .github/scripts/large_ha_fixture.py run \
+            --binary "$GITHUB_WORKSPACE/engine/target/large-ha-nightly/release/flapjack" \
+            --scenario "$SCENARIO" --operation "$OPERATION" --memory-mib 3400 --fixture-profile "$FIXTURE_PROFILE" \
+            --fixture "$RUNNER_TEMP/large-ha-fixtures/$SCENARIO-$FIXTURE_PROFILE" \
+            --output "$RUNNER_TEMP/large-ha-results/$SCENARIO-$FIXTURE_PROFILE"
+      - name: Retain the immutable hard seed
+        if: success() && inputs.operation == 'prepare-seed'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.seed.outputs.artifact-name }}
+          path: ${{ runner.temp }}/large-ha-fixtures/${{ matrix.scenario }}-${{ inputs.fixture_profile || 'T' }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
       - name: Retain small gate evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: large-ha-nightly-${{ matrix.scenario }}
+          name: large-ha-nightly-${{ matrix.scenario }}-${{ inputs.fixture_profile || 'T' }}-3400
           path: ${{ runner.temp }}/large-ha-results
           if-no-files-found: warn
           retention-days: 7

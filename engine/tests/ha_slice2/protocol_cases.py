@@ -59,7 +59,7 @@ class ProtocolCases:
         engine=self.engine(promote=False)
         status,body,headers=self.batch(engine,[{'objectID':'refused','marker':'not-admitted'}])
         self.assertEqual(status,503,body)
-        self.assertNotIn('x-flapjack-write-ambiguous',{k.lower():v for k,v in headers.items()})
+        self.assertEqual({k.lower():v for k,v in headers.items()}.get('x-flapjack-write-ambiguous'),'false')
         state=self.status(engine)
         self.assertEqual(state['role'],'follower')
         self.assertEqual(state['promotion_number'],0)

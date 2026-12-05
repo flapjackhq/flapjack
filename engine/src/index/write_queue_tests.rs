@@ -1176,6 +1176,8 @@ async fn durable_wait_deadline_is_reset_by_observable_task_progress() {
     let manager = crate::index::manager::IndexManager::new(tmp.path());
 
     let stalled_task_id = "task_progress_contract_stalled_1".to_string();
+    // The stalled write's index exists; its cleanup never makes the folder.
+    std::fs::create_dir(tmp.path().join("progress_contract_stalled")).unwrap();
     manager.insert_task_for_test(TaskInfo::new(stalled_task_id.clone(), 1, 3));
     let stalled = manager
         .wait_for_write_durable_with_timeout_for_test(&stalled_task_id, PROGRESS_CONTRACT_WINDOW)

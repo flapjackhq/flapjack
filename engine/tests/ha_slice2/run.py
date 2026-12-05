@@ -21,12 +21,15 @@ def main():
     parser.add_argument('binary', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--work-dir', type=Path, required=True)
+    parser.add_argument('--pipeline', action='store_true', help='opt every HA engine in this proof into the temporary two-stage path')
     parser.add_argument('--store', choices=('seaweedfs', 's3'), default='seaweedfs')
     parser.add_argument('--tests', nargs='+', help='default: the complete HA HTTP suite')
     parser.add_argument('--shard', help='run INDEX/COUNT of the complete ordered test list')
     parser.add_argument('--large-documents',type=int,default=0)
     parser.add_argument('--large-document-bytes',type=int,default=65536)
     args = parser.parse_args()
+    from step1_probe import Engine
+    Engine.ha_pipeline_for_tests = args.pipeline
     names = args.tests or unittest.defaultTestLoader.getTestCaseNames(Slice2Proof)
     try:
         names = select_tests(names, args.shard)
@@ -50,7 +53,7 @@ def main():
         cls.large_documents, cls.large_document_bytes = args.large_documents, args.large_document_bytes
         cls.safety_stop, cls.preserved_cases = None, []
         (args.output / 'run.json').write_text(json.dumps({'build_info': info, 'store': args.store,
-            'shard': args.shard, 'tests': names}, indent=2)+'\n')
+            'shard': args.shard, 'pipeline': args.pipeline, 'tests': names}, indent=2)+'\n')
         try:
             with (args.output / 'tests.txt').open('w') as log:
                 result = unittest.TextTestRunner(stream=log, verbosity=2).run(unittest.TestSuite(cls(n) for n in names))

@@ -286,16 +286,18 @@ fn load_request_settings(
     state: &AppState,
     index_name: &str,
 ) -> Result<IndexSettings, HandlerError> {
-    let settings =
-        load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))?;
-    if state.manager.ha_log().is_some() && settings.primary.is_some() {
+    if state.manager.ha_log().is_some() {
         return state
             .manager
-            .get_settings(index_name)
-            .map(|settings| settings.as_ref().clone())
-            .ok_or_else(|| HandlerError::not_found("HA replica is detached"));
+            .try_get_settings(index_name)
+            .map(|settings| {
+                settings
+                    .map(|value| value.as_ref().clone())
+                    .unwrap_or_default()
+            })
+            .map_err(HandlerError::from);
     }
-    Ok(settings)
+    load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))
 }
 
 fn unsupported_settings_params(payload: &SetSettingsRequest) -> Vec<String> {
@@ -411,12 +413,16 @@ async fn rebuild_documents_for_updated_settings(
 }
 
 /// Persist one complete settings snapshot and apply its semantic side effects
-/// without emitting a destination settings oplog entry.
+/// without emitting a destination settings oplog entry. A missing index is
+/// created for `cause`; a settings task from the settings handler passes the
+/// write-target cause, so a write accepted while a DELETE ran fails its task
+/// with the missing-index error and creates nothing.
 pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     state: &AppState,
     index_name: &str,
     settings: &IndexSettings,
     ensure_faceting_on_exact_reapply: bool,
+    cause: flapjack::index::manager::CreateCause,
 ) -> Result<(), HandlerError> {
     let validated_replicas =
         validate_exact_index_settings(index_name, settings).map_err(HandlerError::bad_request)?;
@@ -437,8 +443,11 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     } else {
         state
             .manager
-            .create_tenant(index_name)
-            .map_err(|error| HandlerError::from(error.to_string()))?;
+            .create_tenant_with_cause(index_name, cause)
+            .map_err(|error| match error {
+                error @ flapjack::FlapjackError::TenantNotFound(_) => HandlerError::from(error),
+                other => HandlerError::from(other.to_string()),
+            })?;
     }
 
     // Reconcile replica links before replacing the primary's settings snapshot.
@@ -502,7 +511,14 @@ async fn persist_settings_mutation(
         settings_path,
         settings_file_path(&state.manager.base_path, index_name)
     );
-    apply_exact_index_settings_no_oplog(state, index_name, &plan.settings, false).await?;
+    apply_exact_index_settings_no_oplog(
+        state,
+        index_name,
+        &plan.settings,
+        false,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )
+    .await?;
 
     finish_settings_mutation(state, index_name, plan).await
 }
@@ -639,6 +655,10 @@ pub async fn set_settings(
     if state.manager.ha_log().is_some() {
         return ha_views::set_settings(state, index_name, query_params, payload).await;
     }
+    // Settings answer before their task creates the index, so a write after
+    // a DELETE is refused here; the task checks again for one that passed
+    // this check while the DELETE was still running.
+    state.manager.refuse_write_to_deleted_index(&index_name)?;
     let changed_fields = settings_changed_fields(&payload);
     let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
     let plan = settings_mutation_plan(&state, &index_name, payload.clone(), forward)?;

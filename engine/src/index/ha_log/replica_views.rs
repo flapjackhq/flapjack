@@ -65,8 +65,52 @@ impl IndexManager {
         }
     }
 
-    /// Check the canonical parent, never trust a sidecar link alone.
+    /// Refusal is generation-local and observes memory only. Policy I/O below
+    /// may race removal, so a failed read never holds a replacement generation.
+    pub fn check_ha_read_health(&self, name: &str) -> Result<()> {
+        if let Some(context) = self.ha_log().and_then(|log| log.index_context(name)) {
+            if context
+                .upload
+                .held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+                || context.stopped()
+                || context.upload.retired.load(Ordering::Acquire)
+            {
+                return Err(FlapjackError::IndexPaused(name.into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn ha_policy_error(&self, name: &str, error: FlapjackError) -> FlapjackError {
+        if self.ha_log().is_some() {
+            FlapjackError::IndexPaused(name.into())
+        } else {
+            error
+        }
+    }
+
+    /// Serving reads add health refusal to the canonical policy classification.
     pub fn ha_replica_primary(&self, name: &str) -> Result<Option<String>> {
+        crate::validate_index_name(name)?;
+        self.check_ha_read_health(name)?;
+        let primary = self
+            .ha_replica_primary_for_catalog(name)
+            .map_err(|error| match error {
+                error @ FlapjackError::TenantNotFound(_) => error,
+                other => self.ha_policy_error(name, other),
+            })?;
+        if let Some(primary) = &primary {
+            self.check_ha_read_health(primary)?;
+        }
+        Ok(primary)
+    }
+
+    /// Read-only namespace classification for inventories, independent of health.
+    /// A sidecar alone never proves membership in the canonical parent's map.
+    pub fn ha_replica_primary_for_catalog(&self, name: &str) -> Result<Option<String>> {
         crate::validate_index_name(name)?;
         let child = self.base_path.join(name).join("settings.json");
         let settings = match IndexSettings::load(&child) {
@@ -98,11 +142,12 @@ impl IndexManager {
 
     pub(crate) fn ha_replica_read_settings(&self, name: &str) -> Result<Option<IndexSettings>> {
         crate::validate_index_name(name)?;
+        self.check_ha_read_health(name)?;
         let file = self.base_path.join(name).join("settings.json");
         let settings = match IndexSettings::load(&file) {
             Ok(settings) => settings,
             Err(_) if !file.exists() => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return Err(self.ha_policy_error(name, error)),
         };
         if settings.primary.is_none() {
             return Ok(Some(settings));
@@ -110,7 +155,8 @@ impl IndexManager {
         let primary = self
             .ha_replica_primary(name)?
             .ok_or_else(|| FlapjackError::TenantNotFound(name.to_owned()))?;
-        let parent = IndexSettings::load(self.base_path.join(primary).join("settings.json"))?;
+        let parent = IndexSettings::load(self.base_path.join(&primary).join("settings.json"))
+            .map_err(|error| self.ha_policy_error(&primary, error))?;
         Ok(parent
             .ha_replica_settings
             .and_then(|mut views| views.remove(name)))
@@ -135,7 +181,15 @@ impl IndexManager {
             if !file.is_file() {
                 continue;
             }
-            let settings = IndexSettings::load(file)?;
+            let settings = match IndexSettings::load(file) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    // Only a target's own artifacts or a readable canonical map
+                    // can claim it. An unrelated damaged file grants no names.
+                    tracing::warn!(tenant = owner, %error, "cannot infer HA namespace ownership from unreadable settings");
+                    continue;
+                }
+            };
             if settings.primary.is_none()
                 && settings
                     .ha_replica_settings
@@ -213,7 +267,16 @@ impl IndexManager {
             if !file.is_file() {
                 continue;
             }
-            if IndexSettings::load(file)?.primary.as_deref() == Some(primary) {
+            // An unreadable sibling cannot prove ownership. Leave it untouched;
+            // its own registration will be held by startup activation.
+            let settings = match IndexSettings::load(file) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    tracing::warn!(tenant = name, %error, "cannot infer replica ownership from unreadable settings");
+                    continue;
+                }
+            };
+            if settings.primary.as_deref() == Some(primary) {
                 names.push(name);
             }
         }

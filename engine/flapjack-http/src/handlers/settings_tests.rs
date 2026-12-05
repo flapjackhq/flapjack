@@ -1577,7 +1577,7 @@ async fn ha_startup_refuses_pending_standard_replica_intent_before_replay() {
         .await
         .get("replicas")
         .is_none());
-    let error = crate::ha_log::reject_replica_configuration(&state.manager)
+    let error = crate::ha_log::reject_pending_settings(&state.manager)
         .expect_err("HA startup must reject accepted replica intents before they can mutate data");
     assert!(
         matches!(&error, flapjack::FlapjackError::InvalidDocument(message)

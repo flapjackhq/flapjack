@@ -10,7 +10,8 @@ use std::sync::Arc;
 use super::{
     index_resource_store::{
         clear_resource_store, delete_resource_item_and_publish, forward_store_to_replicas,
-        load_existing_store, load_store_or_empty, save_resource_batch, save_resource_item,
+        load_existing_store, load_store_or_empty, resource_read_error, resource_write_error,
+        save_resource_batch_with_cause, save_resource_item_with_cause,
     },
     safe_nb_pages,
     settings::parse_bool_query_param,
@@ -43,7 +44,7 @@ pub async fn get_synonym(
 ) -> Result<Json<Synonym>, HandlerError> {
     validate_index_http(&index_name)?;
     let Some(store) = load_existing_store::<SynonymStore>(state.manager.as_ref(), &index_name)
-        .map_err(HandlerError::internal)?
+        .map_err(resource_read_error)?
     else {
         return Err(HandlerError::not_found(format!(
             "Synonym {} not found",
@@ -93,8 +94,13 @@ pub async fn save_synonym(
         return Ok(response);
     }
     validate_index_http(&index_name)?;
-    save_resource_item::<SynonymStore>(state.manager.as_ref(), &index_name, synonym.clone())
-        .map_err(HandlerError::internal)?;
+    save_resource_item_with_cause::<SynonymStore>(
+        state.manager.as_ref(),
+        &index_name,
+        synonym.clone(),
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )
+    .map_err(resource_write_error)?;
 
     state
         .manager
@@ -104,12 +110,12 @@ pub async fn save_synonym(
             serde_json::to_value(&synonym).unwrap_or_default(),
         )
         .await
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
 
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339(),
@@ -154,7 +160,7 @@ pub async fn delete_synonym(
     let Some(_publication) =
         delete_resource_item_and_publish::<SynonymStore>(&state, &index_name, &object_id)
             .await
-            .map_err(HandlerError::internal)?
+            .map_err(resource_write_error)?
     else {
         return Err(HandlerError::not_found(format!(
             "Synonym {} not found",
@@ -165,7 +171,7 @@ pub async fn delete_synonym(
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "deletedAt": chrono::Utc::now().to_rfc3339()
@@ -213,19 +219,20 @@ pub async fn save_synonyms(
         .iter()
         .map(|s| serde_json::to_value(s).unwrap_or_default())
         .collect();
-    let store = save_resource_batch::<SynonymStore, _>(
+    let store = save_resource_batch_with_cause::<SynonymStore, _>(
         state.manager.as_ref(),
         &index_name,
         synonyms,
         replace,
+        flapjack::index::manager::CreateCause::WriteTarget,
     )
-    .map_err(HandlerError::internal)?;
+    .map_err(resource_write_error)?;
 
     // Forward synonyms to replicas if requested
     let forward_to_replicas = parse_bool_query_param(&params, "forwardToReplicas")?;
     if forward_to_replicas {
         forward_store_to_replicas::<SynonymStore>(state.manager.as_ref(), &index_name, &store)
-            .map_err(HandlerError::internal)?;
+            .map_err(resource_write_error)?;
     }
 
     state
@@ -236,12 +243,12 @@ pub async fn save_synonyms(
             serde_json::json!({"synonyms": synonyms_json, "replace": replace}),
         )
         .await
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
 
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
@@ -277,17 +284,17 @@ pub async fn clear_synonyms(
         .await;
     }
     clear_resource_store::<SynonymStore>(state.manager.as_ref(), &index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     state
         .manager
         .append_oplog(&index_name, "clear_synonyms", serde_json::json!({}))
         .await
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
 
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
@@ -335,7 +342,7 @@ pub async fn search_synonyms(
     Json(req): Json<SearchSynonymsRequest>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
     let store = load_store_or_empty::<SynonymStore>(state.manager.as_ref(), &index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_read_error)?;
 
     let (hits, total) = store.search(
         &req.query,

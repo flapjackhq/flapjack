@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.29] - 2026-12-05
+
+### Fixed
+- Mark pre-task HA write admission refusals as safe to resend, preserving uncertain outcomes and excluding multi-index batches.
+- Preserve records and live writers during eligible configuration-only copies, and keep source-required copies from manufacturing a missing source.
+- Refuse writes whose index was deleted before their oplog or backpressure state could be saved. Add an optional deleted-name hold, off by default, for stale implicit writes after HTTP deletion.
+- Apply ordinary partial updates with one replacing upsert, and delete standard replica matches before primary delete-by-query results so retries can repair remaining copies.
+- Enforce hosted import settings policy for both primary and replica settings.
+- Improve HA startup isolation, captured retirement and cancellation, document apply cost when vectors are unchanged, and guarded cleanup of failed vector publication.
+
+### Changed
+- Prove forward and reverse HA handoffs from each exact declared Linux predecessor before publishing release artifacts, recording each leg's elapsed time.
+- Include the optional HA NUMBERING/APPLY pipeline behind `FLAPJACK_HA_PIPELINE`. Both HA switches remain off by default; pipeline activation still requires its preactivation qualification.
+
 ## [1.0.28] - 2026-12-03
 
 ### Fixed

@@ -2208,8 +2208,47 @@ async fn replication_ack_slice_rejects_terminal_task_document_rejections() {
     );
 }
 
+// This ordering used to cache the default 3 MiB budget before the proof
+// requested 1 MiB through the environment. The assertion must still require
+// exactly 1 MiB, regardless of which neighbouring test first created an index.
+#[test]
+fn rejected_document_proof_after_global_budget_initialization() {
+    let _budget = flapjack::index::get_global_budget();
+    replication_ack_rejected_second_document_keeps_first_durable_but_never_acknowledges();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn replication_ack_rejected_second_document_keeps_first_durable_but_never_acknowledges() {
+    // The global budget caches its environment on first use. This proof owns
+    // its 1 MiB limit from process start, even after another test used 3 MiB.
+    const CASE: &str = "handlers::internal::tests::replication_ack_rejected_second_document_keeps_first_durable_but_never_acknowledges";
+    if std::env::var("FLAPJACK_TEST_ISOLATED_CASE").as_deref() != Ok(CASE) {
+        let started = std::time::Instant::now();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env("FLAPJACK_TEST_ISOLATED_CASE", CASE)
+            .env("FLAPJACK_MAX_DOC_MB", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated proof failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+            "isolated proof must execute exactly one test: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        println!(
+            "{CASE} isolated proof elapsed {:.3} s",
+            started.elapsed().as_secs_f64()
+        );
+        return;
+    }
+
     let _env_lock = ENV_MUTEX.lock().expect("env mutex should lock");
     let _document_limit = EnvVarRestoreGuard::set("FLAPJACK_MAX_DOC_MB", "1");
     let tmp = TempDir::new().unwrap();
@@ -6597,6 +6636,7 @@ async fn get_ops_does_not_open_publication_roots_as_moved_source_candidates() {
     let state = TestStateBuilder::new(&tmp).build_shared();
     let node_id = std::env::var("FLAPJACK_NODE_ID").unwrap_or_else(|_| "unknown".to_string());
     let publication_oplog_dir = tmp.path().join(".publication").join("oplog");
+    std::fs::create_dir_all(tmp.path().join(".publication")).unwrap();
     let publication_oplog =
         flapjack::index::oplog::OpLog::open(&publication_oplog_dir, ".publication", &node_id)
             .unwrap();

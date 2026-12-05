@@ -175,11 +175,12 @@ pub(crate) fn ensure_bulk_admission_allowed(
     let should_resample = true;
     drop(state);
     if should_resample {
-        record_observation_result(
-            base_path,
-            tenant_id,
-            super::segment_observation::observe_segments(index),
-        )?;
+        #[cfg(test)]
+        let observation = take_forced_indeterminate_resample(base_path, tenant_id)
+            .unwrap_or_else(|| super::segment_observation::observe_segments(index));
+        #[cfg(not(test))]
+        let observation = super::segment_observation::observe_segments(index);
+        record_observation_result(base_path, tenant_id, observation)?;
         if !tenant_is_paused(base_path, tenant_id) {
             return Ok(());
         }
@@ -510,9 +511,6 @@ fn persist_decision_artifact(
     observations: Vec<ObservationSample>,
 ) -> crate::error::Result<()> {
     let path = pause_artifact_path(base_path, tenant_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let artifact = BackpressurePauseArtifact {
         tenant_id,
         decision: decision.as_str(),
@@ -527,8 +525,18 @@ fn persist_decision_artifact(
         observations,
     };
     let payload = serde_json::to_vec_pretty(&artifact)?;
-    write_decision_artifact(&path, &payload)?;
-    Ok(())
+    // The artifact lives inside the index directory and never creates it: a
+    // write resampled after a DELETE removed the directory must not bring it
+    // back, so the missing directory is that write's missing-index error.
+    match write_decision_artifact(&path, &payload) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !base_path.join(tenant_id).is_dir() =>
+        {
+            Err(FlapjackError::TenantNotFound(tenant_id.to_string()))
+        }
+        result => Ok(result?),
+    }
 }
 
 fn write_decision_artifact(path: &Path, payload: &[u8]) -> std::io::Result<()> {
@@ -666,6 +674,36 @@ pub(crate) fn record_observation_result_for_test(
     result: crate::error::Result<super::segment_observation::SegmentObservation>,
 ) -> crate::error::Result<()> {
     record_observation_result(base_path, tenant_id, result)
+}
+
+#[cfg(test)]
+static FORCED_INDETERMINATE_RESAMPLES: Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Make this tenant's next admission resample indeterminate, which always
+/// records a pause decision, so a test reaches the decision artifact's write.
+#[cfg(test)]
+pub(crate) fn force_indeterminate_resample_for_test(base_path: &Path, tenant_id: &str) {
+    FORCED_INDETERMINATE_RESAMPLES
+        .lock()
+        .unwrap()
+        .insert(tenant_key(base_path, tenant_id));
+}
+
+#[cfg(test)]
+fn take_forced_indeterminate_resample(
+    base_path: &Path,
+    tenant_id: &str,
+) -> Option<crate::error::Result<super::segment_observation::SegmentObservation>> {
+    FORCED_INDETERMINATE_RESAMPLES
+        .lock()
+        .unwrap()
+        .remove(&tenant_key(base_path, tenant_id))
+        .then(|| {
+            Err(FlapjackError::Io(
+                "forced indeterminate admission resample".to_string(),
+            ))
+        })
 }
 
 #[cfg(test)]

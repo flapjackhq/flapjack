@@ -51,22 +51,47 @@ async fn replicate_oplog_entry(
     let entry = appended.read_entry()?;
     drop(appended);
 
+    replicate_verified_oplog_entry(state, index_name, entry);
+    Ok(())
+}
+
+/// Copy logs its row in the source's log and move in the destination's; either
+/// index may not exist (a copy or move from a missing source). The append
+/// itself reports that as the missing-index error, which means there is no log
+/// to write and no row to replicate. Skipping it keeps the operation's answer
+/// and never creates a folder for a name that has no index.
+async fn replicate_index_operation_oplog_entry(
+    state: &Arc<AppState>,
+    index_name: &str,
+    op_type: &str,
+    payload: serde_json::Value,
+) -> Result<(), FlapjackError> {
+    match replicate_oplog_entry(state, index_name, op_type, payload).await {
+        Err(FlapjackError::TenantNotFound(_)) => Ok(()),
+        result => result,
+    }
+}
+
+fn replicate_verified_oplog_entry(
+    state: &Arc<AppState>,
+    index_name: &str,
+    entry: flapjack::index::oplog::OpLogEntry,
+) {
     let Some(repl_mgr) = state.replication_manager.as_ref().map(Arc::clone) else {
-        return Ok(());
+        return;
     };
     let ops = vec![entry];
     let mutation_permit = crate::pause_registry::request_mutation_permit()
         .or_else(|| state.global_mutation_fence.try_admit_mutation().ok());
     let Some(mutation_permit) = mutation_permit else {
         tracing::warn!("[REPL] no admitted mutation permit for index replication child");
-        return Ok(());
+        return;
     };
     let tenant = index_name.to_string();
     tokio::spawn(async move {
         let _mutation_permit = mutation_permit;
         repl_mgr.replicate_ops(&tenant, ops).await;
     });
-    Ok(())
 }
 
 fn read_optional_json_file(path: &std::path::Path) -> serde_json::Value {
@@ -173,7 +198,7 @@ pub async fn delete_index(
         .enqueue_index_operation(&index_name, async move {
             let result = async {
                 let replicas = standard_replicas_for_primary(&worker, &index)?;
-                worker.manager.delete_tenant(&index).await?;
+                worker.manager.delete_tenant_for_request(&index).await?;
                 clear_removed_replica_primary_links(&worker, &index, Some(&replicas), &[])
             }
             .await;
@@ -443,9 +468,21 @@ pub(crate) async fn clear_index_impl(
     reject_writes_to_virtual_replica(state, index_name)?;
     let replica_names = standard_replicas_for_primary(state, index_name)?;
 
-    clear_single_index_preserving_settings(state, index_name).await?;
+    // Only the path's index is the request's target; its standard replicas
+    // are cleared (and created) as today.
+    clear_single_index_preserving_settings(
+        state,
+        index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )
+    .await?;
     for replica_name in replica_names {
-        clear_single_index_preserving_settings(state, &replica_name).await?;
+        clear_single_index_preserving_settings(
+            state,
+            &replica_name,
+            flapjack::index::manager::CreateCause::Other,
+        )
+        .await?;
     }
 
     replicate_oplog_entry(
@@ -464,8 +501,12 @@ pub(crate) async fn clear_index_impl(
 async fn clear_single_index_preserving_settings(
     state: &Arc<AppState>,
     index_name: &str,
+    cause: flapjack::index::manager::CreateCause,
 ) -> Result<(), FlapjackError> {
-    state.manager.clear_index_documents(index_name).await
+    state
+        .manager
+        .clear_index_documents_with_cause(index_name, cause)
+        .await
 }
 
 /// Compact an index (merge segments and reclaim disk space)
@@ -771,6 +812,9 @@ pub struct OperationIndexRequest {
     pub operation: String,
     pub destination: String,
     pub scope: Option<Vec<String>>,
+    /// Keep the destination unchanged if an unscoped copy's source is absent.
+    #[serde(rename = "requireSource")]
+    pub require_source: Option<bool>,
 }
 
 /// Move or copy an index
@@ -796,13 +840,19 @@ pub async fn operation_index(
     Path(index_name): Path<String>,
     Json(req): Json<OperationIndexRequest>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    if req.require_source.is_some() && (req.operation != "copy" || req.scope.is_some()) {
+        return Err(FlapjackError::InvalidQuery(
+            "requireSource is only supported for unscoped copy".into(),
+        ));
+    }
+    let mut copied = None;
     let task = match req.operation.as_str() {
         "move" => {
             let task = state
                 .manager
                 .move_index(&index_name, &req.destination)
                 .await?;
-            replicate_oplog_entry(
+            replicate_index_operation_oplog_entry(
                 &state,
                 &req.destination,
                 "move_index",
@@ -815,33 +865,66 @@ pub async fn operation_index(
             task
         }
         "copy" => {
-            let task = state
-                .manager
-                .copy_index(&index_name, &req.destination, req.scope.as_deref())
-                .await?;
+            let guarded = req.require_source == Some(true) && req.scope.is_none();
+            let held = if guarded {
+                Some(
+                    state
+                        .manager
+                        .copy_index_requiring_source_held(&index_name, &req.destination)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let (task, did_copy) = if let Some(ref held) = held {
+                copied = Some(held.copied());
+                (held.task().clone(), held.copied())
+            } else {
+                (
+                    state
+                        .manager
+                        .copy_index_from_request(
+                            &index_name,
+                            &req.destination,
+                            req.scope.as_deref(),
+                        )
+                        .await?,
+                    true,
+                )
+            };
 
-            let source_index_dir = state.manager.base_path.join(&index_name);
-            let source_settings = state
-                .manager
-                .get_settings(&index_name)
-                .and_then(|s| serde_json::to_value(s.as_ref()).ok())
-                .unwrap_or(serde_json::Value::Null);
-            let source_synonyms = read_optional_json_file(&source_index_dir.join("synonyms.json"));
-            let source_rules = read_optional_json_file(&source_index_dir.join("rules.json"));
-            replicate_oplog_entry(
-                &state,
-                &index_name,
-                "copy_index",
-                serde_json::json!({
-                    "source": index_name.clone(),
-                    "destination": req.destination.clone(),
-                    "scope": req.scope.clone(),
-                    "source_settings": source_settings,
-                    "source_synonyms": source_synonyms,
-                    "source_rules": source_rules
-                }),
-            )
-            .await?;
+            if did_copy {
+                let source_index_dir = state.manager.base_path.join(&index_name);
+                let source_settings = state
+                    .manager
+                    .get_settings(&index_name)
+                    .and_then(|s| serde_json::to_value(s.as_ref()).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let source_synonyms =
+                    read_optional_json_file(&source_index_dir.join("synonyms.json"));
+                let source_rules = read_optional_json_file(&source_index_dir.join("rules.json"));
+                #[cfg(test)]
+                copy_require_source_tests::followup::before_copy_log(&state.manager.base_path)
+                    .await;
+                let payload = serde_json::json!({
+                    "source": index_name.clone(), "destination": req.destination.clone(),
+                    "scope": req.scope.clone(), "source_settings": source_settings,
+                    "source_synonyms": source_synonyms, "source_rules": source_rules
+                });
+                if let Some(held) = held {
+                    if let Some(entry) = held.finish_log(payload).await? {
+                        replicate_verified_oplog_entry(&state, &index_name, entry);
+                    }
+                } else {
+                    replicate_index_operation_oplog_entry(
+                        &state,
+                        &index_name,
+                        "copy_index",
+                        payload,
+                    )
+                    .await?;
+                }
+            }
             task
         }
         _ => {
@@ -852,12 +935,20 @@ pub async fn operation_index(
         }
     };
 
-    Ok(Json(serde_json::json!({
+    let mut response = serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
-    })))
+    });
+    if let Some(did_copy) = copied {
+        response["copied"] = serde_json::json!(did_copy);
+    }
+    Ok(Json(response))
 }
 
 #[cfg(test)]
 #[path = "indices/oplog_tests.rs"]
 mod oplog_tests;
+
+#[cfg(test)]
+#[path = "indices/copy_require_source_tests.rs"]
+mod copy_require_source_tests;

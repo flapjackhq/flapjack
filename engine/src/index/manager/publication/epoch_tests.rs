@@ -18,6 +18,180 @@ fn target(name: &str) -> PublicationTarget {
     PublicationTarget::new(name).unwrap()
 }
 
+async fn complete_guarded_copy(
+    manager: &crate::IndexManager,
+    source: &str,
+    destination: &str,
+) -> crate::error::Result<(crate::types::TaskInfo, bool)> {
+    let held = manager
+        .copy_index_requiring_source_held(source, destination)
+        .await?;
+    let task = held.task().clone();
+    let copied = held.copied();
+    let settings = manager
+        .get_settings(source)
+        .and_then(|settings| serde_json::to_value(settings.as_ref()).ok());
+    let read_resource = |name| {
+        std::fs::read(manager.base_path.join(source).join(name))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    };
+    held.finish_log(serde_json::json!({"source":source,"destination":destination,"scope":null,
+        "source_settings":settings,"source_rules":read_resource("rules.json"),"source_synonyms":read_resource("synonyms.json")})).await?;
+    Ok((task, copied))
+}
+
+#[tokio::test]
+async fn guarded_noop_does_not_erase_pending_or_unowned_analytics_without_a_collector() {
+    for existing_artifacts in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let manager = crate::IndexManager::new(tmp.path());
+        let config = crate::analytics::AnalyticsConfig {
+            data_dir: tmp.path().join("custom-analytics"),
+            ..crate::analytics::AnalyticsConfig::for_data_dir(tmp.path())
+        };
+        manager.set_analytics_config(config.clone());
+        let (_, copied) = complete_guarded_copy(&manager, "source", "destination")
+            .await
+            .unwrap();
+        assert!(!copied);
+        let source = target("source");
+        let marker = config
+            .target_artifact_paths("source")
+            .events_dir
+            .join("retained.parquet");
+        if existing_artifacts {
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, b"retained analytics").unwrap();
+        } else {
+            super::mark_analytics_purge_pending(tmp.path(), &source).unwrap();
+        }
+        let error = manager
+            .delete_tenant(&"source".to_owned())
+            .await
+            .unwrap_err();
+        assert!(!matches!(error, crate::FlapjackError::TenantNotFound(_)));
+        assert!(super::analytics_purge_is_pending(tmp.path(), &source).unwrap());
+        if existing_artifacts {
+            assert_eq!(std::fs::read(marker).unwrap(), b"retained analytics");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_copy_accepts_main_sidecars_from_a_refused_first_write() {
+    use std::sync::Arc;
+    let tmp = TempDir::new().unwrap();
+    let manager = Arc::new(crate::IndexManager::new(tmp.path()));
+    manager.create_tenant("z-destination").unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let base = tmp.path().to_owned();
+    let source = target("a-source");
+    let reserving = std::thread::spawn(move || {
+        run_if_publication_admission_unfenced(&base, &source, || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        })
+        .unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let copying = manager.clone();
+    let copy =
+        tokio::spawn(
+            async move { complete_guarded_copy(&copying, "a-source", "z-destination").await },
+        );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !super::publication_admission_is_fenced(tmp.path(), &target("a-source")) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let refused = manager.create_tenant("a-source");
+    let namespace = tmp.path().join(".publication/a-source");
+    let created_sidecars =
+        namespace.join("epoch.lock").is_file() && !namespace.join("epoch").exists();
+    release_tx.send(()).unwrap();
+    reserving.join().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), copy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(refused, Err(crate::FlapjackError::IndexPaused(_))));
+    assert!(
+        created_sidecars,
+        "a refused first write must retain main's lock-only effect: {result:?}"
+    );
+    let (_, copied) = result.unwrap();
+    assert!(!copied);
+    assert!(!tmp.path().join("a-source").exists());
+    assert_eq!(std::fs::read(namespace.join("epoch")).unwrap(), b"0");
+    manager.get_or_load("z-destination").unwrap();
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(publication_epoch_admission_lock_checkpoint_hook)]
+async fn guarded_copy_waits_for_admitted_first_creator_before_classifying_vacancy() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let tmp = TempDir::new().unwrap();
+    let manager = Arc::new(crate::IndexManager::new(tmp.path()));
+    manager.create_tenant("z-destination").unwrap();
+    let lock_path = tmp.path().join(".publication/a-source/epoch.lock");
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let release_rx = Mutex::new(release_rx);
+    let paused = AtomicBool::new(false);
+    let _hook = set_publication_epoch_admission_lock_checkpoint_hook_for_test(move |path| {
+        if path == lock_path && !paused.swap(true, Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+    });
+    let creating = manager.clone();
+    let creator = std::thread::spawn(move || creating.create_tenant("a-source"));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!tmp.path().join("a-source").exists());
+    let copying = manager.clone();
+    let mut copy =
+        tokio::spawn(
+            async move { complete_guarded_copy(&copying, "a-source", "z-destination").await },
+        );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !super::publication_admission_is_fenced(tmp.path(), &target("a-source"))
+            && !copy.is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut copy).await;
+    release_tx.send(()).unwrap();
+    creator.join().unwrap().unwrap();
+    assert!(
+        early.is_err(),
+        "copy must wait for the admitted creator: {early:?}"
+    );
+    let (_, copied) = tokio::time::timeout(Duration::from_secs(5), copy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(copied);
+    assert!(tmp.path().join("z-destination/meta.json").is_file());
+    manager.get_or_load("z-destination").unwrap();
+    manager.graceful_shutdown().await;
+}
+
 /// Moves must share the lexical fence order used by cross-index copies.
 #[tokio::test]
 #[serial_test::serial(publication_epoch_advance_checkpoint_hook)]

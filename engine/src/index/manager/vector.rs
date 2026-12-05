@@ -4,6 +4,65 @@ use super::*;
 
 #[cfg(feature = "vector-search")]
 impl IndexManager {
+    #[cfg(feature = "fault-injection")]
+    pub fn vector_read_checkpoint_for_test(&self, tenant: &str, kind: &str) -> Result<()> {
+        if tenant != "docs" {
+            return Ok(());
+        }
+        let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE") else {
+            return Ok(());
+        };
+        let path = std::path::PathBuf::from(path);
+        if !path.with_extension("armed").exists() {
+            return Ok(());
+        }
+        if std::env::var("FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE").is_ok_and(|phase| phase != kind) {
+            return Ok(());
+        }
+        std::fs::write(
+            path.with_extension(format!("{kind}.reached")),
+            b"vector lookup",
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !path.with_extension("release").exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(FlapjackError::Io(
+                    "vector lookup checkpoint was not released".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// Inspect the loaded cache only; never open persisted or fenced state.
+    pub(crate) fn has_loaded_vector_index(&self, tenant_id: &str) -> bool {
+        self.vector_indices.contains_key(tenant_id)
+    }
+
+    /// Recheck serving health at vector lookup, including reads admitted before
+    /// their HA generation was held. A healthy cache miss still permits fallback.
+    pub fn get_vector_index_for_read(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>>> {
+        let index = self.get_vector_index(tenant_id);
+        #[cfg(feature = "fault-injection")]
+        self.vector_read_checkpoint_for_test(tenant_id, "cache-access")?;
+        // Eviction follows the hold. Check after lookup so a miss caused by
+        // concurrent failure cannot masquerade as a healthy no-vector fallback.
+        #[cfg(feature = "s3-snapshots")]
+        self.check_ha_read_health(tenant_id)?;
+        Ok(index)
+    }
+
+    /// Discard memory only; failed HA publication leaves its durable replay
+    /// inputs intact. The caller owns the record-snapshot write guard.
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn evict_ha_vector_cache(&self, tenant_id: &str) {
+        self.vector_indices.remove(tenant_id);
+    }
+
     /// Get the vector index for a tenant, if one has been stored.
     pub fn get_vector_index(
         &self,
