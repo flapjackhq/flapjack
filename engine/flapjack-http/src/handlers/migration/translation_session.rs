@@ -1,9 +1,9 @@
 //! Stub summary for engine/flapjack-http/src/handlers/migration/translation_session.rs.
 
 use super::translation_bundle::{
-    translate_and_apply_primary_replicas, translate_document, translate_serde_value,
-    translate_settings_for_provider, ReplicaSettingsTranslation, SettingsSourceProvider,
-    TranslationBundle, TypedTranslationFailure,
+    prefix_replica_settings_path, translate_and_apply_primary_replicas, translate_document,
+    translate_serde_value, translate_settings_for_provider, ReplicaSettingsTranslation,
+    SettingsSourceProvider, TranslationBundle, TypedTranslationFailure,
 };
 use super::translation_report::{
     contains_hard_rejection, finalize_report, hard_entry, non_portable_product_entries,
@@ -12,6 +12,7 @@ use super::translation_report::{
 };
 use super::translation_schema::{validate_rule_page, validate_synonym_page};
 use super::{push_typed_failure, validate_settings_payload};
+use crate::api_profile::ApiProfile;
 use crate::handlers::migration::meilisearch_synonyms::parse_meilisearch_synonym_payload;
 use crate::handlers::migration::source_identity_partitions::{
     SourceIdentityConfig, SourceIdentityError, SourceIdentityValidation,
@@ -40,6 +41,7 @@ const MAX_DOCUMENT_BATCH_SIZE: usize =
 /// (counted, never applied in this stage). Bundled so the page-streaming entry
 /// points stay within the parameter budget.
 struct TranslationSettingsInput {
+    profile: ApiProfile,
     source_index_name: String,
     target_index_name: String,
     source_provider: AsyncMigrationSourceProvider,
@@ -136,20 +138,25 @@ pub(in crate::handlers::migration) fn translate_spool_payload(
 /// report without exposing translated resources to a caller that cannot publish.
 pub(in crate::handlers::migration) fn translate_spool_report(
     input: SpoolTranslationInput,
+    profile: ApiProfile,
 ) -> Result<TranslationReport, SourceIdentityError> {
     let mut instrumentation = TranslationSessionInstrumentation::default();
-    let outcome =
-        match translate_spool_input(input, &mut instrumentation, |_| Ok::<(), Infallible>(())) {
-            Ok(outcome) => outcome,
-            Err(TranslationStreamError::Identity(error)) => return Err(error),
-            Err(TranslationStreamError::Emit(never)) => match never {},
-            Err(TranslationStreamError::Spool(error)) => {
-                unreachable!("in-memory translation pages cannot fail: {error}")
-            }
-            Err(TranslationStreamError::Cancelled) => {
-                unreachable!("in-memory translation never requests cancellation")
-            }
-        };
+    let outcome = match translate_spool_input_for_profile(
+        input,
+        &mut instrumentation,
+        |_| Ok::<(), Infallible>(()),
+        profile,
+    ) {
+        Ok(outcome) => outcome,
+        Err(TranslationStreamError::Identity(error)) => return Err(error),
+        Err(TranslationStreamError::Emit(never)) => match never {},
+        Err(TranslationStreamError::Spool(error)) => {
+            unreachable!("in-memory translation pages cannot fail: {error}")
+        }
+        Err(TranslationStreamError::Cancelled) => {
+            unreachable!("in-memory translation never requests cancellation")
+        }
+    };
     Ok(match outcome {
         TranslationOutcome::Translated(translated) => translated.report,
         TranslationOutcome::Rejected(report) => report,
@@ -161,6 +168,7 @@ pub(in crate::handlers::migration) fn translate_accepted_spool_payload<E>(
     reader: AcceptedSpoolReader,
     source_index_name: String,
     target_index_name: String,
+    profile: ApiProfile,
     instrumentation: &mut TranslationSessionInstrumentation,
     should_cancel: impl FnMut() -> Result<bool, SpoolError>,
     emit_documents: impl FnMut(Vec<Document>) -> Result<(), E>,
@@ -172,6 +180,7 @@ pub(in crate::handlers::migration) fn translate_accepted_spool_payload<E>(
     let replica_settings = reader.replica_settings()?;
     translate_pages(
         TranslationSettingsInput {
+            profile,
             source_index_name,
             target_index_name,
             source_provider,
@@ -192,8 +201,20 @@ pub(in crate::handlers::migration) fn translate_accepted_spool_payload<E>(
 
 pub(in crate::handlers::migration) fn translate_accepted_spool_settings(
     reader: &AcceptedSpoolReader,
+    profile: ApiProfile,
 ) -> Result<SettingsTranslationOutcome, SpoolError> {
-    let initial = translate_initial_settings(reader.settings()?, reader.source_provider()?);
+    let raw = reader.settings()?;
+    let provider = reader.source_provider()?;
+    let mut initial = translate_initial_settings(raw.clone(), provider);
+    if profile != ApiProfile::Full && provider == AsyncMigrationSourceProvider::Algolia {
+        validate_profiled_settings(
+            profile,
+            provider,
+            &raw,
+            &reader.replica_settings()?,
+            &mut initial.entries,
+        );
+    }
     if contains_hard_rejection(&initial.entries) {
         return Ok(SettingsTranslationOutcome::Rejected(finalize_report(
             initial.entries,
@@ -206,11 +227,57 @@ pub(in crate::handlers::migration) fn translate_accepted_spool_settings(
     )))
 }
 
+fn validate_profiled_settings(
+    profile: ApiProfile,
+    provider: AsyncMigrationSourceProvider,
+    primary: &Value,
+    replicas: &BTreeMap<String, Value>,
+    entries: &mut Vec<TranslationReportEntry>,
+) {
+    // Other providers normalize their own settings schemas;
+    // their empty default settings are not Flapjack extension declarations.
+    if profile == ApiProfile::Full || provider != AsyncMigrationSourceProvider::Algolia {
+        return;
+    }
+    for (settings, prefix) in std::iter::once((primary, "$".to_owned())).chain(
+        replicas
+            .iter()
+            .map(|(name, settings)| (settings, prefix_replica_settings_path(name, "$"))),
+    ) {
+        for field in ["embedders", "mode", "semanticSearch"] {
+            if settings
+                .as_object()
+                .is_some_and(|settings| settings.contains_key(field))
+            {
+                super::push_unique_entry(
+                    entries,
+                    hard_entry(
+                        ReportCode::UnsupportedSourceField,
+                        ReportResource::Settings,
+                        None,
+                        None,
+                        &format!("{prefix}.{field}"),
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// TODO: Document translate_spool_input.
 pub(in crate::handlers::migration) fn translate_spool_input<E>(
     input: SpoolTranslationInput,
     instrumentation: &mut TranslationSessionInstrumentation,
     emit_documents: impl FnMut(Vec<Document>) -> Result<(), E>,
+) -> TranslationStreamResult<TranslationOutcome, E> {
+    translate_spool_input_for_profile(input, instrumentation, emit_documents, ApiProfile::Full)
+}
+
+fn translate_spool_input_for_profile<E>(
+    input: SpoolTranslationInput,
+    instrumentation: &mut TranslationSessionInstrumentation,
+    emit_documents: impl FnMut(Vec<Document>) -> Result<(), E>,
+    profile: ApiProfile,
 ) -> TranslationStreamResult<TranslationOutcome, E> {
     let configuration_stable_id_pages = |stable_id_pages| match input.source_provider {
         AsyncMigrationSourceProvider::Algolia => None,
@@ -220,6 +287,7 @@ pub(in crate::handlers::migration) fn translate_spool_input<E>(
     };
     translate_pages(
         TranslationSettingsInput {
+            profile,
             source_index_name: input.source_index_name,
             target_index_name: input.target_index_name,
             source_provider: input.source_provider,
@@ -409,6 +477,7 @@ where
         emit_documents: &'a mut F,
     ) -> TranslationStreamResult<Self, E> {
         let TranslationSettingsInput {
+            profile,
             source_index_name,
             target_index_name,
             source_provider,
@@ -423,6 +492,13 @@ where
         let mut snapshot_builder = SourceSnapshotBuilder::new(options.identity_config)
             .map_err(TranslationStreamError::Identity)?;
         snapshot_builder.record_settings(&settings);
+        validate_profiled_settings(
+            profile,
+            source_provider,
+            &settings,
+            &replica_settings,
+            &mut entries,
+        );
         if source_provider == AsyncMigrationSourceProvider::Algolia {
             validate_settings_payload(&settings, &mut entries);
         }

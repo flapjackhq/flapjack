@@ -280,15 +280,7 @@ pub(super) fn initialize_vacant_target_epoch(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(at(&live, error)),
     }
-    let sync_namespace = || {
-        // Also complete a prior attempt whose epoch rename succeeded but a
-        // directory sync failed. Visible epoch bytes alone cannot acknowledge
-        // the durability of a newly created namespace on that retry.
-        for directory in [namespace.as_path(), root.as_path(), base] {
-            fsync_dir(directory).map_err(|error| at(directory, error))?;
-        }
-        Ok(())
-    };
+    let sync_namespace = || sync_epoch_namespace(base, &paths);
     let require_durable_epoch = || match observe_publication_epoch(base, target)? {
         PublicationEpochObservation::Durable(_) => sync_namespace(),
         _ => Err(PublicationEpochError::CorruptState {
@@ -320,6 +312,22 @@ pub(super) fn initialize_vacant_target_epoch(
         _lock: acquire_epoch_lock(base, &paths)?,
         _pending_advance: pending,
     };
+    initialize_locked_vacant_target_epoch(base, target, &paths)
+}
+
+// The caller holds the exclusive lock. Only an absent target with no metadata
+// beyond its regular lock file may be established as vacant epoch zero.
+fn initialize_locked_vacant_target_epoch(
+    base: &Path,
+    target: &PublicationTarget,
+    paths: &PublicationEpochPaths,
+) -> Result<(), PublicationEpochError> {
+    let live = base.join(target.as_str());
+    let namespace = paths.lock.parent().expect("target lock has a namespace");
+    let at = |path: &Path, source| PublicationEpochError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
     reject_symlinked_managed_path_components(base, &live, "publication target")
         .map_err(|error| at(&live, error))?;
     match fs::symlink_metadata(&live) {
@@ -327,8 +335,8 @@ pub(super) fn initialize_vacant_target_epoch(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(at(&live, error)),
     }
-    for entry in fs::read_dir(&namespace).map_err(|error| at(&namespace, error))? {
-        let entry = entry.map_err(|error| at(&namespace, error))?;
+    for entry in fs::read_dir(namespace).map_err(|error| at(namespace, error))? {
+        let entry = entry.map_err(|error| at(namespace, error))?;
         if entry.path() != paths.lock
             || !entry
                 .file_type()
@@ -338,9 +346,23 @@ pub(super) fn initialize_vacant_target_epoch(
             return Err(PublicationEpochError::CorruptState { path: entry.path() });
         }
     }
-    persist_epoch(base, &paths, PublicationEpoch(0))?;
-    // Persist the newly created ancestors before allocating any transaction.
-    sync_namespace()
+    persist_epoch(base, paths, PublicationEpoch(0))?;
+    sync_epoch_namespace(base, paths)
+}
+
+fn sync_epoch_namespace(
+    base: &Path,
+    paths: &PublicationEpochPaths,
+) -> Result<(), PublicationEpochError> {
+    let namespace = paths.lock.parent().expect("target lock has a namespace");
+    let root = base.join(PUBLICATION_DIR);
+    for directory in [namespace, root.as_path(), base] {
+        fsync_dir(directory).map_err(|source| PublicationEpochError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn capture_publication_epoch(
@@ -405,10 +427,88 @@ pub fn fence_publication_admission(
     base: &Path,
     target: &PublicationTarget,
 ) -> Result<PublicationAdmissionFence, PublicationEpochError> {
+    fence_publication_admission_inner(base, target, false)
+}
+
+/// Take the same exclusive admission fence as [`fence_publication_admission`]
+/// only if it is free now: no shared admission holder, no pending fence and no
+/// unfenced load in flight. Returns `None` instead of waiting, and leaves no
+/// registration behind in that case. It never advances the durable epoch.
+pub(crate) fn try_fence_publication_admission(
+    base: &Path,
+    target: &PublicationTarget,
+) -> Result<Option<PublicationAdmissionFence>, PublicationEpochError> {
+    let paths = publication_epoch_paths(base, target);
+    let lock = open_epoch_lock_file(base, &paths)?;
+    // Admission takes its shared lock under this same registry mutex, so the
+    // check, the exclusive lock and the registration are one step for it.
+    let mut registry = publication_admission_registry().0.lock().unwrap();
+    if registry.pending_advances.contains_key(&paths.lock)
+        || registry.unfenced_operations.contains_key(&paths.lock)
+    {
+        return Ok(None);
+    }
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(source)) => {
+            return Err(PublicationEpochError::Io {
+                path: paths.lock.clone(),
+                source,
+            })
+        }
+    }
+    *registry
+        .pending_advances
+        .entry(paths.lock.clone())
+        .or_insert(0) += 1;
+    Ok(Some(PublicationAdmissionFence {
+        _lock: lock,
+        _pending_advance: PublicationEpochPendingAdvance {
+            lock_path: paths.lock,
+        },
+    }))
+}
+
+/// Preserve proven vacancy when a fenced operation can finish without publishing.
+/// The pending fence excludes new creators before the existing vacancy owner runs.
+pub(crate) fn fence_publication_admission_with_vacancy(
+    base: &Path,
+    target: &PublicationTarget,
+) -> Result<PublicationAdmissionFence, PublicationEpochError> {
+    fence_publication_admission_inner(base, target, true)
+}
+
+fn fence_publication_admission_inner(
+    base: &Path,
+    target: &PublicationTarget,
+    initialize_vacancy: bool,
+) -> Result<PublicationAdmissionFence, PublicationEpochError> {
     let paths = publication_epoch_paths(base, target);
     let pending_advance = PublicationEpochPendingAdvance::register(paths.lock.clone());
     wait_for_unfenced_publication_operations(&paths.lock);
+    let recheck_vacancy = if initialize_vacancy {
+        match initialize_vacant_target_epoch(base, target) {
+            Ok(()) => false,
+            // A first creator can already hold shared admission before its
+            // directory exists. Wait for that owner before classifying residue.
+            Err(PublicationEpochError::CorruptState { .. }) => true,
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
     let lock = acquire_epoch_lock(base, &paths)?;
+    if recheck_vacancy {
+        // A completed creator now has a live target. For guarded copies an
+        // absent target's lock-only residue is vacant too; other residue stays refused.
+        match initialize_vacant_target_epoch(base, target) {
+            Err(PublicationEpochError::CorruptState { .. }) => {
+                initialize_locked_vacant_target_epoch(base, target, &paths)?;
+            }
+            result => result?,
+        }
+    }
     Ok(PublicationAdmissionFence {
         _lock: lock,
         _pending_advance: pending_advance,

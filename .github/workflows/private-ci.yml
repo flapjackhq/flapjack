@@ -276,6 +276,7 @@ jobs:
         if: matrix.shard == 1
         run: |
           python3 engine/tests/ha_slice1/test_support.py
+          python3 engine/tests/ha_slice1/test_handoff.py
           python3 engine/tests/ha_slice2/test_support.py
       - name: Complete HA HTTP suite on the local store
         working-directory: engine

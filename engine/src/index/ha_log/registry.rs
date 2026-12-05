@@ -245,6 +245,10 @@ impl HaIndexContext {
         if self.stopped() {
             return;
         }
+        self.hold(error);
+    }
+
+    pub(super) fn hold(&self, error: impl std::fmt::Display) {
         self.upload.invalidate_end();
         self.upload.writable.store(false, Ordering::Release);
         *self.upload.held.lock().unwrap() = Some(error.to_string());
@@ -252,6 +256,20 @@ impl HaIndexContext {
 }
 
 impl HaLog {
+    /// Memory-only readiness count, including held copies without a folder.
+    pub fn held_index_count(&self) -> usize {
+        self.contexts()
+            .iter()
+            .filter(|(_, upload)| {
+                upload
+                    .held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            })
+            .count()
+    }
+
     pub fn contains_index(&self, tenant: &str) -> bool {
         self.indexes.read().unwrap().contains_key(tenant)
     }
@@ -318,7 +336,11 @@ impl HaLog {
         request: IndexRegistration,
     ) -> Result<RegistrationOutcome> {
         request.validate()?;
+        validate_user_provided_settings(&manager.base_path.join(&request.tenant_id))?;
         let _serial = self.registration_gate.lock().await;
+        if self.retirement_in_progress(&request.tenant_id, &request.identity) {
+            return Ok(RegistrationOutcome::Busy);
+        }
         let _views = manager.ha_replica_guard()?;
         if manager.ha_replica_name_claimed(&request.tenant_id)? {
             return Ok(RegistrationOutcome::Conflict(

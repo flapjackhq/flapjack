@@ -330,7 +330,7 @@ pub(super) fn finalize_committed_batch(
     super::observe_write_queue_phase(super::PHASE_METADATA_PERSISTENCE, metadata_start);
     #[cfg(feature = "vector-search")]
     {
-        save_vector_index(context, prepared_ops);
+        save_vector_index(context, prepared_ops)?;
     }
     let version_start = std::time::Instant::now();
     let committed_watermark =
@@ -356,7 +356,11 @@ pub(super) fn finalize_committed_batch(
     Ok(())
 }
 
-fn persist_index_metadata(base_path: &std::path::Path, tenant_id: &str, build_secs: u64) {
+pub(super) fn persist_index_metadata(
+    base_path: &std::path::Path,
+    tenant_id: &str,
+    build_secs: u64,
+) {
     let tenant_dir = base_path.join(tenant_id);
     if let Ok(mut meta) = crate::index::index_metadata::IndexMetadata::load_or_create(&tenant_dir) {
         meta.last_build_time_s = build_secs;
@@ -387,54 +391,66 @@ fn refresh_search_state(
 fn save_vector_index(
     context: &WriteFinalizationContext<'_>,
     prepared_ops: &[PreparedWriteOperation],
-) {
+) -> crate::error::Result<()> {
     if !prepared_ops
         .iter()
         .any(|prepared| prepared.vectors_modified)
     {
-        return;
+        return Ok(());
     }
-
+    #[cfg(feature = "s3-snapshots")]
+    let strict = context
+        .oplog
+        .is_some_and(|oplog| oplog.ha_append_checks_enabled());
+    #[cfg(not(feature = "s3-snapshots"))]
+    let strict = false;
     let vectors_dir = context
         .base_path
         .join(context.tenant_id)
         .join(PERSISTED_VECTORS_DIR);
-    let Some(vector_index) = context.vector_ctx.vector_indices.get(context.tenant_id) else {
-        return;
-    };
-    let read_result = vector_index.read();
-    let Ok(guard) = read_result else {
-        return;
-    };
-
-    let vector_start = std::time::Instant::now();
-    if let Err(error) = guard.save(&vectors_dir) {
-        tracing::error!(
-            "[WQ {}] failed to save vector index: {}",
-            context.tenant_id,
-            error
-        );
-        super::observe_write_queue_phase(super::PHASE_VECTOR_SAVE, vector_start);
-        return;
+    let started = std::time::Instant::now();
+    let result: crate::error::Result<()> = (|| {
+        let index = context
+            .vector_ctx
+            .vector_indices
+            .get(context.tenant_id)
+            .ok_or_else(|| crate::FlapjackError::Io("modified vector index is missing".into()))?;
+        let guard = index.read().map_err(|_| {
+            crate::FlapjackError::Io("modified vector index lock is poisoned".into())
+        })?;
+        guard
+            .save(&vectors_dir)
+            .map_err(|e| crate::FlapjackError::Tantivy(e.to_string()))?;
+        if strict {
+            std::fs::File::open(vectors_dir.join("index.usearch"))?.sync_all()?;
+        }
+        if !context.embedder_configs.is_empty() {
+            crate::vector::config::EmbedderFingerprint::from_configs(
+                context.embedder_configs,
+                guard.dimensions(),
+            )
+            .save(&vectors_dir)?;
+        }
+        if strict {
+            crate::index::utils::sync_directory(&vectors_dir)?;
+            crate::index::utils::sync_directory(&context.base_path.join(context.tenant_id))?;
+        }
+        Ok(())
+    })();
+    super::observe_write_queue_phase(super::PHASE_VECTOR_SAVE, started);
+    if let Err(error) = result {
+        if strict {
+            return Err(crate::FlapjackError::IndexPaused(format!(
+                "HA vector persistence failed: {error}"
+            )));
+        }
+        tracing::error!(tenant_id = context.tenant_id, %error, "failed to save vector index or fingerprint");
     }
+    Ok(())
+}
 
-    if context.embedder_configs.is_empty() {
-        super::observe_write_queue_phase(super::PHASE_VECTOR_SAVE, vector_start);
-        return;
-    }
-
-    let fingerprint = crate::vector::config::EmbedderFingerprint::from_configs(
-        context.embedder_configs,
-        guard.dimensions(),
-    );
-    if let Err(error) = fingerprint.save(&vectors_dir) {
-        tracing::error!(
-            "[WQ {}] failed to save embedder fingerprint: {}",
-            context.tenant_id,
-            error
-        );
-    }
-    super::observe_write_queue_phase(super::PHASE_VECTOR_SAVE, vector_start);
+pub(super) fn ha_vector_save_failure(error: &crate::FlapjackError) -> bool {
+    matches!(error, crate::FlapjackError::IndexPaused(message) if message.starts_with("HA vector persistence failed:"))
 }
 
 fn apply_version_receipts(

@@ -1924,6 +1924,7 @@ fn accepted_typesense_spool_translation_uses_persisted_source_provider() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |_batch| Ok::<(), std::convert::Infallible>(()),
@@ -1969,6 +1970,7 @@ fn translates_accepted_spool_in_bounded_document_batches() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |batch| {
@@ -2077,6 +2079,7 @@ fn accepted_meilisearch_spool_preserves_and_translates_native_synonym_payload() 
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |_batch| Ok::<(), std::convert::Infallible>(()),
@@ -2128,6 +2131,7 @@ fn accepted_meilisearch_spool_rejects_empty_string_synonym_alternative() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |_batch| Ok::<(), std::convert::Infallible>(()),
@@ -2242,6 +2246,7 @@ fn accepted_meilisearch_spool_translates_synonym_with_no_alternatives() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |_batch| Ok::<(), std::convert::Infallible>(()),
@@ -2299,6 +2304,7 @@ fn accepted_typesense_spool_preserves_provider_native_settings_payload() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |_batch| Ok::<(), std::convert::Infallible>(()),
@@ -2338,6 +2344,7 @@ fn accepted_spool_translation_preserves_malformed_typed_payload_paths() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |batch| {
@@ -2407,6 +2414,7 @@ fn accepted_spool_translation_observes_carried_replica_settings_count() {
         fixture.reader,
         "products".to_string(),
         "shop".to_string(),
+        crate::api_profile::ApiProfile::Full,
         &mut instrumentation,
         || Ok(false),
         |_batch| Ok::<(), std::convert::Infallible>(()),
@@ -4195,4 +4203,59 @@ fn live_algolia_translation_fixtures() {
     );
 
     println!("LIVE_TRANSLATION_PASS=8");
+}
+
+#[test]
+fn hosted_source_import_accepted_settings_guard_covers_primary_and_replica_artifacts() {
+    let mut admitted = Vec::new();
+    for (field, value) in [
+        ("embedders", json!({})),
+        ("mode", json!("neuralSearch")),
+        ("semanticSearch", json!({"eventSources":["click"]})),
+    ] {
+        for in_replica in [false, true] {
+            let mut primary = json!({"searchableAttributes":["title"]});
+            let mut replicas = BTreeMap::new();
+            let expected_path;
+            if in_replica {
+                primary["replicas"] = json!(["source_replica"]);
+                let mut child = json!({"searchableAttributes":["title"]});
+                child[field] = value.clone();
+                replicas.insert("source_replica".to_owned(), child);
+                expected_path = format!("$.replicaSettings[\"source_replica\"].{field}");
+            } else {
+                primary[field] = value.clone();
+                expected_path = format!("$.{field}");
+            }
+            let fixture = accepted_spool_fixture_with_replica_settings(primary, replicas);
+            assert!(matches!(
+                translate_accepted_spool_settings(
+                    &fixture.reader,
+                    crate::api_profile::ApiProfile::Full
+                )
+                .unwrap(),
+                SettingsTranslationOutcome::Translated(_)
+            ));
+            match translate_accepted_spool_settings(
+                &fixture.reader,
+                crate::api_profile::ApiProfile::PaidBetaV5,
+            )
+            .unwrap()
+            {
+                SettingsTranslationOutcome::Translated(_) => admitted.push(expected_path),
+                SettingsTranslationOutcome::Rejected(report) => {
+                    assert_eq!(report.summary.hard_rejections, 1);
+                    assert!(report
+                        .entries
+                        .iter()
+                        .any(|entry| entry.code == ReportCode::UnsupportedSourceField
+                            && entry.json_path == expected_path));
+                }
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "accepted settings guard admitted: {admitted:?}"
+    );
 }

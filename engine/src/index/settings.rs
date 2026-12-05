@@ -631,7 +631,13 @@ impl IndexSettings {
 
     /// TODO: Document IndexSettings.load.
     pub fn load<P: AsRef<Path>>(path: P) -> crate::error::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        Self::from_reader(std::fs::File::open(path)?)
+    }
+
+    /// Parse and validate persisted settings through the same owner as disk load.
+    pub fn from_reader(mut reader: impl std::io::Read) -> crate::error::Result<Self> {
+        let mut content = String::new();
+        reader.read_to_string(&mut content)?;
         let settings: IndexSettings = serde_json::from_str(&content)?;
         // Upgrade-path defense: a settings.json file written before the
         // OWASP audit introduced intake-side SSRF validation may carry an

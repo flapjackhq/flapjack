@@ -10,7 +10,8 @@ use std::sync::Arc;
 use super::{
     index_resource_store::{
         clear_resource_store, delete_resource_item_and_publish, forward_store_to_replicas,
-        load_existing_store, load_store_or_empty, save_resource_batch, save_resource_item,
+        load_existing_store, load_store_or_empty, resource_read_error, resource_write_error,
+        save_resource_batch_with_cause, save_resource_item_with_cause,
     },
     safe_nb_pages,
     settings::parse_bool_query_param,
@@ -43,7 +44,7 @@ pub async fn get_rule(
 ) -> Result<Json<Rule>, HandlerError> {
     validate_index_http(&index_name)?;
     let Some(store) = load_existing_store::<RuleStore>(state.manager.as_ref(), &index_name)
-        .map_err(HandlerError::internal)?
+        .map_err(resource_read_error)?
     else {
         return Err(HandlerError::not_found(format!(
             "Rule {} not found",
@@ -93,8 +94,13 @@ pub async fn save_rule(
         return Ok(response);
     }
     validate_index_http(&index_name)?;
-    save_resource_item::<RuleStore>(state.manager.as_ref(), &index_name, rule.clone())
-        .map_err(HandlerError::internal)?;
+    save_resource_item_with_cause::<RuleStore>(
+        state.manager.as_ref(),
+        &index_name,
+        rule.clone(),
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )
+    .map_err(resource_write_error)?;
 
     state
         .manager
@@ -104,12 +110,12 @@ pub async fn save_rule(
             serde_json::to_value(&rule).unwrap_or_default(),
         )
         .await
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
 
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339(),
@@ -154,7 +160,7 @@ pub async fn delete_rule(
     let Some(_publication) =
         delete_resource_item_and_publish::<RuleStore>(&state, &index_name, &object_id)
             .await
-            .map_err(HandlerError::internal)?
+            .map_err(resource_write_error)?
     else {
         return Err(HandlerError::not_found(format!(
             "Rule {} not found",
@@ -165,7 +171,7 @@ pub async fn delete_rule(
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
@@ -212,19 +218,20 @@ pub async fn save_rules(
         .iter()
         .map(|r| serde_json::to_value(r).unwrap_or_default())
         .collect();
-    let store = save_resource_batch::<RuleStore, _>(
+    let store = save_resource_batch_with_cause::<RuleStore, _>(
         state.manager.as_ref(),
         &index_name,
         rules,
         clear_existing,
+        flapjack::index::manager::CreateCause::WriteTarget,
     )
-    .map_err(HandlerError::internal)?;
+    .map_err(resource_write_error)?;
 
     // Forward rules to replicas if requested
     let forward_to_replicas = parse_bool_query_param(&params, "forwardToReplicas")?;
     if forward_to_replicas {
         forward_store_to_replicas::<RuleStore>(state.manager.as_ref(), &index_name, &store)
-            .map_err(HandlerError::internal)?;
+            .map_err(resource_write_error)?;
     }
 
     state
@@ -235,12 +242,12 @@ pub async fn save_rules(
             serde_json::json!({"rules": rules_json, "clearExisting": clear_existing}),
         )
         .await
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
 
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
@@ -276,17 +283,17 @@ pub async fn clear_rules(
         .await;
     }
     clear_resource_store::<RuleStore>(state.manager.as_ref(), &index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     state
         .manager
         .append_oplog(&index_name, "clear_rules", serde_json::json!({}))
         .await
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
 
     let task = state
         .manager
         .make_noop_task(&index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_write_error)?;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
@@ -331,7 +338,7 @@ pub async fn search_rules(
     Json(req): Json<SearchRulesRequest>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
     let store = load_store_or_empty::<RuleStore>(state.manager.as_ref(), &index_name)
-        .map_err(HandlerError::internal)?;
+        .map_err(resource_read_error)?;
 
     let (hits, total) = store.search(&req.query, req.page, req.hits_per_page);
     let nb_pages = safe_nb_pages(total, req.hits_per_page);

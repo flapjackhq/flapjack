@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Extension;
@@ -17,9 +17,13 @@ use flapjack::recommend::RecommendConfig;
 use flapjack::types::{Document, FieldValue, TaskStatus};
 use flapjack::IndexManager;
 use flapjack_http::auth::AuthenticatedAppId;
+use flapjack_http::dto::DeleteByQueryRequest;
 use flapjack_http::handlers::metrics::MetricsState;
 use flapjack_http::handlers::migration::{MigrationJobRunner, DEFAULT_ASYNC_MIGRATION_CAPACITY};
-use flapjack_http::handlers::{add_documents, delete_object, AppState};
+use flapjack_http::handlers::objects::PartialUpdateParams;
+use flapjack_http::handlers::{
+    add_documents, delete_by_query, delete_object, partial_update_object, AppState,
+};
 use flapjack_http::idempotency::IdempotencyCache;
 use flapjack_http::pause_registry::PausedIndexes;
 use flapjack_http::usage_middleware::TenantUsageCounters;
@@ -742,4 +746,494 @@ async fn test_delete_object_replica_queue_full_preserves_task_id_and_retry_after
     );
     drop(pause_hook);
     drop(resume_replica);
+}
+
+// ── A retried write must not damage a record (single-server indexes) ──
+//
+// "Cut" = the request's future dropped while its handler waits for a commit
+// held by the per-index commit hook; "refuses" = that index's commit held and
+// its queue filled; "then repeated" = the same request sent again once the
+// queues are idle.
+
+/// Hold every commit of `index` at the commit boundary until the returned
+/// sender is dropped. `entered` is notified each time a commit reaches it.
+fn hold_commits(
+    manager: &Arc<IndexManager>,
+    index: &str,
+) -> (
+    impl Drop,
+    Arc<tokio::sync::Notify>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let hook_entered = Arc::clone(&entered);
+    let hook = manager.set_before_tantivy_commit_hook_for_test(
+        index,
+        Arc::new(move |_| {
+            hook_entered.notify_one();
+            // Once the sender is dropped every later commit passes at once.
+            let _ = recover_poisoned_lock(release_rx.lock()).recv();
+        }),
+    );
+    (hook, entered, release)
+}
+
+/// Park `index`'s writer at a held commit and fill its queue, so its next
+/// write is refused with QueueFull. Dropping the sender lets it all commit.
+async fn refuse_writes(
+    manager: &Arc<IndexManager>,
+    index: &str,
+) -> (impl Drop, std::sync::mpsc::Sender<()>) {
+    let (hook, entered, release) = hold_commits(manager, index);
+    manager
+        .add_documents(index, vec![make_doc(usize::MAX)])
+        .expect("live index must admit the parking write");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("writer must reach the held commit");
+    enqueue_until_queue_full(manager, index, "refusing index");
+    (hook, release)
+}
+
+async fn wait_until_idle(manager: &Arc<IndexManager>, indexes: &[&str]) {
+    for index in indexes {
+        for task in manager.tenant_tasks_snapshot_for_test(index) {
+            wait_for_task_terminal(manager, task.numeric_id, Duration::from_secs(10)).await;
+        }
+    }
+}
+
+fn configure_standard_replicas(
+    state: &Arc<AppState>,
+    primary: &str,
+    replicas: &[&str],
+    settings: IndexSettings,
+) {
+    for index in std::iter::once(&primary).chain(replicas) {
+        state
+            .manager
+            .create_tenant(index)
+            .expect("index should be creatable");
+    }
+    let settings = IndexSettings {
+        replicas: (!replicas.is_empty()).then(|| replicas.iter().map(|r| r.to_string()).collect()),
+        ..settings
+    };
+    settings
+        .save(state.manager.base_path.join(primary).join("settings.json"))
+        .expect("primary settings should persist");
+    state.manager.invalidate_settings_cache(primary);
+}
+
+async fn post_record(state: &Arc<AppState>, index: &str, record: Value) {
+    let response = add_documents(
+        State(Arc::clone(state)),
+        Extension(AuthenticatedAppId("ack-test-app".to_string())),
+        Path(index.to_string()),
+        HeaderMap::new(),
+        Json(record),
+    )
+    .await
+    .expect("seed write should answer");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "seed write must answer 200"
+    );
+}
+
+/// The stored record as its client sees it (without the internal `_id`).
+fn record_json(manager: &Arc<IndexManager>, index: &str, object_id: &str) -> Option<Value> {
+    manager
+        .get_document(index, object_id)
+        .expect("document read should work")
+        .map(|document| {
+            let mut record = document.to_json();
+            record.as_object_mut().unwrap().remove("_id");
+            record
+        })
+}
+
+const PARTIAL_PRIMARY: &str = "partial_primary";
+const PARTIAL_REPLICA: &str = "partial_primary_std";
+
+fn five_field_record(c: &str) -> Value {
+    json!({"objectID": "rec", "a": "a0", "b": "b0", "c": c, "d": "d0", "e": "e0"})
+}
+
+async fn seed_partial_update_indexes(state: &Arc<AppState>) {
+    configure_standard_replicas(
+        state,
+        PARTIAL_PRIMARY,
+        &[PARTIAL_REPLICA],
+        IndexSettings::default(),
+    );
+    post_record(state, PARTIAL_PRIMARY, five_field_record("c0")).await;
+    wait_until_idle(&state.manager, &[PARTIAL_PRIMARY, PARTIAL_REPLICA]).await;
+    for index in [PARTIAL_PRIMARY, PARTIAL_REPLICA] {
+        assert_eq!(
+            record_json(&state.manager, index, "rec"),
+            Some(five_field_record("c0")),
+            "{index} must hold the seeded record"
+        );
+    }
+}
+
+async fn send_partial_update(
+    state: &Arc<AppState>,
+    create_if_not_exists: Option<bool>,
+) -> axum::response::Response {
+    let body = json!({"c": "c1"}).as_object().unwrap().clone();
+    match partial_update_object(
+        State(Arc::clone(state)),
+        Path((PARTIAL_PRIMARY.to_string(), "rec".to_string())),
+        Query(PartialUpdateParams {
+            create_if_not_exists,
+        }),
+        Json(body),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+fn assert_partial_copies(state: &Arc<AppState>, expected_c: &str, context: &str) {
+    for index in [PARTIAL_PRIMARY, PARTIAL_REPLICA] {
+        assert_eq!(
+            record_json(&state.manager, index, "rec"),
+            Some(five_field_record(expected_c)),
+            "{context}: {index} must hold the whole record with c={expected_c}"
+        );
+    }
+}
+
+/// Test 1: a partial update cut while it waits for a commit, then repeated,
+/// leaves the primary and its standard replica with all five fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_update_cut_then_repeated_keeps_every_field_on_every_copy() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    for (cut_at, create_if_not_exists) in [
+        (PARTIAL_PRIMARY, None),
+        (PARTIAL_REPLICA, None),
+        (PARTIAL_PRIMARY, Some(false)),
+        (PARTIAL_REPLICA, Some(false)),
+    ] {
+        let context = format!("cut at {cut_at}, createIfNotExists={create_if_not_exists:?}");
+        let tmp = TempDir::new().expect("tempdir should create");
+        let state = make_state(&tmp);
+        seed_partial_update_indexes(&state).await;
+
+        let (hook, entered, release) = hold_commits(&state.manager, cut_at);
+        let request = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { send_partial_update(&state, create_if_not_exists).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{context}: the request must reach a held commit"));
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled(), "{context}");
+        drop(release);
+        drop(hook);
+        wait_until_idle(&state.manager, &[PARTIAL_PRIMARY, PARTIAL_REPLICA]).await;
+
+        let response = send_partial_update(&state, create_if_not_exists).await;
+        assert_eq!(response.status(), StatusCode::OK, "{context}: the repeat");
+        wait_until_idle(&state.manager, &[PARTIAL_PRIMARY, PARTIAL_REPLICA]).await;
+        assert_partial_copies(&state, "c1", &context);
+    }
+}
+
+/// Test 2: a partial update whose replica refuses answers an error and leaves
+/// every copy holding a whole record; a repeat once the replica accepts
+/// leaves both with the new value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_update_refused_by_its_replica_leaves_whole_records() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    let tmp = TempDir::new().expect("tempdir should create");
+    let state = make_state(&tmp);
+    seed_partial_update_indexes(&state).await;
+
+    let (hook, release) = refuse_writes(&state.manager, PARTIAL_REPLICA).await;
+    let response = send_partial_update(&state, None).await;
+    assert!(
+        !response.status().is_success(),
+        "a refused replica write must not answer {}",
+        response.status()
+    );
+    for index in [PARTIAL_PRIMARY, PARTIAL_REPLICA] {
+        let record = record_json(&state.manager, index, "rec")
+            .unwrap_or_else(|| panic!("{index} must still hold the record"));
+        assert!(
+            record == five_field_record("c0") || record == five_field_record("c1"),
+            "{index} must hold a whole record, got {record}"
+        );
+    }
+
+    drop(release);
+    drop(hook);
+    wait_until_idle(&state.manager, &[PARTIAL_PRIMARY, PARTIAL_REPLICA]).await;
+    let response = send_partial_update(&state, None).await;
+    assert_eq!(response.status(), StatusCode::OK, "the repeat");
+    assert_partial_copies(&state, "c1", "repeat after the replica accepts");
+}
+
+/// Test 3: a partial update of a non-vector field keeps the record's
+/// user-provided vector, and a vector search resolves the hit to the
+/// rewritten record by its objectID.
+#[cfg(feature = "vector-search")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_update_of_a_non_vector_field_keeps_the_user_provided_vector() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    let tmp = TempDir::new().expect("tempdir should create");
+    let state = make_state(&tmp);
+    let index = "partial_vectors";
+    configure_standard_replicas(
+        &state,
+        index,
+        &[],
+        IndexSettings {
+            embedders: Some(std::collections::HashMap::from([(
+                "emb".to_string(),
+                json!({"source": "userProvided", "dimensions": 3}),
+            )])),
+            ..Default::default()
+        },
+    );
+    post_record(
+        &state,
+        index,
+        json!({"objectID": "rec", "title": "old", "_vectors": {"emb": [1.0, 0.0, 0.0]}}),
+    )
+    .await;
+    post_record(
+        &state,
+        index,
+        json!({"objectID": "other", "title": "other", "_vectors": {"emb": [0.0, 1.0, 0.0]}}),
+    )
+    .await;
+
+    let response = partial_update_object(
+        State(Arc::clone(&state)),
+        Path((index.to_string(), "rec".to_string())),
+        Query(PartialUpdateParams {
+            create_if_not_exists: None,
+        }),
+        Json(json!({"title": "new"}).as_object().unwrap().clone()),
+    )
+    .await
+    .expect("partial update should answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_until_idle(&state.manager, &[index]).await;
+
+    let vectors = state
+        .manager
+        .get_vector_index(index)
+        .expect("the index must keep its vector index");
+    let hits = vectors
+        .read()
+        .unwrap()
+        .search(&[1.0, 0.0, 0.0], 1)
+        .expect("vector search should run");
+    let hit = hits.first().expect("the vector search must find a record");
+    assert_eq!(hit.doc_id, "rec", "the nearest record must still be rec");
+    let record = record_json(&state.manager, index, &hit.doc_id)
+        .expect("the hit must resolve to a record by its objectID");
+    assert_eq!(record["title"], "new");
+}
+
+const DBQ_PRIMARY: &str = "dbq_primary";
+const DBQ_REPLICA_1: &str = "dbq_primary_r1";
+const DBQ_REPLICA_2: &str = "dbq_primary_r2";
+const DBQ_COPIES: [&str; 3] = [DBQ_PRIMARY, DBQ_REPLICA_1, DBQ_REPLICA_2];
+const DBQ_MATCHING: [&str; 2] = ["drop-1", "drop-2"];
+
+async fn seed_delete_by_indexes(state: &Arc<AppState>) {
+    configure_standard_replicas(
+        state,
+        DBQ_PRIMARY,
+        &[DBQ_REPLICA_1, DBQ_REPLICA_2],
+        IndexSettings {
+            attributes_for_faceting: vec!["kind".to_string()],
+            ..Default::default()
+        },
+    );
+    for (object_id, kind) in [("drop-1", "drop"), ("drop-2", "drop"), ("keep-1", "keep")] {
+        post_record(
+            state,
+            DBQ_PRIMARY,
+            json!({"objectID": object_id, "kind": kind}),
+        )
+        .await;
+    }
+    wait_until_idle(&state.manager, &DBQ_COPIES).await;
+    for index in DBQ_COPIES {
+        for object_id in ["drop-1", "drop-2", "keep-1"] {
+            assert!(
+                record_json(&state.manager, index, object_id).is_some(),
+                "{index} must hold {object_id} before the delete-by"
+            );
+        }
+    }
+}
+
+async fn send_delete_by(state: &Arc<AppState>, filters: &str) -> axum::response::Response {
+    match delete_by_query(
+        State(Arc::clone(state)),
+        Path(DBQ_PRIMARY.to_string()),
+        Json(DeleteByQueryRequest {
+            filters: Some(filters.to_string()),
+        }),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+fn assert_no_copy_holds_a_match(state: &Arc<AppState>, context: &str) {
+    for index in DBQ_COPIES {
+        for object_id in DBQ_MATCHING {
+            assert!(
+                record_json(&state.manager, index, object_id).is_none(),
+                "{context}: {index} must not hold {object_id}"
+            );
+        }
+        assert!(
+            record_json(&state.manager, index, "keep-1").is_some(),
+            "{context}: {index} must keep the record the filter does not match"
+        );
+    }
+}
+
+/// Test 4: a delete-by cut while it waits for each commit in turn, then
+/// repeated, leaves no copy with a matching record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_by_cut_at_each_commit_then_repeated_clears_every_copy() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    for cut_at in DBQ_COPIES {
+        let context = format!("cut at {cut_at}");
+        let tmp = TempDir::new().expect("tempdir should create");
+        let state = make_state(&tmp);
+        seed_delete_by_indexes(&state).await;
+
+        let (hook, entered, release) = hold_commits(&state.manager, cut_at);
+        let request = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { send_delete_by(&state, "kind:drop").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{context}: the request must reach a held commit"));
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled(), "{context}");
+        drop(release);
+        drop(hook);
+        wait_until_idle(&state.manager, &DBQ_COPIES).await;
+
+        let response = send_delete_by(&state, "kind:drop").await;
+        assert_eq!(response.status(), StatusCode::OK, "{context}: the repeat");
+        wait_until_idle(&state.manager, &DBQ_COPIES).await;
+        assert_no_copy_holds_a_match(&state, &context);
+    }
+}
+
+/// Test 4: when the second replica refuses, the delete-by answers its error
+/// and the primary still holds the records; a repeat once it accepts leaves
+/// no copy with a matching record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_by_refused_by_a_replica_keeps_the_primary_for_the_repeat() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    let tmp = TempDir::new().expect("tempdir should create");
+    let state = make_state(&tmp);
+    seed_delete_by_indexes(&state).await;
+
+    let (hook, release) = refuse_writes(&state.manager, DBQ_REPLICA_2).await;
+    let response = send_delete_by(&state, "kind:drop").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the refusing replica's status"
+    );
+    for object_id in DBQ_MATCHING {
+        assert!(
+            record_json(&state.manager, DBQ_PRIMARY, object_id).is_some(),
+            "the primary must still hold {object_id}"
+        );
+    }
+
+    drop(release);
+    drop(hook);
+    wait_until_idle(&state.manager, &DBQ_COPIES).await;
+    let response = send_delete_by(&state, "kind:drop").await;
+    assert_eq!(response.status(), StatusCode::OK, "the repeat");
+    wait_until_idle(&state.manager, &DBQ_COPIES).await;
+    assert_no_copy_holds_a_match(&state, "repeat after the replica accepts");
+}
+
+/// Test 4: an uncut delete-by answers 200 with a task id and deletes the
+/// matching ids from every copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_by_not_cut_answers_200_and_clears_every_copy() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    let tmp = TempDir::new().expect("tempdir should create");
+    let state = make_state(&tmp);
+    seed_delete_by_indexes(&state).await;
+
+    let response = send_delete_by(&state, "kind:drop").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = response_json(response).await;
+    extract_numeric_task_id(&payload, "delete-by");
+    assert!(payload["deletedAt"].is_string(), "{payload}");
+    wait_until_idle(&state.manager, &DBQ_COPIES).await;
+    assert_no_copy_holds_a_match(&state, "uncut delete-by");
+}
+
+/// Test 5: a delete-by that matches nothing answers a finished no-op task and
+/// queues no write on any copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_by_matching_nothing_answers_a_noop_and_queues_no_write() {
+    let _durable_timeout_override = set_default_durable_timeout_env_for_test();
+    let tmp = TempDir::new().expect("tempdir should create");
+    let state = make_state(&tmp);
+    seed_delete_by_indexes(&state).await;
+    let before: Vec<HashSet<String>> = DBQ_COPIES
+        .iter()
+        .map(|index| tenant_string_task_ids_for_test(&state.manager, index))
+        .collect();
+
+    let response = send_delete_by(&state, "kind:absent").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = response_json(response).await;
+    let task_id = extract_numeric_task_id(&payload, "no-op delete-by");
+    assert!(matches!(
+        wait_for_task_terminal(&state.manager, task_id, Duration::from_secs(5)).await,
+        TaskStatus::Succeeded
+    ));
+
+    let primary_new: Vec<_> = state
+        .manager
+        .tenant_tasks_snapshot_for_test(DBQ_PRIMARY)
+        .into_iter()
+        .filter(|task| !before[0].contains(&task.id))
+        .collect();
+    assert_eq!(primary_new.len(), 1, "only the no-op task: {primary_new:?}");
+    assert_eq!(primary_new[0].numeric_id, task_id);
+    for (index, before) in DBQ_COPIES.iter().zip(&before).skip(1) {
+        assert_eq!(
+            &tenant_string_task_ids_for_test(&state.manager, index),
+            before,
+            "{index} must get no write"
+        );
+    }
+    for index in DBQ_COPIES {
+        for object_id in ["drop-1", "drop-2", "keep-1"] {
+            assert!(record_json(&state.manager, index, object_id).is_some());
+        }
+    }
 }

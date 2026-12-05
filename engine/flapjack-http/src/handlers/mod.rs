@@ -140,3 +140,9 @@ mod wire_format_tests;
 mod null_preservation_tests;
 
 pub mod dictionary_configuration;
+
+#[cfg(test)]
+mod write_to_missing_index_tests;
+
+#[cfg(test)]
+mod deleted_index_hold_tests;

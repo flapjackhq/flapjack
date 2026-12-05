@@ -91,6 +91,7 @@ class ReplicaViewCases:
         self.assertEqual(self.promote(follower, 2)[0], 200)
         after = self.batch(follower, [{'objectID': 'after', 'price': 42, 'category': 'keep'}])
         self.assertEqual(after[0], 200, (after[1], self.status(follower)))
+        self.wait_settings_published(follower, json.loads(after[1])['taskID'])
         # A superseded writer is deliberately quarantined, even with no dirty
         # suffix. Reopen it through the established rebuild-on-restart path.
         deadline = time.monotonic() + 10
@@ -104,6 +105,9 @@ class ReplicaViewCases:
         change = self.metadata_call(follower, 'PUT', 'settings', {'replicas': ['price-a']})
         self.wait_settings_published(follower, change['taskID'])
         for engine, folder in [(follower, 'view-follower'), (writer, 'data'), (fresh, 'view-restored')]:
+            # The parent map becomes visible before sidecar cleanup completes.
+            # Wait for this settings row's publication on every copy first.
+            self.wait_replica_task_published(engine, change['taskID'])
             self.wait_ha_view_family(engine, ['docs', 'price-a'], 4)
             self.assert_view_hits(engine, ['docs', 'price-a'], ['after', 'high', 'mid', 'low'])
             self.assertEqual(request(engine.base + '/1/indexes/price-b/query', 'POST', {'query': ''})[0], 404)

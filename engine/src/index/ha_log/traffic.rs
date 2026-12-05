@@ -33,7 +33,7 @@ impl HaLogConfig {
     pub(super) async fn measured_body(&self, response: reqwest::Response) -> Result<Vec<u8>> {
         self.measured_wire_body(response)
             .await
-            .map_err(|error| invalid(format!("S3 response body: {error}")))
+            .map_err(|error| storage_error(format!("S3 response body: {error}")))
     }
 
     pub(super) async fn measured_wire_body(
@@ -93,22 +93,22 @@ impl HaLogConfig {
                 },
             )
             .await
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(storage_error)?;
             let bytes = tokio::time::timeout(self.transfer_timeout(relative_prefix), async {
                 self.traffic.list.fetch_add(1, Ordering::Relaxed);
                 let response = request
                     .response()
                     .await
-                    .map_err(|error| invalid(format!("LIST: {error}")))?;
+                    .map_err(|error| storage_error(format!("LIST: {error}")))?;
                 let status = response.status().as_u16();
                 let body = self.measured_body(response).await?;
                 if status != 200 {
-                    return Err(invalid(format!("LIST HTTP {status}")));
+                    return Err(storage_error(format!("LIST HTTP {status}")));
                 }
                 Ok(body)
             })
             .await
-            .map_err(|_| invalid("LIST deadline"))??;
+            .map_err(|_| storage_error("LIST deadline"))??;
             let page: s3::serde_types::ListBucketResult =
                 quick_xml::de::from_reader(bytes.as_slice())
                     .map_err(|error| invalid(format!("LIST body: {error}")))?;

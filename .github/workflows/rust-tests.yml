@@ -189,7 +189,7 @@ jobs:
           retention-days: 1
 
       - name: Upload executable group 0
-        if: inputs.group-binaries && hashFiles('engine/archive-0.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 0)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-0
@@ -200,7 +200,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 1
-        if: inputs.group-binaries && hashFiles('engine/archive-1.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 1)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-1
@@ -211,7 +211,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 2
-        if: inputs.group-binaries && hashFiles('engine/archive-2.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 2)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-2
@@ -222,7 +222,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 3
-        if: inputs.group-binaries && hashFiles('engine/archive-3.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 3)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-3
@@ -233,7 +233,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 4
-        if: inputs.group-binaries && hashFiles('engine/archive-4.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 4)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-4
@@ -244,7 +244,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 5
-        if: inputs.group-binaries && hashFiles('engine/archive-5.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 5)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-5
@@ -255,7 +255,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 6
-        if: inputs.group-binaries && hashFiles('engine/archive-6.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 6)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-6
@@ -266,7 +266,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 7
-        if: inputs.group-binaries && hashFiles('engine/archive-7.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 7)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-7
@@ -277,7 +277,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload executable group 8
-        if: inputs.group-binaries && hashFiles('engine/archive-8.tar.zst') != ''
+        if: inputs.group-binaries && contains(fromJSON(steps.archive.outputs.groups || '[]').*.slot, 8)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-tests-${{ inputs.lane }}-8

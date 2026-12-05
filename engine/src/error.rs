@@ -67,6 +67,11 @@ pub enum FlapjackError {
     #[error("Write acknowledgment timed out")]
     WriteAckTimeout,
 
+    /// The current request was refused by HA admission before creating a task.
+    /// Later worker checks must return their original error instead.
+    #[error(transparent)]
+    WriteNotAdmitted(Box<FlapjackError>),
+
     #[error("Application configuration unavailable: {0}")]
     ApplicationConfigurationUnavailable(String),
 
@@ -84,6 +89,11 @@ pub enum FlapjackError {
 
     #[error("S3 error: {0}")]
     S3(String),
+
+    /// A shared HA transport/configuration failure, rather than one index's
+    /// files or replay contents. Startup must not hide this behind local holds.
+    #[error("HA storage unavailable: {0}")]
+    HaStorageUnavailable(String),
 
     #[error("SSL error: {0}")]
     Ssl(String),
@@ -194,6 +204,7 @@ impl FlapjackError {
     /// The `http::StatusCode` corresponding to this error variant.
     pub fn status_code(&self) -> StatusCode {
         match self {
+            FlapjackError::WriteNotAdmitted(error) => error.status_code(),
             FlapjackError::TenantNotFound(_) => StatusCode::NOT_FOUND,
             FlapjackError::IndexAlreadyExists(_) => StatusCode::CONFLICT,
             FlapjackError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
@@ -218,7 +229,9 @@ impl FlapjackError {
             FlapjackError::QueryParse(_) => StatusCode::BAD_REQUEST,
             FlapjackError::Json(_) => StatusCode::BAD_REQUEST,
             FlapjackError::InvalidDocument(_) => StatusCode::BAD_REQUEST,
-            FlapjackError::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            FlapjackError::S3(_) | FlapjackError::HaStorageUnavailable(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             FlapjackError::Ssl(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::Acme(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -235,6 +248,7 @@ impl FlapjackError {
     /// internal producers that still own the original error variant.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
+            FlapjackError::WriteNotAdmitted(error) => error.retry_after(),
             FlapjackError::MemoryPressure { .. } => Some(Duration::from_secs(5)),
             FlapjackError::IndexPaused(_)
             | FlapjackError::ApplicationConfigurationUnavailable(_)
@@ -829,6 +843,7 @@ impl FlapjackError {
     /// message as the default [`IntoResponse`] path instead of duplicating it.
     pub fn api_message(&self) -> String {
         match self {
+            FlapjackError::WriteNotAdmitted(error) => error.api_message(),
             FlapjackError::TenantNotFound(t) => format!("Index '{}' does not exist", t),
             FlapjackError::IndexAlreadyExists(t) => format!("Index '{}' already exists", t),
             FlapjackError::InvalidQuery(msg) => msg.clone(),
@@ -878,6 +893,7 @@ impl FlapjackError {
             FlapjackError::Io(_)
             | FlapjackError::Tantivy(_)
             | FlapjackError::S3(_)
+            | FlapjackError::HaStorageUnavailable(_)
             | FlapjackError::Ssl(_)
             | FlapjackError::Acme(_)
             | FlapjackError::Config(_) => "Internal server error".to_string(),
@@ -903,6 +919,17 @@ impl IntoResponse for FlapjackError {
     /// error level server-side, then sanitized to a generic "Internal server error" message
     /// so that file paths, stack traces, and infrastructure details are never exposed to clients.
     fn into_response(self) -> Response {
+        if let Self::WriteNotAdmitted(error) = self {
+            let mut response = error.into_response();
+            // Only admit_document_index may certify a refusal before this
+            // request has a task. Auth refusals and errors after task allocation
+            // must never carry false: the cell re-sends these writes elsewhere.
+            response
+                .headers_mut()
+                .entry("x-flapjack-write-ambiguous")
+                .or_insert(http::HeaderValue::from_static("false"));
+            return response;
+        }
         let status = self.status_code();
         let message = self.api_message();
 
@@ -912,6 +939,7 @@ impl IntoResponse for FlapjackError {
             FlapjackError::Io(_)
                 | FlapjackError::Tantivy(_)
                 | FlapjackError::S3(_)
+                | FlapjackError::HaStorageUnavailable(_)
                 | FlapjackError::Ssl(_)
                 | FlapjackError::Acme(_)
                 | FlapjackError::Config(_)

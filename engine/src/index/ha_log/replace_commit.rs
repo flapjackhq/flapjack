@@ -163,6 +163,12 @@ pub(crate) fn checkpoint(sequence: u64, phase: &str) -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    if path.with_extension("panic").exists() {
+        panic!("injected replacement publication panic");
+    }
+    if path.with_extension("refuse").exists() {
+        return Err(invalid("injected replacement checkpoint refusal"));
+    }
     Ok(())
 }
 

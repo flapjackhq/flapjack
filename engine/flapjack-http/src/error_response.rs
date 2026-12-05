@@ -197,6 +197,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    #[allow(clippy::await_holding_lock)]
+    async fn admission_wrapper_preserves_an_inner_ambiguous_timeout() {
+        use crate::test_helpers::{EnvVarRestoreGuard, ENV_MUTEX};
+        let _env = ENV_MUTEX.lock().unwrap();
+        let _ha = EnvVarRestoreGuard::set("FLAPJACK_HA_S3_LOG", "1");
+        let response = FlapjackError::WriteNotAdmitted(Box::new(FlapjackError::WriteAckTimeout))
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+        assert_eq!(
+            response
+                .headers()
+                .get("x-flapjack-write-ambiguous")
+                .unwrap(),
+            "true"
+        );
+        let (_, body) = response_json(response).await;
+        assert_eq!(
+            body,
+            json!({"message":"Write acknowledgment timed out, retry later","status":503})
+        );
+    }
+
     // ── FlapjackError contract: std::io::Error → sanitized 500 ──
 
     #[test]

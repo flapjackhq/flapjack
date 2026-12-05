@@ -64,7 +64,8 @@ pub(crate) use epoch::run_if_publication_admission_unfenced;
 #[cfg(test)]
 pub(crate) use epoch::set_publication_epoch_open_lock_file_checkpoint_hook_for_test;
 pub(crate) use epoch::{
-    capture_publication_epoch, reserve_unfenced_publication_operation,
+    capture_publication_epoch, fence_publication_admission_with_vacancy,
+    reserve_unfenced_publication_operation, try_fence_publication_admission,
     try_lock_publication_observation, try_validate_publication_epoch_admission,
     PublicationUnfencedOperation,
 };

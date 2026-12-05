@@ -4,6 +4,7 @@ import concurrent.futures
 import io
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -86,8 +87,13 @@ def free_port():
 
 
 class Engine:
+    ha_pipeline_for_tests = False
+
     def __init__(self, binary, folder, env, startup_timeout=60, auth=True):
-        self.base = f"http://127.0.0.1:{free_port()}"
+        # Replay may precede bind by minutes. A preselected free port can be
+        # occupied by another test in that interval; discover this child's
+        # actual port only after its existing post-bind startup banner.
+        self.base = None
         log_path = Path(str(folder) + ".log")
         number = 1
         while log_path.exists():
@@ -102,21 +108,30 @@ class Engine:
             if name in os.environ:
                 child_env[name] = os.environ[name]
         child_env.update(env)
+        if self.ha_pipeline_for_tests and child_env.get("FLAPJACK_HA_S3_LOG") == "1":
+            child_env.setdefault("FLAPJACK_HA_PIPELINE", "1")
         child_env.setdefault("FLAPJACK_LOG_FORMAT", "text")
-        self._auth_headers=register_engine_auth(self.base,auth)
+        self._auth_headers = None
         if auth:child_env["FLAPJACK_ADMIN_KEY"]=_TEST_ADMIN_KEY
         child_env = {name: value for name, value in child_env.items() if value is not None}
-        self.process = subprocess.Popen([str(binary), *([] if auth else ["--no-auth"]), "--bind-addr", self.base.removeprefix("http://"), "--data-dir", str(folder)], env=child_env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.process = subprocess.Popen([str(binary), *([] if auth else ["--no-auth"]), "--bind-addr", "127.0.0.1:0", "--data-dir", str(folder)], env=child_env, stdout=self.log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + startup_timeout
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
                     raise RuntimeError(Path(self.log.name).read_text()[-6000:])
-                try:
-                    if request(self.base + "/health", timeout=1)[0] == 200:
-                        return
-                except OSError:
-                    pass
+                if self.base is None:
+                    banner = re.sub(r"\x1b\[[0-9;]*m", "", Path(self.log.name).read_text(errors="replace"))
+                    local = re.search(r"\bLocal:\s+(http://127\.0\.0\.1:[1-9]\d*)\b", banner)
+                    if local:
+                        self.base = local.group(1)
+                        self._auth_headers = register_engine_auth(self.base, auth)
+                if self.base is not None:
+                    try:
+                        if request(self.base + "/health", timeout=1)[0] == 200:
+                            return
+                    except OSError:
+                        pass
                 time.sleep(.1)
             raise RuntimeError("engine startup timed out")
         except BaseException:
@@ -132,7 +147,8 @@ class Engine:
                 self.process.kill()
                 self.process.wait()
         self.log.close()
-        release_engine_auth(self.base,self._auth_headers)
+        if self.base is not None:
+            release_engine_auth(self.base, self._auth_headers)
 
 
 def run(binary, store):

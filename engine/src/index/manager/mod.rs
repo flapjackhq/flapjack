@@ -173,17 +173,22 @@ pub struct IndexManager {
     #[cfg(test)]
     fail_next_tenant_removal: AtomicBool,
     bulk_build_writer_config: BulkBuildWriterConfig,
+    deleted_names: deleted_names::DeletedNames,
 }
 
 const DEFAULT_FACET_CACHE_CAP: usize = 500;
 
 mod config;
+#[cfg(any(test, feature = "test-support"))]
+mod config_test_hooks;
+mod deleted_names;
+pub use deleted_names::CreateCause;
 mod oplog_append;
 #[cfg(test)]
 use oplog_append::is_immediately_committed_op;
 pub use oplog_append::OpLogAppendReceipt;
 mod lifecycle;
-pub use lifecycle::TenantQuiesce;
+pub use lifecycle::{GuardedIndexCopy, TenantQuiesce};
 #[cfg(test)]
 mod lifecycle_move_tests;
 pub mod publication;
@@ -279,6 +284,7 @@ impl IndexManager {
                 #[cfg(test)]
                 fail_next_tenant_removal: AtomicBool::new(false),
                 bulk_build_writer_config,
+                deleted_names: deleted_names::DeletedNames::new(),
             }
         })
     }
@@ -516,6 +522,8 @@ impl IndexManager {
     /// concurrent requests do not double-replay.
     pub fn get_or_load(&self, tenant_id: &str) -> Result<Arc<Index>> {
         validate_index_name(tenant_id)?;
+        #[cfg(feature = "s3-snapshots")]
+        self.check_ha_read_health(tenant_id)?;
         if let Some(index) = self.loaded.get(tenant_id) {
             return Ok(Arc::clone(&index));
         }
@@ -701,6 +709,10 @@ impl IndexManager {
         self.acquire_oplog_result(tenant_id, false)
     }
 
+    fn has_physical_index(&self, tenant_id: &str) -> bool {
+        self.base_path.join(tenant_id).join("meta.json").is_file()
+    }
+
     /// Retrieve a single document by object ID via a Tantivy term query. Returns
     /// `None` if no document matches.
     pub fn get_document(&self, tenant_id: &str, object_id: &str) -> Result<Option<Document>> {
@@ -738,10 +750,14 @@ impl IndexManager {
 }
 
 #[cfg(test)]
+mod deleted_index_hold_tests;
+#[cfg(test)]
 mod load_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+mod write_to_missing_index_tests;
 
 impl Drop for IndexManager {
     /// Abort all background write tasks when the manager is dropped.

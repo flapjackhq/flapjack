@@ -9,9 +9,110 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ha_slice1'))
 from stores import S3Store
 from http_proof import Proxy
 from step1_probe import request
+from test_engine_startup import EngineStartupTests
 
 
 class BatchBoundaryTests(unittest.TestCase):
+    def test_parked_publication_refusal_checks_commit_before_releasing_cleanup(self):
+        import concurrent.futures
+        import tempfile
+        from types import SimpleNamespace
+        from replace_vector_cases import ReplaceVectorCases
+
+        class Fixture(ReplaceVectorCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix='parked-publication-control-') as folder:
+            fixture = Fixture()
+            fixture.root = Path(folder)
+            fixture.measurements = {}
+            writer = SimpleNamespace(base='http://owned-fixture')
+            provider = SimpleNamespace(allow_documents=True)
+            fixture.vector_setup = Mock(return_value=(writer, provider, []))
+            fixture.vector_stage = Mock(return_value=(200, b'{}', {}))
+            fixture.replace_commit_call = Mock()
+            fixture.cache_checkpoint = Mock()
+            fixture.cache_failure_fresh_restore = Mock()
+            late_release = fixture.root / 'cache-late-cleanup.release'
+            commit = Mock()
+            # Match the CI failure: once the fixture releases uncertainty cleanup,
+            # the native error can finish before the HTTP acknowledgement deadline.
+            commit.result.side_effect = lambda **_: (500 if late_release.exists() else 503, b'{}', {})
+            query = Mock()
+            query.result.return_value = (503, b'{"message":"held"}', {'retry-after': '1'})
+            executor = Mock()
+            executor.submit.side_effect = [commit, query]
+            with patch.object(concurrent.futures, 'ThreadPoolExecutor') as pool:
+                pool.return_value.__enter__.return_value = executor
+                fixture.test_ha_failed_vector_publication_releases_parked_reader_with_503()
+            commit.result.assert_called_once_with(timeout=20)
+            query.result.assert_called_once_with(timeout=10)
+            fixture.cache_failure_fresh_restore.assert_called_once_with(writer)
+            self.assertTrue(late_release.exists(), 'cleanup gate must still be released in finally')
+            self.assertEqual(fixture.measurements['parked_vector_failure']['status'], 503)
+
+    def test_zero_row_fault_budget_excludes_seed_and_recovery_waits_for_local_tail(self):
+        from types import SimpleNamespace
+        import tempfile, shutil
+        from task_cases import TaskCases
+        class Fixture(TaskCases, unittest.TestCase):
+            def runTest(self): pass
+        for slow_seed in (True, False):
+            with self.subTest(slow_seed=slow_seed):
+                fixture=Fixture();proxy=SimpleNamespace(mode='normal')
+                fixture.root=Path(tempfile.mkdtemp(prefix='zero-row-control-'))
+                self.addCleanup(shutil.rmtree,fixture.root)
+                local=fixture.root/'data/docs/committed_seq';local.parent.mkdir(parents=True);local.write_text('1')
+                fixture.proxy=Mock(return_value=proxy)
+                engines=[]
+                def engine(**kwargs):
+                    current=SimpleNamespace(base='http://owned-'+str(len(engines)),env=kwargs.get('extra_env',{}),close=Mock())
+                    if not engines:
+                        current.close.side_effect=lambda: fixture.wait_settings_published.assert_called_once_with(current,1)
+                    engines.append(current);return current
+                fixture.engine=engine
+                def batch(current,documents):
+                    self.assertEqual(documents,[{'objectID':'seed','marker':'kept'}])
+                    if slow_seed and current.env.get('FLAPJACK_HA_ACK_TIMEOUT_MS')=='500':
+                        return 503,b'controlled normal seed needs more than fault budget',{}
+                    return 200,b'{"taskID":1}',{}
+                fixture.batch=batch
+                fixture.wait_settings_published=Mock()
+                fixture.assert_acknowledged_documents=Mock()
+                fixture.committed_rows=Mock(return_value=[{'seq':1}])
+                state={'source_seq':1,'applied_seq':2}
+                observations=[]
+                def status(current):
+                    observations.append(current)
+                    if len(observations)>=3:state['source_seq']=2
+                    return dict(state)
+                fixture.status=status
+                fault_requests=[]
+                def request(url,method='GET',body=None):
+                    current=engines[-1]
+                    self.assertEqual(current.env.get('FLAPJACK_HA_ACK_TIMEOUT_MS'),'500')
+                    self.assertTrue(url.startswith(current.base+'/'))
+                    if method=='DELETE':
+                        self.assertEqual(proxy.mode,'interrupt')
+                        local.write_text('2')
+                        fault_requests.append('delete');return 503,b'unconfirmed',{}
+                    if method=='GET':return 404,b'missing local row',{}
+                    self.assertEqual(body,{'requests':[]})
+                    if proxy.mode=='interrupt':
+                        fault_requests.append('empty');return 503,b'unconfirmed',{}
+                    return (200,b'{"taskID":2}',{}) if state['source_seq']==2 else (503,b'earlier local row still unconfirmed',{})
+                with patch('task_cases.request',side_effect=request):
+                    fixture.test_zero_row_confirmation_waits_for_earlier_local_rows()
+                self.assertEqual(len(engines),2)
+                self.assertNotIn('FLAPJACK_HA_ACK_TIMEOUT_MS',engines[0].env)
+                engines[0].close.assert_called_once()
+                self.assertEqual(fault_requests,['delete','empty'])
+                fixture.committed_rows.assert_not_called()
+                fixture.assert_acknowledged_documents.assert_called_once_with(engines[1],{'seed':{'marker':'kept'}})
+                self.assertEqual(len(observations),3)
+                self.assertEqual(fixture.wait_settings_published.call_args_list,[unittest.mock.call(engines[0],1),unittest.mock.call(engines[1],2)])
+
     def test_split_prefix_engines_enable_existing_phase_trace(self):
         from task_cases import TaskCases
         fixture = Mock()

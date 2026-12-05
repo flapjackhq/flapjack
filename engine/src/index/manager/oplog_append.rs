@@ -23,7 +23,7 @@ pub(super) fn is_immediately_committed_op(op_type: &str) -> bool {
     )
 }
 
-/// An appended sequence with exclusive finalization and shared tenant lifecycle ownership.
+/// An appended sequence with exclusive finalization and retained tenant lifecycle ownership.
 /// Drop the receipt after readback (and before another append or tenant replacement).
 pub struct OpLogAppendReceipt {
     oplog: Arc<OpLog>,
@@ -31,7 +31,7 @@ pub struct OpLogAppendReceipt {
     expected: AppendedOperationIdentity,
     taskless_recovery_sequence: Option<u64>,
     finalization: OpLogFinalizationPermit,
-    _admission: publication::PublicationEpochAdmissionGuard,
+    _admission: Option<publication::PublicationEpochAdmissionGuard>,
 }
 
 struct AppendedOperationIdentity {
@@ -133,13 +133,49 @@ impl IndexManager {
             Err(error) => return Err(error.clone()),
         };
         #[cfg(feature = "s3-snapshots")]
-        if self
-            .ha_log()
-            .is_some_and(|log| log.contains_index(tenant_id))
-        {
+        if let Some(context) = self.ha_log().and_then(|log| log.index_context(tenant_id)) {
             oplog.enable_ha_append_checks()?;
+            oplog.bind_ha_pipeline(context);
         }
         Ok(oplog)
+    }
+
+    // Only GuardedIndexCopy calls this, retaining both existing tenant fences
+    // through synced append and exact-row readback. Re-entering shared admission
+    // here would wait on the exclusive source fence this operation already owns.
+    pub(super) async fn append_copy_oplog_while_quiesced(
+        &self,
+        source: &str,
+        payload: serde_json::Value,
+    ) -> Result<OpLogEntry> {
+        let oplog = self.get_or_create_oplog_result(source)?;
+        let mut permit = oplog.acquire_finalization().await?;
+        let expected = AppendedOperationIdentity {
+            tenant_id: source.to_owned(),
+            op_type: "copy_index".to_owned(),
+            payload: payload.clone(),
+        };
+        // Library-test observation at the effect itself, not before finish_log.
+        #[cfg(test)]
+        assert!(
+            publication::publication_admission_is_fenced(
+                &self.base_path,
+                &publication::PublicationTarget::new(source)?
+            ),
+            "source fence must still be held at the actual copy-log append"
+        );
+        let sequence = oplog.append("copy_index", payload, AppendDurability::Synced)?;
+        permit.advance_committed_seq(sequence, std::iter::once(sequence))?;
+        permit.mark_safe();
+        let mut receipt = OpLogAppendReceipt {
+            oplog,
+            sequence,
+            expected,
+            taskless_recovery_sequence: Some(sequence),
+            finalization: permit,
+            _admission: None,
+        };
+        receipt.read_entry()
     }
 
     /// Append with the operation's durability policy and retain ownership for exact-row readback.
@@ -274,7 +310,7 @@ impl IndexManager {
             taskless_recovery_sequence: (immediately_committed && replay.is_none())
                 .then_some(sequence),
             finalization: permit,
-            _admission: admission,
+            _admission: Some(admission),
         })
     }
 
@@ -292,6 +328,48 @@ impl IndexManager {
 mod tests {
     use super::*;
     use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn guarded_copy_log_uses_source_fence_at_the_actual_append() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manager = IndexManager::new(tmp.path());
+        manager.create_tenant("source").unwrap();
+        manager
+            .add_documents_sync(
+                "source",
+                vec![crate::Document::from_json(
+                    &serde_json::json!({"objectID":"kept","name":"Item"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        let held = manager
+            .copy_index_requiring_source_held("source", "destination")
+            .await
+            .unwrap();
+        assert!(held.copied());
+        let payload = serde_json::json!({"source":"source","destination":"destination","scope":null,
+            "source_settings":manager.get_settings("source").map(|settings|serde_json::to_value(settings.as_ref()).unwrap()),
+            "source_rules":null,"source_synonyms":null});
+        let entry = held.finish_log(payload.clone()).await.unwrap().unwrap();
+        assert_eq!(entry.op_type, "copy_index");
+        assert_eq!(entry.payload, payload);
+        assert_eq!(
+            crate::index::oplog::read_committed_seq(&tmp.path().join("source")),
+            entry.seq
+        );
+        assert!(!publication::publication_admission_is_fenced(
+            tmp.path(),
+            &publication::PublicationTarget::new("source").unwrap()
+        ));
+        assert!(manager
+            .get_document("destination", "kept")
+            .unwrap()
+            .is_some());
+        manager.delete_tenant(&"source".to_owned()).await.unwrap();
+        manager.graceful_shutdown().await;
+    }
 
     #[tokio::test]
     async fn metadata_oplog_waiting_append_rejects_quiesced_owner_without_pinning_lifecycle() {

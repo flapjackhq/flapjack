@@ -1,0 +1,38 @@
+//! Hold failed record publication before releasing readers of this generation.
+use crate::error::Result;
+use crate::index::ha_log::HaIndexContext;
+use crate::{FlapjackError, IndexManager};
+
+pub(super) fn publish<T>(
+    manager: &IndexManager,
+    tenant: &str,
+    context: Option<&HaIndexContext>,
+    effect: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let lock = manager.ha_record_snapshot_lock(tenant);
+    let publication = lock
+        .write()
+        .map_err(|_| FlapjackError::Io("HA record snapshot lock poisoned".into()))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect));
+    if !matches!(&result, Ok(Ok(_))) {
+        if let Some(context) = context {
+            // This captured owner is held before any reader can observe the
+            // changed native records alongside an old or partially saved cache.
+            // Cold, unregistered recovery has no serving generation to hold.
+            match &result {
+                Ok(Err(error)) => context.fail_pipeline(error),
+                Err(_) => context.fail_pipeline("HA record publication panicked"),
+                Ok(Ok(_)) => unreachable!(),
+            }
+            #[cfg(feature = "vector-search")]
+            manager.evict_ha_vector_cache(tenant);
+        }
+    }
+    // Cleanup finished outside the unwind. Release normally so readers already
+    // waiting on this lock reach the held-generation 503, not a poisoned-lock 500.
+    drop(publication);
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}

@@ -135,6 +135,54 @@ pub(crate) struct ReleaseInventoryEntry {
     pub document_count: u64,
 }
 
+/// Release/count inventories omit unavailable HA copies; the authenticated HA
+/// registry census remains complete. Do not open a held copy just to count it.
+pub(crate) fn release_inventory_excludes_ha_copy(
+    manager: &IndexManager,
+    name: &str,
+) -> Result<bool, String> {
+    let Some(log) = manager.ha_log() else {
+        return Ok(false);
+    };
+    if log.contains_index(name) && manager.check_ha_read_health(name).is_err() {
+        return Ok(true);
+    }
+    let classification =
+        super::replicas::is_registered_virtual_replica(manager, name).and_then(|virtual_copy| {
+            if virtual_copy {
+                Ok(true)
+            } else {
+                manager
+                    .ha_replica_primary_for_catalog(name)
+                    .map(|primary| primary.is_some())
+            }
+        });
+    match classification {
+        Ok(excluded) => Ok(excluded),
+        Err(_) if log.contains_index(name) => Ok(true),
+        Err(error) => {
+            // A malformed settings-only sidecar contains no physical index.
+            // Unknown directories with any other artifacts stay fail-closed.
+            let mut settings_only = true;
+            for entry in
+                std::fs::read_dir(manager.base_path.join(name)).map_err(|e| e.to_string())?
+            {
+                if entry.map_err(|e| e.to_string())?.file_name() != "settings.json" {
+                    settings_only = false;
+                    break;
+                }
+            }
+            if settings_only {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "release inventory could not classify {name}: {error}"
+                ))
+            }
+        }
+    }
+}
+
 fn physical_release_inventory_names(manager: &IndexManager) -> Result<Vec<String>, String> {
     let names =
         crate::tenant_dirs::visible_tenant_dir_names(&manager.base_path).map_err(|error| {
@@ -142,12 +190,10 @@ fn physical_release_inventory_names(manager: &IndexManager) -> Result<Vec<String
         })?;
     let mut physical = Vec::new();
     for name in names {
-        if manager.ha_log().is_some()
-            && manager
-                .ha_replica_primary(&name)
-                .map_err(|error| format!("release inventory could not classify {name}: {error}"))?
-                .is_some()
-        {
+        if manager.ha_log().is_some() {
+            if !release_inventory_excludes_ha_copy(manager, &name)? {
+                physical.push(name);
+            }
             continue;
         }
         let virtual_replica = super::replicas::is_registered_virtual_replica(manager, &name)
@@ -165,9 +211,13 @@ fn physical_release_inventory_names(manager: &IndexManager) -> Result<Vec<String
 pub(crate) fn prepare_release_inventory(manager: &IndexManager) -> Result<(), String> {
     let index_ids = physical_release_inventory_names(manager)?;
     for index_id in index_ids {
-        manager
-            .get_or_load(&index_id)
-            .map_err(|error| format!("release inventory could not load {index_id}: {error}"))?;
+        if let Err(error) = manager.get_or_load(&index_id) {
+            if !release_inventory_excludes_ha_copy(manager, &index_id)? {
+                return Err(format!(
+                    "release inventory could not load {index_id}: {error}"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -177,7 +227,12 @@ pub(crate) fn canonical_release_inventory(
 ) -> Result<Vec<ReleaseInventoryEntry>, String> {
     let mut durable_index_ids = physical_release_inventory_names(manager)?;
     durable_index_ids.sort();
-    let mut index_ids = manager.loaded_tenant_ids();
+    let mut index_ids = Vec::new();
+    for name in manager.loaded_tenant_ids() {
+        if !release_inventory_excludes_ha_copy(manager, &name)? {
+            index_ids.push(name);
+        }
+    }
     index_ids.sort();
     if index_ids != durable_index_ids {
         return Err(format!(
@@ -2266,7 +2321,12 @@ fn storage_inventory(manager: &IndexManager) -> Result<Vec<ReleaseInventoryEntry
     let loaded = manager.loaded_tenant_ids();
     let mut observed = physical_release_inventory_names(manager)?;
     observed.sort();
-    if loaded.iter().any(|name| !durable.contains(name)) || observed != durable {
+    for name in &loaded {
+        if !release_inventory_excludes_ha_copy(manager, name)? && !durable.contains(name) {
+            return Err("storage inventory loaded/durable tenant mismatch".into());
+        }
+    }
+    if observed != durable {
         return Err("storage inventory loaded/durable tenant mismatch".into());
     }
     Ok(entries)

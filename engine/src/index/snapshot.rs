@@ -326,14 +326,23 @@ pub fn validate_ha_encryption_config() -> Result<()> {
 /// Called once at startup, before restore or upload workers can own these names.
 /// Only tempfile's exact HA prefixes plus its six-character random suffix match.
 /// Never traverse a symlink or remove arbitrary similarly named user files.
-pub fn cleanup_ha_work_files(volume: &Path) -> Result<()> {
+pub fn cleanup_ha_work_files(volume: &Path) -> Result<Vec<(String, FlapjackError)>> {
+    #[cfg(feature = "vector-search")]
+    let mut index_errors = Vec::new();
+    #[cfg(not(feature = "vector-search"))]
+    let index_errors = Vec::new();
     for entry in std::fs::read_dir(volume)? {
         let entry = entry?;
         #[cfg(feature = "vector-search")]
         if entry.file_type()?.is_dir() {
-            crate::vector::index::VectorIndex::cleanup_abandoned_saves(
+            if let Err(error) = crate::vector::index::VectorIndex::cleanup_abandoned_saves(
                 &entry.path().join("vectors"),
-            )?;
+            ) {
+                index_errors.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    error.into(),
+                ));
+            }
         }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -360,7 +369,7 @@ pub fn cleanup_ha_work_files(volume: &Path) -> Result<()> {
         }
     }
     File::open(volume)?.sync_all()?;
-    Ok(())
+    Ok(index_errors)
 }
 
 /// HA-only disk-backed snapshot. The existing whole-message AEAD format cannot

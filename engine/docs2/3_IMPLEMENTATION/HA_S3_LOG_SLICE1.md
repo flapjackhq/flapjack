@@ -791,3 +791,44 @@ This remains behind `FLAPJACK_HA_S3_LOG`, off by default. With it off, facet key
 construct an absent generation and retain ordinary cache behavior; search checks
 the empty HA owner. The replacement and recovery effects require HA admission.
 No new route, switch, public schema, default or snapshot-note field is added.
+
+
+### Temporary two-stage worker (off by default)
+
+`FLAPJACK_HA_PIPELINE=1` opts registered HA indexes into NUMBERING/APPLY workers.
+NUMBERING validates whole tasks and syncs consecutive final rows; APPLY commits
+those rows in order, strictly persists changed vectors, publishes the checked
+watermark and reader, then succeeds the task. Grouping and the unapplied window
+use a soft 8 MiB bound, ending at task boundaries. Metadata is a barrier between
+document groups. Failure or panic holds that registration; numbered rows and
+nonterminal tasks remain for recovery. Both workers finish, and native merges
+close, before their combined completion is reported.
+
+HTTP 200 still waits for Succeeded and S3 confirmation, and the uploader still
+reads only committed rows. The switch remains off in every deployment. It adds
+no route or log format. Both local HA drivers accept `--pipeline` to opt their
+HA engines into the temporary path; neither enables it by default.
+
+HA startup refuses ordinary replication peers/bootstrap engine-wide. A registered
+index whose stored settings name a provider embedder is held on its own, with
+its role and cursor retained and `needs_rebuild` reported; healthy indexes still
+serve. Registration and settings replay admit only `userProvided` embedders.
+These policies apply with the temporary worker switch off too. Changed-vector
+persistence failure holds the old HA worker as well; its follower waiter returns
+and local removal can proceed after the owned native writer closes. It does not
+certify or retract the failed batch. Ordinary non-HA writes retain their existing
+worker and vector error policy.
+
+Writer snapshots keep confirmed boundaries from the newest one at or below
+applied through the latest confirmed point, selecting the newest boundary at
+or below captured committed contents. Numbering is not parked for capture;
+the read-only snapshot permit and follower branch keep their existing ownership.
+
+
+HA replacement stages now accept supplied vectors only and make no provider
+request. The public search API currently has no direct query-vector input for a
+`userProvided` embedder, so semantic HTTP queries on such an index fall back to
+keyword search. This API gap is separate from the worker pipeline. The local
+vector publication tests supply a precomputed query through a fault-build-only
+fixture, which still requires the named userProvided embedder and its matching
+dimensions; they do not prove a production query-vector API.

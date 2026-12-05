@@ -1170,6 +1170,7 @@ async fn interrupt_bulk_replace_at(
             &import_manager,
             job_uuid,
             crate::handlers::migration::import::SourceImportRequest {
+                profile: crate::api_profile::ApiProfile::Full,
                 expected_provider:
                     crate::handlers::migration::AsyncMigrationSourceProvider::Algolia,
                 target_index: BULK_REPLACE_TARGET.to_string(),

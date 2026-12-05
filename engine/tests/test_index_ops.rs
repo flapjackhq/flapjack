@@ -537,6 +537,56 @@ mod operation_index {
         );
     }
 
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    #[tokio::test]
+    async fn scoped_configuration_copy_keeps_live_writers_open() {
+        use flapjack::index::write_queue::writer_lifecycle_test_events;
+
+        let tmp = TempDir::new().unwrap();
+        let manager = IndexManager::new(tmp.path());
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let source = format!("scope_source_{suffix}");
+        let destination = format!("scope_destination_{suffix}");
+        for name in [&source, &destination] {
+            manager.create_tenant(name).unwrap();
+            manager
+                .add_documents_sync(name, make_docs(&["kept"]))
+                .await
+                .unwrap();
+            assert!(writer_lifecycle_test_events(name).is_empty());
+        }
+        let source_settings = IndexSettings {
+            hits_per_page: 37,
+            ..Default::default()
+        };
+        source_settings
+            .save(tmp.path().join(&source).join("settings.json"))
+            .unwrap();
+        manager.invalidate_settings_cache(&source);
+        let scopes = vec!["settings".into(), "rules".into(), "synonyms".into()];
+
+        manager
+            .copy_index_from_request(&source, &destination, Some(&scopes))
+            .await
+            .unwrap();
+
+        assert!(manager
+            .get_document(&destination, "kept")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            manager.get_settings(&destination).unwrap().hits_per_page,
+            37
+        );
+        for name in [&source, &destination] {
+            assert!(
+                writer_lifecycle_test_events(name).is_empty(),
+                "configuration-only copy must not close {name}'s writer or wait for its merges"
+            );
+        }
+        manager.graceful_shutdown().await;
+    }
+
     #[tokio::test]
     async fn copy_nonexistent_creates_empty() {
         let tmp = TempDir::new().unwrap();
@@ -1798,4 +1848,61 @@ mod oplog_replay {
             .unwrap();
         assert!(s2 > s1, "committed_seq should increase: {} -> {}", s1, s2);
     }
+}
+
+#[tokio::test]
+async fn scoped_copy_to_cold_destination_survives_its_prior_settings_log() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    for (name, page) in [("source", 37), ("destination", 11)] {
+        manager.create_tenant(name).unwrap();
+        manager
+            .add_documents_sync(name, vec![make_doc("kept", "record")])
+            .await
+            .unwrap();
+        let payload = json!({"hitsPerPage": page});
+        IndexSettings {
+            hits_per_page: page,
+            ..Default::default()
+        }
+        .save(root.path().join(name).join("settings.json"))
+        .unwrap();
+        manager.invalidate_settings_cache(name);
+        // The real metadata append follows the last document commit. Its own
+        // durable publication watermark must prevent recovery of stale settings.
+        manager
+            .append_oplog(name, "settings", payload)
+            .await
+            .unwrap();
+    }
+    manager.graceful_shutdown().await;
+    drop(manager);
+    let manager = IndexManager::new(root.path());
+    assert_eq!(manager.loaded_count(), 0);
+    let task = manager
+        .copy_index_from_request("source", "destination", Some(&["settings".into()]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        task.status,
+        flapjack::types::TaskStatus::Succeeded
+    ));
+    assert_eq!(
+        manager
+            .search("destination", "record", None, None, 10)
+            .unwrap()
+            .total,
+        1
+    );
+    assert_eq!(
+        manager.get_settings("destination").unwrap().hits_per_page,
+        37
+    );
+    assert_eq!(
+        IndexSettings::load(root.path().join("destination/settings.json"))
+            .unwrap()
+            .hits_per_page,
+        37
+    );
+    manager.graceful_shutdown().await;
 }

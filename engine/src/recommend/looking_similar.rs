@@ -90,7 +90,14 @@ fn try_vector_similar(
     threshold: u32,
     max_recommendations: u32,
 ) -> Result<Option<Vec<LookingSimilarHit>>, String> {
-    let Some(vector_index) = manager.get_vector_index(index_name) else {
+    #[cfg(feature = "fault-injection")]
+    manager
+        .vector_read_checkpoint_for_test(index_name, "looking-similar")
+        .map_err(|error| error.to_string())?;
+    let Some(vector_index) = manager
+        .get_vector_index_for_read(index_name)
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(None);
     };
 

@@ -49,19 +49,29 @@ impl HaLog {
         Ok(HaSnapshotLifetime { _guard: guard })
     }
 
-    /// Persist before any later response can claim that an identity is retired.
+    /// Persist only after journal/remote preflight settles, before local deletion.
     async fn mark_retired(
         &self,
         manager: &IndexManager,
         tenant: &str,
         identity: &str,
-    ) -> Result<Vec<HaIndexContext>> {
+    ) -> Result<()> {
         let _serial = self.registration_gate.lock().await;
+        let mut registry = self.registry_snapshot();
+        registry
+            .retired_identities
+            .insert((tenant.to_owned(), identity.to_owned()));
+        registry.save(&manager.base_path)?;
         self.retired_identities
             .lock()
             .unwrap()
             .insert((tenant.to_owned(), identity.to_owned()));
-        self.registry_snapshot().save(&manager.base_path)?;
+        Ok(())
+    }
+
+    /// Fence live effects while preflight may still refuse without marking the
+    /// registry. A retry rejoins these same contexts; no worker is aborted.
+    fn fence_retiring_contexts(&self, tenant: &str, identity: &str) -> Vec<HaIndexContext> {
         let mut active = self.snapshot_contexts.lock().unwrap();
         active.retain(|entry| entry.strong_count() != 0);
         let mut contexts: Vec<_> = self
@@ -90,7 +100,25 @@ impl HaLog {
             context.upload.retired.store(true, Ordering::Release);
             context.upload.wake.notify_waiters();
         }
-        Ok(contexts)
+        contexts
+    }
+
+    /// The existing owned operation excludes registration while its caller or
+    /// retained task is active, even when an HTTP timeout released the mutex.
+    pub(super) fn retirement_in_progress(&self, tenant: &str, identity: &str) -> bool {
+        let slot = self
+            .retirements
+            .lock()
+            .unwrap()
+            .get(&(tenant.to_owned(), identity.to_owned()))
+            .cloned();
+        let Some(slot) = slot else {
+            return false;
+        };
+        let busy = slot.try_lock().map_or(true, |pending| {
+            pending.as_ref().is_some_and(|handle| !handle.is_finished())
+        });
+        busy
     }
 
     /// Repeated HTTP deadlines rejoin one owned operation, including for an old
@@ -143,10 +171,19 @@ impl HaLog {
         tenant: &str,
         identity: &str,
     ) -> Result<RemovalOutcome> {
-        let contexts = self.mark_retired(manager, tenant, identity).await?;
-        let current = self
-            .index_context(tenant)
-            .filter(|context| context.registration().identity == identity);
+        let (current, contexts) = {
+            // Registration checks the active retirement slot under this same
+            // gate. A registration that won first must be captured and fenced;
+            // any later one refuses. Never hold this gate across remote waits.
+            let _serial = self.registration_gate.lock().await;
+            let current = self
+                .index_context(tenant)
+                .filter(|context| context.registration().identity == identity);
+            if let Some(context) = &current {
+                read_retiring_journal(manager, tenant, &context.upload)?;
+            }
+            (current, self.fence_retiring_contexts(tenant, identity))
+        };
         // Ordinary removal has a different contract. Join any already-owned
         // operation before deciding whether this generation still owns the disk.
         let removal_context = current.clone();
@@ -183,17 +220,18 @@ impl HaLog {
                 .write_owned()
                 .await;
         }
-        if !self.remote_put_tracking_complete {
-            return Err(invalid(
-                "history predates remote PUT attempt tracking; retirement is held",
-            ));
-        }
-        if has_uncertain_remote_upload(&manager.base_path, tenant, identity)? {
+        let untracked = !self.remote_put_tracking_complete
+            && has_untracked_remote_upload(&manager.base_path, tenant, identity)?;
+        // Stamp tracked attempts on this first observation too, so a mixed
+        // history waits one shared grace rather than two successive graces.
+        let uncertain = has_uncertain_remote_upload(&manager.base_path, tenant, identity)?;
+        if untracked || uncertain {
             return Err(invalid(
                 "remote upload outcome is uncertain; retirement is held",
             ));
         }
         let Some(context) = current.filter(|context| self.owns_context(context)) else {
+            self.mark_retired(manager, tenant, identity).await?;
             return Ok(if self.index_context(tenant).is_some() {
                 RemovalOutcome::IdentityMismatch
             } else {
@@ -220,6 +258,11 @@ impl HaLog {
             }
             drop(quiesce);
         }
+        #[cfg(any(test, feature = "fault-injection"))]
+        retirement_checkpoint(tenant, "before_mark").await?;
+        self.mark_retired(manager, tenant, identity).await?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        retirement_checkpoint(tenant, "after_mark").await?;
         let owner = Arc::clone(manager);
         let name = tenant.to_owned();
         let result = tokio::task::spawn_blocking(move || {
@@ -231,8 +274,12 @@ impl HaLog {
             Ok(()) | Err(FlapjackError::TenantNotFound(_)) => {}
             Err(error) => return Err(error),
         }
+        #[cfg(any(test, feature = "fault-injection"))]
+        retirement_checkpoint(tenant, "after_delete").await?;
         finish_rebuild(&manager.base_path, tenant)?;
         self.forget_registration(manager, &context).await?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        retirement_checkpoint(tenant, "after_forget").await?;
         Ok(RemovalOutcome::Removed)
     }
 
@@ -242,14 +289,12 @@ impl HaLog {
         tenant: &str,
         upload: &IndexUpload,
     ) -> Result<()> {
-        let journal = upload.journal.lock().await;
+        // Startup may retain only a fresh diagnostic in-memory journal after
+        // validation failed. The disk owns the immutable pending bytes/slot.
+        let Some(journal) = read_retiring_journal(manager, tenant, upload)? else {
+            return Ok(());
+        };
         let state = manager.base_path.join(tenant).join(STATE_FILE);
-        let disk = Journal::load(&std::fs::read(&state).map_err(|_| {
-            invalid("retired identity has no recoverable journal; retirement is held")
-        })?)?;
-        if disk.format != 1 || disk.identity != journal.identity || disk.prefix != journal.prefix {
-            return Err(invalid("retiring journal namespace mismatch"));
-        }
         let Some(pending) = &journal.pending else {
             return Ok(());
         };
@@ -268,31 +313,135 @@ impl HaLog {
         let (recorded, _) =
             LogObject::decode_stored_after(wire.as_bytes(), tenant, &journal.identity, base)?;
         leadership.after(&recorded)?;
-        loop {
-            let bytes = match upload.config.get(&key).await {
-                Ok(Some(bytes)) => Some(bytes),
-                Ok(None) => {
-                    journal.save(&state)?;
-                    let _ = upload.config.create(&key, wire.as_bytes()).await;
-                    // Even a clean resend transfers back to GET under rule7.
-                    upload.config.get(&key).await.ok().flatten()
-                }
-                Err(_) => None,
-            };
-            if let Some(bytes) = bytes {
-                if bytes == wire.as_bytes() {
-                    return Ok(());
-                }
-                let (other, _) =
-                    LogObject::decode_stored_after(&bytes, tenant, &journal.identity, base)?;
-                if other.record_type == "takeover" && leadership.after(&other).is_ok() {
-                    return Ok(());
-                }
-                return Err(invalid("foreign batch holds retirement"));
+        // One owned attempt ends here. A failed read or unresolved resend
+        // leaves the exact journaled bytes and slot for the next controller
+        // retry, rather than keeping a hidden retry loop alive after its503.
+        let _occupied = match upload.config.get(&key).await? {
+            Some(bytes) => Some(bytes),
+            None => {
+                journal.save(&state)?;
+                let _ = upload.config.create(&key, wire.as_bytes()).await;
+                // Every resend, including200/412 and uncertain replies, is
+                // settled by reading this same slot before deletion can finish.
+                upload.config.get(&key).await?
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        .ok_or_else(|| invalid("retiring pending slot is still missing; retirement is held"))?;
+        // Retirement removes only local state, after workers/lifetimes and
+        // remote-uncertainty barriers ended. Any occupied slot prevents a late
+        // conditional PUT from changing its bytes. This grants no write ACK or
+        // log application, including when another batch occupies the slot.
+        Ok(())
+    }
+}
+
+/// Test-only process-stop boundaries; no remote effect or production wait.
+#[cfg(any(test, feature = "fault-injection"))]
+async fn retirement_checkpoint(tenant: &str, phase: &str) -> Result<()> {
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_RETIRE_GATE") else {
+        return Ok(());
+    };
+    if std::env::var("FLAPJACK_HA_TEST_RETIRE_TENANT").as_deref() != Ok(tenant)
+        || std::env::var("FLAPJACK_HA_TEST_RETIRE_PHASE").as_deref() != Ok(phase)
+    {
+        return Ok(());
+    }
+    let path = PathBuf::from(path);
+    std::fs::write(path.with_extension("reached"), phase)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while !path.with_extension("release").exists() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(invalid("retirement checkpoint was not released"));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+/// Retiring a held or already-retired copy may discard unreadable local state after
+/// workers/snapshot lifetimes and remote-uncertainty barriers finish. Never
+/// reconstruct a pending upload; readable same-namespace bytes are authoritative.
+fn read_retiring_journal(
+    manager: &IndexManager,
+    tenant: &str,
+    upload: &IndexUpload,
+) -> Result<Option<Journal>> {
+    let discard_invalid = upload
+        .held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+        || upload.retired.load(Ordering::Acquire);
+    let state = manager.base_path.join(tenant).join(STATE_FILE);
+    let bytes = match std::fs::read(state) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if discard_invalid => {
+            tracing::warn!(tenant, %error, "retiring held copy without unreadable local journal");
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Even damaged journal payloads cannot authorize deleting another namespace.
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        let registration = upload.registration.read().unwrap();
+        if value
+            .get("identity")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id != registration.identity)
+            || value
+                .get("prefix")
+                .and_then(|v| v.as_str())
+                .is_some_and(|prefix| prefix != upload.config.prefix)
+        {
+            return Err(invalid("retiring journal namespace mismatch"));
         }
     }
+    let journal = match Journal::load(&bytes) {
+        Ok(journal) => journal,
+        Err(error) if discard_invalid => {
+            tracing::warn!(tenant, %error, "retiring held copy without unparseable local journal");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let registration = upload.registration.read().unwrap();
+    if journal.identity != registration.identity || journal.prefix != upload.config.prefix {
+        return Err(invalid("retiring journal namespace mismatch"));
+    }
+    drop(registration);
+    if journal.format != 1 {
+        if discard_invalid {
+            return Ok(None);
+        }
+        return Err(invalid("unknown retiring journal format"));
+    }
+    if let Some(wire) = &journal.pending_wire {
+        let validation = (|| -> Result<()> {
+            let (base, leadership) = journal
+                .promotion_plan
+                .as_ref()
+                .map(|plan| plan.pending_base())
+                .unwrap_or((&journal.cursor, &journal.leadership));
+            let registration = upload.registration.read().unwrap();
+            let (recorded, _) = LogObject::decode_stored_after(
+                wire.as_bytes(),
+                tenant,
+                &registration.identity,
+                base,
+            )?;
+            leadership.after(&recorded)?;
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            if !discard_invalid {
+                return Err(error);
+            }
+            tracing::warn!(tenant, %error, "retiring held copy without resending invalid pending bytes");
+            return Ok(None);
+        }
+    }
+    Ok(Some(journal))
 }
 
 /// A failed/cancelled snapshot PUT may arrive later. Preserve a local barrier
@@ -365,6 +514,7 @@ fn settle_upload_barrier(
     mut value: serde_json::Value,
     now: u64,
     grace_ms: u128,
+    retain_settled: bool,
 ) -> Result<bool> {
     let ended = value
         .get("ended_at_ms")
@@ -380,7 +530,7 @@ fn settle_upload_barrier(
         return Ok(true);
     }
     if u128::from(now.saturating_sub(ended.unwrap())) >= grace_ms {
-        if present(std::fs::remove_file(path))?.is_some() {
+        if !retain_settled && present(std::fs::remove_file(path))?.is_some() {
             std::fs::File::open(
                 path.parent()
                     .ok_or_else(|| invalid("upload barrier has no parent"))?,
@@ -390,6 +540,41 @@ fn settle_upload_barrier(
         return Ok(false);
     }
     Ok(true)
+}
+
+// A registry without complete tracking needs one conservative grace for this
+// exact identity after all local senders have ended. Keep the settled proof:
+// deleting it would restart quarantine on every idempotent Retire or restart.
+fn has_untracked_remote_upload(base: &Path, tenant: &str, identity: &str) -> Result<bool> {
+    let name = sha256(&serde_json::to_vec(&(tenant, identity))?);
+    let path = base.join(format!(".ha-retirement-quarantine-{name}.json"));
+    let value = match present(std::fs::symlink_metadata(&path))? {
+        Some(metadata) => {
+            if !metadata.is_file() || metadata.len() > 4096 {
+                return Err(invalid("invalid retirement quarantine"));
+            }
+            let bytes = std::fs::read(&path)?;
+            if bytes.len() > 4096 {
+                return Err(invalid("invalid retirement quarantine"));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if value.get("tenant").and_then(|v| v.as_str()) != Some(tenant)
+                || value.get("identity").and_then(|v| v.as_str()) != Some(identity)
+            {
+                return Err(invalid("retirement quarantine namespace mismatch"));
+            }
+            value
+        }
+        None => serde_json::json!({"tenant":tenant,"identity":identity}),
+    };
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| invalid(error.to_string()))?
+            .as_millis(),
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    settle_upload_barrier(&path, value, now, upload_outcome_grace()?.as_millis(), true)
 }
 
 fn scan_uncertain_remote_upload(
@@ -438,7 +623,7 @@ fn scan_uncertain_remote_upload(
             {
                 // Always settle every matching attempt, even after finding a
                 // held one, so many leftovers still consume just one grace.
-                uncertain |= settle_upload_barrier(&entry.path(), value, now, grace_ms)?;
+                uncertain |= settle_upload_barrier(&entry.path(), value, now, grace_ms, false)?;
             }
         }
     }

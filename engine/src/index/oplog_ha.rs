@@ -1,6 +1,11 @@
 //! HA append fencing and the upload frontier; no early acknowledgement path.
 use super::*;
 
+pub(crate) struct AppendedTaskGroup {
+    pub receipts: Vec<Vec<OpLogReceipt>>,
+    pub rows: Vec<OpLogEntry>,
+}
+
 impl OpLog {
     /// Bind an existing handle when its namespace is registered as HA. New
     /// handles also infer this mode from the startup flag and durable journal.
@@ -13,7 +18,7 @@ impl OpLog {
         Ok(())
     }
 
-    pub(super) fn ha_append_checks_enabled(&self) -> bool {
+    pub(crate) fn ha_append_checks_enabled(&self) -> bool {
         self.ha_append_checks.load(Ordering::Acquire)
     }
 
@@ -21,7 +26,7 @@ impl OpLog {
         self.ha_upload_ceiling.load(Ordering::Acquire)
     }
 
-    pub(super) fn raise_ha_upload_ceiling(&self, through: u64) -> crate::error::Result<()> {
+    pub(crate) fn raise_ha_upload_ceiling(&self, through: u64) -> crate::error::Result<()> {
         let current = self.current_seq();
         if through > current || self.ha_upload_ceiling() > current {
             self.recovery_required.store(true, Ordering::Release);
@@ -72,6 +77,23 @@ impl OpLog {
         &self,
         tasks: Vec<(String, Vec<OpLogOperation>)>,
     ) -> crate::error::Result<Vec<Vec<OpLogReceipt>>> {
+        self.append_task_group_inner::<false>(tasks)
+            .map(|group| group.receipts)
+    }
+
+    /// Move the exact serialized rows to APPLY only after the whole group is durable.
+    /// No retained history is read and no payload is cloned.
+    pub(crate) fn append_task_group_with_rows(
+        &self,
+        tasks: Vec<(String, Vec<OpLogOperation>)>,
+    ) -> crate::error::Result<AppendedTaskGroup> {
+        self.append_task_group_inner::<true>(tasks)
+    }
+
+    fn append_task_group_inner<const CAPTURE_ROWS: bool>(
+        &self,
+        tasks: Vec<(String, Vec<OpLogOperation>)>,
+    ) -> crate::error::Result<AppendedTaskGroup> {
         #[cfg(test)]
         run_after_batch_sequence_snapshot_hook_for_test();
         let now = std::time::SystemTime::now()
@@ -81,10 +103,11 @@ impl OpLog {
         let mut segment = self.segment.lock().unwrap();
         self.check_append_allowed(&segment)?;
         let mut groups = Vec::with_capacity(tasks.len());
+        let mut rows = Vec::new();
         let mut through = self.current_seq();
         let initial = through;
         for (task, operations) in tasks {
-            let result = self.append_entries_locked(
+            let result = self.append_entries_locked::<CAPTURE_ROWS>(
                 &mut segment,
                 Some(&task),
                 operations,
@@ -93,15 +116,19 @@ impl OpLog {
                 through,
             );
             match result {
-                Ok((receipts, last)) => {
-                    groups.push(receipts);
-                    through = last;
+                Ok(mut appended) => {
+                    groups.push(appended.receipts);
+                    rows.append(&mut appended.rows);
+                    through = appended.last_seq;
                 }
                 Err(error) => return self.finish_failed_append(&mut segment, None, error),
             }
         }
         if through == initial {
-            return Ok(groups);
+            return Ok(AppendedTaskGroup {
+                receipts: groups,
+                rows,
+            });
         }
         if let Err(error) = self.sync_row_segment(&segment) {
             return self.finish_failed_append(&mut segment, None, error);
@@ -117,6 +144,25 @@ impl OpLog {
             }
         }
         // Only committed/recovered rows raise the ceiling in this slice.
-        Ok(groups)
+        Ok(AppendedTaskGroup {
+            receipts: groups,
+            rows,
+        })
+    }
+}
+
+impl OpLog {
+    pub(crate) fn bind_ha_pipeline(&self, context: crate::index::ha_log::HaIndexContext) {
+        *self.ha_pipeline.lock().unwrap() = Some(context);
+    }
+
+    pub(crate) fn ha_pipeline_context(&self) -> Option<crate::index::ha_log::HaIndexContext> {
+        self.ha_index_context()
+            .filter(|context| context.config().pipeline_enabled())
+    }
+
+    /// Captured registration owner for either HA worker implementation.
+    pub(crate) fn ha_index_context(&self) -> Option<crate::index::ha_log::HaIndexContext> {
+        self.ha_pipeline.lock().unwrap().clone()
     }
 }

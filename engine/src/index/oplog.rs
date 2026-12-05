@@ -12,6 +12,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "s3-snapshots")]
 #[path = "oplog_ha.rs"]
 mod ha_append;
+#[cfg(feature = "s3-snapshots")]
+pub(crate) use ha_append::AppendedTaskGroup;
 
 #[cfg(test)]
 type CommittedSnapshotHook = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -268,6 +270,12 @@ fn insert_replication_origin_seq(
     Ok(())
 }
 
+struct AppendedEntries {
+    receipts: Vec<OpLogReceipt>,
+    rows: Vec<OpLogEntry>,
+    last_seq: u64,
+}
+
 struct ActiveSegment {
     writer: BufWriter<File>,
     path: PathBuf,
@@ -288,6 +296,8 @@ pub struct OpLog {
     ha_upload_ceiling: AtomicU64,
     #[cfg(feature = "s3-snapshots")]
     ha_append_checks: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "s3-snapshots")]
+    ha_pipeline: Mutex<Option<crate::index::ha_log::HaIndexContext>>,
     #[cfg(test)]
     row_syncs: AtomicU64,
     #[cfg(feature = "s3-snapshots")]
@@ -913,7 +923,27 @@ impl OpLog {
         create_missing: bool,
     ) -> crate::error::Result<Self> {
         if create_missing {
-            fs::create_dir_all(dir)?;
+            // Only the log's own directory is created. The index directory is
+            // owned by index creation; a writer that outlived a DELETE must not
+            // bring it back, so its absence (seen by this one call, with no
+            // separate check before it) is the missing-index error.
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !dir.is_dir() {
+                        return Err(crate::error::FlapjackError::Io(format!(
+                            "oplog path is not a directory: {}",
+                            dir.display()
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(crate::error::FlapjackError::TenantNotFound(
+                        tenant_id.to_string(),
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            }
             crate::index::utils::sync_parent_directory(dir)?;
         } else if !fs::metadata(dir)?.is_dir() {
             return Err(crate::error::FlapjackError::Io(format!(
@@ -988,6 +1018,8 @@ impl OpLog {
                 ha_copy_gate.is_some()
                     && tenant_path.join(crate::index::ha_log::STATE_FILE).is_file(),
             ),
+            #[cfg(feature = "s3-snapshots")]
+            ha_pipeline: Mutex::new(None),
             #[cfg(test)]
             row_syncs: AtomicU64::new(0),
             #[cfg(feature = "s3-snapshots")]
@@ -1269,9 +1301,19 @@ impl OpLog {
         } else {
             None
         };
-        let append_result =
-            self.append_entries_locked(&mut seg, task_id, ops, now, durability, self.current_seq());
-        let (receipts, last_seq) = match append_result {
+        let append_result = self.append_entries_locked::<false>(
+            &mut seg,
+            task_id,
+            ops,
+            now,
+            durability,
+            self.current_seq(),
+        );
+        let AppendedEntries {
+            receipts,
+            last_seq,
+            rows: _rows,
+        } = match append_result {
             Ok(result) => result,
             Err(error) => return self.finish_failed_append(&mut seg, recovery, error),
         };
@@ -1305,7 +1347,7 @@ impl OpLog {
         Ok(receipts)
     }
 
-    fn append_entries_locked(
+    fn append_entries_locked<const CAPTURE_ROWS: bool>(
         &self,
         seg: &mut ActiveSegment,
         task_id: Option<&str>,
@@ -1313,7 +1355,12 @@ impl OpLog {
         now: u64,
         durability: AppendDurability,
         mut last_seq: u64,
-    ) -> crate::error::Result<(Vec<OpLogReceipt>, u64)> {
+    ) -> crate::error::Result<AppendedEntries> {
+        let mut rows = if CAPTURE_ROWS {
+            Vec::with_capacity(ops.len())
+        } else {
+            Vec::new()
+        };
         let mut receipts = Vec::with_capacity(ops.len());
         for op in ops {
             last_seq += 1;
@@ -1405,6 +1452,9 @@ impl OpLog {
                 }
                 return Err(injected_error);
             }
+            if CAPTURE_ROWS {
+                rows.push(entry);
+            }
             receipts.push(OpLogReceipt {
                 seq: last_seq,
                 object_id,
@@ -1426,7 +1476,11 @@ impl OpLog {
         if durability == AppendDurability::Synced {
             self.sync_row_segment(seg)?;
         }
-        Ok((receipts, last_seq))
+        Ok(AppendedEntries {
+            receipts,
+            rows,
+            last_seq,
+        })
     }
 
     fn begin_taskless_append(

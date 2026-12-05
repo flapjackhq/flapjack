@@ -564,7 +564,7 @@ fn source_relevancy_strictness(replica_settings_value: &Value) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
-fn prefix_replica_settings_path(source_replica_name: &str, path: &str) -> String {
+pub(super) fn prefix_replica_settings_path(source_replica_name: &str, path: &str) -> String {
     let root = replica_settings_path(source_replica_name);
     match path.strip_prefix("$.") {
         Some(suffix) => format!("{root}.{suffix}"),

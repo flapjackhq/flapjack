@@ -158,16 +158,34 @@ class MutationCases:
      keys_path=self.root/'data/keys.json';keys=json.loads(keys_path.read_text())
      admin=next(key for key in keys['keys'] if key['description']=='Admin API Key')
      admin['acl'].append('privateMigration');keys_path.write_text(json.dumps(keys))
-     engine=self.engine();rows=router_inventory(ENGINE);statuses={}
+     engine=self.engine();rows=router_inventory(ENGINE);statuses={};engine_controls={}
+     before=self.logs(include_takeovers=True)
      self.assertEqual((READS|CONTROL|LOGGED)-set(rows),set(), 'declared closed-list routes must remain mounted')
      for method,path in rows:
+      if (method,path) in FENCE_CONTROLS:
+       with self.subTest(method=method,path=path):
+        body={'transactionId':'closed-list-engine-control'}
+        try:
+         if path.endswith('/release'):
+          self.assertEqual(request(engine.base+'/internal/release-write-fence/acquire','POST',body)[0],200)
+         code,raw,_=request(engine.base+path,method,body)
+         self.assertEqual(code,200,raw)
+         engine_controls[method+' '+path]=code
+         self.assertEqual(api(engine.base,'/internal/release-write-fence/status')['active'],path.endswith('/acquire'))
+        finally:
+         code,raw,_=request(engine.base+'/internal/release-write-fence/release','POST',body)
+         self.assertEqual(code,200,raw)
+       continue
       if method in ['GET','HEAD','OPTIONS'] or (method,path) in READS|CONTROL|LOGGED:continue
       with self.subTest(method=method,path=path):
        code,raw,_=request(engine.base+concrete(path),method,None if method=='DELETE' else {})
        statuses[method+' '+path]=code
        self.assertEqual(code,409,raw)
        self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
-     self.measurements['router_closed_list']={'route_method_pairs':len(rows),'refusals_checked':len(statuses),'statuses':statuses,'batch_actions':batch_action_inventory(ENGINE)}
+     self.assertEqual(set(engine_controls),{method+' '+path for method,path in FENCE_CONTROLS})
+     self.assertEqual(self.logs(include_takeovers=True),before,'engine controls and refused routes must not append index rows')
+     self.assertEqual(self.batch(engine,[{'objectID':'after-engine-controls','marker':'writable'}])[0],200)
+     self.measurements['router_closed_list']={'route_method_pairs':len(rows),'refusals_checked':len(statuses),'statuses':statuses,'engine_controls':engine_controls,'batch_actions':batch_action_inventory(ENGINE)}
 
     def test_ha_batch_generated_action_closed_list(self):
         engine=self.engine();statuses={}
@@ -224,7 +242,8 @@ READS={
 }
 for provider in ['algolia','meilisearch','typesense']:
  for suffix in ['preview','list-indexes']:READS.add(('POST',f'/1/migrations/{provider}/{suffix}'))
-CONTROL={('POST','/internal/ha/indexes'),('DELETE','/internal/ha/indexes'),('POST','/internal/ha/promote'),('POST','/internal/ha/replace'),('PUT','/internal/application-configuration'),('POST','/1/indexes/:indexName/snapshot')}
+FENCE_CONTROLS={('POST','/internal/release-write-fence/acquire'),('POST','/internal/release-write-fence/release')}
+CONTROL=FENCE_CONTROLS|{('POST','/internal/ha/indexes'),('DELETE','/internal/ha/indexes'),('POST','/internal/ha/promote'),('POST','/internal/ha/replace'),('PUT','/internal/application-configuration'),('POST','/1/indexes/:indexName/snapshot')}
 LOGGED={('POST','/1/indexes/:indexName'),('POST','/1/indexes/:indexName/batch'),('PUT','/1/indexes/:indexName/:objectID'),('DELETE','/1/indexes/:indexName/:objectID')}
 for method in ['POST','PUT']:LOGGED.update([(method,'/1/indexes/:indexName/settings'),(method,'/1/indexes/:indexName/:objectID/partial')])
 LOGGED.update([('POST','/1/indexes/:indexName/clear'),('POST','/1/indexes/:indexName/deleteByQuery')])

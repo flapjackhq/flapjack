@@ -7,7 +7,10 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 /// Build an Axum router with all recommend-rules CRUD and search routes wired to the given shared state.
+///
+/// Recommend rules live inside an index, so the `products` index these tests use exists.
 fn recommend_rules_router(state: Arc<AppState>) -> Router {
+    state.manager.create_tenant("products").unwrap();
     Router::new()
         .route(
             "/1/indexes/:indexName/:model/recommend/rules/batch",

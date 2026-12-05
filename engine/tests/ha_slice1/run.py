@@ -54,11 +54,11 @@ def local_store(run_id, output=None, network=None):
         subprocess.run(["docker", "rm", "-fv", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def binary_info(binary, require_release=False):
+def binary_info(binary, require_release=False, *, require_fault_injection=True):
     info = json.loads(subprocess.check_output([str(binary), "build-info", "--json"], text=True))
     if require_release and info["profile"] != "release":
-        raise ValueError("real S3 and large modes require a release binary")
-    if "fault-injection" not in info["features"]:
+        raise ValueError("this mode requires a release binary")
+    if require_fault_injection and "fault-injection" not in info["features"]:
         raise ValueError("build the test binary with --features fault-injection")
     return info
 
@@ -66,6 +66,8 @@ def binary_info(binary, require_release=False):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", help="defaults to release for S3/large, debug for local proof")
+    parser.add_argument("--predecessor", help="published release binary; prove HA handoff into the candidate binary")
+    parser.add_argument("--pipeline", action="store_true", help="opt every HA engine in this local proof into the temporary two-stage path")
     parser.add_argument("--store", choices=["seaweedfs", "s3"], default="seaweedfs")
     parser.add_argument("--large", action="store_true", help="run the large-index workload instead of the fault suite")
     parser.add_argument("--small-records", action="store_true", help="1 KiB documents with a 5,000-write update/delete replay tail")
@@ -77,6 +79,8 @@ def parse_args(argv=None):
     parser.add_argument("--work-dir", type=Path, default=Path("target/ha-work"), help="filesystem for disposable engine folders")
     parser.add_argument("--output", type=Path, help="evidence directory; must be absent or empty")
     args = parser.parse_args(argv)
+    if args.predecessor and (not args.binary or args.large or args.small_records or args.pipeline or args.store != "seaweedfs"):
+        parser.error("predecessor handoff requires an explicit candidate, local SeaweedFS and normal release binaries")
     args.large = args.large or args.small_records
     args.document_bytes = args.document_bytes if args.document_bytes is not None else (1024 if args.small_records else 65536)
     args.documents = args.documents if args.documents is not None else (1048576 if args.small_records else 16384)
@@ -88,8 +92,13 @@ def parse_args(argv=None):
 
 def run(argv=None):
     args = parse_args(argv)
+    from step1_probe import Engine
+    Engine.ha_pipeline_for_tests = args.pipeline
     binary = Path(args.binary or ("target/release/flapjack" if args.large or args.store == "s3" else "target/debug/flapjack")).resolve()
-    info = binary_info(binary, args.large or args.store == "s3")
+    info = binary_info(binary, bool(args.predecessor) or args.large or args.store == "s3",
+                       require_fault_injection=not args.predecessor)
+    predecessor = Path(args.predecessor).resolve() if args.predecessor else None
+    predecessor_info = binary_info(predecessor, True, require_fault_injection=False) if predecessor else None
     if args.large and args.peak_memory == "kernel" and sys.platform != "linux":
         raise ValueError("Linux is required for kernel peak memory; use --peak-memory sampled only for labelled local smoke tests")
     if args.store == "s3" and args.large and args.peak_memory != "kernel":
@@ -120,9 +129,15 @@ def run(argv=None):
             store = stack.enter_context(local_store(run_id, output))
         metadata = {"mode": args.store, "run_id": run_id, "run_prefix": store.run_prefix,
                     "region": store.region, "build_info": info, "platform": platform.platform(),
-                    "large_mode": args.large, "front_door": False}
+                    "large_mode": args.large, "pipeline": args.pipeline, "front_door": False,
+                    "predecessor_build_info": predecessor_info}
         (output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
         print(json.dumps({"output": str(output), "store": args.store, "prefix": store.run_prefix, "profile": info["profile"]}), flush=True)
+        if predecessor:
+            from handoff import run_handoff
+            result = run_handoff(predecessor, binary, store, output, args.work_dir)
+            print(json.dumps(result, indent=2))
+            return 0
         if args.large:
             from large import run_large
             result = run_large(binary, store, output, args.documents, args.document_bytes, args.peak_memory, args.work_dir, tail_writes=args.tail_writes, small_records=args.small_records)

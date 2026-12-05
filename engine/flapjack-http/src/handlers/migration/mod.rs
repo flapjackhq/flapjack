@@ -894,9 +894,12 @@ pub async fn migrate_from_algolia(
     Extension(profile): Extension<ApiProfile>,
     Json(payload): Json<MigrateFromAlgoliaRequest>,
 ) -> Result<Json<MigrateFromAlgoliaResponse>, MigrateError> {
-    migrate_from_algolia_impl(state, payload, |payload| {
-        algolia_source_reader_for_profile(payload, profile)
-    })
+    migrate_from_algolia_impl(
+        state,
+        payload,
+        |payload| algolia_source_reader_for_profile(payload, profile),
+        profile,
+    )
     .await
 }
 
@@ -936,6 +939,7 @@ macro_rules! define_source_migration_openapi_lifecycle {
                 AsyncMigrationSourceProvider::$provider,
                 payload,
                 $preview_source_reader,
+                ApiProfile::Full,
             )
             .await
         }
@@ -964,7 +968,7 @@ macro_rules! define_source_migration_openapi_lifecycle {
             submit_source_migration_impl(
                 AsyncMigrationSourceProvider::$provider,
                 state,
-                authenticated_app_id,
+                (authenticated_app_id, ApiProfile::Full),
                 payload,
                 $source_reader,
                 mutation_permit,
@@ -1093,7 +1097,7 @@ macro_rules! define_source_migration_openapi_lifecycle {
         ) -> Result<(StatusCode, Json<AsyncMigrationStatusResponse>), MigrateError> {
             resume_source_migration(
                 state,
-                authenticated_owner_identity(authenticated_app_id, &headers),
+                (authenticated_owner_identity(authenticated_app_id, &headers), ApiProfile::Full),
                 AsyncMigrationSourceProvider::$provider,
                 job_id,
                 payload,
@@ -1377,39 +1381,61 @@ pub(crate) async fn preview_algolia_migration_http(
             let payload = parse_submit_payload(&body)?;
             #[cfg(test)]
             if let Some(Extension(factory)) = test_source_factory.as_ref() {
-                return preview_source_migration_with_test_reader(source_provider, payload, |_| {
-                    factory.build(source_provider)
-                })
+                return preview_source_migration_with_test_reader(
+                    source_provider,
+                    payload,
+                    |_| factory.build(source_provider),
+                    profile,
+                )
                 .await;
             }
-            preview_source_migration(source_provider, payload, |payload| {
-                algolia_source_reader_for_profile(payload, profile)
-            })
+            preview_source_migration(
+                source_provider,
+                payload,
+                |payload| algolia_source_reader_for_profile(payload, profile),
+                profile,
+            )
             .await
         }
         AsyncMigrationSourceProvider::Meilisearch => {
             let payload = parse_submit_payload(&body)?;
             #[cfg(test)]
             if let Some(Extension(factory)) = test_source_factory.as_ref() {
-                return preview_source_migration_with_test_reader(source_provider, payload, |_| {
-                    factory.build(source_provider)
-                })
+                return preview_source_migration_with_test_reader(
+                    source_provider,
+                    payload,
+                    |_| factory.build(source_provider),
+                    profile,
+                )
                 .await;
             }
-            preview_source_migration(source_provider, payload, preview_meilisearch_source_reader)
-                .await
+            preview_source_migration(
+                source_provider,
+                payload,
+                preview_meilisearch_source_reader,
+                profile,
+            )
+            .await
         }
         AsyncMigrationSourceProvider::Typesense => {
             let payload = parse_typesense_submit_payload(&body)?;
             #[cfg(test)]
             if let Some(Extension(factory)) = test_source_factory.as_ref() {
-                return preview_source_migration_with_test_reader(source_provider, payload, |_| {
-                    factory.build(source_provider)
-                })
+                return preview_source_migration_with_test_reader(
+                    source_provider,
+                    payload,
+                    |_| factory.build(source_provider),
+                    profile,
+                )
                 .await;
             }
-            preview_source_migration(source_provider, payload, preview_typesense_source_reader)
-                .await
+            preview_source_migration(
+                source_provider,
+                payload,
+                preview_typesense_source_reader,
+                profile,
+            )
+            .await
         }
     }
 }
@@ -1438,7 +1464,7 @@ pub(crate) async fn submit_algolia_migration_http(
                 return submit_source_migration_impl(
                     source_provider,
                     state,
-                    owner,
+                    (owner, profile),
                     payload,
                     |_: &MigrateFromAlgoliaRequest| factory.build(source_provider),
                     mutation_permit,
@@ -1448,7 +1474,7 @@ pub(crate) async fn submit_algolia_migration_http(
             submit_source_migration_impl(
                 source_provider,
                 state,
-                owner,
+                (owner, profile),
                 payload,
                 |payload| algolia_source_reader_for_profile(payload, profile),
                 mutation_permit,
@@ -1462,7 +1488,7 @@ pub(crate) async fn submit_algolia_migration_http(
                 return submit_source_migration_impl(
                     source_provider,
                     state,
-                    owner,
+                    (owner, profile),
                     payload,
                     |_: &MigrateFromMeilisearchRequest| factory.build(source_provider),
                     mutation_permit,
@@ -1472,7 +1498,7 @@ pub(crate) async fn submit_algolia_migration_http(
             submit_source_migration_impl(
                 source_provider,
                 state,
-                owner,
+                (owner, profile),
                 payload,
                 meilisearch_source_reader,
                 mutation_permit,
@@ -1486,7 +1512,7 @@ pub(crate) async fn submit_algolia_migration_http(
                 return submit_source_migration_impl(
                     source_provider,
                     state,
-                    owner,
+                    (owner, profile),
                     payload,
                     |_: &MigrateFromTypesenseRequest| factory.build(source_provider),
                     mutation_permit,
@@ -1496,7 +1522,7 @@ pub(crate) async fn submit_algolia_migration_http(
             submit_source_migration_impl(
                 source_provider,
                 state,
-                owner,
+                (owner, profile),
                 payload,
                 typesense_source_reader,
                 mutation_permit,
@@ -1534,7 +1560,7 @@ pub(crate) async fn resume_algolia_migration_http(
     if let Some(Extension(factory)) = test_source_factory.as_ref() {
         return resume_source_migration(
             state,
-            owner,
+            (owner, profile),
             source_provider,
             job_id,
             payload,
@@ -1545,7 +1571,7 @@ pub(crate) async fn resume_algolia_migration_http(
     }
     resume_source_migration(
         state,
-        owner,
+        (owner, profile),
         source_provider,
         job_id,
         payload,
@@ -1557,7 +1583,7 @@ pub(crate) async fn resume_algolia_migration_http(
 
 async fn resume_source_migration<F, R>(
     state: Arc<AppState>,
-    owner: String,
+    (owner, profile): (String, ApiProfile),
     source_provider: AsyncMigrationSourceProvider,
     job_id: String,
     payload: MigrateFromAlgoliaRequest,
@@ -1578,6 +1604,7 @@ where
             payload,
             source_factory,
             mutation_permit,
+            profile,
         )
         .await?;
     Ok((
@@ -1623,7 +1650,7 @@ where
     submit_source_migration_impl(
         source_provider,
         state,
-        authenticated_app_id,
+        (authenticated_app_id, ApiProfile::Full),
         payload,
         source_factory,
         mutation_permit,
@@ -1723,13 +1750,14 @@ async fn preview_source_migration<P, F, R>(
     source_provider: AsyncMigrationSourceProvider,
     payload: P,
     source_factory: F,
+    profile: ApiProfile,
 ) -> Result<Json<MigrationPreviewResponse>, MigrateError>
 where
     P: MigrationPreviewPayload,
     F: FnOnce(&P) -> Result<R, AlgoliaClientError>,
     R: source_reader::MigrationSourceReader + Send,
 {
-    preview_source_migration_inner(source_provider, payload, source_factory, true).await
+    preview_source_migration_inner(source_provider, payload, source_factory, profile, true).await
 }
 
 #[cfg(test)]
@@ -1737,19 +1765,21 @@ async fn preview_source_migration_with_test_reader<P, F, R>(
     source_provider: AsyncMigrationSourceProvider,
     payload: P,
     source_factory: F,
+    profile: ApiProfile,
 ) -> Result<Json<MigrationPreviewResponse>, MigrateError>
 where
     P: MigrationPreviewPayload,
     F: FnOnce(&P) -> Result<R, AlgoliaClientError>,
     R: source_reader::MigrationSourceReader + Send,
 {
-    preview_source_migration_inner(source_provider, payload, source_factory, false).await
+    preview_source_migration_inner(source_provider, payload, source_factory, profile, false).await
 }
 
 async fn preview_source_migration_inner<P, F, R>(
     source_provider: AsyncMigrationSourceProvider,
     payload: P,
     source_factory: F,
+    profile: ApiProfile,
     fetch_preview_settings: bool,
 ) -> Result<Json<MigrationPreviewResponse>, MigrateError>
 where
@@ -1781,7 +1811,7 @@ where
     let records = export.record_count();
     let input =
         export.into_translation_input(source_index_name, target_index_name, source_provider);
-    let report = translation::translate_spool_report(input).map_err(|error| {
+    let report = translation::translate_spool_report(input, profile).map_err(|error| {
         json_error_parts(StatusCode::INTERNAL_SERVER_ERROR, error.safe_message())
     })?;
 
@@ -1800,7 +1830,7 @@ where
 async fn submit_source_migration_impl<P, F, R>(
     source_provider: AsyncMigrationSourceProvider,
     state: Arc<AppState>,
-    authenticated_app_id: String,
+    (authenticated_app_id, profile): (String, ApiProfile),
     payload: P,
     source_factory: F,
     mutation_permit: crate::pause_registry::MutationPermit,
@@ -1816,7 +1846,7 @@ where
         .submit_source_import_for_owner(
             source_provider,
             payload,
-            Some(authenticated_app_id),
+            (Some(authenticated_app_id), profile),
             source_factory,
             mutation_permit,
         )
@@ -1979,7 +2009,7 @@ where
     F: FnOnce(&MigrateFromAlgoliaRequest) -> Result<R, AlgoliaClientError>,
     R: source_reader::MigrationSourceReader + Send,
 {
-    migrate_from_algolia_impl(state, payload, source_factory).await
+    migrate_from_algolia_impl(state, payload, source_factory, ApiProfile::Full).await
 }
 
 #[cfg(test)]
@@ -1999,6 +2029,7 @@ where
         &state.manager,
         import::SourceImportRequest {
             expected_provider: AsyncMigrationSourceProvider::Algolia,
+            profile: ApiProfile::Full,
             target_index: admitted.target_index,
             publication_mode: admitted.publication_mode,
         },
@@ -2013,6 +2044,7 @@ async fn migrate_from_algolia_impl<F, R>(
     state: Arc<AppState>,
     payload: MigrateFromAlgoliaRequest,
     source_factory: F,
+    profile: ApiProfile,
 ) -> Result<Json<MigrateFromAlgoliaResponse>, MigrateError>
 where
     F: FnOnce(&MigrateFromAlgoliaRequest) -> Result<R, AlgoliaClientError>,
@@ -2024,6 +2056,7 @@ where
         &state.manager,
         import::SourceImportRequest {
             expected_provider: AsyncMigrationSourceProvider::Algolia,
+            profile,
             target_index: admitted.target_index,
             publication_mode: admitted.publication_mode,
         },

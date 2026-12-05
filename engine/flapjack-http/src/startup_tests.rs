@@ -1,11 +1,11 @@
 //! Stub summary for engine/flapjack-http/src/startup_tests.rs.
 use super::{
     acquire_data_dir_process_lock, build_log_layer_with_writer, build_tracing_subscriber,
-    cors_origins_from_value, initialize_key_store, initialize_key_store_for_mode,
-    load_server_config, log_format_from_value, normalize_admin_key, read_admin_key,
-    shutdown_timeout_secs_from_value, startup_banner_urls, validate_startup_auth_policy, CorsMode,
-    LogFormat, ServerConfig, StartupAuthValidationError, StartupAuthValidationOutcome,
-    StartupPersistenceMode, TlsPaths, NO_AUTH_PUBLIC_BIND_WARNING,
+    cors_origins_from_value, deleted_index_hold_from_value, initialize_key_store,
+    initialize_key_store_for_mode, load_server_config, log_format_from_value, normalize_admin_key,
+    read_admin_key, shutdown_timeout_secs_from_value, startup_banner_urls,
+    validate_startup_auth_policy, CorsMode, LogFormat, ServerConfig, StartupAuthValidationError,
+    StartupAuthValidationOutcome, StartupPersistenceMode, TlsPaths, NO_AUTH_PUBLIC_BIND_WARNING,
 };
 use crate::test_helpers::{EnvVarRestoreGuard, ENV_MUTEX};
 use axum::http::HeaderValue;
@@ -208,6 +208,24 @@ fn shutdown_timeout_secs_from_value_defaults_to_30_for_invalid_empty_or_non_posi
     assert_eq!(shutdown_timeout_secs_from_value(Some("   ")), 30);
     assert_eq!(shutdown_timeout_secs_from_value(Some("0")), 30);
     assert_eq!(shutdown_timeout_secs_from_value(Some("-1")), 30);
+}
+
+#[test]
+fn deleted_index_hold_is_off_when_unset_and_refuses_a_value_that_is_not_whole_seconds() {
+    use std::time::Duration;
+    assert_eq!(deleted_index_hold_from_value(None), Ok(Duration::ZERO));
+    assert_eq!(deleted_index_hold_from_value(Some(" ")), Ok(Duration::ZERO));
+    assert_eq!(deleted_index_hold_from_value(Some("0")), Ok(Duration::ZERO));
+    assert_eq!(
+        deleted_index_hold_from_value(Some(" 300 ")),
+        Ok(Duration::from_secs(300))
+    );
+    for invalid in ["5m", "-1", "1.5", "abc"] {
+        assert!(
+            deleted_index_hold_from_value(Some(invalid)).is_err(),
+            "{invalid} must be refused"
+        );
+    }
 }
 
 #[test]

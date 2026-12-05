@@ -505,7 +505,10 @@ async fn execute_batch_operations(
         return Err(AddDocumentsError::HaRefused);
     }
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant(&index_name)?;
+    state.manager.create_tenant_with_cause(
+        &index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )?;
     // Keep production logs proportional to HTTP requests, not record count.
     // The previous event lived inside `apply_operation` and produced one line
     // per object (2,148,002 lines in the July 25 reference specimen).

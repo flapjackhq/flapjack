@@ -4,7 +4,164 @@ pub(crate) const SETTINGS_FILE: &str = "settings.json";
 pub(crate) const RULES_FILE: &str = "rules.json";
 pub(crate) const SYNONYMS_FILE: &str = "synonyms.json";
 
+/// The three index-level resources a scoped copy may replace.
+#[derive(Clone, Copy)]
+pub(super) enum IndexConfigurationKind {
+    Settings,
+    Rules,
+    Synonyms,
+}
+
+impl IndexConfigurationKind {
+    pub(super) fn filename(self) -> &'static str {
+        match self {
+            Self::Settings => SETTINGS_FILE,
+            Self::Rules => RULES_FILE,
+            Self::Synonyms => SYNONYMS_FILE,
+        }
+    }
+}
+
+/// One source file, read and checked before the destination changes.
+pub(super) struct PreparedConfiguration {
+    kind: IndexConfigurationKind,
+    bytes: Option<Vec<u8>>,
+    settings: Option<IndexSettings>,
+}
+
+impl PreparedConfiguration {
+    /// Settings are parsed and validated exactly as `IndexSettings::load` does;
+    /// rules and synonyms must parse as their stores do. As on main, a missing
+    /// settings file copies default settings and a missing rules or synonyms
+    /// file removes the destination's.
+    pub(super) fn new(kind: IndexConfigurationKind, bytes: Option<Vec<u8>>) -> Result<Self> {
+        let settings = match kind {
+            IndexConfigurationKind::Settings => Some(
+                bytes
+                    .as_deref()
+                    .map(IndexSettings::from_reader)
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+            IndexConfigurationKind::Rules => {
+                if let Some(bytes) = &bytes {
+                    serde_json::from_slice::<Vec<crate::index::rules::Rule>>(bytes)?;
+                }
+                None
+            }
+            IndexConfigurationKind::Synonyms => {
+                if let Some(bytes) = &bytes {
+                    serde_json::from_slice::<Vec<Synonym>>(bytes)?;
+                }
+                None
+            }
+        };
+        let bytes = match (&settings, bytes) {
+            (Some(settings), None) => Some(serde_json::to_vec_pretty(settings)?),
+            (_, bytes) => bytes,
+        };
+        Ok(Self {
+            kind,
+            bytes,
+            settings,
+        })
+    }
+}
+
 impl super::IndexManager {
+    /// Run a rule or synonym read-modify-write under the tenant's load lock, the
+    /// lock a scoped copy publishes under, so the store it reads cannot be
+    /// replaced between its read and its write. These saves hold no admission
+    /// guard, so a copy's exclusive admission fence does not exclude them.
+    /// A name without a folder cannot be a copy's destination: it runs unlocked
+    /// and leaves no lock entry. HA keeps its own metadata publication owner.
+    pub fn with_configuration_load_lock<T>(
+        &self,
+        tenant: &str,
+        mutation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_log().is_some() {
+            return mutation();
+        }
+        if !self.base_path.join(tenant).is_dir() {
+            return mutation();
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant, "configuration-before-load");
+        let load_lock = self
+            .tenant_load_locks
+            .entry(tenant.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone();
+        let _loading = load_lock
+            .lock()
+            .map_err(|_| FlapjackError::Io("configuration load lock poisoned".into()))?;
+        mutation()
+    }
+
+    /// Publish a scoped copy's files. The caller holds the exclusive admission
+    /// fence of both indexes. Returns false, having changed nothing, when the
+    /// copied settings change the destination's embedders: main's path then
+    /// handles the old vectors.
+    pub(super) fn publish_copied_configurations(
+        &self,
+        tenant: &str,
+        files: Vec<PreparedConfiguration>,
+    ) -> Result<bool> {
+        self.with_configuration_load_lock(tenant, || {
+            if let Some(next) = files.iter().find_map(|file| file.settings.as_ref()) {
+                let path = self.base_path.join(tenant).join(SETTINGS_FILE);
+                publication::reject_symlinked_managed_path(
+                    &path,
+                    "configuration destination resource",
+                )?;
+                let previous = match std::fs::read(path) {
+                    Ok(bytes) => match IndexSettings::from_reader(bytes.as_slice()) {
+                        Ok(settings) => settings,
+                        Err(_) => return Ok(false),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        IndexSettings::default()
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if previous.embedders != next.embedders {
+                    return Ok(false);
+                }
+            }
+            // Each file is replaced atomically (temp, flush, rename, directory
+            // flush) in the fixed order settings, rules, synonyms, then evicted
+            // as main's setters do. No loader can cache an old file meanwhile:
+            // the fence refuses new unfenced loads and excluded running ones.
+            for file in files {
+                let path = self.base_path.join(tenant).join(file.kind.filename());
+                publication::reject_symlinked_managed_path(
+                    &path,
+                    "configuration destination resource",
+                )?;
+                match &file.bytes {
+                    Some(bytes) => crate::index::atomic_write_file(&path, bytes)?,
+                    None => crate::index::durable_remove_file(&path)?,
+                }
+                match file.kind {
+                    IndexConfigurationKind::Settings => {
+                        self.invalidate_settings_cache(tenant);
+                        self.invalidate_facet_cache(tenant);
+                        if let Some(index) = self.loaded.get(tenant) {
+                            index.invalidate_searchable_paths_cache();
+                        }
+                    }
+                    IndexConfigurationKind::Rules => self.invalidate_rules_cache(tenant),
+                    IndexConfigurationKind::Synonyms => self.invalidate_synonyms_cache(tenant),
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                self.cache_load_checkpoint(tenant, file.kind.filename());
+            }
+            Ok(true)
+        })
+    }
+
     fn tenant_dir_if_valid(&self, tenant_id: &str) -> Option<PathBuf> {
         if let Err(e) = validate_index_name(tenant_id) {
             tracing::warn!("Rejected invalid tenant/index name '{}': {}", tenant_id, e);
@@ -17,14 +174,18 @@ impl super::IndexManager {
     /// Restricted reads must never interpret corrupt or unreadable policy as absence.
     pub fn try_get_settings(&self, tenant_id: &str) -> Result<Option<Arc<IndexSettings>>> {
         validate_index_name(tenant_id)?;
+        #[cfg(feature = "s3-snapshots")]
+        self.check_ha_read_health(tenant_id)?;
         let path = self.base_path.join(tenant_id).join(SETTINGS_FILE);
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        let unavailable =
-            |error| FlapjackError::Config(format!("Cannot read index settings: {error}"));
+        let unavailable = |error| match error {
+            error @ (FlapjackError::IndexPaused(_) | FlapjackError::TenantNotFound(_)) => error,
+            other => FlapjackError::Config(format!("Cannot read index settings: {other}")),
+        };
         #[cfg(feature = "s3-snapshots")]
         if self.ha_log().is_some() {
             return self

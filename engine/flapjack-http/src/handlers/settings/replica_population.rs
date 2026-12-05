@@ -95,9 +95,15 @@ pub(super) async fn execute_settings_mutation(
     // Keep the old replica list until every destination is completely built.
     let mut intermediate = plan.settings.clone();
     intermediate.replicas = previous.replicas.clone();
-    apply_exact_index_settings_no_oplog(state, &index, &intermediate, false)
-        .await
-        .map_err(background_settings_error)?;
+    apply_exact_index_settings_no_oplog(
+        state,
+        &index,
+        &intermediate,
+        false,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )
+    .await
+    .map_err(background_settings_error)?;
     drop(guards);
     state
         .manager

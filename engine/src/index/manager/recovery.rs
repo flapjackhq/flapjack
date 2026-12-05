@@ -401,6 +401,7 @@ impl IndexManager {
                     tenant: context.tenant_id,
                     path: context.tenant_path,
                     settings: context.settings,
+                    ha_context: None,
                 },
                 &selected_vector_ops,
                 || {
@@ -617,8 +618,11 @@ impl IndexManager {
                     context.writer,
                     context.settings,
                     context.tenant_id,
-                    &commit,
-                    entry.seq,
+                    crate::index::write_queue::ha_replace::RecordedCommit {
+                        commit: &commit,
+                        sequence: entry.seq,
+                        context: None,
+                    },
                 )?;
                 self.invalidate_facet_cache(context.tenant_id);
             }
@@ -1437,6 +1441,7 @@ mod tests {
                 tenant: "docs",
                 path: &path,
                 settings: None,
+                ha_context: None,
             },
             &[row],
             || Ok(()),

@@ -253,7 +253,16 @@ pub async fn add_documents(
     // the handler outside the router observe the mapped status (PL-13 contract).
     let response = match run_add_documents(&state, &index_name, req).await {
         Ok(response) => response,
-        Err(err) => return Ok(err.into_response()),
+        Err(err) => {
+            // The wildcard route never certifies the whole request as refused,
+            // including legacy bodies that bypass the grouped batch executor.
+            let err = if index_name == BATCH_INDEX_WILDCARD {
+                err.without_admission_certainty()
+            } else {
+                err
+            };
+            return Ok(err.into_response());
+        }
     };
 
     if let Some(key) = idem_key {
@@ -325,6 +334,15 @@ impl From<FlapjackError> for AddDocumentsError {
 }
 
 impl AddDocumentsError {
+    // A multi-index request cannot certify that the whole request was refused,
+    // even when the first group fails. Keep all other error semantics intact.
+    fn without_admission_certainty(self) -> Self {
+        match self {
+            Self::Rejected(FlapjackError::WriteNotAdmitted(error)) => Self::Rejected(*error),
+            other => other,
+        }
+    }
+
     fn durable_commit_failed(task_id: i64, source: FlapjackError) -> Self {
         AddDocumentsError::DurableCommitFailed { task_id, source }
     }
@@ -473,6 +491,8 @@ pub(super) async fn add_documents_tracked(
 
 /// Queue deletes and preserve the accepted-write task metadata on durable commit
 /// failures so handlers can return Algolia-compatible error payloads.
+/// A caller must have had no earlier effect when HA admission can certify a
+/// refusal here. HA deleteByQuery has no standard replicas to delete first.
 pub(super) async fn delete_documents_durable_task_aware(
     state: &Arc<AppState>,
     index_name: &str,
@@ -650,7 +670,10 @@ pub async fn put_object(
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant(&index_name)?;
+    state.manager.create_tenant_with_cause(
+        &index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )?;
     check_record_size(&body)?;
 
     body.remove("objectID");
@@ -795,6 +818,9 @@ pub async fn get_objects(
             Ok(None) => {
                 results.push(serde_json::Value::Null);
             }
+            Err(error @ FlapjackError::IndexPaused(_)) if state.manager.ha_log().is_some() => {
+                return Err(error);
+            }
             Err(_) => {
                 results.push(serde_json::Value::Null);
             }
@@ -897,21 +923,15 @@ pub async fn delete_by_query(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
+    // Replicas first: the primary keeps the matching records until every
+    // replica has deleted them, so a repeat's search on the primary still
+    // finds what a replica may hold.
+    sync_delete_documents_to_standard_replicas(&state, &index_name, &all_ids).await?;
     let delete_task =
         match delete_documents_durable_task_aware(&state, &index_name, all_ids.clone()).await {
             Ok(task) => task,
             Err(err) => return Ok(err.into_response()),
         };
-    if let Err(err) = sync_delete_documents_to_standard_replicas_task_aware(
-        &state,
-        &index_name,
-        &all_ids,
-        delete_task.numeric_id,
-    )
-    .await
-    {
-        return Ok(err.into_response());
-    }
     batch::trigger_replication(&state, &index_name, pre_seq, false);
 
     // Increment usage counter: N documents deleted by query
@@ -991,7 +1011,10 @@ pub async fn add_record_auto_id(
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant(&index_name)?;
+    state.manager.create_tenant_with_cause(
+        &index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )?;
     check_record_size(&body)?;
 
     let explicit_id = body
@@ -1086,14 +1109,16 @@ pub async fn partial_update_object(
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant(&index_name)?;
+    state.manager.create_tenant_with_cause(
+        &index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )?;
 
     let create_if_not_exists = params.create_if_not_exists.unwrap_or(true);
     let existing = state.manager.get_document(&index_name, &object_id)?;
     if existing.is_none() && !create_if_not_exists {
         return Err(FlapjackError::ObjectNotFound);
     }
-    let had_existing = existing.is_some();
     let document = merge_partial_update(existing, &object_id, &body, create_if_not_exists)?;
     if let Some(document) = &document {
         check_merged_record_size(document)?;
@@ -1125,31 +1150,8 @@ pub async fn partial_update_object(
         })
         .into_response());
     }
-    let delete_ids = vec![object_id.clone()];
-
-    if had_existing {
-        let delete_task = match delete_documents_durable_task_aware(
-            &state,
-            &index_name,
-            delete_ids.clone(),
-        )
-        .await
-        {
-            Ok(task) => task,
-            Err(err) => return Ok(err.into_response()),
-        };
-        if let Err(err) = sync_delete_documents_to_standard_replicas_task_aware(
-            &state,
-            &index_name,
-            &delete_ids,
-            delete_task.numeric_id,
-        )
-        .await
-        {
-            return Ok(err.into_response());
-        }
-    }
-
+    // The upsert alone replaces the record: no delete step, so a request that
+    // ends between steps never leaves a copy without the record.
     if let Some(doc) = document {
         state
             .manager

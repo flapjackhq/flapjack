@@ -34,7 +34,14 @@ mod retirement;
 mod roles;
 mod runtime;
 pub use retirement::{begin_snapshot_upload, finish_snapshot_upload, HaSnapshotLifetime};
+mod pipeline;
+#[cfg(test)]
+#[path = "ha_log/pipeline_tests.rs"]
+mod pipeline_tests;
 mod snapshot_capture;
+pub(crate) use pipeline::pipeline_from_env;
+pub(crate) use pipeline::validate_user_provided_embedders;
+pub use pipeline::validate_user_provided_settings;
 mod snapshot_policy;
 pub use snapshot_capture::{SnapshotCapture, SnapshotMetrics};
 pub mod task_numbers;
@@ -55,6 +62,10 @@ fn invalid(message: impl Into<String>) -> FlapjackError {
     FlapjackError::S3(format!("HA log: {}", message.into()))
 }
 
+fn storage_error(message: impl std::fmt::Display) -> FlapjackError {
+    FlapjackError::HaStorageUnavailable(format!("HA log: {message}"))
+}
+
 pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -67,12 +78,16 @@ pub struct HaLogConfig {
     pub ack_timeout: Duration,
     pub io_timeout: Duration,
     pub snapshot_timeout: Duration,
+    pipeline: bool,
     snapshot_policy: snapshot_policy::Policy,
     delete_by_query_max_matches: usize,
     pool: Arc<std::sync::OnceLock<s3::Bucket>>,
     pub poll_interval: Duration,
     traffic: Arc<traffic::Traffic>,
     startup_registry: Option<registry::Registry>,
+    // Transient restore outcomes, consumed into the existing generation hold.
+    // Never create a live tenant or a second durable hold owner for a refused image.
+    startup_holds: BTreeMap<String, String>,
     attempt_root: Option<PathBuf>,
 }
 
@@ -131,12 +146,14 @@ impl HaLogConfig {
             ack_timeout: duration("FLAPJACK_HA_ACK_TIMEOUT_MS", 10_000)?,
             io_timeout: duration("FLAPJACK_HA_IO_TIMEOUT_MS", 3_000)?,
             snapshot_timeout: duration("FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS", 1_800_000)?,
+            pipeline: pipeline_from_env()?,
             snapshot_policy: snapshot_policy::Policy::from_env()?,
             delete_by_query_max_matches,
             pool: Arc::new(std::sync::OnceLock::new()),
             poll_interval: duration("FLAPJACK_HA_POLL_INTERVAL_MS", 2_000)?,
             traffic: Arc::new(traffic::Traffic::default()),
             startup_registry: None,
+            startup_holds: BTreeMap::new(),
             attempt_root: None,
         }))
     }
@@ -148,12 +165,12 @@ impl HaLogConfig {
             // separately below. Clones share sockets, never credential state.
             let bucket = s3::Bucket::new(
                 &self.s3.bucket_name,
-                self.s3.region()?,
-                s3::creds::Credentials::anonymous().map_err(|e| invalid(e.to_string()))?,
+                self.s3.region().map_err(storage_error)?,
+                s3::creds::Credentials::anonymous().map_err(storage_error)?,
             )
-            .map_err(|e| invalid(e.to_string()))?
+            .map_err(storage_error)?
             .with_request_timeout(self.snapshot_timeout)
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(storage_error)?;
             let bucket = if self.s3.endpoint.is_some() {
                 bucket.with_path_style()
             } else {
@@ -162,9 +179,7 @@ impl HaLogConfig {
             let _ = self.pool.set(*bucket);
         }
         let mut bucket = self.pool.get().unwrap().clone();
-        bucket.set_credentials(
-            s3::creds::Credentials::default().map_err(|e| invalid(e.to_string()))?,
-        );
+        bucket.set_credentials(s3::creds::Credentials::default().map_err(storage_error)?);
         Ok(bucket)
     }
 
@@ -181,23 +196,23 @@ impl HaLogConfig {
         let scoped = self.scoped_key(key);
         let request = ReqwestRequest::new(&bucket, &scoped, Command::GetObject)
             .await
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(storage_error)?;
         tokio::time::timeout(self.transfer_timeout(key), async {
             self.traffic.get.fetch_add(1, Ordering::Relaxed);
             let response = request
                 .response()
                 .await
-                .map_err(|error| invalid(format!("GET: {error}")))?;
+                .map_err(|error| storage_error(format!("GET: {error}")))?;
             let status = response.status().as_u16();
             let bytes = self.measured_body(response).await?;
             match status {
                 200 => Ok(Some(bytes)),
                 404 => Ok(None),
-                status => Err(invalid(format!("GET HTTP {status}"))),
+                status => Err(storage_error(format!("GET HTTP {status}"))),
             }
         })
         .await
-        .map_err(|_| invalid("GET deadline"))?
+        .map_err(|_| storage_error("GET deadline"))?
     }
 
     pub async fn create(&self, key: &str, bytes: &[u8]) -> Result<()> {
@@ -216,7 +231,7 @@ impl HaLogConfig {
                 http::header::HeaderName::from_static(name),
                 value
                     .parse()
-                    .map_err(|e: http::header::InvalidHeaderValue| invalid(e.to_string()))?,
+                    .map_err(|e: http::header::InvalidHeaderValue| storage_error(e.to_string()))?,
             );
         }
         // The high-level builder calls response_data(), which automatically
@@ -237,7 +252,7 @@ impl HaLogConfig {
             },
         )
         .await
-        .map_err(|e| invalid(e.to_string()))?;
+        .map_err(|e| storage_error(e.to_string()))?;
         let response = tokio::time::timeout(self.transfer_timeout(key), async {
             self.traffic.put.fetch_add(1, Ordering::Relaxed);
             self.traffic
@@ -263,13 +278,17 @@ impl HaLogConfig {
             Ok::<_, s3::error::S3Error>(status)
         })
         .await
-        .map_err(|_| invalid("PUT deadline"))?
-        .map_err(|e| invalid(format!("PUT: {e}")))?;
+        .map_err(|_| storage_error("PUT deadline"))?
+        .map_err(|e| storage_error(format!("PUT: {e}")))?;
         if matches!(response.as_u16(), 200 | 412) {
             self.finish_log_upload(barrier.as_deref())?;
         }
         if response.as_u16() != 200 {
-            return Err(invalid(format!("conditional PUT HTTP {}", response)));
+            return Err(if response == 412 {
+                invalid("conditional PUT HTTP 412")
+            } else {
+                storage_error(format!("conditional PUT HTTP {response}"))
+            });
         }
         Ok(())
     }
@@ -303,14 +322,14 @@ impl HaLogConfig {
             http::header::CONTENT_LENGTH,
             size.to_string()
                 .parse()
-                .map_err(|e| invalid(format!("file size: {e}")))?,
+                .map_err(|e| storage_error(format!("file size: {e}")))?,
         );
         for (name, value) in crate::index::s3::upload_encryption_headers()? {
             headers.insert(
                 http::header::HeaderName::from_static(name),
                 value
                     .parse()
-                    .map_err(|e| invalid(format!("encryption header: {e}")))?,
+                    .map_err(|e| storage_error(format!("encryption header: {e}")))?,
             );
         }
         // Presigning supports a file body without constructing a fake in-memory
@@ -323,7 +342,7 @@ impl HaLogConfig {
                 None,
             )
             .await
-            .map_err(|_| invalid("file PUT signing failed"))?;
+            .map_err(|_| storage_error("file PUT signing failed"))?;
         let file = std::fs::File::open(path)?;
         let stream = futures::stream::try_unfold(file, |mut file| async move {
             use std::io::Read;
@@ -348,16 +367,20 @@ impl HaLogConfig {
                 .body(reqwest::Body::wrap_stream(stream))
                 .send()
                 .await
-                .map_err(|e| invalid(format!("file PUT: {}", e.without_url())))?;
+                .map_err(|e| storage_error(format!("file PUT: {}", e.without_url())))?;
             let status = response.status();
             self.measured_body(response).await?;
             if status.as_u16() != 200 {
-                return Err(invalid(format!("conditional file PUT HTTP {status}")));
+                return Err(if status == 412 {
+                    invalid("conditional file PUT HTTP 412")
+                } else {
+                    storage_error(format!("conditional file PUT HTTP {status}"))
+                });
             }
             Ok(())
         })
         .await
-        .map_err(|_| invalid("snapshot file PUT deadline"))?
+        .map_err(|_| storage_error("snapshot file PUT deadline"))?
     }
 
     pub async fn download_file(&self, key: &str, path: &Path) -> Result<u64> {
@@ -387,25 +410,30 @@ impl HaLogConfig {
         let scoped_key = self.scoped_key(key);
         let request = ReqwestRequest::new(&bucket, &scoped_key, Command::GetObject)
             .await
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(|e| storage_error(e.to_string()))?;
         tokio::time::timeout(self.snapshot_timeout, async {
             self.traffic.get.fetch_add(1, Ordering::Relaxed);
             let response = request
                 .response()
                 .await
-                .map_err(|e| invalid(format!("file GET: {e}")))?;
+                .map_err(|e| storage_error(format!("file GET: {e}")))?;
             if response.status().as_u16() != 200 {
                 let status = response.status();
                 self.measured_body(response).await?;
-                return Err(invalid(format!("snapshot file GET HTTP {status}")));
+                let message = format!("snapshot file GET HTTP {status}");
+                return Err(if status == 404 {
+                    invalid(message)
+                } else {
+                    storage_error(message)
+                });
             }
             let mut stream = response.bytes_stream();
             let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
             let mut total = 0u64;
             let mut digest = hash.then(Sha256::new);
             while let Some(chunk) = stream.next().await {
-                let chunk =
-                    chunk.map_err(|e| invalid(format!("file GET body: {}", e.without_url())))?;
+                let chunk = chunk
+                    .map_err(|e| storage_error(format!("file GET body: {}", e.without_url())))?;
                 total += chunk.len() as u64;
                 self.traffic
                     .received
@@ -420,7 +448,7 @@ impl HaLogConfig {
             Ok((total, digest.map(|digest| hex::encode(digest.finalize()))))
         })
         .await
-        .map_err(|_| invalid("snapshot file GET deadline"))?
+        .map_err(|_| storage_error("snapshot file GET deadline"))?
     }
 
     pub async fn snapshot_notes(&self, identity: &str) -> Result<Vec<String>> {
@@ -768,7 +796,9 @@ struct IndexUpload {
     snapshot_lifetime: Arc<tokio::sync::RwLock<()>>,
     snapshot_capture: Arc<Mutex<()>>,
     snapshot_failures: std::sync::Mutex<snapshot_capture::SnapshotFailures>,
-    last_confirmed: std::sync::Mutex<snapshot_capture::ConfirmedPosition>,
+    last_confirmed:
+        std::sync::Mutex<std::collections::VecDeque<snapshot_capture::ConfirmedPosition>>,
+    applied: AtomicU64,
 }
 
 pub struct HaLog {
@@ -1367,7 +1397,7 @@ pub(crate) mod tests {
             .mount(server).await;
     }
 
-    async fn mock_persistent_log(server: &MockServer) {
+    pub(super) async fn mock_persistent_log(server: &MockServer) {
         let objects = Arc::new(std::sync::Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         Mock::given(wiremock::matchers::any()).respond_with(move |request: &wiremock::Request| {
             let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
@@ -1505,11 +1535,40 @@ pub(crate) mod tests {
         .unwrap();
         let mut cfg = config(&server.uri());
         cfg.io_timeout = Duration::from_secs(2);
+        cfg.identities
+            .insert("healthy".into(), "unique-healthy".into());
+        cfg.ack_timeout = Duration::from_secs(5);
+        manager.create_tenant("healthy").unwrap();
+        manager.enable_ha_log(cfg).await.unwrap();
+        let log = manager.ha_log().unwrap();
+        let state = log.status("docs").await.unwrap();
+        assert_eq!(state["state"], "needs_rebuild");
+        assert_eq!(state["writable"], false);
         assert!(
-            manager.enable_ha_log(cfg).await.is_err(),
+            state["end_confirmed_at_ms"].is_null(),
             "follower published End below its committed state"
         );
+        assert!(log.admit("docs").is_err());
         assert!(root.path().join(".ha-rebuild-docs.json").exists());
+        assert!(log.promote(&manager, "healthy", 1).await.unwrap());
+        manager
+            .add_documents_durable(
+                "healthy",
+                vec![Document::from_json(
+                    &serde_json::json!({"objectID":"kept", "marker":"healthy"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .get_document("healthy", "kept")
+                .unwrap()
+                .unwrap()
+                .to_json()["marker"],
+            "healthy"
+        );
         manager.graceful_shutdown().await;
     }
 
@@ -1697,12 +1756,14 @@ pub(crate) mod tests {
             ack_timeout: Duration::from_millis(100),
             io_timeout: Duration::from_millis(50),
             snapshot_timeout: Duration::from_secs(2),
+            pipeline: false,
             snapshot_policy: snapshot_policy::Policy::default(),
             delete_by_query_max_matches: 100_000,
             pool: Arc::new(std::sync::OnceLock::new()),
             poll_interval: Duration::from_secs(2),
             traffic: Arc::new(traffic::Traffic::default()),
             startup_registry: None,
+            startup_holds: BTreeMap::new(),
             attempt_root: None,
         }
     }
@@ -2548,6 +2609,7 @@ pub(crate) mod tests {
             snapshot_capture: Arc::new(Mutex::new(())),
             snapshot_failures: Default::default(),
             last_confirmed: Default::default(),
+            applied: AtomicU64::new(0),
         }
     }
 
@@ -2856,9 +2918,17 @@ pub(crate) mod tests {
             .await
             .save(&tmp.path().join("docs").join(STATE_FILE))
             .unwrap();
+        let state_file = tmp.path().join("docs").join(STATE_FILE);
+        let original = std::fs::read(&state_file).unwrap();
         cfg.prefix = "another-prefix".into();
-        assert!(HaLog::start(&manager, cfg).await.is_err());
+        let log = HaLog::start(&manager, cfg).await.unwrap();
+        let state = log.status("docs").await.unwrap();
+        assert_eq!(state["state"], "needs_rebuild");
+        assert_eq!(state["writable"], false);
+        assert!(log.admit("docs").is_err());
+        assert_eq!(std::fs::read(&state_file).unwrap(), original);
         assert!(server.received_requests().await.unwrap().is_empty());
+        manager.graceful_shutdown().await;
     }
 
     #[tokio::test]
@@ -3387,6 +3457,7 @@ pub(crate) mod tests {
     fn review_bounded_reader_always_sends_one_oversized_row() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("docs");
+        std::fs::create_dir(&path).unwrap();
         let oplog =
             crate::index::oplog::OpLog::open(&path.join("oplog"), "docs", "writer").unwrap();
         oplog
@@ -4019,20 +4090,31 @@ pub(crate) mod tests {
         assert!(next.get_document("docs", "future").unwrap().is_some());
         next.graceful_shutdown().await;
     }
-    async fn capture_writer_fixture(root: &Path) -> (MockServer, Arc<IndexManager>, Arc<HaLog>) {
+    pub(crate) async fn capture_writer_fixture(
+        root: &Path,
+    ) -> (MockServer, Arc<IndexManager>, Arc<HaLog>) {
+        capture_named_writer_fixture(root, "docs").await
+    }
+
+    pub(crate) async fn capture_named_writer_fixture(
+        root: &Path,
+        tenant: &str,
+    ) -> (MockServer, Arc<IndexManager>, Arc<HaLog>) {
         let server = MockServer::start().await;
         mock_persistent_log(&server).await;
         let manager = IndexManager::new(root);
-        manager.create_tenant("docs").unwrap();
+        manager.create_tenant(tenant).unwrap();
         let mut cfg = config(&server.uri());
+        cfg.identities = BTreeMap::from([(tenant.into(), "unique-docs".into())]);
         cfg.io_timeout = Duration::from_secs(2);
         cfg.ack_timeout = Duration::from_secs(5);
+        cfg.pipeline = pipeline_from_env().unwrap();
         manager.enable_ha_log(cfg).await.unwrap();
         let log = Arc::clone(manager.ha_log().unwrap());
-        assert!(log.promote(&manager, "docs", 1).await.unwrap());
+        assert!(log.promote(&manager, tenant, 1).await.unwrap());
         manager
             .add_documents_durable(
-                "docs",
+                tenant,
                 vec![
                     Document::from_json(&serde_json::json!({"objectID":"seed","marker":"kept"}))
                         .unwrap(),
@@ -4171,6 +4253,13 @@ pub(crate) mod tests {
         manager.graceful_shutdown().await;
     }
 
+    async fn reset_pending_snapshot_fixture_to_empty_position(context: &HaIndexContext) {
+        let mut journal = context.upload.journal.lock().await;
+        journal.cursor = Cursor::default();
+        journal.leadership = Leadership::default();
+        context.upload.record_confirmed(&journal);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn snapshot_capture_staging_panic_releases_every_guard_and_stage() {
@@ -4180,6 +4269,7 @@ pub(crate) mod tests {
         let cfg = config("http://127.0.0.1:9");
         let log = membership_log(cfg.clone(), Arc::new(pending_upload(&cfg)));
         let context = log.index_context("docs").unwrap();
+        reset_pending_snapshot_fixture_to_empty_position(&context).await;
         let _hook = crate::index::snapshot::set_ha_copy_hook_for_test(
             root.path().join("docs"),
             Arc::new(|| panic!("deliberate staging panic")),
@@ -4302,6 +4392,9 @@ pub(crate) mod tests {
         assert!(Arc::clone(&upload.apply_gate).try_lock_owned().is_ok());
         assert!(!manager.get_oplog("docs").unwrap().recovery_required());
         drop(journal);
+        // The 25 ms budget forces the held-journal failure above; the healthy
+        // retry proves cleanup under the normal configured capture budget.
+        drop(_restore);
         drop(
             log.capture_snapshot_context(&manager, &context, &mut metrics)
                 .await
@@ -4320,6 +4413,7 @@ pub(crate) mod tests {
         let cfg = config("http://127.0.0.1:9");
         let log = membership_log(cfg.clone(), Arc::new(pending_upload(&cfg)));
         let context = log.index_context("docs").unwrap();
+        reset_pending_snapshot_fixture_to_empty_position(&context).await;
         let vectors = root.path().join("docs/vectors");
         std::fs::create_dir(&vectors).unwrap();
         let sparse = vectors.join("index.usearch");
@@ -4358,6 +4452,7 @@ pub(crate) mod tests {
         let upload = Arc::new(pending_upload(&cfg));
         let log = membership_log(cfg, upload);
         let context = log.index_context("docs").unwrap();
+        reset_pending_snapshot_fixture_to_empty_position(&context).await;
         let oplog = manager.get_or_create_oplog_result("docs").unwrap();
         let held = oplog.acquire_snapshot().await.unwrap();
         let mut task = {

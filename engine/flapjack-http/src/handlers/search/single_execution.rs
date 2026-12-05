@@ -239,6 +239,8 @@ fn search_single_sync(
     let _record_snapshot = snapshot_lock
         .as_ref()
         .map(|lock| {
+            #[cfg(any(test, feature = "fault-injection"))]
+            record_query_wait_checkpoint(lock)?;
             lock.read()
                 .map_err(|_| FlapjackError::Io("HA record snapshot lock poisoned".into()))
         })
@@ -274,8 +276,8 @@ fn search_single_sync(
         secured_hits_per_page_cap,
     })?;
 
-    let ((fallback_message, transform_outputs), search_elapsed) =
-        measure_search_phase(start, |search_phase_witness| {
+    let (search_phase_result, search_elapsed) =
+        measure_search_phase(start, |search_phase_witness| -> Result<_, FlapjackError> {
             let fallback_message = apply_hybrid_fusion(
                 &HybridFusionContext {
                     state: &state,
@@ -290,7 +292,7 @@ fn search_single_sync(
                     pagination_limited_exceeded: params.pagination_limited_exceeded,
                 },
                 &mut result,
-            );
+            )?;
 
             let transform_outputs = apply_reranking_and_transforms(
                 &mut result,
@@ -305,8 +307,9 @@ fn search_single_sync(
                 },
             );
 
-            (fallback_message, transform_outputs)
+            Ok((fallback_message, transform_outputs))
         });
+    let (fallback_message, transform_outputs) = search_phase_result?;
 
     let applied_relevancy_strictness = Some(params.effective_relevancy_strictness);
     let is_virtual_replica_search = resolve_search_target(&state, &effective_index)
@@ -333,6 +336,20 @@ fn search_single_sync(
             is_virtual_replica_search,
         },
     )
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn record_query_wait_checkpoint(lock: &std::sync::RwLock<()>) -> Result<(), FlapjackError> {
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_QUERY_RECORD_SNAPSHOT_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    if path.with_extension("armed").exists()
+        && matches!(lock.try_read(), Err(std::sync::TryLockError::WouldBlock))
+    {
+        std::fs::write(path.with_extension("waiting"), b"record snapshot blocked")?;
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "fault-injection"))]

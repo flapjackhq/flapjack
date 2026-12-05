@@ -15,6 +15,10 @@ mod finalization;
 #[cfg(feature = "s3-snapshots")]
 mod ha_metadata;
 #[cfg(feature = "s3-snapshots")]
+mod ha_pipeline;
+#[cfg(feature = "s3-snapshots")]
+mod ha_publication;
+#[cfg(feature = "s3-snapshots")]
 pub(crate) mod ha_replace;
 #[cfg(feature = "s3-snapshots")]
 pub(crate) mod ha_rows;
@@ -36,7 +40,7 @@ pub(crate) use compensation::{
 };
 #[cfg(test)]
 pub(crate) use finalization::fail_finalization_sequence_for_test;
-#[cfg(feature = "fault-injection")]
+#[cfg(any(test, feature = "fault-injection"))]
 pub(crate) use finalization::set_before_tantivy_commit_hook_for_test;
 pub(crate) use finalization::PERSISTED_VECTORS_DIR;
 #[cfg(any(test, feature = "fault-injection"))]
@@ -44,6 +48,8 @@ pub(crate) use finalization::{
     fail_next_commit_for_test, fail_next_finalization_for_test, finalization_fault_is_armed,
     inject_finalization_fault, FinalizationFaultPoint,
 };
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+pub(crate) use writer_lifecycle::set_tenant_writer_close_hook_for_test;
 #[cfg(test)]
 pub(crate) use writer_lifecycle::set_writer_close_hook_for_test;
 pub(crate) use writer_lifecycle::WriteTaskHandle;
@@ -745,6 +751,13 @@ pub(crate) struct VectorWriteContext {
 }
 
 impl VectorWriteContext {
+    /// A held HA worker cannot publish its possibly partial in-memory effect.
+    /// Keep persisted files intact: retained rows own recovery of their contents.
+    #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
+    fn evict_ha_cache(&self, tenant: &str) {
+        self.vector_indices.remove(tenant);
+    }
+
     #[cfg(feature = "vector-search")]
     pub fn new(
         vector_indices: Arc<
@@ -904,6 +917,19 @@ impl WriteQueueCancellation {
     fn is_cancelled(&self) -> bool {
         *self.sender.borrow()
     }
+
+    #[cfg(feature = "s3-snapshots")]
+    async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
+        loop {
+            if *receiver.borrow_and_update() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -914,6 +940,8 @@ pub(crate) struct WriteQueueWorkerCompletion {
 struct WriteQueueWorkerCompletionInner {
     result: Mutex<Option<crate::error::Result<()>>>,
     ready: Condvar,
+    #[cfg(feature = "s3-snapshots")]
+    ha_pipeline_closed: Mutex<Option<uuid::Uuid>>,
 }
 
 struct WriteQueueWorkerCompletionReporter {
@@ -928,8 +956,20 @@ impl WriteQueueWorkerCompletion {
             inner: Arc::new(WriteQueueWorkerCompletionInner {
                 result: Mutex::new(None),
                 ready: Condvar::new(),
+                #[cfg(feature = "s3-snapshots")]
+                ha_pipeline_closed: Mutex::new(None),
             }),
         }
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    fn mark_ha_pipeline_closed(&self, generation: uuid::Uuid) {
+        *self.inner.ha_pipeline_closed.lock().unwrap() = Some(generation);
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(super) fn closed_ha_pipeline_generation(&self) -> Option<uuid::Uuid> {
+        *self.inner.ha_pipeline_closed.lock().unwrap()
     }
 
     fn complete(&self, result: crate::error::Result<()>) {
@@ -1212,6 +1252,7 @@ fn spawn_dedicated_write_worker(
                 cancellation,
                 cancellation_rx,
                 tenant_metrics,
+                thread_completion.clone(),
             );
             completion_reporter.report(result.clone());
             let _ = result_tx.send(result);
@@ -1237,6 +1278,7 @@ fn run_dedicated_write_worker_runtime(
     cancellation: WriteQueueCancellation,
     cancellation_rx: watch::Receiver<bool>,
     tenant_metrics: writer_lifecycle::WriteQueueTenantMetrics,
+    completion: WriteQueueWorkerCompletion,
 ) -> crate::error::Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1250,7 +1292,15 @@ fn run_dedicated_write_worker_runtime(
             // Tokio is local to this dedicated writer thread. Blocking Tantivy
             // commit work no longer runs on the shared server runtime.
             let _tenant_metrics = tenant_metrics;
-            process_writes(ctx, rx, cancellation, cancellation_rx, Vec::new()).await
+            process_writes(
+                ctx,
+                rx,
+                cancellation,
+                cancellation_rx,
+                Vec::new(),
+                completion,
+            )
+            .await
         })
 }
 
@@ -1458,17 +1508,18 @@ async fn flush_pending_batch(
         return Ok(());
     }
     let result = {
-        let active_writer = match writer_lifecycle::writer_for_queue(ctx, writer).await {
-            Ok(active_writer) => active_writer,
-            Err(error) => {
-                let pending_task_ids = pending
-                    .iter()
-                    .map(|op| op.task_id.clone())
-                    .collect::<Vec<_>>();
-                finalization::mark_tasks_failed(&ctx.tasks, &pending_task_ids, &error);
-                return Err(error);
-            }
-        };
+        let active_writer =
+            match writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await {
+                Ok(active_writer) => active_writer,
+                Err(error) => {
+                    let pending_task_ids = pending
+                        .iter()
+                        .map(|op| op.task_id.clone())
+                        .collect::<Vec<_>>();
+                    finalization::mark_tasks_failed(&ctx.tasks, &pending_task_ids, &error);
+                    return Err(error);
+                }
+            };
         commit_batch(ctx, pending, active_writer).await
     };
     let result = match result {
@@ -1484,6 +1535,16 @@ async fn flush_pending_batch(
             )
         }
         Err(error) => {
+            #[cfg(feature = "s3-snapshots")]
+            if finalization::ha_vector_save_failure(&error)
+                && ctx
+                    .oplog
+                    .as_ref()
+                    .is_some_and(|oplog| oplog.ha_index_context().is_some())
+            {
+                // The outer worker certifies the captured native writer close.
+                return Err(error);
+            }
             if let Err(close_error) =
                 writer_lifecycle::close_writer_after_commit_failure(ctx, writer)
             {
@@ -1511,27 +1572,69 @@ async fn flush_pending_batch(
 /// Returns an error if writer acquisition or batch commit fails.
 async fn process_writes(
     ctx: WriteQueueContext,
+    rx: mpsc::Receiver<WriteOp>,
+    cancellation: WriteQueueCancellation,
+    cancellation_rx: watch::Receiver<bool>,
+    replay_records: Vec<WriteAdmissionRecord>,
+    _completion: WriteQueueWorkerCompletion,
+) -> crate::error::Result<()> {
+    let mut writer = None;
+    let result = process_writes_inner(
+        &ctx,
+        rx,
+        cancellation,
+        cancellation_rx,
+        replay_records,
+        _completion.clone(),
+        &mut writer,
+    )
+    .await;
+    #[cfg(feature = "s3-snapshots")]
+    if let Err(error) = &result {
+        if finalization::ha_vector_save_failure(error) {
+            if let Some(context) = ctx
+                .oplog
+                .as_ref()
+                .and_then(|oplog| oplog.ha_index_context())
+            {
+                // Only an actual owned writer and a successful merge-quiescent
+                // close prove that a failed one-stage worker can be removed.
+                if writer.is_some() {
+                    match writer_lifecycle::close_writer_after_commit_failure(&ctx, &mut writer) {
+                        Ok(()) => _completion.mark_ha_pipeline_closed(context.generation()),
+                        Err(close_error) => return Err(close_error),
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+async fn process_writes_inner(
+    ctx: &WriteQueueContext,
     mut rx: mpsc::Receiver<WriteOp>,
     cancellation: WriteQueueCancellation,
     mut cancellation_rx: watch::Receiver<bool>,
     replay_records: Vec<WriteAdmissionRecord>,
+    _completion: WriteQueueWorkerCompletion,
+    writer: &mut Option<crate::index::ManagedIndexWriter>,
 ) -> crate::error::Result<()> {
     let phase_start = Instant::now();
     let tenant_id = &ctx.tenant_id;
-    let resolved_batch_size = resolved_write_queue_batch_size(&ctx);
+    let resolved_batch_size = resolved_write_queue_batch_size(ctx);
     log_write_queue_start(tenant_id, resolved_batch_size);
     apply_write_queue_start_delay(tenant_id).await;
     #[cfg(test)]
-    wait_for_test_worker_start_gate(&ctx);
+    wait_for_test_worker_start_gate(ctx);
     let mut pending = Vec::new();
     // The writer slot starts empty so queues that never receive writes do not
     // consume memory budget. Active commits reuse one writer while uncontended;
     // safe post-commit boundaries yield its global slot to a real waiter.
-    let mut writer = None;
     let mut deadline = reset_write_queue_deadline();
     replay_and_flush_admitted_writes(
-        &ctx,
-        &mut writer,
+        ctx,
+        writer,
         &mut pending,
         replay_records,
         resolved_batch_size,
@@ -1544,9 +1647,30 @@ async fn process_writes(
         log_write_queue_state(tenant_id, pending.len(), deadline);
         match next_write_queue_event(deadline, &mut rx, &mut cancellation_rx).await {
             WriteQueueEvent::Received(op) => {
+                #[cfg(feature = "s3-snapshots")]
+                if let Some(context) = ctx
+                    .oplog
+                    .as_ref()
+                    .and_then(|oplog| oplog.ha_pipeline_context())
+                {
+                    // Registration can bind an already-open ordinary queue.
+                    // Complete its preceding work and transfer writer ownership once.
+                    flush_pending_batch(ctx, writer, &mut pending, &cancellation).await?;
+                    writer_lifecycle::close_startup_replay_writer(ctx, writer)?;
+                    return ha_pipeline::run(
+                        (*ctx).clone(),
+                        rx,
+                        op,
+                        cancellation,
+                        cancellation_rx,
+                        context,
+                        _completion,
+                    )
+                    .await;
+                }
                 if handle_received_write_op(
-                    &ctx,
-                    &mut writer,
+                    ctx,
+                    writer,
                     &mut pending,
                     op,
                     resolved_batch_size,
@@ -1560,22 +1684,23 @@ async fn process_writes(
             }
             WriteQueueEvent::ChannelClosed => {
                 writer_lifecycle::drain_writer_on_channel_close(
-                    &ctx,
-                    &mut writer,
+                    ctx,
+                    writer,
                     &mut pending,
                     &cancellation,
+                    &_completion,
                 )
                 .await?;
                 break;
             }
             WriteQueueEvent::Cancelled => {
-                writer_lifecycle::close_writer_after_cancellation(&ctx, &mut writer)?;
+                writer_lifecycle::close_writer_after_cancellation(ctx, writer)?;
                 break;
             }
             WriteQueueEvent::DeadlineElapsed => {
                 deadline = handle_write_queue_timeout(
-                    &ctx,
-                    &mut writer,
+                    ctx,
+                    writer,
                     &mut pending,
                     &mut writer_idle_since,
                     &cancellation,
@@ -1742,7 +1867,8 @@ async fn handle_received_write_op(
     if let Some(WriteAction::RebuildFacets(settings)) = op.actions.first() {
         let result = async {
             flush_pending_batch(ctx, writer, pending, cancellation).await?;
-            let active_writer = writer_lifecycle::writer_for_queue(ctx, writer).await?;
+            let active_writer =
+                writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await?;
             let result = rebuild_facets(
                 ctx,
                 active_writer,
@@ -1776,7 +1902,7 @@ async fn handle_received_write_op(
 
     if is_compact {
         flush_pending_batch(ctx, writer, pending, cancellation).await?;
-        let writer = writer_lifecycle::writer_for_queue(ctx, writer).await?;
+        let writer = writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await?;
         // Compact reuses the tenant worker writer so background merge
         // ownership stays single-source instead of racing a second writer.
         finalization::compact_segments(&ctx.index, &ctx.tasks, &op.task_id, writer, tenant_id)?;
@@ -2063,13 +2189,31 @@ async fn commit_batch_inner(
             ));
         }
     };
-    publish_committed_batch(
+    let publication = publish_committed_batch(
         &finalization_context,
         finalization_permit.as_ref(),
         &prepared_batch.operations,
         build_secs,
         &batch_task_ids,
-    )?;
+    );
+    #[cfg(feature = "s3-snapshots")]
+    if let Err(error) = &publication {
+        if finalization::ha_vector_save_failure(error) {
+            if let Some(context) = ctx
+                .oplog
+                .as_ref()
+                .and_then(|oplog| oplog.ha_index_context())
+            {
+                // The queue's captured Arc owns this failure, including replay
+                // tasks with no client admission generation. Never look up a
+                // replacement registration to hold it for an old worker's error.
+                context.fail_pipeline(error);
+                #[cfg(feature = "vector-search")]
+                ctx.vector_ctx.evict_ha_cache(&ctx.tenant_id);
+            }
+        }
+    }
+    publication?;
     if let Some(permit) = &mut finalization_permit {
         permit.mark_safe();
     }
@@ -2128,7 +2272,9 @@ fn publish_committed_batch(
         prepared_ops,
         build_secs,
     ) {
-        finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
+        if !finalization::ha_vector_save_failure(&error) {
+            finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
+        }
         return Err(error);
     }
     if let Err(error) = context.admission_store.remove_tasks(

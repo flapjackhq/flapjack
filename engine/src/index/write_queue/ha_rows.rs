@@ -103,6 +103,7 @@ pub(crate) struct ApplyRowsContext<'a> {
     pub(crate) tenant: &'a str,
     pub(crate) path: &'a Path,
     pub(crate) settings: Option<&'a IndexSettings>,
+    pub(crate) ha_context: Option<&'a crate::index::ha_log::HaIndexContext>,
 }
 
 #[cfg(feature = "vector-search")]
@@ -131,18 +132,36 @@ pub(crate) fn apply_rows(
 ) -> Result<()> {
     let id_field = context.index.inner().schema().get_field("_id")?;
     #[cfg(feature = "vector-search")]
-    let mut vectors = if rows.iter().any(|r| {
-        matches!(
-            r.op_type.as_str(),
-            "clear" | "clear_index" | "replace_commit"
-        )
-    }) {
-        // A reset supersedes the stored vector baseline; do not require a
-        // discarded old file to be readable before reconstructing replacement.
+    let unchanged_vectors = rows.iter().all(|row| {
+        row.op_type == "upsert"
+            && row.payload["body"]
+                .get("_vectors")
+                .and_then(serde_json::Value::as_object)
+                .is_none_or(|vectors| vectors.is_empty())
+    }) && (context.manager.has_loaded_vector_index(context.tenant)
+        || !context.path.join(PERSISTED_VECTORS_DIR).exists());
+    #[cfg(feature = "vector-search")]
+    let mut vectors = if unchanged_vectors
+        || rows.iter().any(|r| {
+            matches!(
+                r.op_type.as_str(),
+                "clear" | "clear_index" | "replace_commit"
+            )
+        }) {
+        // Warm plain upserts leave files and the published cache untouched.
+        // Cold recovery still initializes persisted vectors once. A reset
+        // supersedes the baseline without reading discarded old files.
         None
     } else {
         load_vectors(context.path)?
     };
+    #[cfg(feature = "vector-search")]
+    let mut vectors_modified = rows.iter().any(|r| {
+        matches!(
+            r.op_type.as_str(),
+            "clear" | "clear_index" | "replace_commit"
+        )
+    });
     for row in rows {
         match row.op_type.as_str() {
             "upsert" | "delete" => {
@@ -164,6 +183,7 @@ pub(crate) fn apply_rows(
                         if let Some(index) = vectors.as_mut() {
                             if index.get(id).map_err(vector_error)?.is_some() {
                                 index.remove(id).map_err(vector_error)?;
+                                vectors_modified = true;
                             }
                         }
                     }
@@ -181,6 +201,7 @@ pub(crate) fn apply_rows(
                                 .map_err(vector_error)?,
                             );
                         }
+                        vectors_modified = true;
                         vectors
                             .as_mut()
                             .unwrap()
@@ -211,8 +232,11 @@ pub(crate) fn apply_rows(
                     context.writer,
                     context.settings,
                     context.tenant,
-                    &serde_json::from_value(row.payload.clone())?,
-                    row.seq,
+                    ha_replace::RecordedCommit {
+                        commit: &serde_json::from_value(row.payload.clone())?,
+                        sequence: row.seq,
+                        context: context.ha_context,
+                    },
                 )?;
                 #[cfg(feature = "vector-search")]
                 {
@@ -226,36 +250,53 @@ pub(crate) fn apply_rows(
             }
         }
     }
-    let lock = context.manager.ha_record_snapshot_lock(context.tenant);
-    let _publication = lock
-        .write()
-        .map_err(|_| FlapjackError::Io("HA record snapshot lock poisoned".into()))?;
-    finalization::commit_writer_with_panic_guard(context.writer, context.tenant, rows.len(), 0, 0)?;
-    #[cfg(feature = "vector-search")]
-    ha_replace::persist_vectors(
-        context.path,
-        vectors.as_ref(),
-        &parse_embedder_configs(context.settings, context.tenant),
-    )?;
-    publish_watermark()?;
-    context.index.reader().reload()?;
-    #[cfg(feature = "vector-search")]
-    match vectors {
-        Some(vectors) => context.manager.set_vector_index(context.tenant, vectors),
-        None => context.manager.clear_ha_record_vectors(context.tenant)?,
-    }
-    #[cfg(not(feature = "vector-search"))]
-    if rows.iter().any(|r| {
-        matches!(
-            r.op_type.as_str(),
-            "clear" | "clear_index" | "replace_commit"
-        )
-    }) {
-        context.manager.clear_ha_record_vectors(context.tenant)?;
-    }
-    context.index.invalidate_searchable_paths_cache();
-    context.manager.invalidate_facet_cache(context.tenant);
-    Ok(())
+    ha_publication::publish(context.manager, context.tenant, context.ha_context, || {
+        finalization::commit_writer_with_panic_guard(
+            context.writer,
+            context.tenant,
+            rows.len(),
+            0,
+            0,
+        )?;
+        #[cfg(feature = "vector-search")]
+        if vectors_modified {
+            if context
+                .manager
+                .get_vector_index(context.tenant)
+                .is_some_and(|index| index.read().is_err())
+            {
+                return Err(FlapjackError::Io(
+                    "modified HA vector index lock is poisoned".into(),
+                ));
+            }
+            ha_replace::persist_vectors(
+                context.path,
+                vectors.as_ref(),
+                &parse_embedder_configs(context.settings, context.tenant),
+            )?;
+        }
+        publish_watermark()?;
+        context.index.reader().reload()?;
+        #[cfg(feature = "vector-search")]
+        if !unchanged_vectors {
+            match vectors {
+                Some(vectors) => context.manager.set_vector_index(context.tenant, vectors),
+                None => context.manager.clear_ha_record_vectors(context.tenant)?,
+            }
+        }
+        #[cfg(not(feature = "vector-search"))]
+        if rows.iter().any(|r| {
+            matches!(
+                r.op_type.as_str(),
+                "clear" | "clear_index" | "replace_commit"
+            )
+        }) {
+            context.manager.clear_ha_record_vectors(context.tenant)?;
+        }
+        context.index.invalidate_searchable_paths_cache();
+        context.manager.invalidate_facet_cache(context.tenant);
+        Ok(())
+    })
 }
 
 #[cfg(test)]
