@@ -502,9 +502,9 @@ fn wait_for_registered_writer_waiter_handoff(
     handoff: &crate::index::memory::WriterWaiterHandoff,
     cancellation: &WriteQueueCancellation,
 ) {
-    // Every captured waiter owns a bounded writer-acquire attempt, so normal
-    // completion remains bounded by that contract. Explicit queue cancellation
-    // lets abort wake this worker immediately instead of weakening fairness.
+    // HA waiters can retry global capacity without a time bound. Retain the
+    // captured handoff until they retire; explicit queue cancellation wakes
+    // this worker rather than letting a fixed timeout weaken fairness.
     while !handoff.is_complete() && !cancellation.is_cancelled() {
         std::thread::sleep(WRITER_WAITER_HANDOFF_POLL_INTERVAL);
     }
@@ -702,11 +702,6 @@ pub(super) async fn drain_writer_on_channel_close(
     cancellation: &WriteQueueCancellation,
     _completion: &WriteQueueWorkerCompletion,
 ) -> crate::error::Result<()> {
-    #[cfg(feature = "s3-snapshots")]
-    let owner = ctx
-        .oplog
-        .as_ref()
-        .and_then(|oplog| oplog.ha_index_context());
     let flush_result = if pending.is_empty() {
         Ok(())
     } else {
@@ -723,13 +718,8 @@ pub(super) async fn drain_writer_on_channel_close(
         close_writer_after_merge_quiescence(ctx, writer, WRITER_CLOSE_REASON_CHANNEL_CLOSED);
 
     #[cfg(feature = "s3-snapshots")]
-    if had_writer
-        && close_result.is_ok()
-        && flush_result
-            .as_ref()
-            .is_err_and(super::finalization::ha_vector_save_failure)
-    {
-        if let Some(owner) = owner {
+    if had_writer && close_result.is_ok() && flush_result.is_err() {
+        if let Some(owner) = super::held_ha_writer_context(ctx) {
             // This final flush has already closed and taken the writer. Keep
             // its real successful close proof with this exact worker handle;
             // the outer worker cannot infer it from an empty writer slot.

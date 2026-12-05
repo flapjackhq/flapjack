@@ -5,10 +5,7 @@ use super::*;
 #[cfg(feature = "vector-search")]
 impl IndexManager {
     #[cfg(feature = "fault-injection")]
-    pub fn vector_read_checkpoint_for_test(&self, tenant: &str, kind: &str) -> Result<()> {
-        if tenant != "docs" {
-            return Ok(());
-        }
+    pub fn vector_read_checkpoint_for_test(&self, kind: &str) -> Result<()> {
         let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE") else {
             return Ok(());
         };
@@ -35,6 +32,20 @@ impl IndexManager {
         Ok(())
     }
 
+    #[cfg(all(feature = "fault-injection", feature = "s3-snapshots"))]
+    pub fn record_read_wait_checkpoint_for_test(&self, lock: &std::sync::RwLock<()>) -> Result<()> {
+        let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_QUERY_RECORD_SNAPSHOT_GATE") else {
+            return Ok(());
+        };
+        let path = std::path::PathBuf::from(path);
+        if path.with_extension("armed").exists()
+            && matches!(lock.try_read(), Err(std::sync::TryLockError::WouldBlock))
+        {
+            std::fs::write(path.with_extension("waiting"), b"record snapshot blocked")?;
+        }
+        Ok(())
+    }
+
     /// Inspect the loaded cache only; never open persisted or fenced state.
     pub(crate) fn has_loaded_vector_index(&self, tenant_id: &str) -> bool {
         self.vector_indices.contains_key(tenant_id)
@@ -48,7 +59,7 @@ impl IndexManager {
     ) -> Result<Option<Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>>> {
         let index = self.get_vector_index(tenant_id);
         #[cfg(feature = "fault-injection")]
-        self.vector_read_checkpoint_for_test(tenant_id, "cache-access")?;
+        self.vector_read_checkpoint_for_test("cache-access")?;
         // Eviction follows the hold. Check after lookup so a miss caused by
         // concurrent failure cannot masquerade as a healthy no-vector fallback.
         #[cfg(feature = "s3-snapshots")]

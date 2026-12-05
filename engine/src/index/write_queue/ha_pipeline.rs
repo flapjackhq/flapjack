@@ -1,4 +1,4 @@
-//! One channel owner numbers whole tasks; a second thread applies final rows.
+//! One channel owner numbers whole tasks; an owned thread applies final rows.
 //! Completion joins both stages. Nothing in this slice acknowledges before APPLY.
 use super::*;
 use crate::error::{FlapjackError, Result};
@@ -50,7 +50,9 @@ impl Shared {
             self.context.fail_pipeline(&error);
         }
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-        failure.get_or_insert(error).clone()
+        let error = failure.get_or_insert(error).clone();
+        drop(failure);
+        error
     }
 
     // A no-row cancellation can race with the other stage settling a certain
@@ -246,6 +248,11 @@ async fn send(tx: &mpsc::Sender<Apply>, item: Apply, shared: &Shared) -> Result<
     };
     shared.check()?;
     permit.send(item);
+    #[cfg(test)]
+    writer_lifecycle::record_writer_lifecycle_publication_checkpoint(
+        &shared.context.registration().tenant_id,
+        "ha_apply_queued",
+    );
     Ok(())
 }
 
@@ -266,6 +273,58 @@ async fn barrier_reply(
         _ = shared.cancellation.cancelled() => Err(cancelled_error()),
         result = reply => result.map_err(|_| FlapjackError::Io("HA metadata owner stopped".into()))?,
     }
+}
+
+/// Test observations are tied to the actual queue's path, not a shared tenant name.
+#[cfg(test)]
+fn scoped_wait_observation(ctx: &WriteQueueContext, variable: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(std::env::var_os(variable)?);
+    let index_path = ctx.base_path.join(&ctx.tenant_id);
+    std::fs::read(path.with_extension("index-path"))
+        .is_ok_and(|expected| expected == index_path.as_os_str().as_encoded_bytes())
+        .then_some(path)
+}
+
+#[cfg(test)]
+async fn observe_pending_metadata_reply(
+    ctx: &WriteQueueContext,
+    task: &str,
+    wait: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let Some(path) = scoped_wait_observation(ctx, "FLAPJACK_HA_TEST_METADATA_EFFECT_GATE") else {
+        return wait.await;
+    };
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            result = wait.as_mut() => return result,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                // The test writes this only after enqueueing its later work.
+                // Observe Pending on this exact reply after that positive gate;
+                // an earlier poll cannot certify that NUMBERING is still parked.
+                if std::fs::read(path.with_extension("expected-task"))
+                    .is_ok_and(|expected| expected == task.as_bytes())
+                {
+                    if let std::task::Poll::Ready(result) = futures::poll!(wait.as_mut()) {
+                        return result;
+                    }
+                    std::fs::write(path.with_extension("numbering-waiting"), task)?;
+                    return wait.await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn observe_global_capacity_retry(ctx: &WriteQueueContext, elapsed: Duration) -> Result<()> {
+    if elapsed >= writer_acquire_timeout().saturating_mul(4) {
+        if let Some(path) = scoped_wait_observation(ctx, "FLAPJACK_HA_TEST_GLOBAL_WRITER_WAIT_GATE")
+        {
+            std::fs::write(path.with_extension("reached"), b"retried")?;
+        }
+    }
+    Ok(())
 }
 
 async fn wait_for_space(bytes: usize, shared: &Shared) -> Result<()> {
@@ -300,19 +359,34 @@ async fn numbering_loop(
         shared.check()?;
         let op = match next.take() {
             Some(op) => op,
-            None => tokio::select! {
-                op = rx.recv() => match op { Some(op) => op, None => return Ok(()) },
-                _ = cancellation_rx.changed() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(5)) => continue,
-            },
+            None => {
+                let receive = async {
+                    tokio::select! {
+                        op = rx.recv() => Ok(op),
+                        _ = cancellation_rx.changed() => Ok(None),
+                        _ = shared.context.pipeline_held() => shared.check().map(|_| None),
+                    }
+                };
+                #[cfg(test)]
+                let receive = shared.context.observe_idle_receive(0, receive);
+                match receive.await? {
+                    Some(op) => op,
+                    None => return Ok(()),
+                }
+            }
         };
         if barrier(&op) {
             #[cfg(any(test, feature = "fault-injection"))]
             metadata_checkpoint(ctx, &op, shared).await?;
             drain(oplog, shared).await?;
             let (done, settled) = tokio::sync::oneshot::channel();
+            #[cfg(test)]
+            let task_id = op.task_id.clone();
             send(tx, Apply::Barrier(op, done), shared).await?;
-            barrier_reply(settled, shared).await?;
+            let wait = barrier_reply(settled, shared);
+            #[cfg(test)]
+            let wait = observe_pending_metadata_reply(ctx, &task_id, wait);
+            wait.await?;
             continue;
         }
         let preparation_started = Instant::now();
@@ -519,6 +593,11 @@ fn prepare(
     Ok(rows)
 }
 
+enum ApplyReceive {
+    Item(Option<Apply>),
+    WriterWaiter,
+}
+
 async fn apply_loop(
     ctx: &WriteQueueContext,
     mut rx: mpsc::Receiver<Apply>,
@@ -527,45 +606,102 @@ async fn apply_loop(
 ) -> Result<()> {
     let mut writer = None;
     let mut pending = None;
+    let budget = ctx.index.memory_budget();
+    let mut waiters = budget.writer_waiter_events();
     let result = std::panic::AssertUnwindSafe(async {
         loop {
             shared.check()?;
-            let item = if let Some(item) = pending.take() { item } else { tokio::select! {
-                item = rx.recv() => match item { Some(item) => item, None => break },
-                _ = tokio::time::sleep(Duration::from_millis(5)) => {
-                    writer_lifecycle::yield_writer_to_waiter_after_merge_quiescence(ctx, &mut writer, cancellation)?;
-                    continue;
+            let item = if let Some(item) = pending.take() {
+                item
+            } else {
+                let receive = async {
+                    tokio::select! {
+                        item = rx.recv() => Ok(ApplyReceive::Item(item)),
+                        _ = cancellation.cancelled() => Err(cancelled_error()),
+                        _ = shared.context.pipeline_held() => shared.check().map(|_| ApplyReceive::Item(None)),
+                        changed = waiters.changed(), if writer.is_some() => {
+                            // Only reset_for_test drops the sender while this budget lives.
+                            if changed.is_err() { waiters = budget.writer_waiter_events(); }
+                            Ok(ApplyReceive::WriterWaiter)
+                        }
+                    }
+                };
+                #[cfg(test)]
+                let receive = shared.context.observe_idle_receive(1, receive);
+                match receive.await? {
+                    ApplyReceive::Item(Some(item)) => item,
+                    ApplyReceive::Item(None) => break,
+                    ApplyReceive::WriterWaiter => {
+                        writer_lifecycle::yield_writer_to_waiter_after_merge_quiescence(ctx, &mut writer, cancellation)?;
+                        continue;
+                    }
                 }
-            }};
+            };
             match item {
                 Apply::Rows(mut group) => {
                     while group.bytes < GROUP_BYTES {
                         match rx.try_recv() {
-                            Ok(Apply::Rows(mut more)) if group.bytes + more.bytes <= GROUP_BYTES => {
+                            Ok(Apply::Rows(mut more))
+                                if group.bytes + more.bytes <= GROUP_BYTES =>
+                            {
                                 group.bytes += more.bytes;
                                 group.rows.append(&mut more.rows);
                                 group.tasks.append(&mut more.tasks);
                             }
-                            Ok(item) => { pending = Some(item); break; }
+                            Ok(item) => {
+                                pending = Some(item);
+                                break;
+                            }
                             Err(_) => break,
                         }
                     }
                     apply_group(ctx, &mut writer, &group, shared, cancellation).await?;
-                },
+                }
                 Apply::Barrier(op, done) => {
                     let result = if let Some(WriteAction::HaMetadata(action)) = op.actions.first() {
-                        ha_metadata::apply(ctx, &mut writer, &mut Vec::new(), &op, action, cancellation).await
+                        ha_metadata::apply(
+                            ctx,
+                            &mut writer,
+                            &mut Vec::new(),
+                            &op,
+                            action,
+                            cancellation,
+                        )
+                        .await
                     } else {
-                        handle_received_write_op(ctx, &mut writer, &mut Vec::new(), op, 1, cancellation).await.map(|_| ())
+                        handle_received_write_op(
+                            ctx,
+                            &mut writer,
+                            &mut Vec::new(),
+                            op,
+                            1,
+                            cancellation,
+                        )
+                        .await
+                        .map(|_| ())
                     };
-                    if result.is_ok() { publish_applied(ctx, shared)?; }
+                    if result.is_ok() {
+                        publish_applied(ctx, shared)?;
+                    }
                     let _ = done.send(result.clone());
                     result?;
                 }
             }
+            if writer.is_some() {
+                // Completed native effects have released finalization. Offer
+                // the slot now even while the next APPLY item is already ready.
+                writer_lifecycle::yield_writer_to_waiter_after_merge_quiescence(
+                    ctx,
+                    &mut writer,
+                    cancellation,
+                )?;
+            }
         }
         Ok(())
-    }).catch_unwind().await.unwrap_or_else(|_| Err(panic_error("APPLY")));
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|_| Err(panic_error("APPLY")));
     // Release uncertain replay/metadata waiters before a possibly long native
     // merge-quiescent close. Known no-row refusals have settled at this point.
     // The run owner repeats this decision after both stages have ended.
@@ -719,6 +855,8 @@ pub(super) async fn acquire_writer(
 ) -> Result<crate::index::ManagedIndexWriter> {
     let mut waiter = None;
     let mut busy_since = None;
+    #[cfg(test)]
+    let mut capacity_since = None;
     let mut backoff = Duration::from_millis(5);
     loop {
         context.pipeline_check()?;
@@ -738,6 +876,11 @@ pub(super) async fn acquire_writer(
                 busy_since = None;
                 backoff = Duration::from_millis(5);
                 waiter.get_or_insert_with(|| ctx.index.memory_budget().register_writer_waiter());
+                #[cfg(test)]
+                observe_global_capacity_retry(
+                    ctx,
+                    capacity_since.get_or_insert_with(Instant::now).elapsed(),
+                )?;
                 tokio::time::sleep(backoff).await;
             }
             Err(FlapjackError::Tantivy(message))
@@ -760,3 +903,7 @@ pub(super) async fn acquire_writer(
 #[cfg(test)]
 #[path = "ha_pipeline_wait_tests.rs"]
 mod wait_tests;
+
+#[cfg(test)]
+#[path = "ha_pipeline_idle_tests.rs"]
+mod idle_tests;

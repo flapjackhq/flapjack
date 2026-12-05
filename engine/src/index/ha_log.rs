@@ -34,11 +34,17 @@ mod retirement;
 mod roles;
 mod runtime;
 pub use retirement::{begin_snapshot_upload, finish_snapshot_upload, HaSnapshotLifetime};
+#[cfg(all(test, feature = "vector-search"))]
+#[path = "ha_log/native_phase_test_gate.rs"]
+mod native_phase_test_gate;
 mod pipeline;
 #[cfg(test)]
 #[path = "ha_log/pipeline_tests.rs"]
 mod pipeline_tests;
 mod snapshot_capture;
+#[cfg(all(test, feature = "vector-search"))]
+#[path = "ha_log/vector_compensation_tests.rs"]
+mod vector_compensation_tests;
 pub(crate) use pipeline::pipeline_from_env;
 pub(crate) use pipeline::validate_user_provided_embedders;
 pub use pipeline::validate_user_provided_settings;
@@ -54,6 +60,9 @@ pub use runtime::{HaIndexWorkGuard, RemovalOutcome};
 
 pub const MAX_ENTRIES_BYTES: usize = 8 * 1024 * 1024;
 tokio::task_local! { static DOCUMENT_DEADLINE: tokio::time::Instant; }
+// Scope replay observations to the startup future, so other indexes' live
+// pollers cannot contaminate a tenant's read count.
+tokio::task_local! { static STARTUP_REPLAY_READS: std::cell::Cell<u64>; }
 
 pub const STATE_FILE: &str = "ha-log-state.json";
 pub const SNAPSHOT_FILE: &str = "ha-snapshot.json";
@@ -199,6 +208,9 @@ impl HaLogConfig {
             .map_err(storage_error)?;
         tokio::time::timeout(self.transfer_timeout(key), async {
             self.traffic.get.fetch_add(1, Ordering::Relaxed);
+            let _ = STARTUP_REPLAY_READS.try_with(|reads| {
+                reads.set(reads.get().saturating_add(1));
+            });
             let response = request
                 .response()
                 .await
@@ -788,7 +800,11 @@ struct IndexUpload {
     apply_gate: Arc<Mutex<()>>,
     wake: tokio::sync::Notify,
     stop_wake: tokio::sync::Notify,
+    // Write through set_hold; otherwise idle stages can remain parked.
     held: std::sync::Mutex<Option<String>>,
+    held_wake: tokio::sync::Notify,
+    #[cfg(test)]
+    idle_stages: pipeline::IdleStages,
     verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
     snapshot_archive_size: std::sync::Mutex<Option<(String, u64)>>,
     task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
@@ -1136,7 +1152,7 @@ async fn advance_writer(
             upload.invalidate_end();
             upload.writable.store(false, Ordering::Release);
             tracing::error!(tenant,%error,"HA uploader held; no further writes can be acknowledged");
-            *upload.held.lock().unwrap() = Some(error.to_string());
+            upload.set_hold(error.to_string());
             None
         }
     }
@@ -1163,8 +1179,7 @@ async fn run_uploader(
         if !manager.base_path.join(&tenant).exists() {
             upload.invalidate_end();
             upload.writable.store(false, Ordering::Release);
-            *upload.held.lock().unwrap() =
-                Some("local data folder disappeared; rebuild required".into());
+            upload.set_hold("local data folder disappeared; rebuild required".into());
             return;
         }
         if upload.held.lock().unwrap().is_some() {
@@ -2362,7 +2377,7 @@ pub(crate) mod tests {
         let manager = IndexManager::new(root.path());
         let cfg = config("http://127.0.0.1:9");
         let held = Arc::new(pending_upload(&cfg));
-        *held.held.lock().unwrap() = Some("fixture held".into());
+        held.set_hold("fixture held".into());
         let restoring = Arc::new(pending_upload(&cfg));
         restoring.registration.write().unwrap().tenant_id = "unloaded".into();
         restoring.ready.store(false, Ordering::Release);
@@ -2601,6 +2616,9 @@ pub(crate) mod tests {
             wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),
             held: std::sync::Mutex::new(None),
+            held_wake: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            idle_stages: Default::default(),
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),

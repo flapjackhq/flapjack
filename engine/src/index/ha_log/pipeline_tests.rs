@@ -262,6 +262,11 @@ async fn pipeline4_metadata_append_parks_numbering_until_its_effect_is_committed
     let root = tempfile::tempdir().unwrap();
     let (_server, manager, _log) = super::tests::capture_writer_fixture(root.path()).await;
     let gate = root.path().join("metadata-effect");
+    std::fs::write(
+        gate.with_extension("index-path"),
+        root.path().join("docs").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
     std::fs::write(gate.with_extension("armed"), b"armed").unwrap();
     std::env::set_var("FLAPJACK_HA_TEST_METADATA_EFFECT_GATE", &gate);
     let index = manager.get_or_load("docs").unwrap();
@@ -300,7 +305,15 @@ async fn pipeline4_metadata_append_parks_numbering_until_its_effect_is_committed
                 .unwrap(),
         );
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::write(gate.with_extension("expected-task"), task.id.as_bytes()).unwrap();
+    let numbering_waited = tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.with_extension("numbering-waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let observed_task = std::fs::read_to_string(gate.with_extension("numbering-waiting")).ok();
     let held_tail = oplog.current_seq();
     let held_commit = oplog.committed_seq().unwrap().unwrap();
     std::fs::write(gate.with_extension("release"), b"release").unwrap();
@@ -320,6 +333,11 @@ async fn pipeline4_metadata_append_parks_numbering_until_its_effect_is_committed
     assert!(reached);
     assert_eq!((held_tail, held_commit), (baseline + 1, baseline));
     assert!(finished);
+    assert!(
+        numbering_waited,
+        "NUMBERING never positively entered the pending metadata reply"
+    );
+    assert_eq!(observed_task.as_deref(), Some(task.id.as_str()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -543,10 +561,6 @@ fn persisted_vector_files(
 }
 
 #[cfg(feature = "vector-search")]
-#[path = "native_phase_test_gate.rs"]
-mod native_phase_test_gate;
-
-#[cfg(feature = "vector-search")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn pipeline4_early_hold_does_not_sample_inflight_vector_files() {
@@ -641,6 +655,7 @@ async fn vector_save_error_fixture(pipeline: bool, watermark: bool, early_hold: 
     closing.release();
     manager.graceful_shutdown().await;
     let retained_cache = manager.get_vector_index(tenant).is_some();
+
     assert_eq!(
         persisted_vector_files(&root.path().join(tenant).join("vectors")),
         persisted,
@@ -1294,6 +1309,14 @@ async fn pipeline4_global_writer_capacity_wait_is_not_a_native_lock_deadline() {
         .map(|_| budget.acquire_writer().unwrap())
         .collect();
     let context = log.index_context("docs").unwrap();
+    let observation = root.path().join("global-capacity-wait");
+    std::fs::write(
+        observation.with_extension("index-path"),
+        root.path().join("docs").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let _observation =
+        QueueEnvironment::set("FLAPJACK_HA_TEST_GLOBAL_WRITER_WAIT_GATE", &observation);
     let before = budget.writer_waiter_registration_count();
     let task = manager
         .add_documents(
@@ -1311,8 +1334,15 @@ async fn pipeline4_global_writer_capacity_wait_is_not_a_native_lock_deadline() {
     })
     .await
     .is_ok();
-    // Four times the native LockBusy budget, while global slots alone are full.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Observe a real capacity retry after four native-lock budgets, rather
+    // than inferring continued waiting from an unscheduled worker's silence.
+    let retried_past_budget = tokio::time::timeout(Duration::from_secs(2), async {
+        while !observation.with_extension("reached").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
     let held = context.pipeline_check().is_err();
     let status = manager.get_task(&task.id).unwrap().status;
     drop(holders);
@@ -1323,6 +1353,10 @@ async fn pipeline4_global_writer_capacity_wait_is_not_a_native_lock_deadline() {
     .await;
     manager.graceful_shutdown().await;
     assert!(waiting, "APPLY never registered its real global-slot wait");
+    assert!(
+        retried_past_budget,
+        "APPLY never retried real global capacity beyond the native-lock budget"
+    );
     assert!(!held, "global capacity alone held the index");
     assert!(matches!(
         status,
@@ -1334,12 +1368,10 @@ async fn pipeline4_global_writer_capacity_wait_is_not_a_native_lock_deadline() {
     );
 }
 
-#[cfg(feature = "vector-search")]
 struct QueueEnvironment {
     name: &'static str,
     previous: Option<std::ffi::OsString>,
 }
-#[cfg(feature = "vector-search")]
 impl QueueEnvironment {
     fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
         let previous = std::env::var_os(name);
@@ -1347,7 +1379,6 @@ impl QueueEnvironment {
         Self { name, previous }
     }
 }
-#[cfg(feature = "vector-search")]
 impl Drop for QueueEnvironment {
     fn drop(&mut self) {
         match &self.previous {
@@ -1876,6 +1907,7 @@ async fn replacement_vector_cache_failure(pipeline: bool) {
     let persisted = persisted_vector_files(&root.path().join("docs/vectors"));
     manager.graceful_shutdown().await;
     let retained_cache = manager.get_vector_index("docs").is_some();
+
     let files_unchanged = persisted_vector_files(&root.path().join("docs/vectors")) == persisted;
     drop(gate_env);
     drop(phase_env);
@@ -1924,3 +1956,148 @@ async fn replacement_vector_cache_failure(pipeline: bool) {
         "replacement worker retained its pre-publication vector cache"
     );
 }
+
+#[cfg(feature = "vector-search")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline4_one_stage_generic_failure_certifies_close_and_removes() {
+    one_stage_generic_failure_closes_owned_writer(false).await;
+}
+
+#[cfg(feature = "vector-search")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline4_one_stage_final_flush_generic_failure_certifies_close_and_removes() {
+    one_stage_generic_failure_closes_owned_writer(true).await;
+}
+
+#[cfg(feature = "vector-search")]
+async fn one_stage_generic_failure_closes_owned_writer(final_flush: bool) {
+    let _credentials = super::tests::Credentials::local();
+    let _pipeline = PipelineOn::new();
+    std::env::set_var("FLAPJACK_HA_PIPELINE", "0");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, manager, log, _index) = capture_vector_writer_fixture(root.path()).await;
+    manager.drain_all_write_queues().await.unwrap();
+    let context = log.index_context("docs").unwrap();
+    let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
+    let before = oplog.committed_seq().unwrap();
+    let gate = root.path().join("received-generic");
+    let _gate = final_flush.then(|| QueueEnvironment::set("FLAPJACK_HA_TEST_DOCUMENT_GATE", &gate));
+    let _batch = QueueEnvironment::set(
+        "FLAPJACK_WRITE_QUEUE_BATCH_SIZE",
+        if final_flush { "1000000" } else { "1" },
+    );
+    let fault = fail_next_finalization_for_test(
+        "docs",
+        FinalizationFaultPoint::BeforeCommittedSeqPublication,
+    );
+    let _task = manager
+        .add_documents(
+            "docs",
+            vec![Document::from_json(&serde_json::json!({
+                "objectID":"generic-tail", "_vectors":{"default":[0.,1.,0.]}
+            }))
+            .unwrap()],
+        )
+        .unwrap();
+    let owner = manager
+        .write_task_handles
+        .get("docs")
+        .unwrap()
+        .value()
+        .clone();
+    let drained = if final_flush {
+        drain_at_received_boundary(&manager, &gate).await
+    } else {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while context.pipeline_check().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("generic post-save failure did not hold its captured generation");
+        manager.drain_all_write_queues().await
+    };
+    let fired = fault.was_triggered();
+    drop(fault);
+    let held = context.pipeline_check().is_err();
+    let certified = owner.closed_ha_pipeline_generation();
+    let committed = oplog.committed_seq().unwrap();
+    let disk = crate::vector::index::VectorIndex::load(
+        &root.path().join("docs/vectors"),
+        usearch::ffi::MetricKind::Cos,
+    )
+    .unwrap();
+    assert_eq!(disk.get("vector-baseline").unwrap(), Some(vec![1., 0., 0.]));
+    assert_eq!(disk.get("generic-tail").unwrap(), Some(vec![0., 1., 0.]));
+    let removed = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            log.perform_remove(&manager, &context)
+        )
+        .await,
+        Ok(Ok(RemovalOutcome::Removed))
+    );
+    manager.graceful_shutdown().await;
+    assert!(
+        fired && held,
+        "fixture must reach a generic failure after vector persistence"
+    );
+    assert!(
+        drained.is_err(),
+        "drain must retain the publication failure"
+    );
+    assert_eq!(committed, before);
+    assert_eq!(
+        certified,
+        Some(context.generation()),
+        "real native close must certify its captured generation"
+    );
+    assert!(
+        removed,
+        "completed generic-failure owner blocked local removal"
+    );
+}
+
+#[cfg(feature = "vector-search")]
+async fn drain_at_received_boundary(
+    manager: &Arc<IndexManager>,
+    gate: &std::path::Path,
+) -> crate::error::Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !gate.with_extension("reached").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker missed the received-operation boundary");
+    let draining_manager = Arc::clone(manager);
+    let draining = tokio::spawn(async move { draining_manager.drain_all_write_queues().await });
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while manager.write_queues.contains_key("docs") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    std::fs::write(gate.with_extension("release"), b"continue").unwrap();
+    let drained = tokio::time::timeout(Duration::from_secs(3), draining).await;
+    assert!(
+        closed.is_ok(),
+        "sender did not close at the paused operation"
+    );
+    drained.expect("final flush did not complete").unwrap()
+}
+
+#[path = "pipeline_fairness_tests.rs"]
+mod fairness_tests;
+
+#[path = "pipeline_idle_hold_tests.rs"]
+mod idle_hold_tests;
+
+#[path = "pipeline_concurrent_wake_tests.rs"]
+mod concurrent_wake_tests;
+
+#[cfg(feature = "vector-search")]
+#[path = "pipeline_idle_review_tests.rs"]
+mod idle_review_tests;

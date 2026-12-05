@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.30] - 2026-12-05
+
+### Fixed
+- Roll back only a failed batch's touched vectors, preserving vectors from earlier acknowledged writes on ordinary and HA indexes.
+- Keep metadata completion checks safe when local log trimming retires their evidence, including settings followed by document writes, and log uncertain metadata failures immediately.
+
+### Changed
+- Answer ordinary index moves with a durable pending task, support repeat requests through an optional `requestId`, and finish or replay the move before reporting it published.
+- Fetch HA startup replay in bounded parallel windows while keeping live follower reads serial and stopping startup at the first missing slot.
+- Let the optional HA pipeline yield native writers to waiting indexes and park its NUMBERING/APPLY stages on events instead of idle polling.
+- HA logging and the optional pipeline remain off by default. This release does not activate either switch or deploy an engine.
+
 ## [1.0.29] - 2026-12-05
 
 ### Fixed

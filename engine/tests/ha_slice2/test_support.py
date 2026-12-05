@@ -10,6 +10,7 @@ from stores import S3Store
 from http_proof import Proxy
 from step1_probe import request
 from test_engine_startup import EngineStartupTests
+from test_startup_replay_fixtures import StartupReplayFixtureTest
 
 
 class BatchBoundaryTests(unittest.TestCase):

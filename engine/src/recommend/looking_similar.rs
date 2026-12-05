@@ -62,6 +62,24 @@ pub fn compute_looking_similar(
         Err(error) => return Err(error.to_string()),
     };
 
+    // Finish cold recovery before taking the reader side. Ranking and hydration
+    // must observe one record/vector generation, including the term fallback.
+    #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+    let snapshot_lock = manager
+        .ha_log()
+        .map(|_| manager.ha_record_snapshot_lock(index_name));
+    #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+    let _record_snapshot = snapshot_lock
+        .as_ref()
+        .map(|lock| {
+            #[cfg(feature = "fault-injection")]
+            manager.record_read_wait_checkpoint_for_test(lock)?;
+            lock.read()
+                .map_err(|_| FlapjackError::Io("HA record snapshot lock poisoned".into()))
+        })
+        .transpose()
+        .map_err(|error| error.to_string())?;
+
     if let Some(hits) = try_vector_similar(
         manager,
         index_name,
@@ -92,7 +110,7 @@ fn try_vector_similar(
 ) -> Result<Option<Vec<LookingSimilarHit>>, String> {
     #[cfg(feature = "fault-injection")]
     manager
-        .vector_read_checkpoint_for_test(index_name, "looking-similar")
+        .vector_read_checkpoint_for_test("looking-similar")
         .map_err(|error| error.to_string())?;
     let Some(vector_index) = manager
         .get_vector_index_for_read(index_name)
@@ -128,6 +146,10 @@ fn try_vector_similar(
     let ranked = normalize_and_rank(candidates, threshold, max_recommendations);
     drop(vi);
 
+    #[cfg(feature = "fault-injection")]
+    manager
+        .vector_read_checkpoint_for_test("looking-hydrate")
+        .map_err(|error| error.to_string())?;
     // Vector search owns only object IDs, so it must hydrate after ranking. The
     // term path below reuses documents already hydrated by the search pipeline.
     let hits = ranked

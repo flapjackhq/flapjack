@@ -442,6 +442,32 @@ main() {
   verify_search_hits "$new_base" "$NEW_QUERY_TOKEN" "1" "$NEW_OBJECT_IDS"
   pass "new binary accepted writes on the upgraded data dir"
 
+  # A finished ordinary move leaves a durable move task record behind; the
+  # predecessor must still start on that data dir and serve the moved index.
+  INDEX_NAME=upgrade_smoke_move_source
+  local move_seed_task_id
+  move_seed_task_id="$(http_json POST "$new_base/1/indexes/$INDEX_NAME/batch" '{
+    "requests": [
+      {
+        "action": "addObject",
+        "body": {"objectID": "moved-doc-1", "token": "'"$NEW_QUERY_TOKEN"'"}
+      }
+    ]
+  }' | jq -r '.taskID')"
+  wait_for_task_published "$new_base" "$move_seed_task_id"
+  local move_task_id
+  move_task_id="$(http_json POST "$new_base/1/indexes/$INDEX_NAME/operation" \
+    '{"operation":"move","destination":"upgrade_smoke_moved"}' | jq -r '.taskID')"
+  wait_for_task_published "$new_base" "$move_task_id"
+  INDEX_NAME=upgrade_smoke_moved
+  verify_search_hits "$new_base" "$NEW_QUERY_TOKEN" "1" '["moved-doc-1"]'
+  INDEX_NAME=upgrade_smoke
+  # The predecessor must start on a FINISHED move record: require one on disk.
+  grep -l '"operation":"move"' "$DATA_DIR"/.settings_tasks/*.json 2>/dev/null \
+    | xargs grep -l '"finishedAtMs"' 2>/dev/null | grep -q . \
+    || fail "new binary left no finished move record for the predecessor to start on"
+  pass "new binary finished an ordinary move"
+
   if [ "$ROLLBACK_MODE" = "binary_reactivate_same_data" ]; then
     kill "$NEW_PID" 2>/dev/null || true
     wait "$NEW_PID" 2>/dev/null || true
@@ -465,6 +491,8 @@ main() {
     preserved_resources verify "$rollback_base"
     INDEX_NAME=upgrade_smoke_secondary
     verify_search_hits "$rollback_base" "$NEW_QUERY_TOKEN" 0 '[]'
+    INDEX_NAME=upgrade_smoke_moved
+    verify_search_hits "$rollback_base" "$NEW_QUERY_TOKEN" "1" '["moved-doc-1"]'
     INDEX_NAME=upgrade_smoke
     pass "predecessor restarted on the post-write data dir and preserved both generations"
   fi

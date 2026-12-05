@@ -209,6 +209,9 @@
   ],
   "ignored_tests": [
     {"source": "engine/flapjack-http/src/handlers/search/tests/key_replica_restrictions.rs", "name": "key_header_ha_replica_child", "minimum_tier": "public_complete"},
+    {"source": "engine/flapjack-http/src/handlers/indices/move_pending_task_tests.rs", "name": "move_kill_child", "minimum_tier": "public_complete"},
+    {"source": "engine/flapjack-http/src/handlers/indices/move_pending_task_tests.rs", "name": "copy_killed_before_journal_into_epoch_zero_destination_keeps_it_served", "minimum_tier": "manual_evidence"},
+    {"source": "engine/flapjack-http/src/handlers/indices/move_pending_task_tests.rs", "name": "pending_move_timing", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-replication/src/config_bootstrap_tests.rs", "name": "managed_fleet_ha_provisioning_fixture_verdict", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/integ_tests/test_perf.rs", "name": "facet_p95_meets_frozen_per_query_gate_on_local_standard_specimen_very_slow", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/integ_tests/test_perf.rs", "name": "result_cache_disabled_still_meets_scale_gate_very_slow", "minimum_tier": "manual_evidence"},

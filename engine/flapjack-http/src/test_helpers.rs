@@ -306,7 +306,7 @@ impl Drop for AlgoliaBaseUrlEnvGuard {
 }
 
 pub(crate) struct TestStateBuilder<'tmp> {
-    tmp: &'tmp TempDir,
+    tmp: &'tmp Path,
     analytics_engine: Option<Arc<AnalyticsQueryEngine>>,
     experiment_store: Option<Arc<ExperimentStore>>,
     geoip_reader: Option<Arc<GeoIpReader>>,
@@ -318,6 +318,12 @@ pub(crate) struct TestStateBuilder<'tmp> {
 
 impl<'tmp> TestStateBuilder<'tmp> {
     pub(crate) fn new(tmp: &'tmp TempDir) -> Self {
+        Self::at_path(tmp.path())
+    }
+
+    /// A state over an existing data folder (another process's, in tests
+    /// that kill a child process and restart on its folder).
+    pub(crate) fn at_path(tmp: &'tmp Path) -> Self {
         Self {
             tmp,
             analytics_engine: None,
@@ -334,7 +340,7 @@ impl<'tmp> TestStateBuilder<'tmp> {
     pub(crate) fn with_analytics(mut self) -> Self {
         let analytics_config = AnalyticsConfig {
             enabled: true,
-            data_dir: self.tmp.path().join("analytics"),
+            data_dir: self.tmp.join("analytics"),
             flush_interval_secs: 3600,
             flush_size: 100_000,
             retention_days: 90,
@@ -352,7 +358,7 @@ impl<'tmp> TestStateBuilder<'tmp> {
     }
 
     pub(crate) fn with_experiments(mut self) -> Self {
-        self.experiment_store = Some(Arc::new(ExperimentStore::new(self.tmp.path()).unwrap()));
+        self.experiment_store = Some(Arc::new(ExperimentStore::new(self.tmp).unwrap()));
         self
     }
 
@@ -388,9 +394,9 @@ impl<'tmp> TestStateBuilder<'tmp> {
     }
 
     pub(crate) fn build(self) -> AppState {
-        let manager = flapjack::IndexManager::new(self.tmp.path());
+        let manager = flapjack::IndexManager::new(self.tmp);
         let dictionary_manager = Arc::new(flapjack::dictionaries::manager::DictionaryManager::new(
-            self.tmp.path(),
+            self.tmp,
         ));
         manager.set_dictionary_manager(Arc::clone(&dictionary_manager));
 
@@ -415,10 +421,8 @@ impl<'tmp> TestStateBuilder<'tmp> {
             usage_persistence: None,
             notification_service: self.notification_service,
             paused_indexes: crate::pause_registry::PausedIndexes::new(),
-            global_mutation_fence: crate::pause_registry::GlobalMutationFence::open(
-                self.tmp.path(),
-            )
-            .unwrap(),
+            global_mutation_fence: crate::pause_registry::GlobalMutationFence::open(self.tmp)
+                .unwrap(),
             geoip_reader: self.geoip_reader,
             migration_runner,
             bulk_replace_max_bytes: self.bulk_replace_max_bytes,
@@ -426,7 +430,7 @@ impl<'tmp> TestStateBuilder<'tmp> {
             conversation_store: crate::conversation_store::ConversationStore::default_shared(),
             embedder_store: Arc::new(crate::embedder_store::EmbedderStore::new()),
             idempotency_cache: Arc::new(
-                crate::idempotency::IdempotencyCache::from_env_with_data_dir(self.tmp.path()),
+                crate::idempotency::IdempotencyCache::from_env_with_data_dir(self.tmp),
             ),
             background_task_health: Arc::new(
                 crate::background_tasks::BackgroundTaskHealth::default(),

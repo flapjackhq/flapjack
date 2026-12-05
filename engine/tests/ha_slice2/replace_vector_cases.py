@@ -411,6 +411,8 @@ class ReplaceVectorCases:
                     self.assertEqual([hit['objectID'] for hit in result['results'][0]['hits']], ['automatic'])
 
     def test_ha_held_vector_reads_are_retryable(self):
+        # Existing serving-health baseline; the in-flight controls below are
+        # the failure-first proofs for holds racing admitted reads.
         import concurrent.futures
         gate = self.root / 'cache-held'
         writer, provider, _ = self.vector_setup({
@@ -554,32 +556,192 @@ class ReplaceVectorCases:
         writer, provider, _ = self.vector_setup({
             'FLAPJACK_HA_PIPELINE': '0',
             'FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE': str(gate),
-            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE': 'cache-access',
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE': 'before-record-snapshot',
             'TOKIO_WORKER_THREADS': '4'})
         provider.allow_documents = False
-        gate.with_suffix('.armed').write_text('arm')
         graph = self.root / 'data/docs/vectors/index.usearch'
-        backup = graph.with_suffix('.original')
-        response = None
+        backup = graph.with_suffix('.accepted-baseline')
+        gate.with_suffix('.armed').write_text('arm')
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             _, path, body = self.cache_read_calls()[0]
             query = pool.submit(request, writer.base + path, 'POST', body)
             try:
-                self.cache_checkpoint(gate.with_suffix('.cache-access.reached'), 'query did not reach cache access')
+                self.cache_checkpoint(gate.with_suffix('.before-record-snapshot.reached'),
+                                      'query did not park before record publication')
                 graph.rename(backup)
                 graph.mkdir()
                 code, raw, _ = self.batch(writer, [{
-                    'objectID': 'unconfirmed-tail', 'title': 'tail',
-                    '_vectors': {'default': [1., 0., 0.]}}])
+                    'objectID': 'failed-vector', 'title': 'failed-save',
+                    '_vectors': {'default': [0., 1., 0.]}}])
+                if code == 200:
+                    self.stop_for_safety('write accepted despite refused HA vector save', {'body': raw.decode()})
                 self.assertEqual(code, 503, raw)
                 self.assertEqual(self.status(writer)['state'], 'needs_rebuild')
             finally:
+                gate.with_suffix('.release').write_text('continue')
                 if backup.exists():
                     graph.rmdir()
                     backup.rename(graph)
-                gate.with_suffix('.release').write_text('continue')
             response = query.result(timeout=10)
         self.measurements['cache_lookup_hold_window'] = {
             'status': response[0], 'body': json.loads(response[1])}
         self.cache_failure_fresh_restore(writer)
         self.cache_read_unavailable(response)
+
+    def vector_restore_records(self, writer, records):
+        import shutil
+        writer.process.kill()
+        writer.process.wait()
+        shutil.rmtree(self.root / 'data')
+        restored = self.vector_engine('read-boundary-restore')
+        self.assert_acknowledged_documents(restored, records)
+        return restored
+
+    def test_ha_hybrid_hydration_propagates_a_hold_after_vector_search(self):
+        import concurrent.futures
+        gate = self.root / 'hybrid-hydration'
+        writer, provider, staged = self.vector_setup({
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE': str(gate),
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE': 'hybrid-hydrate',
+            'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        follower = self.vector_engine('hydration-follower', promote=False)
+        self.wait_document(follower, 'old', {'title': 'old-title'})
+        gate.with_suffix('.armed').write_text('arm')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            _, path, body = self.cache_read_calls()[0]
+            pending = pool.submit(request, writer.base + path, 'POST', body)
+            try:
+                self.cache_checkpoint(gate.with_suffix('.hybrid-hydrate.reached'), 'query did not finish vector ranking')
+                code, raw, _ = self.promote(follower, 2)
+                self.assertEqual(code, 200, raw)
+                # A new stage part changes no native records and takes no record
+                # publication lock. Its uploader must discover the takeover.
+                code, raw, _ = self.replace_stage_call(writer, 'vectors', 1, staged)
+                if code == 200:
+                    self.stop_for_safety('stale writer accepted replacement stage', {'body': raw.decode()})
+                self.assertEqual(code, 503, raw)
+                deadline = time.monotonic() + 20
+                while self.status(writer)['state'] != 'needs_rebuild':
+                    self.assertLess(time.monotonic(), deadline, 'stale generation did not hold')
+                    time.sleep(.01)
+            finally:
+                gate.with_suffix('.release').write_text('continue')
+            response = pending.result(timeout=10)
+        self.assert_acknowledged_documents(follower, {'old': {'title': 'old-title'}})
+        self.measurements['held_vector_hydration'] = {'status': response[0], 'body': json.loads(response[1])}
+        self.cache_read_unavailable(response)
+
+    def test_ha_looking_similar_ranking_and_hydration_share_a_snapshot(self):
+        import concurrent.futures
+        publication = self.root / 'looking-publication'
+        query_gate = self.root / 'looking-query'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE': str(publication),
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'after_reader_before_vectors',
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE': str(query_gate),
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE': 'looking-hydrate',
+            'FLAPJACK_HA_TEST_QUERY_RECORD_SNAPSHOT_GATE': str(query_gate),
+            'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        old = [
+            {'objectID': 'seed', 'title': 'old-seed', '_vectors': {'default': [1., 0., 0.]}},
+            {'objectID': 'neighbor', 'title': 'old-neighbor', '_vectors': {'default': [1., 0., 0.]}},
+            {'objectID': 'other', 'title': 'old-other', '_vectors': {'default': [0., 1., 0.]}}]
+        new = [
+            {'objectID': 'seed', 'title': 'new-seed', '_vectors': {'default': [1., 0., 0.]}},
+            {'objectID': 'neighbor', 'title': 'new-neighbor', '_vectors': {'default': [0., 1., 0.]}},
+            {'objectID': 'other', 'title': 'new-other', '_vectors': {'default': [1., 0., 0.]}}]
+        self.assertEqual(self.vector_batch(writer, old)[0], 200)
+        self.assertEqual(self.vector_stage(writer, 'looking-boundary', 0, new)[0], 200)
+        for gate in (publication, query_gate):
+            gate.with_suffix('.armed').write_text('arm')
+        body = {'requests': [{'indexName': 'docs', 'model': 'looking-similar',
+                             'objectID': 'seed', 'threshold': 0, 'maxRecommendations': 1,
+                             'analytics': False}]}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            commit = pool.submit(self.replace_commit_call, writer, 'looking-boundary', 1)
+            try:
+                self.cache_checkpoint(publication.with_suffix('.reached'), 'replacement did not pause before vector publication')
+                query = pool.submit(request, writer.base + '/1/indexes/*/recommendations', 'POST', body)
+                deadline = time.monotonic() + 20
+                while not (query_gate.with_suffix('.waiting').exists()
+                           or query_gate.with_suffix('.looking-hydrate.reached').exists()):
+                    self.assertLess(time.monotonic(), deadline, 'recommendation neither waited nor reached hydration')
+                    time.sleep(.01)
+                if query_gate.with_suffix('.waiting').exists():
+                    # The guarded reader resumes only after the replacement is
+                    # complete; no negative sleep infers that it was blocked.
+                    publication.with_suffix('.release').write_text('continue')
+                query_gate.with_suffix('.release').write_text('continue')
+                response = query.result(timeout=10)
+            finally:
+                publication.with_suffix('.release').write_text('continue')
+                query_gate.with_suffix('.release').write_text('continue')
+            self.assertEqual(commit.result(timeout=20)[0], 200)
+        self.assertEqual(response[0], 200, response[1])
+        hits = json.loads(response[1])['results'][0]['hits']
+        self.assertEqual(len(hits), 1, hits)
+        observed = (hits[0]['objectID'], hits[0]['title'])
+        self.measurements['looking_snapshot'] = {'object_id': observed[0], 'title': observed[1]}
+        self.vector_restore_records(writer, {row['objectID']: {'title': row['title']} for row in new})
+        self.assertIn(observed, [('neighbor', 'old-neighbor'), ('other', 'new-other')],
+                      'recommendation ranked one generation and hydrated another')
+
+    def test_ha_one_stage_captured_vector_reader_does_not_rank_failed_staging(self):
+        import concurrent.futures
+        reader_gate = self.root / 'captured-vector-reader'
+        writer_gate = self.root / 'staged-vector-writer'
+        writer, provider, _ = self.vector_setup({
+            'FLAPJACK_HA_PIPELINE': '0',
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_GATE': str(reader_gate),
+            'FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE': 'hybrid-after-lookup',
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE': str(writer_gate),
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'one_stage_vectors_resolved',
+            'TOKIO_WORKER_THREADS': '4'})
+        provider.allow_documents = False
+        accepted = [
+            {'objectID': 'old', 'title': 'semantic-probe old', '_vectors': {'default': [1., 0., 0.]}},
+            {'objectID': 'other', 'title': 'semantic-probe other', '_vectors': {'default': [.8, .2, 0.]}}]
+        self.assertEqual(self.vector_batch(writer, accepted)[0], 200)
+        graph = self.root / 'data/docs/vectors/index.usearch'
+        backup = graph.with_suffix('.accepted-baseline')
+        for gate in (reader_gate, writer_gate):
+            gate.with_suffix('.armed').write_text('arm')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            _, path, body = self.cache_read_calls()[0]
+            body['hitsPerPage'] = 1
+            query = pool.submit(request, writer.base + path, 'POST', body)
+            write = None
+            try:
+                self.cache_checkpoint(reader_gate.with_suffix('.hybrid-after-lookup.reached'), 'reader did not capture its cache object')
+                graph.rename(backup)
+                graph.mkdir()
+                write = pool.submit(self.batch, writer, [{
+                    'objectID': 'old', 'title': 'semantic-probe failed',
+                    '_vectors': {'default': [0., 1., 0.]}}])
+                self.cache_checkpoint(writer_gate.with_suffix('.reached'), 'writer did not resolve its vectors')
+                # Ranking now uses the object captured before this batch. The
+                # batch will fail its real save after this reader has completed.
+                reader_gate.with_suffix('.release').write_text('continue')
+                response = query.result(timeout=10)
+            finally:
+                reader_gate.with_suffix('.release').write_text('continue')
+                writer_gate.with_suffix('.release').write_text('continue')
+                try:
+                    if write is not None:
+                        code, raw, _ = write.result(timeout=20)
+                        if code == 200:
+                            self.stop_for_safety('write accepted despite refused HA vector save', {'body': raw.decode()})
+                        self.assertEqual(code, 503, raw)
+                        self.assertEqual(self.status(writer)['state'], 'needs_rebuild')
+                finally:
+                    if backup.exists():
+                        graph.rmdir()
+                        backup.rename(graph)
+        self.assertEqual(response[0], 200, response[1])
+        hits = json.loads(response[1])['hits']
+        self.measurements['captured_staged_vectors'] = {'ids': [hit['objectID'] for hit in hits]}
+        self.vector_restore_records(writer, {row['objectID']: {'title': row['title']} for row in accepted})
+        self.assertEqual([hit['objectID'] for hit in hits], ['old'],
+                         'a reader ranked vectors from the batch that failed')

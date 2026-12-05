@@ -3,6 +3,7 @@ import json
 import re
 import time
 import fcntl
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from step1_probe import api, request
 
@@ -83,16 +84,45 @@ class AdmissionCases:
                 self.assertEqual(self.metadata_view(successor), before)
 
     def test_ha_superseded_delete_by_query_refuses_before_any_delete(self):
-        writer, successor = self.header_superseded_fixture()
+        gate = self.root / 'delete-by-query-admitted'
+        writer = self.engine(extra_env={'FLAPJACK_HA_TEST_DELETE_BY_QUERY_GATE': str(gate)})
+        self.configure_ha_views(writer)
+        successor = self.engine('delete-by-successor', promote=False)
+        names = ['docs', 'price-a', 'price-b']
+        self.wait_ha_view_family(successor, names, 3)
+        self.assert_view_hits(successor, names, ['high', 'mid', 'low'])
         before = self.committed_rows()
-        code, raw, headers = request(writer.base + '/1/indexes/docs/deleteByQuery', 'POST', {'filters': 'objectID:seed'})
+        # The request passes its first admission and collects matching ids while
+        # this is still the writer. Fence it before replica sync and admission 2.
+        gate.with_suffix('.armed').touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(request, writer.base + '/1/indexes/docs/deleteByQuery',
+                                  'POST', {'filters': 'category:keep'})
+            try:
+                deadline = time.monotonic() + 5
+                while not gate.with_suffix('.reached').exists():
+                    self.assertFalse(pending.done(), 'request finished before the between-admissions gate')
+                    self.assertLess(time.monotonic(), deadline, 'request never reached its second admission')
+                    time.sleep(.01)
+                self.assertEqual(self.promote(successor, 2)[0], 200)
+                self.wait_fenced(writer)
+            finally:
+                gate.with_suffix('.release').touch()
+            code, raw, headers = pending.result(timeout=10)
         self.assertEqual(code, 503, raw)
         self.assertEqual(json.loads(raw), {'message': 'Index is temporarily unavailable', 'status': 503})
         headers = {name.lower(): value for name, value in headers.items()}
         self.assertEqual(headers.get('retry-after'), '1')
         self.assertEqual(headers.get('x-flapjack-write-ambiguous'), 'false')
+        self.assertNotIn('taskID', json.loads(raw))
         self.assertEqual(self.committed_rows(), before)
-        self.assert_acknowledged_documents(successor, {'seed': {'marker': 'accepted'}})
+        self.assert_view_hits(successor, names, ['high', 'mid', 'low'])
+        for folder in ['data', 'delete-by-successor']:
+            for name in names[1:]:
+                self.assertEqual({p.name for p in (self.root / folder / name).iterdir()}, {'settings.json'})
+        fresh = self.engine('delete-by-fresh', promote=False)
+        self.wait_ha_view_family(fresh, names, 3)
+        self.assert_view_hits(fresh, names, ['high', 'mid', 'low'])
 
     def test_ha_post_task_writer_lock_refusal_has_no_false(self):
         writer = self.engine(extra_env={'FLAPJACK_HA_PIPELINE': '0'})

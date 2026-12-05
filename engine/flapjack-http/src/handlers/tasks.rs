@@ -160,6 +160,9 @@ fn map_task_status_to_algolia(
             pending_task: true,
             source_seq: None,
         },
+        TaskStatus::Failed(message) if message.starts_with(super::indices::MOVE_FAILED_PREFIX) => {
+            return Err(FlapjackError::InvalidQuery(message.clone()))
+        }
         TaskStatus::Failed(message) => return Err(FlapjackError::Io(message.clone())),
         TaskStatus::Succeeded => AlgoliaTaskResponse {
             status: "published".to_string(),

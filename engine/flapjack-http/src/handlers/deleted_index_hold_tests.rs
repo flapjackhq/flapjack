@@ -363,6 +363,20 @@ async fn explicit_create_copy_move_and_import_bring_the_name_back_inside_the_hol
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The move answers with a pending task; writes are refused until it ends.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while state
+            .manager
+            .get_task(&body["taskID"].to_string())
+            .unwrap()
+            .status
+            != flapjack::TaskStatus::Succeeded
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     write_after("moved").await;
 
     // A backup of the index taken before its DELETE is imported again.

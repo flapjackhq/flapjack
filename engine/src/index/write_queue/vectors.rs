@@ -3,9 +3,6 @@
 use std::collections::HashMap;
 
 #[cfg(feature = "vector-search")]
-use std::sync::Arc;
-
-#[cfg(feature = "vector-search")]
 use super::{PreparedWriteDocument, PreparedWriteOperation, WriteFinalizationContext};
 
 /// Process all vector embeddings for a write batch: collect user-supplied vectors,
@@ -15,7 +12,14 @@ use super::{PreparedWriteDocument, PreparedWriteOperation, WriteFinalizationCont
 pub(super) async fn process_vectors_for_write_op(
     context: &WriteFinalizationContext<'_>,
     prepared: &mut PreparedWriteOperation,
-) {
+) -> crate::error::Result<()> {
+    #[cfg(feature = "s3-snapshots")]
+    let defer = context
+        .oplog
+        .and_then(|log| log.ha_index_context())
+        .is_some();
+    #[cfg(not(feature = "s3-snapshots"))]
+    let defer = false;
     let mut computed_vectors = ComputedVectors::new();
     for (embedder_name, config) in context.embedder_configs {
         let (mut vectors_to_store, docs_needing_embed) =
@@ -38,21 +42,17 @@ pub(super) async fn process_vectors_for_write_op(
         }
 
         record_computed_vectors(&mut computed_vectors, embedder_name, &vectors_to_store);
-        if apply_vectors_to_index(
-            &context.vector_ctx.vector_indices,
-            context.tenant_id,
-            embedder_name,
-            &vectors_to_store,
-        ) {
+        #[cfg(feature = "s3-snapshots")]
+        if defer {
+            prepared.deferred_vectors.push(vectors_to_store);
+            continue;
+        }
+        if apply_vectors_to_index(context, embedder_name, &vectors_to_store)? {
             prepared.vectors_modified = true;
         }
     }
 
-    if apply_vector_deletes(
-        &context.vector_ctx.vector_indices,
-        context.tenant_id,
-        &prepared.deleted_ids,
-    ) {
+    if !defer && apply_vector_deletes(context, &prepared.deleted_ids)? {
         prepared.vectors_modified = true;
     }
     inject_computed_vectors(
@@ -60,10 +60,56 @@ pub(super) async fn process_vectors_for_write_op(
         &mut prepared.oplog_ops,
         &computed_vectors,
     );
+    Ok(())
+}
+
+/// Mutate the serving cache only inside the one-stage record publication owner.
+/// Resolution and JSON injection above may await; this step never does.
+#[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+pub(super) fn apply_deferred_vectors(
+    context: &WriteFinalizationContext<'_>,
+    operations: &mut [PreparedWriteOperation],
+) -> crate::error::Result<()> {
+    for prepared in operations {
+        for vectors in std::mem::take(&mut prepared.deferred_vectors) {
+            let (index, created) = super::finalization::get_or_create_vector_index(
+                &context.vector_ctx.vector_indices,
+                context.tenant_id,
+                vectors[0].1.len(),
+            );
+            let mut guard = index.write().map_err(|_| {
+                crate::FlapjackError::Io("HA vector index write lock poisoned".into())
+            })?;
+            for (id, vector) in vectors {
+                context.vector_undo.remember(&index, &guard, created, &id)?;
+                guard
+                    .add(&id, &vector)
+                    .map_err(|error| crate::FlapjackError::Tantivy(error.to_string()))?;
+                prepared.vectors_modified = true;
+            }
+        }
+        if prepared.deleted_ids.is_empty() {
+            continue;
+        }
+        if let Some(index) = context.vector_ctx.vector_indices.get(context.tenant_id) {
+            let mut guard = index.write().map_err(|_| {
+                crate::FlapjackError::Io("HA vector index write lock poisoned".into())
+            })?;
+            for id in &prepared.deleted_ids {
+                if context.vector_undo.remember_delete(&index, &guard, id)? {
+                    guard
+                        .remove(id)
+                        .map_err(|error| crate::FlapjackError::Tantivy(error.to_string()))?;
+                    prepared.vectors_modified = true;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "vector-search")]
-type StoredVectors = Vec<(String, Vec<f32>)>;
+pub(super) type StoredVectors = Vec<(String, Vec<f32>)>;
 
 #[cfg(feature = "vector-search")]
 type PendingEmbedDocuments = Vec<(String, String)>;
@@ -228,28 +274,30 @@ fn record_computed_vectors(
 /// if it does not exist. Returns `true` if any vectors were successfully added.
 #[cfg(feature = "vector-search")]
 fn apply_vectors_to_index(
-    vector_indices: &Arc<
-        dashmap::DashMap<String, Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>>,
-    >,
-    tenant_id: &str,
+    context: &WriteFinalizationContext<'_>,
     embedder_name: &str,
     vectors_to_store: &[(String, Vec<f32>)],
-) -> bool {
+) -> crate::error::Result<bool> {
+    let tenant_id = context.tenant_id;
     let first_dim = vectors_to_store[0].1.len();
-    let vector_index =
-        super::finalization::get_or_create_vector_index(vector_indices, tenant_id, first_dim);
-    let write_result = vector_index.write();
-    let Ok(mut guard) = write_result else {
+    let (vector_index, created) = super::finalization::get_or_create_vector_index(
+        &context.vector_ctx.vector_indices,
+        tenant_id,
+        first_dim,
+    );
+    let Ok(mut guard) = vector_index.write() else {
         tracing::error!(
             "[WQ {}] VectorIndex write lock poisoned for embedder '{}'",
             tenant_id,
             embedder_name
         );
-        return false;
+        return Ok(false);
     };
-
     let mut vectors_modified = false;
     for (doc_id, vector) in vectors_to_store {
+        context
+            .vector_undo
+            .remember(&vector_index, &guard, created, doc_id)?;
         match guard.add(doc_id, vector) {
             Ok(()) => vectors_modified = true,
             Err(error) => tracing::warn!(
@@ -260,38 +308,41 @@ fn apply_vectors_to_index(
             ),
         }
     }
-    vectors_modified
+    Ok(vectors_modified)
 }
 
-/// Remove vector entries for deleted document IDs from the tenant's VectorIndex.
-/// Returns `true` if any vectors were removed.
+/// Remove deleted ids while retaining their pre-batch values for native failure.
 #[cfg(feature = "vector-search")]
 fn apply_vector_deletes(
-    vector_indices: &Arc<
-        dashmap::DashMap<String, Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>>,
-    >,
-    tenant_id: &str,
+    context: &WriteFinalizationContext<'_>,
     deleted_ids: &[String],
-) -> bool {
-    let Some(vector_index) = vector_indices.get(tenant_id) else {
-        return false;
+) -> crate::error::Result<bool> {
+    if deleted_ids.is_empty() {
+        return Ok(false);
+    }
+    let Some(vector_index) = context.vector_ctx.vector_indices.get(context.tenant_id) else {
+        return Ok(false);
     };
-    let write_result = vector_index.write();
-    let Ok(mut guard) = write_result else {
+    let Ok(mut guard) = vector_index.write() else {
         tracing::error!(
             "[WQ {}] VectorIndex write lock poisoned for delete",
-            tenant_id
+            context.tenant_id
         );
-        return false;
+        return Ok(false);
     };
-
     let mut vectors_modified = false;
     for deleted_id in deleted_ids {
+        if !context
+            .vector_undo
+            .remember_delete(&vector_index, &guard, deleted_id)?
+        {
+            continue;
+        }
         if guard.remove(deleted_id).is_ok() {
             vectors_modified = true;
         }
     }
-    vectors_modified
+    Ok(vectors_modified)
 }
 
 /// Merge computed embedding vectors back into document JSON under the `_vectors`

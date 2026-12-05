@@ -10532,6 +10532,13 @@
           "operation": {
             "type": "string"
           },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ordinary move only: repeats with the same id get the same task."
+          },
           "requireSource": {
             "type": [
               "boolean",

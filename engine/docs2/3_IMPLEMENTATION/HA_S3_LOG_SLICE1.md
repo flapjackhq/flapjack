@@ -804,6 +804,12 @@ document groups. Failure or panic holds that registration; numbered rows and
 nonterminal tasks remain for recovery. Both workers finish, and native merges
 close, before their combined completion is reported.
 
+Both stages retain their own dedicated thread and runtime. Idle receives wake
+on input, cancellation or a hold of their captured generation. An idle native
+writer also wakes for a registered global writer waiter and yields after merge
+quiescence. Native work stays off the HTTP runtime. Ordinary queues are unchanged.
+Active-work waits keep their existing budgets; idle receives do not poll timers.
+
 HTTP 200 still waits for Succeeded and S3 confirmation, and the uploader still
 reads only committed rows. The switch remains off in every deployment. It adds
 no route or log format. Both local HA drivers accept `--pipeline` to opt their

@@ -1,10 +1,16 @@
 //! Stub summary for engine/src/index/manager/lifecycle.rs.
 use super::recovery::{RecoveryDocumentContext, RecoverySeqWindow};
+mod pending_move;
 mod replica_population;
 mod scoped_configuration;
 use super::*;
 use crate::index::oplog::{read_committed_seq, write_committed_seq, OpLog, OpLogEntry, OPLOG_DIR};
 use crate::index::version_store::{VersionStore, VersionStoreError, VERSION_STORE_DIR};
+pub(crate) use pending_move::MoveRequests;
+use pending_move::PendingMove;
+pub use pending_move::{AcceptedMove, MoveJob, MoveSignal};
+#[cfg(feature = "test-support")]
+pub use pending_move::{MoveTestAction, MoveTestPause, MoveTestStep};
 #[cfg(test)]
 use publication::activate_publication_for_test;
 #[cfg(any(test, feature = "test-support"))]
@@ -126,7 +132,8 @@ impl super::IndexManager {
     }
 
     /// One boundary across cached, fenced and reopened Index instances.
-    /// Runtime eviction never removes it; ordinary paths never initialize it.
+    /// Runtime eviction never removes it. HA publication and vector reads share
+    /// it; failed-vector rollback also uses it to preserve the record boundary.
     #[cfg(feature = "s3-snapshots")]
     pub fn ha_record_snapshot_lock(&self, tenant: &str) -> Arc<std::sync::RwLock<()>> {
         self.ha_record_snapshot_locks
@@ -694,6 +701,7 @@ impl super::IndexManager {
             PublicationArtifactMode::MoveWithSource,
             None,
             None,
+            None,
         )
         .await
     }
@@ -714,6 +722,7 @@ impl super::IndexManager {
             destination,
             PublicationArtifactMode::PreserveDestination,
             Some(staging_baseline),
+            None,
             None,
         )
         .await
@@ -873,6 +882,7 @@ impl super::IndexManager {
             PublicationArtifactMode::MoveWithSource,
             None,
             Some(fault),
+            None,
         )
         .await
     }
@@ -886,6 +896,9 @@ impl super::IndexManager {
         staging_baseline: Option<PublicationStagingBaseline>,
         #[cfg(test)] fault: Option<PublicationFaultPoint>,
         #[cfg(not(test))] fault: Option<()>,
+        // Set only by the pending-task HTTP move: it signals the fences, keeps
+        // the destination's own sidecars, and records commit in its task.
+        pending: Option<PendingMove>,
     ) -> Result<TaskInfo> {
         validate_index_name(source)?;
         validate_index_name(destination)?;
@@ -923,6 +936,11 @@ impl super::IndexManager {
         if artifact_mode == PublicationArtifactMode::MoveWithSource && source_quiesce.is_none() {
             source_quiesce = Some(self.quiesce_tenant(&source.to_string()).await?);
         }
+        // A pending move may have waited on these fences for another operation
+        // (a second move of the same pair) that already took the source away.
+        if pending.is_some() && !src_path.exists() {
+            return Err(FlapjackError::TenantNotFound(source.to_string()));
+        }
         if source_quiesce.is_none() {
             self.drain_target_write_queue(&source.to_string()).await?;
             self.invalidate_facet_cache(source);
@@ -931,6 +949,11 @@ impl super::IndexManager {
         if artifact_mode == PublicationArtifactMode::MoveWithSource {
             self.drain_target_write_queue(&destination.to_string())
                 .await?;
+        }
+        // Both indexes are fenced and drained: a write sent after this point is
+        // refused until the move ends, so the HTTP answer may be sent now.
+        if let Some(signal) = pending.as_ref().and_then(|pending| pending.signal.as_ref()) {
+            signal.send_replace(MoveSignal::Fenced);
         }
         // After the target drain, no old-epoch mutation can still transition to
         // succeeded. Stage 3 proves the strict `committed_seq = W` replacement
@@ -955,6 +978,11 @@ impl super::IndexManager {
             uuid::Uuid::new_v4().simple()
         ))?;
         let (paths, inventory) = self.stage_publication_tree(source, &target, &transaction)?;
+        #[cfg(feature = "test-support")]
+        if pending.is_some() {
+            self.move_test_step(MoveTestStep::Staged).await;
+        }
+        let keep_destination_sidecars = pending.is_some();
         let artifacts = match artifact_mode {
             PublicationArtifactMode::MoveWithSource => Some(PublicationArtifactPlan::for_move(
                 &self.base_path,
@@ -965,7 +993,7 @@ impl super::IndexManager {
             )?),
             PublicationArtifactMode::PreserveDestination => None,
         };
-        if let Some(artifacts) = &artifacts {
+        if let Some(artifacts) = artifacts.as_ref().filter(|_| !keep_destination_sidecars) {
             artifacts.stage()?;
         }
         let generation = PublicationGenerationEvidence::new(format!(
@@ -977,6 +1005,7 @@ impl super::IndexManager {
         ))?;
         let manifest = artifacts
             .as_ref()
+            .filter(|_| !keep_destination_sidecars)
             .map(PublicationArtifactPlan::manifest)
             .unwrap_or_default();
         let mut journal = self.activate_lifecycle_publication(
@@ -1003,10 +1032,8 @@ impl super::IndexManager {
                 "injected publication fault before source cleanup".into(),
             ));
         }
-        if let Some(artifacts) = &artifacts {
-            artifacts.remove_source()?;
-        }
-        std::fs::remove_dir_all(&src_path)?;
+        self.remove_moved_source(source, pending.as_ref(), artifacts.as_ref())
+            .await?;
         // Reads made before removal can also have populated resource caches.
         self.clear_tenant_runtime_state(&source.to_string());
         drop(destination_publication_fence);
@@ -1026,6 +1053,14 @@ impl super::IndexManager {
             // fence evidence; the replacement path never injects faults here.
             debug_assert!(fence_evidence.is_none());
             return activate_publication_for_test(inputs, fault);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(point) = self.take_move_publication_kill_point() {
+            return publication::activate_publication_with_checkpoint_panic_for_test_support(
+                inputs,
+                fence_evidence,
+                point,
+            );
         }
         activate_publication_with_fence(inputs, fence_evidence)
     }

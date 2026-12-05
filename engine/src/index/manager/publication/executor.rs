@@ -677,6 +677,29 @@ pub fn activate_publication_with_fence(
     )
 }
 
+/// Simulate process loss at one checkpoint of a lifecycle activation: the
+/// panic leaves the disk exactly as a crash at that point would.
+#[cfg(feature = "test-support")]
+pub fn activate_publication_with_checkpoint_panic_for_test_support(
+    inputs: PublicationActivationInputs<'_>,
+    fence_evidence: Option<PublicationFenceEvidence>,
+    fault: PublicationFaultPoint,
+) -> Result<PublicationJournal> {
+    let faults = PanicAtCheckpoint::new(fault);
+    let io = PublicationIo::with_faults(&faults);
+    let stage = std::cell::Cell::new(PreStagedActivationStage::Prepare);
+    activate_publication_inner(
+        inputs,
+        ActivationContext {
+            io: &io,
+            stage: &stage,
+            mode: ActivationMode::Replace,
+            fence_evidence,
+            crawler_admission: None,
+        },
+    )
+}
+
 /// Execute one activation under a single injected fault point. Delegates to
 /// [`activate_publication_with_faults_for_test`] with a checkpoint hook built from
 /// `fault`.

@@ -1,8 +1,9 @@
 //! Fail-closed cleanup for durable writes that did not reach Tantivy commit.
 
+#[cfg(test)]
 use std::sync::Arc;
 
-use super::WriteFinalizationContext;
+use super::WriteQueueContext;
 
 #[cfg(any(test, feature = "fault-injection"))]
 static COMPENSATION_FAULTS: once_cell::sync::Lazy<dashmap::DashMap<String, usize>> =
@@ -28,15 +29,15 @@ pub(crate) struct DurableReplayState<'a> {
 /// keeps the admission record as a complete recovery route if an in-place oplog
 /// neutralization changes a rejected row and then reports an I/O error.
 pub(super) fn compensate_failed_commit_batch(
-    context: &WriteFinalizationContext<'_>,
+    context: &WriteQueueContext,
     pre_batch_oplog_seq: Option<u64>,
     task_ids: &[String],
 ) -> crate::error::Result<()> {
     compensate_uncommitted_tasks(
         DurableReplayState {
-            tenant_id: context.tenant_id,
-            admission_store: context.admission_store,
-            oplog: context.oplog.map(Arc::as_ref),
+            tenant_id: &context.tenant_id,
+            admission_store: &context.admission_store,
+            oplog: context.oplog.as_deref(),
         },
         pre_batch_oplog_seq.map_or(0, |floor| floor + 1),
         task_ids,

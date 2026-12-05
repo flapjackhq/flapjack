@@ -183,6 +183,7 @@ async fn canceled_scoped_copy_retains_global_mutation_admission_until_finished()
                         destination: "destination".into(),
                         scope: Some(vec!["settings".into(), "rules".into(), "synonyms".into()]),
                         require_source: None,
+                        request_id: None,
                     }),
                 ),
             )

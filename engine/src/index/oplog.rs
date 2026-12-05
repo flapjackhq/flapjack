@@ -700,17 +700,32 @@ impl OpLog {
                 Self::validate_retired_recovery_boundary(dir, intent, resulting_seq)
             }
             _ => {
-                Self::validate_recovery_boundary(dir, intent).map_err(|error| {
-                    Self::invalid_completed_recovery_evidence(error.to_string())
-                })?;
-                if resulting_seq > intent.prior_seq
-                    && !Self::contains_retained_sequence(dir, resulting_seq)?
+                let validated = (|| {
+                    Self::validate_recovery_boundary(dir, intent).map_err(|error| {
+                        Self::invalid_completed_recovery_evidence(error.to_string())
+                    })?;
+                    if resulting_seq > intent.prior_seq
+                        && !Self::contains_retained_sequence(dir, intent.segment_id, resulting_seq)?
+                    {
+                        return Err(Self::invalid_completed_recovery_evidence(
+                            "completed row is not retained",
+                        ));
+                    }
+                    Ok(resulting_seq)
+                })();
+                // A completed intent survives later document commits. Trim can
+                // retire its segment during prefix validation, after listing,
+                // or before listing (which reports a missing row, not ENOENT).
+                // Reuse the same committed-watermark proof as initial absence;
+                // errors while the segment is still present remain errors.
+                if validated.is_err()
+                    && matches!(fs::symlink_metadata(&segment_path), Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound)
                 {
-                    return Err(Self::invalid_completed_recovery_evidence(
-                        "completed row is not retained",
-                    ));
+                    Self::validate_retired_recovery_boundary(dir, intent, resulting_seq)
+                } else {
+                    validated
                 }
-                Ok(resulting_seq)
             }
         }
     }
@@ -744,8 +759,27 @@ impl OpLog {
         Ok(committed_seq)
     }
 
-    fn contains_retained_sequence(dir: &Path, sequence: u64) -> std::io::Result<bool> {
-        for entry in sorted_segment_entries(dir)? {
+    fn contains_retained_sequence(
+        dir: &Path,
+        first_segment: u32,
+        sequence: u64,
+    ) -> std::io::Result<bool> {
+        #[cfg(test)]
+        trim_tests::checkpoint(trim_tests::TrimPoint::BeforeListing, dir);
+        let entries = sorted_segment_entries(dir)?;
+        #[cfg(test)]
+        {
+            trim_tests::after_listing(&entries);
+            trim_tests::checkpoint(trim_tests::TrimPoint::AfterListing, dir);
+        }
+        // The append holds the segment guard from intent capture through row
+        // sync; rotation only advances the id. Older segments cannot contain
+        // this row and local retention may remove them after the listing.
+        for entry in entries.into_iter().filter(|entry| {
+            segment_id_from_path(&entry.path()).is_some_and(|id| id >= first_segment)
+        }) {
+            #[cfg(test)]
+            trim_tests::before_open(&entry.path());
             for line in BufReader::new(File::open(entry.path())?).lines() {
                 let line = line?;
                 if serde_json::from_str::<OpLogEntry>(&line)
@@ -810,6 +844,11 @@ impl OpLog {
         segment_path: &Path,
         intent: &TasklessAppendIntent,
     ) -> crate::error::Result<()> {
+        #[cfg(test)]
+        trim_tests::checkpoint(
+            trim_tests::TrimPoint::BeforePrefixOpen,
+            segment_path.parent().unwrap(),
+        );
         let file = File::open(segment_path)?;
         let mut prefix = Vec::with_capacity(intent.segment_size as usize);
         file.take(intent.segment_size).read_to_end(&mut prefix)?;
@@ -1301,6 +1340,7 @@ impl OpLog {
         } else {
             None
         };
+        let size_before = seg.size;
         let append_result = self.append_entries_locked::<false>(
             &mut seg,
             task_id,
@@ -1317,7 +1357,7 @@ impl OpLog {
             Ok(result) => result,
             Err(error) => return self.finish_failed_append(&mut seg, recovery, error),
         };
-        self.segment_maxima.lock().unwrap().insert(seg.id, last_seq);
+        self.record_segment_maximum(&seg, size_before, last_seq);
         self.current_seq.store(last_seq, Ordering::SeqCst);
 
         if seg.size >= self.segment_max_bytes.load(Ordering::Relaxed) {
@@ -1548,12 +1588,28 @@ impl OpLog {
         Ok(())
     }
 
+    /// Record a successful append's last sequence for its segment. A segment
+    /// whose entry a failed append removed stays unrecorded, and so is always
+    /// parsed, until open or retraction rebuilds the map: it may still hold
+    /// rows above any sequence a later append reuses.
+    fn record_segment_maximum(&self, segment: &ActiveSegment, size_before: u64, last_seq: u64) {
+        let mut maxima = self.segment_maxima.lock().unwrap();
+        if size_before == 0 || maxima.contains_key(&segment.id) {
+            maxima.insert(segment.id, last_seq);
+        }
+    }
+
     fn finish_failed_append<T>(
         &self,
         segment: &mut ActiveSegment,
         recovery: Option<TasklessAppendIntent>,
         append_error: crate::error::FlapjackError,
     ) -> crate::error::Result<T> {
+        // Rows may have reached this segment without its maximum learning of
+        // them, and later appends reuse their sequences. Forget the maximum so
+        // readers parse the segment instead of skipping it, until reopen or
+        // retraction rebuilds it from disk (see record_segment_maximum).
+        self.segment_maxima.lock().unwrap().remove(&segment.id);
         // Keep the existing taskless rollback owner while the pipeline is off.
         // Even a successful rollback cannot let an HA worker append past an
         // uncertain failure without reopening and proving the durable suffix.
@@ -1922,6 +1978,12 @@ impl OpLog {
         Ok(result)
     }
 
+    /// Drop one cached segment maximum, as if it had never been recorded.
+    #[cfg(test)]
+    pub(crate) fn forget_segment_maximum_for_test(&self, segment_id: u32) {
+        self.segment_maxima.lock().unwrap().remove(&segment_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn take_read_segments(&self) -> u64 {
         self.read_segments.swap(0, Ordering::Relaxed)
@@ -1934,6 +1996,43 @@ impl OpLog {
         let mut segment = self.segment.lock().unwrap();
         segment.writer.flush()?;
         self.scan_entries_locked(since_seq, MalformedRowPolicy::Skip)
+    }
+
+    /// Read the one retained row with `sequence`, for an append receipt.
+    ///
+    /// Sealed segments whose recorded maximum is below `sequence` cannot hold
+    /// the row and are skipped, so the cost no longer grows with the retained
+    /// log. A successful append records its segment's maximum after its rows
+    /// are written; open and retraction rebuild the map from disk; HA trim
+    /// removes the entries of deleted segments; a failed append removes its
+    /// segment's entry, which stays absent until the next rebuild. A segment
+    /// without a recorded maximum is parsed. Malformed rows are skipped as in
+    /// `read_since`, so a corrupt row reads as absent.
+    pub(crate) fn read_retained_row(
+        &self,
+        sequence: u64,
+    ) -> crate::error::Result<Option<OpLogEntry>> {
+        let mut segment = self.segment.lock().unwrap();
+        segment.writer.flush()?;
+        let maxima = self.segment_maxima.lock().unwrap().clone();
+        for entry in sorted_segment_entries(&self.dir)? {
+            let below = segment_id_from_path(&entry.path())
+                .and_then(|id| maxima.get(&id))
+                .is_some_and(|maximum| *maximum < sequence);
+            if below {
+                continue;
+            }
+            #[cfg(test)]
+            self.read_segments.fetch_add(1, Ordering::Relaxed);
+            for line in BufReader::new(File::open(entry.path())?).lines() {
+                if let Ok(row) = serde_json::from_str::<OpLogEntry>(&line?) {
+                    if row.seq == sequence {
+                        return Ok(Some(row));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Capture and materialize one immutable committed prefix while segment
@@ -2214,3 +2313,7 @@ mod tests {
 #[cfg(test)]
 #[path = "oplog_receipt_tests.rs"]
 mod receipt_tests;
+
+#[cfg(test)]
+#[path = "oplog_trim_tests.rs"]
+mod trim_tests;

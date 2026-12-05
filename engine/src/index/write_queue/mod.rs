@@ -14,6 +14,8 @@ mod facet_rebuild;
 mod finalization;
 #[cfg(feature = "s3-snapshots")]
 mod ha_metadata;
+#[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+mod ha_one_stage;
 #[cfg(feature = "s3-snapshots")]
 mod ha_pipeline;
 #[cfg(feature = "s3-snapshots")]
@@ -22,8 +24,12 @@ mod ha_publication;
 pub(crate) mod ha_replace;
 #[cfg(feature = "s3-snapshots")]
 pub(crate) mod ha_rows;
+#[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
+mod vector_compensation_tests;
 use facet_rebuild::rebuild_facets;
 pub(crate) mod segment_observation;
+#[cfg(feature = "vector-search")]
+mod vector_undo;
 mod vectors;
 mod writer_lifecycle;
 
@@ -751,13 +757,6 @@ pub(crate) struct VectorWriteContext {
 }
 
 impl VectorWriteContext {
-    /// A held HA worker cannot publish its possibly partial in-memory effect.
-    /// Keep persisted files intact: retained rows own recovery of their contents.
-    #[cfg(all(feature = "vector-search", feature = "s3-snapshots"))]
-    fn evict_ha_cache(&self, tenant: &str) {
-        self.vector_indices.remove(tenant);
-    }
-
     #[cfg(feature = "vector-search")]
     pub fn new(
         vector_indices: Arc<
@@ -1057,6 +1056,8 @@ struct PreparedWriteOperation {
     doc_vectors: Vec<Option<std::collections::HashMap<String, Vec<f32>>>>,
     #[cfg(feature = "vector-search")]
     vectors_modified: bool,
+    #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+    deferred_vectors: Vec<vectors::StoredVectors>,
 }
 
 struct PreparedWriteBatch {
@@ -1082,6 +1083,8 @@ impl PreparedWriteOperation {
             doc_vectors: Vec::new(),
             #[cfg(feature = "vector-search")]
             vectors_modified: false,
+            #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+            deferred_vectors: Vec::new(),
         }
     }
 
@@ -1135,6 +1138,8 @@ struct WritePreparationContext<'a> {
 }
 
 struct WriteFinalizationContext<'a> {
+    #[cfg(feature = "vector-search")]
+    vector_undo: vector_undo::VectorUndo,
     tenant_id: &'a str,
     index: &'a Arc<crate::index::Index>,
     tasks: &'a Arc<dashmap::DashMap<String, TaskInfo>>,
@@ -1536,12 +1541,7 @@ async fn flush_pending_batch(
         }
         Err(error) => {
             #[cfg(feature = "s3-snapshots")]
-            if finalization::ha_vector_save_failure(&error)
-                && ctx
-                    .oplog
-                    .as_ref()
-                    .is_some_and(|oplog| oplog.ha_index_context().is_some())
-            {
+            if held_ha_writer_context(ctx).is_some() {
                 // The outer worker certifies the captured native writer close.
                 return Err(error);
             }
@@ -1590,25 +1590,27 @@ async fn process_writes(
     )
     .await;
     #[cfg(feature = "s3-snapshots")]
-    if let Err(error) = &result {
-        if finalization::ha_vector_save_failure(error) {
-            if let Some(context) = ctx
-                .oplog
-                .as_ref()
-                .and_then(|oplog| oplog.ha_index_context())
-            {
-                // Only an actual owned writer and a successful merge-quiescent
-                // close prove that a failed one-stage worker can be removed.
-                if writer.is_some() {
-                    match writer_lifecycle::close_writer_after_commit_failure(&ctx, &mut writer) {
-                        Ok(()) => _completion.mark_ha_pipeline_closed(context.generation()),
-                        Err(close_error) => return Err(close_error),
-                    }
+    if result.is_err() {
+        if let Some(context) = held_ha_writer_context(&ctx) {
+            // Only an actual owned writer and a successful merge-quiescent
+            // close prove that this held one-stage worker can be removed.
+            if writer.is_some() {
+                match writer_lifecycle::close_writer_after_commit_failure(&ctx, &mut writer) {
+                    Ok(()) => _completion.mark_ha_pipeline_closed(context.generation()),
+                    Err(close_error) => return Err(close_error),
                 }
             }
         }
     }
     result
+}
+
+#[cfg(feature = "s3-snapshots")]
+fn held_ha_writer_context(ctx: &WriteQueueContext) -> Option<crate::index::ha_log::HaIndexContext> {
+    ctx.oplog
+        .as_ref()
+        .and_then(|oplog| oplog.ha_index_context())
+        .filter(|owner| owner.pipeline_check().is_err())
 }
 
 async fn process_writes_inner(
@@ -2045,7 +2047,7 @@ fn process_doc_vectors(
 /// Returns an error if the Tantivy commit fails or panics. Embedding failures are logged but do not block the Tantivy commit.
 /// Certify a batch as failed only after retracting its durable side effects.
 ///
-/// Runs [`compensation::compensate_failed_commit_batch`] first. On success the
+/// Undoes staged vectors and retracts both durable replay routes first. On success the
 /// tasks are marked terminal `Failed` and `error` is returned. On compensation
 /// failure the tasks are left non-terminal and the compensation error is
 /// returned instead, so the worker exits and recovery replays the still-durable
@@ -2053,22 +2055,49 @@ fn process_doc_vectors(
 /// contradict. Only pre-commit failures use this path; a post-commit failure
 /// leaves durable Tantivy state that must survive, so it marks failed directly.
 fn fail_batch_with_compensation(
-    context: &WriteFinalizationContext<'_>,
+    context: &WriteQueueContext,
+    finalization_context: &WriteFinalizationContext<'_>,
     finalization_permit: &mut Option<crate::index::oplog::OpLogFinalizationPermit>,
     pre_batch_oplog_seq: Option<u64>,
     batch_task_ids: &[String],
     error: crate::error::FlapjackError,
 ) -> crate::error::FlapjackError {
-    if let Err(compensation_error) =
-        compensation::compensate_failed_commit_batch(context, pre_batch_oplog_seq, batch_task_ids)
-    {
-        return compensation_error;
-    }
+    settle_failed_batch(
+        context,
+        finalization_permit,
+        pre_batch_oplog_seq,
+        batch_task_ids,
+        error,
+        || {
+            #[cfg(feature = "vector-search")]
+            finalization_context
+                .vector_undo
+                .rollback(&context.vector_ctx.vector_indices, &context.tenant_id)?;
+            #[cfg(not(feature = "vector-search"))]
+            let _ = finalization_context;
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|error| error)
+}
+
+fn settle_failed_batch(
+    context: &WriteQueueContext,
+    finalization_permit: &mut Option<crate::index::oplog::OpLogFinalizationPermit>,
+    pre_batch_oplog_seq: Option<u64>,
+    batch_task_ids: &[String],
+    error: crate::error::FlapjackError,
+    restore: impl FnOnce() -> crate::error::Result<()>,
+) -> crate::error::Result<crate::error::FlapjackError> {
+    // A cache failure must never skip durable retraction or task settlement.
+    let undo = restore();
+    compensation::compensate_failed_commit_batch(context, pre_batch_oplog_seq, batch_task_ids)?;
     if let Some(permit) = finalization_permit {
         permit.mark_safe();
     }
-    finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
-    error
+    finalization::mark_tasks_failed(&context.tasks, batch_task_ids, &error);
+    undo?;
+    Ok(error)
 }
 
 #[allow(unused_mut, unused_variables)]
@@ -2126,6 +2155,8 @@ async fn commit_batch_inner(
     #[cfg(feature = "vector-search")]
     let embedder_configs = parse_embedder_configs(settings.as_ref(), &ctx.tenant_id);
     let finalization_context = WriteFinalizationContext {
+        #[cfg(feature = "vector-search")]
+        vector_undo: vector_undo::VectorUndo::default(),
         tenant_id: &ctx.tenant_id,
         index: &ctx.index,
         tasks: &ctx.tasks,
@@ -2144,11 +2175,13 @@ async fn commit_batch_inner(
     // task id and preserves unrelated rows (see fail_batch_with_compensation).
     let pre_batch_oplog_seq = finalization_context.oplog.map(|oplog| oplog.current_seq());
 
-    let prepared_batch =
+    #[allow(unused_mut)]
+    let mut prepared_batch =
         match stage_batch_for_commit(&finalization_context, settings.as_ref(), writer, ops).await {
             Ok(prepared_batch) => prepared_batch,
             Err(error) => {
                 return Err(fail_batch_with_compensation(
+                    ctx,
                     &finalization_context,
                     &mut finalization_permit,
                     pre_batch_oplog_seq,
@@ -2168,6 +2201,26 @@ async fn commit_batch_inner(
         std::thread::sleep(delay);
     }
 
+    #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+    if ctx
+        .oplog
+        .as_ref()
+        .and_then(|log| log.ha_index_context())
+        .is_some()
+    {
+        ha_one_stage::commit(
+            ctx,
+            &finalization_context,
+            writer,
+            &mut prepared_batch,
+            &mut finalization_permit,
+            pre_batch_oplog_seq,
+            &batch_task_ids,
+        )?;
+        observe_write_queue_phase(PHASE_COMMIT_BATCH, phase_start);
+        return Ok(());
+    }
+
     let build_secs = match finalization::commit_writer_with_panic_guard(
         writer,
         ctx.tenant_id.as_str(),
@@ -2181,6 +2234,7 @@ async fn commit_batch_inner(
             // Retract the orphaned oplog/admission state so recovery cannot
             // resurrect writes the client is about to be told failed (DUR-1).
             return Err(fail_batch_with_compensation(
+                ctx,
                 &finalization_context,
                 &mut finalization_permit,
                 pre_batch_oplog_seq,
@@ -2189,6 +2243,8 @@ async fn commit_batch_inner(
             ));
         }
     };
+    #[cfg(feature = "vector-search")]
+    finalization_context.vector_undo.commit();
     let publication = publish_committed_batch(
         &finalization_context,
         finalization_permit.as_ref(),
@@ -2196,23 +2252,6 @@ async fn commit_batch_inner(
         build_secs,
         &batch_task_ids,
     );
-    #[cfg(feature = "s3-snapshots")]
-    if let Err(error) = &publication {
-        if finalization::ha_vector_save_failure(error) {
-            if let Some(context) = ctx
-                .oplog
-                .as_ref()
-                .and_then(|oplog| oplog.ha_index_context())
-            {
-                // The queue's captured Arc owns this failure, including replay
-                // tasks with no client admission generation. Never look up a
-                // replacement registration to hold it for an old worker's error.
-                context.fail_pipeline(error);
-                #[cfg(feature = "vector-search")]
-                ctx.vector_ctx.evict_ha_cache(&ctx.tenant_id);
-            }
-        }
-    }
     publication?;
     if let Some(permit) = &mut finalization_permit {
         permit.mark_safe();
@@ -2380,7 +2419,15 @@ async fn stage_write_op_for_commit(
         prepare_write_actions(&mut preparation_context, &mut prepared, op.actions)?;
     }
     #[cfg(feature = "vector-search")]
-    vectors::process_vectors_for_write_op(context, &mut prepared).await;
+    vectors::process_vectors_for_write_op(context, &mut prepared).await?;
+    #[cfg(all(feature = "s3-snapshots", feature = "fault-injection"))]
+    if context
+        .oplog
+        .and_then(|log| log.ha_index_context())
+        .is_some()
+    {
+        crate::index::ha_log::replace_commit::checkpoint(0, "one_stage_vectors_resolved")?;
+    }
 
     #[cfg(feature = "s3-snapshots")]
     if context

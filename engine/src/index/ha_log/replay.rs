@@ -35,6 +35,9 @@ impl ReplayGroup {
     }
 }
 
+// Eight overlaps store latency without backlog-sized fan-out or unbounded concurrent bodies.
+const REPLAY_FETCH_CONCURRENCY: u64 = 8;
+
 impl HaLogConfig {
     /// A prefetch miss only ends this group; the caller still owns the full
     /// rule9 End check. The first oversized object always makes progress.
@@ -62,6 +65,50 @@ impl HaLogConfig {
                 break;
             }
             group.push(tenant, identity, &bytes)?;
+        }
+        Ok(group)
+    }
+}
+
+impl HaLogConfig {
+    /// A prefetch miss only ends this group; the caller still owns the full
+    /// rule9 End check. The first oversized object always makes progress.
+    pub(super) async fn read_startup_replay_group(
+        &self,
+        tenant: &str,
+        identity: &str,
+        cursor: &Cursor,
+        leadership: &Leadership,
+        first: &[u8],
+    ) -> Result<ReplayGroup> {
+        let mut group = ReplayGroup::new(cursor.clone(), leadership.clone());
+        group.push(tenant, identity, first)?;
+        while group.encoded_bytes < MAX_ENTRIES_BYTES {
+            let next = group
+                .cursor
+                .slot
+                .checked_add(1)
+                .ok_or_else(|| invalid("slot exhausted"))?;
+            let last = next.saturating_add(REPLAY_FETCH_CONCURRENCY - 1);
+            // Keep response order, but only observe results through the first
+            // missing slot or byte stop, just as the serial follower does.
+            let fetched = futures::future::join_all(
+                (next..=last).map(|slot| async move { self.get(&log_key(identity, slot)).await }),
+            )
+            .await;
+            for result in fetched {
+                if group.encoded_bytes >= MAX_ENTRIES_BYTES {
+                    return Ok(group);
+                }
+                let Some(bytes) = result? else {
+                    group.reached_missing_slot = true;
+                    return Ok(group);
+                };
+                if group.encoded_bytes.saturating_add(bytes.len()) > MAX_ENTRIES_BYTES {
+                    return Ok(group);
+                }
+                group.push(tenant, identity, &bytes)?;
+            }
         }
         Ok(group)
     }
@@ -161,6 +208,249 @@ pub(super) async fn save_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn stored_chain(count: u64, body_size: usize) -> Vec<Vec<u8>> {
+        let mut cursor = Cursor::default();
+        (1..=count).map(|seq| {
+            let row = OpLogEntry {
+                seq, timestamp_ms: 1, node_id: "source".into(), tenant_id: "docs".into(),
+                op_type: "upsert".into(), payload: serde_json::json!({
+                    "objectID": seq.to_string(), "body": {"_id":seq.to_string(), "text":"x".repeat(body_size)}
+                }),
+            };
+            let object = LogObject::new("docs", "identity", &cursor, vec![row], "source", 0).unwrap();
+            let wire = serde_json::to_vec(&object).unwrap();
+            cursor = LogObject::decode_stored_after(&wire, "docs", "identity", &cursor).unwrap().1;
+            wire
+        }).collect()
+    }
+
+    async fn ordered_http_reply(
+        mut stream: tokio::net::TcpStream,
+        stored: Arc<Vec<Vec<u8>>>,
+        mut third_sent: tokio::sync::watch::Receiver<bool>,
+        signal_third: tokio::sync::watch::Sender<bool>,
+        completed: Arc<std::sync::Mutex<Vec<u64>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut request = Vec::new();
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut buffer = [0u8; 1024];
+            let bytes = stream.read(&mut buffer).await.unwrap();
+            assert!(bytes > 0, "client closed before request headers");
+            request.extend_from_slice(&buffer[..bytes]);
+        }
+        let request = std::str::from_utf8(&request).unwrap();
+        let slot: u64 = request
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if slot == 2 {
+            third_sent.wait_for(|sent| *sent).await.unwrap();
+        }
+        let (status, body) = match slot {
+            2 => (200, stored[1].clone()),
+            3 => (200, stored[2].clone()),
+            5 => (200, b"invalid but beyond the missing slot".to_vec()),
+            _ => (404, Vec::new()),
+        };
+        let headers = format!(
+            "HTTP/1.1 {status} response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+        completed.lock().unwrap().push(slot);
+        if slot == 3 {
+            signal_third.send(true).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn replay_prefetch_applies_in_order_and_stops_at_first_missing() {
+        let _credentials = super::super::tests::Credentials::local();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let wires = stored_chain(3, 0);
+        let stored = Arc::new(wires.clone());
+        let completed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&completed);
+        let (signal, third_sent) = tokio::sync::watch::channel(false);
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move {
+            let mut replies = tokio::task::JoinSet::new();
+            for _ in 0..REPLAY_FETCH_CONCURRENCY {
+                let (stream, _) = listener.accept().await.unwrap();
+                replies.spawn(ordered_http_reply(
+                    stream,
+                    Arc::clone(&stored),
+                    third_sent.clone(),
+                    signal.clone(),
+                    Arc::clone(&observed),
+                ));
+            }
+            while let Some(reply) = replies.join_next().await {
+                reply.unwrap();
+            }
+        });
+        // Keep the existing50ms GET deadline. Response2 waits for the positive
+        // completion of response3, rather than sleeping for the whole deadline.
+        let config = super::super::tests::config(&endpoint);
+        let group = config
+            .read_startup_replay_group(
+                "docs",
+                "identity",
+                &Cursor::default(),
+                &Leadership::default(),
+                &wires[0],
+            )
+            .await
+            .unwrap();
+        while let Some(server) = server.join_next().await {
+            server.unwrap();
+        }
+        assert_eq!(
+            group.entries.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(group.cursor.slot, 3);
+        assert!(group.reached_missing_slot);
+        let completed = completed.lock().unwrap();
+        assert_eq!(completed.len(), REPLAY_FETCH_CONCURRENCY as usize);
+        assert!(
+            completed.iter().position(|slot| *slot == 3).unwrap()
+                < completed.iter().position(|slot| *slot == 2).unwrap(),
+            "fixture must complete the later response first"
+        );
+    }
+
+    async fn window_fixture(missing: u64, error: u64) -> Result<ReplayGroup> {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let wires = stored_chain(4, 0);
+        let stored = wires.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                let slot: u64 = request
+                    .url
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if slot == error {
+                    return ResponseTemplate::new(500);
+                }
+                if slot == missing {
+                    return ResponseTemplate::new(404);
+                }
+                stored
+                    .get(slot as usize - 1)
+                    .map(|wire| ResponseTemplate::new(200).set_body_bytes(wire.clone()))
+                    .unwrap_or_else(|| ResponseTemplate::new(404))
+            })
+            .mount(&server)
+            .await;
+        let config = super::super::tests::config(&server.uri());
+        config
+            .read_startup_replay_group(
+                "docs",
+                "identity",
+                &Cursor::default(),
+                &Leadership::default(),
+                &wires[0],
+            )
+            .await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn replay_prefetch_ignores_error_after_first_missing_slot() {
+        let _credentials = super::super::tests::Credentials::local();
+        let group = window_fixture(2, 4).await.unwrap();
+        assert_eq!(group.cursor.slot, 1);
+        assert_eq!(group.objects, 1);
+        assert!(group.reached_missing_slot);
+        // Slot 3 is present in that fixture but remains beyond the first miss.
+        // Errors at or before the stop must not be swallowed either.
+        for (missing, error) in [(2, 2), (4, 2), (4, 3)] {
+            assert!(matches!(
+                window_fixture(missing, error).await,
+                Err(FlapjackError::HaStorageUnavailable(_))
+            ));
+        }
+    }
+
+    async fn byte_stop_fixture(error: u64) -> Result<ReplayGroup> {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let wires = stored_chain(3, MAX_ENTRIES_BYTES / 3);
+        let stored = wires.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                let slot: u64 = request
+                    .url
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if slot == error {
+                    return ResponseTemplate::new(500);
+                }
+                stored
+                    .get(slot as usize - 1)
+                    .map(|wire| ResponseTemplate::new(200).set_body_bytes(wire.clone()))
+                    .unwrap_or_else(|| ResponseTemplate::new(404))
+            })
+            .mount(&server)
+            .await;
+        let mut config = super::super::tests::config(&server.uri());
+        // This is a size/error boundary proof, not a transfer-latency test.
+        config.io_timeout = Duration::from_secs(2);
+        config
+            .read_startup_replay_group(
+                "docs",
+                "identity",
+                &Cursor::default(),
+                &Leadership::default(),
+                &wires[0],
+            )
+            .await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn replay_prefetch_ignores_error_after_byte_stop() {
+        let _credentials = super::super::tests::Credentials::local();
+        let group = byte_stop_fixture(4).await.unwrap();
+        assert_eq!(group.objects, 2);
+        assert_eq!(group.cursor.slot, 2);
+        assert!(group.encoded_bytes <= MAX_ENTRIES_BYTES);
+        assert!(
+            !group.reached_missing_slot,
+            "the byte boundary precedes later misses"
+        );
+        // An error encountered before establishing that byte stop is still fatal.
+        for error in [2, 3] {
+            assert!(matches!(
+                byte_stop_fixture(error).await,
+                Err(FlapjackError::HaStorageUnavailable(_))
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn slice3_failed_plan_sync_holds_immutable_claim_before_any_network() {
         let root = tempfile::tempdir().unwrap();

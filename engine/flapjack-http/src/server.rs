@@ -279,12 +279,22 @@ async fn run_pre_serve_barrier_with_catchup<Catchup>(
 where
     Catchup: std::future::Future<Output = Result<(), String>>,
 {
+    // Fenced or not, no new task may take a saved record's number.
+    state.manager.raise_task_ids_above_saved_records();
     let _mutation_permit = match state.global_mutation_fence.admit_mutation().await {
         Ok(permit) => permit,
         Err(_) => {
             tracing::info!(
                 "release mutation fence is active; skipping pre-serve repair, migration recovery, and catch-up"
             );
+            // Saved tasks stay readable under the fence (a published move must
+            // not read 404); replay waits for the next unfenced start. Only
+            // reads happen here, so an unreadable record is skipped, not fatal.
+            let records = state.manager.readable_settings_task_records();
+            for record in &records {
+                state.manager.restore_settings_task(record);
+            }
+            state.manager.index_move_requests(&records);
             return Ok(Vec::new());
         }
     };
