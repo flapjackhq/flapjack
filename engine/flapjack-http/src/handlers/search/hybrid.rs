@@ -94,15 +94,16 @@ fn fuse_hybrid_search_results(
     semantic_ratio: f64,
     hits_per_page: usize,
     offset: usize,
-) {
+) -> Result<(), flapjack::FlapjackError> {
     let bm25_ids: Vec<String> = result
         .documents
         .iter()
         .map(|document| document.document.id.clone())
         .collect();
     let fused_results = crate::fusion::rrf_fuse(&bm25_ids, vector_results, semantic_ratio, 60);
-    let fused_documents = build_fused_documents(state, effective_index, result, &fused_results);
+    let fused_documents = build_fused_documents(state, effective_index, result, &fused_results)?;
     replace_with_fused_page(result, fused_documents, hits_per_page, offset);
+    Ok(())
 }
 
 /// Builds the fused document list by matching RRF-ranked IDs to BM25 hits or
@@ -113,19 +114,22 @@ fn build_fused_documents(
     effective_index: &str,
     result: &mut SearchResult,
     fused_results: &[crate::fusion::FusedResult],
-) -> Vec<flapjack::types::ScoredDocument> {
+) -> Result<Vec<flapjack::types::ScoredDocument>, flapjack::FlapjackError> {
     let mut bm25_documents: std::collections::HashMap<String, flapjack::types::ScoredDocument> =
         std::mem::take(&mut result.documents)
             .into_iter()
             .map(|document| (document.document.id.clone(), document))
             .collect();
 
-    fused_results
-        .iter()
-        .filter_map(|fused_result| {
-            build_fused_document(state, effective_index, &mut bm25_documents, fused_result)
-        })
-        .collect()
+    let mut documents = Vec::with_capacity(fused_results.len());
+    for fused_result in fused_results {
+        if let Some(document) =
+            build_fused_document(state, effective_index, &mut bm25_documents, fused_result)?
+        {
+            documents.push(document);
+        }
+    }
+    Ok(documents)
 }
 
 #[cfg(feature = "vector-search")]
@@ -134,12 +138,12 @@ fn build_fused_document(
     effective_index: &str,
     bm25_documents: &mut std::collections::HashMap<String, flapjack::types::ScoredDocument>,
     fused_result: &crate::fusion::FusedResult,
-) -> Option<flapjack::types::ScoredDocument> {
+) -> Result<Option<flapjack::types::ScoredDocument>, flapjack::FlapjackError> {
     if let Some(scored_document) = bm25_documents.remove(&fused_result.doc_id) {
-        return Some(fused_scored_document(
+        return Ok(Some(fused_scored_document(
             scored_document.document,
             fused_result,
-        ));
+        )));
     }
 
     fetch_vector_only_fused_document(state, effective_index, fused_result)
@@ -163,20 +167,25 @@ fn fetch_vector_only_fused_document(
     state: &Arc<AppState>,
     effective_index: &str,
     fused_result: &crate::fusion::FusedResult,
-) -> Option<flapjack::types::ScoredDocument> {
+) -> Result<Option<flapjack::types::ScoredDocument>, flapjack::FlapjackError> {
+    #[cfg(feature = "fault-injection")]
+    state
+        .manager
+        .vector_read_checkpoint_for_test("hybrid-hydrate")?;
     match state
         .manager
         .get_document(effective_index, &fused_result.doc_id)
     {
-        Ok(Some(document)) => Some(fused_scored_document(document, fused_result)),
-        Ok(None) => None,
+        Ok(Some(document)) => Ok(Some(fused_scored_document(document, fused_result))),
+        Ok(None) => Ok(None),
+        Err(error @ flapjack::FlapjackError::IndexPaused(_)) => Err(error),
         Err(error) => {
             tracing::warn!(
                 "hybrid search: failed to fetch vector-only doc '{}': {}",
                 fused_result.doc_id,
                 error
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -212,7 +221,7 @@ fn hybrid_vector_results(
     context
         .state
         .manager
-        .vector_read_checkpoint_for_test(context.effective_index, "hybrid")?;
+        .vector_read_checkpoint_for_test("hybrid")?;
     let Some(vector_index) = context
         .state
         .manager
@@ -223,6 +232,11 @@ fn hybrid_vector_results(
         )));
     };
 
+    #[cfg(feature = "fault-injection")]
+    context
+        .state
+        .manager
+        .vector_read_checkpoint_for_test("hybrid-after-lookup")?;
     let Ok(vector_index_guard) = vector_index.read() else {
         tracing::error!(
             "vector index read lock poisoned for '{}'",
@@ -427,7 +441,7 @@ pub(super) fn apply_hybrid_fusion(
         hybrid_params.semantic_ratio,
         context.hits_per_page,
         context.offset,
-    );
+    )?;
     Ok(None)
 }
 

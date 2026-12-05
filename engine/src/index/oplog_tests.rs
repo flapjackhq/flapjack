@@ -163,6 +163,65 @@
         assert_eq!(read_checked_committed_seq(&tenant_path).unwrap(), Some(1));
     }
 
+    /// A failed append can leave rows on disk that its segment's recorded
+    /// maximum never learned about. Later appends reuse those sequences, so
+    /// the readback must parse that segment and meet the stale row first.
+    #[test]
+    fn readback_parses_a_segment_left_with_rows_by_a_failed_append() {
+        let tmp = TempDir::new().unwrap();
+        let tenant_path = tmp.path().join("tenant");
+        fs::create_dir(&tenant_path).unwrap();
+        let oplog_dir = tenant_path.join(OPLOG_DIR);
+        let oplog = OpLog::open(&oplog_dir, "failed-append-maximum", "node1").unwrap();
+        append_test_row(&oplog, "first", AppendDurability::Buffered).unwrap();
+        let fault = crate::index::write_queue::fail_next_finalization_for_test(
+            "failed-append-maximum",
+            crate::index::write_queue::FinalizationFaultPoint::DuringOplogAppendAfterPartialDurableWrite,
+        );
+        assert!(oplog
+            .append_operations_for_task(
+                "failed-task",
+                vec![OpLogOperation::local(
+                    "upsert",
+                    serde_json::json!({"objectID": "stale"})
+                )],
+            )
+            .is_err());
+        drop(fault);
+        assert_eq!(oplog.current_seq(), 1, "the failed row did not advance the tail");
+        // EIO can strike after several rows: a second stale row also reached disk.
+        let mut segment = OpenOptions::new()
+            .append(true)
+            .open(oplog_dir.join("segment_0001.jsonl"))
+            .unwrap();
+        writeln!(
+            segment,
+            "{}",
+            serde_json::json!({"seq": 3, "timestamp_ms": 1, "node_id": "node1",
+                "tenant_id": "failed-append-maximum", "op_type": "upsert",
+                "payload": {"objectID": "stale-3"}})
+        )
+        .unwrap();
+        drop(segment);
+        // Sequence 2 is reused in the same segment, then the segment seals.
+        assert_eq!(append_test_row(&oplog, "reused-2", AppendDurability::Buffered).unwrap(), 2);
+        oplog.rotate_segment_for_test().unwrap();
+        assert_eq!(append_test_row(&oplog, "reused-3", AppendDurability::Buffered).unwrap(), 3);
+
+        oplog.take_read_segments();
+        let row = oplog.read_retained_row(3).unwrap().unwrap();
+        assert_eq!(
+            row.payload["objectID"], "stale-3",
+            "segment 1 still holds a row 3; it must be read, not skipped"
+        );
+        assert_eq!(oplog.take_read_segments(), 1);
+        assert_eq!(
+            oplog.read_retained_row(2).unwrap().unwrap().payload["objectID"],
+            "stale",
+            "the first copy in file order wins, as with read_since"
+        );
+    }
+
     #[test]
     fn completed_taskless_append_remains_healthy_after_retention_removes_its_segment() {
         let tmp = TempDir::new().unwrap();

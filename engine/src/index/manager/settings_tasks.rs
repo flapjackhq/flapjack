@@ -67,8 +67,22 @@ impl SettingsTaskRecord {
             .nth(2)
             .ok_or_else(|| FlapjackError::Io("settings task path has no data root".into()))?;
         record.cleanup_staging(base)?;
-        // Keep status, not copies of settings or records, after completion.
-        record.intent = serde_json::Value::Null;
+        // Keep status, not copies of settings or records, after completion. A
+        // move keeps its names and request id (repeats and the 24-hour
+        // retention read them) plus when it finished.
+        record.intent = if record.intent["operation"] == "move" {
+            serde_json::json!({
+                "operation": "move",
+                "source": record.intent["source"],
+                "destination": record.intent["destination"],
+                "requestId": record.intent["requestId"],
+                "finishedAtMs": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as u64),
+            })
+        } else {
+            serde_json::Value::Null
+        };
         record.publications.clear();
         record.save(base)?;
         if let Err(error) = record.trim_terminal_records(base) {
@@ -113,6 +127,16 @@ impl SettingsTaskRecord {
             crate::index::utils::durable_remove_file(&path)?;
         }
         Ok(())
+    }
+
+    /// Record that a pending move's activation committed (see pending_move.rs).
+    pub(crate) fn mark_move_committed(base: &Path, numeric_id: i64) -> Result<()> {
+        let path = base
+            .join(".settings_tasks")
+            .join(format!("{numeric_id}.json"));
+        let mut record = Self::read(&path)?;
+        record.intent["committed"] = serde_json::Value::Bool(true);
+        record.save(base)
     }
 
     pub(crate) fn add_publication(
@@ -165,6 +189,31 @@ impl IndexManager {
         Ok(task)
     }
 
+    /// Durably accept replayable work that runs outside the settings queue
+    /// (a pending move). The record is the same one startup replays.
+    pub fn accept_recoverable_task(
+        &self,
+        tenant: &str,
+        intent: serde_json::Value,
+    ) -> Result<SettingsTaskRecord> {
+        validate_index_name(tenant)?;
+        std::fs::create_dir_all(&self.base_path)?;
+        let record = SettingsTaskRecord {
+            version: 1,
+            task: TaskInfo::new(
+                format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
+                self.next_numeric_task_id(),
+                0,
+            ),
+            tenant: tenant.into(),
+            intent,
+            publications: Vec::new(),
+        };
+        record.save(&self.base_path)?;
+        self.restore_settings_task(&record);
+        Ok(record)
+    }
+
     /// Remove only task-owned, unjournaled staging before the canonical
     /// publication scanner runs. Journaled transactions belong to that scanner.
     pub fn prepare_settings_task_recovery(&self) -> Result<Vec<SettingsTaskRecord>> {
@@ -208,6 +257,68 @@ impl IndexManager {
         }
         records.sort_by_key(|record| record.task.numeric_id);
         Ok(records)
+    }
+
+    /// Every saved record that can be read; the rest are logged and skipped.
+    /// For a start under the release write fence, which only reads them.
+    pub fn readable_settings_task_records(&self) -> Vec<SettingsTaskRecord> {
+        let entries = match std::fs::read_dir(self.base_path.join(".settings_tasks")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "settings task records unreadable");
+                return Vec::new();
+            }
+        };
+        let mut records = Vec::new();
+        for path in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+            if path.extension().is_none_or(|extension| extension != "json") || !path.is_file() {
+                continue;
+            }
+            match SettingsTaskRecord::read(&path) {
+                Ok(record) => records.push(record),
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "skipping unreadable settings task record")
+                }
+            }
+        }
+        records.sort_by_key(|record| record.task.numeric_id);
+        records
+    }
+
+    /// Raise the task counter above every saved record id. The counter starts
+    /// at the clock, so after a busy earlier run or a clock step back it could
+    /// hand out a saved record's number again. Ids come from the file names
+    /// (`<id>.json`), so a record that cannot be read still counts.
+    pub fn raise_task_ids_above_saved_records(&self) {
+        let Ok(entries) = std::fs::read_dir(self.base_path.join(".settings_tasks")) else {
+            return;
+        };
+        let highest = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_suffix(".json")?.parse::<i64>().ok()
+            })
+            .max();
+        if let Some(highest) = highest {
+            self.next_task_numeric_id
+                .fetch_max(highest.saturating_add(1), AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// The task a saved record holds, for a numeric id that in-memory task
+    /// retention no longer has (it trims by name prefix, so a temp index's
+    /// move task can be evicted by writes to its primary).
+    pub(crate) fn saved_settings_task(&self, task_id: &str) -> Option<TaskInfo> {
+        let id = task_id.parse::<i64>().ok().filter(|id| *id >= 0)?;
+        let path = self
+            .base_path
+            .join(".settings_tasks")
+            .join(format!("{id}.json"));
+        SettingsTaskRecord::read(&path)
+            .ok()
+            .map(|record| record.task)
     }
 
     /// Restore the task's canonical and numeric aliases, including its original

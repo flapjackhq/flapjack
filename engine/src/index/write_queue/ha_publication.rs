@@ -9,11 +9,20 @@ pub(super) fn publish<T>(
     context: Option<&HaIndexContext>,
     effect: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    publish_with_guard(manager, tenant, context, |_| effect())
+}
+
+pub(super) fn publish_with_guard<T>(
+    manager: &IndexManager,
+    tenant: &str,
+    context: Option<&HaIndexContext>,
+    effect: impl FnOnce(&std::sync::RwLockWriteGuard<'_, ()>) -> Result<T>,
+) -> Result<T> {
     let lock = manager.ha_record_snapshot_lock(tenant);
     let publication = lock
         .write()
         .map_err(|_| FlapjackError::Io("HA record snapshot lock poisoned".into()))?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effect(&publication)));
     if !matches!(&result, Ok(Ok(_))) {
         if let Some(context) = context {
             // This captured owner is held before any reader can observe the

@@ -469,6 +469,8 @@ async fn require_source_noop_does_not_block_startup_snapshot_install() {
 
 #[tokio::test]
 async fn require_source_rejects_move_and_missing_source_scoped_copy_before_any_effect() {
+    // An unscoped ordinary move accepts requireSource (pending-task move); a
+    // scoped move with it is still refused before any effect.
     for operation in ["move", "copy"] {
         for required in [true, false] {
             let tmp = TempDir::new().unwrap();
@@ -480,9 +482,8 @@ async fn require_source_rejects_move_and_missing_source_scoped_copy_before_any_e
             if operation == "move" {
                 populated(&state, "source", &["kept"]).await;
                 assert_eq!(ids(&state, "source"), ["kept"]);
-            } else {
-                request["scope"] = json!(["settings"]);
             }
+            request["scope"] = json!(["settings"]);
             let before = tree_bytes(tmp.path());
             let response = Router::new()
                 .route("/1/indexes/:index/operation", post(operation_index))

@@ -64,17 +64,14 @@ impl OpLogAppendReceipt {
     pub fn read_entry(&mut self) -> Result<OpLogEntry> {
         let entry = self
             .oplog
-            .read_since(self.sequence - 1)
-            .and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|entry| entry.seq == self.sequence)
-                    .ok_or_else(|| {
-                        FlapjackError::Io(format!(
-                            "appended oplog sequence {} is absent during readback",
-                            self.sequence
-                        ))
-                    })
+            .read_retained_row(self.sequence)
+            .and_then(|entry| {
+                entry.ok_or_else(|| {
+                    FlapjackError::Io(format!(
+                        "appended oplog sequence {} is absent during readback",
+                        self.sequence
+                    ))
+                })
             })
             .and_then(|entry| {
                 if self.expected.matches(&entry) {
@@ -412,6 +409,104 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
             .unwrap()
+    }
+
+    async fn settings_receipt(
+        manager: &IndexManager,
+        tenant_id: &str,
+        payload: serde_json::Value,
+    ) -> OpLogAppendReceipt {
+        manager
+            .append_oplog(tenant_id, "settings", payload)
+            .await
+            .unwrap()
+    }
+
+    /// Readback finds a row sealed by rotation, and still fails closed on a
+    /// corrupt row when an older sealed segment exists.
+    #[tokio::test]
+    async fn metadata_readback_spans_sealed_segments_and_rejects_corrupt_tail_row() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tenant_id = "metadata_readback_sealed_segments";
+        let manager = IndexManager::new(tmp.path());
+        manager.create_tenant(tenant_id).unwrap();
+        let mut first =
+            settings_receipt(&manager, tenant_id, serde_json::json!({"first": true})).await;
+        let oplog = manager.get_oplog(tenant_id).unwrap();
+        oplog.rotate_segment_for_test().unwrap();
+        assert_eq!(
+            first.read_entry().unwrap().payload,
+            serde_json::json!({"first": true})
+        );
+        drop(first);
+        let mut second =
+            settings_receipt(&manager, tenant_id, serde_json::json!({"second": true})).await;
+        let tail = tmp
+            .path()
+            .join(tenant_id)
+            .join("oplog")
+            .join("segment_0002.jsonl");
+        std::fs::write(&tail, b"corrupt\n").unwrap();
+        assert!(
+            second.read_entry().is_err(),
+            "a corrupt tail row must fail readback"
+        );
+    }
+
+    /// The bound itself: reading back the newest row opens only its own
+    /// segment, never the sealed segments below it, including after trim has
+    /// raised the retained floor. The floor row itself stays readable.
+    #[tokio::test]
+    async fn metadata_readback_skips_sealed_segments_below_its_row() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tenant_id = "metadata_readback_bound";
+        let manager = IndexManager::new(tmp.path());
+        manager.create_tenant(tenant_id).unwrap();
+        let oplog = manager.get_or_create_oplog_result(tenant_id).unwrap();
+        for n in 1..=3 {
+            let mut receipt =
+                settings_receipt(&manager, tenant_id, serde_json::json!({"n": n})).await;
+            receipt.read_entry().unwrap();
+            drop(receipt);
+            oplog.rotate_segment_for_test().unwrap();
+        }
+        assert_eq!(oplog.truncate_before(2).unwrap(), 1, "segment 1 is trimmed");
+        let mut newest = settings_receipt(&manager, tenant_id, serde_json::json!({"n": 4})).await;
+        oplog.take_read_segments();
+        assert_eq!(newest.read_entry().unwrap().seq, 4);
+        assert_eq!(
+            oplog.take_read_segments(),
+            1,
+            "sealed segments 2 and 3 are skipped"
+        );
+        drop(newest);
+        // Trimmed floor: segment 2 is now the oldest retained segment.
+        assert_eq!(
+            oplog.read_retained_row(2).unwrap().unwrap().payload,
+            serde_json::json!({"n": 2})
+        );
+        assert!(
+            oplog.read_retained_row(1).unwrap().is_none(),
+            "trimmed row is absent"
+        );
+    }
+
+    /// A sealed segment without a recorded maximum is parsed, not skipped.
+    #[tokio::test]
+    async fn metadata_readback_parses_a_sealed_segment_without_a_recorded_maximum() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tenant_id = "metadata_readback_missing_maximum";
+        let manager = IndexManager::new(tmp.path());
+        manager.create_tenant(tenant_id).unwrap();
+        let oplog = manager.get_or_create_oplog_result(tenant_id).unwrap();
+        let mut sealed =
+            settings_receipt(&manager, tenant_id, serde_json::json!({"sealed": true})).await;
+        oplog.rotate_segment_for_test().unwrap();
+        oplog.forget_segment_maximum_for_test(1);
+        assert_eq!(
+            sealed.read_entry().unwrap().payload,
+            serde_json::json!({"sealed": true})
+        );
     }
 
     #[tokio::test]

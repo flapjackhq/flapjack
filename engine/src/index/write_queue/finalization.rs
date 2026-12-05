@@ -779,15 +779,22 @@ pub(super) fn get_or_create_vector_index(
     >,
     tenant_id: &str,
     dimensions: usize,
-) -> Arc<std::sync::RwLock<crate::vector::index::VectorIndex>> {
-    if let Some(existing) = vector_indices.get(tenant_id) {
-        return Arc::clone(&existing);
+) -> (
+    Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>,
+    bool,
+) {
+    use dashmap::mapref::entry::Entry;
+    match vector_indices.entry(tenant_id.to_owned()) {
+        Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
+        Entry::Vacant(entry) => {
+            let vi =
+                crate::vector::index::VectorIndex::new(dimensions, usearch::ffi::MetricKind::Cos)
+                    .expect("failed to create VectorIndex");
+            let arc = Arc::new(std::sync::RwLock::new(vi));
+            entry.insert(Arc::clone(&arc));
+            (arc, true)
+        }
     }
-    let vi = crate::vector::index::VectorIndex::new(dimensions, usearch::ffi::MetricKind::Cos)
-        .expect("failed to create VectorIndex");
-    let arc = Arc::new(std::sync::RwLock::new(vi));
-    vector_indices.insert(tenant_id.to_string(), Arc::clone(&arc));
-    arc
 }
 
 #[cfg(test)]
@@ -894,6 +901,8 @@ mod tests {
         #[cfg(feature = "vector-search")]
         let vector_ctx = super::super::VectorWriteContext::new(Arc::new(dashmap::DashMap::new()));
         let context = WriteFinalizationContext {
+            #[cfg(feature = "vector-search")]
+            vector_undo: super::super::vector_undo::VectorUndo::default(),
             tenant_id,
             index: &index,
             tasks: &tasks,

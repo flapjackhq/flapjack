@@ -1,6 +1,23 @@
 //! Immutable pipeline selection and generation-scoped worker failure state.
 use super::*;
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct IdleStages {
+    polls: [std::sync::atomic::AtomicUsize; 2],
+    parked: [std::sync::atomic::AtomicBool; 2],
+}
+
+#[cfg(test)]
+struct IdleStageGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(test)]
+impl Drop for IdleStageGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn pipeline_from_env() -> Result<bool> {
     match std::env::var("FLAPJACK_HA_PIPELINE").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("") | Ok("0") => Ok(false),
@@ -97,7 +114,58 @@ impl HaLogConfig {
     }
 }
 
+impl IndexUpload {
+    pub(super) fn set_hold(&self, reason: String) {
+        // The held fact is authoritative. Notify after releasing its lock so
+        // both stages can observe any canonical hold on this exact generation.
+        *self.held.lock().unwrap() = Some(reason);
+        self.held_wake.notify_waiters();
+    }
+}
+
 impl HaIndexContext {
+    #[cfg(test)]
+    pub(crate) fn idle_stage_observation(&self) -> ([usize; 2], [bool; 2]) {
+        let stages = &self.upload.idle_stages;
+        (
+            std::array::from_fn(|n| stages.polls[n].load(Ordering::Acquire)),
+            std::array::from_fn(|n| stages.parked[n].load(Ordering::Acquire)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_idle_receive<F: std::future::Future>(
+        &self,
+        stage: usize,
+        future: F,
+    ) -> F::Output {
+        let stages = &self.upload.idle_stages;
+        let _guard = IdleStageGuard(&stages.parked[stage]);
+        tokio::pin!(future);
+        futures::future::poll_fn(|cx| {
+            stages.polls[stage].fetch_add(1, Ordering::AcqRel);
+            let result = future.as_mut().poll(cx);
+            stages.parked[stage].store(result.is_pending(), Ordering::Release);
+            result
+        })
+        .await
+    }
+
+    // A captured generation never clears its hold, so check stays Err after this returns.
+    pub(crate) async fn pipeline_held(&self) {
+        loop {
+            let changed = self.upload.held_wake.notified();
+            tokio::pin!(changed);
+            // Subscribe before checking the fact, including a hold that landed
+            // before this future's first poll. No idle polling timer is needed.
+            changed.as_mut().enable();
+            if self.pipeline_check().is_err() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Retirement stops admission before it joins owned work. A later stage
     /// failure must still wake replay and certify the failed captured owner;
     /// this Arc cannot hold a replacement registration's generation.

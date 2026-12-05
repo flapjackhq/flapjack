@@ -145,6 +145,10 @@ pub(crate) async fn recover_settings_tasks(
         ) {
             continue;
         }
+        if record.intent["operation"] == "move" {
+            crate::handlers::indices::run_pending_move(state, record, None).await?;
+            continue;
+        }
         let intent: SettingsMutationIntent = serde_json::from_value(record.intent.clone())?;
         if intent.index != record.tenant {
             return Err(FlapjackError::Io("settings task target mismatch".into()));
@@ -158,5 +162,6 @@ pub(crate) async fn recover_settings_tasks(
             .manager
             .finish_recovered_settings_task(&record, status)?;
     }
-    Ok(())
+    // Every move is terminal now: index request ids, drop expired moves.
+    state.manager.load_move_requests()
 }

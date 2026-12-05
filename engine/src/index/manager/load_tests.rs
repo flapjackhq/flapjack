@@ -580,13 +580,15 @@ async fn review3_ordinary_pending_wait_during_move_opens_nothing() {
 /// main's path, so the copy answers and writes exactly what main does.
 #[tokio::test]
 async fn scoped_copy_of_a_source_file_it_cannot_load_answers_as_main() {
-    let mut cases = vec![("rules.json", &b"not json"[..])];
-    // Without vector search the disk loader accepts any embedder configuration.
-    #[cfg(feature = "vector-search")]
-    cases.push((
-        "settings.json",
-        &br#"{"embedders":{"default":{"source":"userProvided","dimensions":0}}}"#[..],
-    ));
+    let cases = [
+        ("rules.json", &b"not json"[..]),
+        // Without vector search the disk loader accepts any embedder configuration.
+        #[cfg(feature = "vector-search")]
+        (
+            "settings.json",
+            &br#"{"embedders":{"default":{"source":"userProvided","dimensions":0}}}"#[..],
+        ),
+    ];
     let names = ["settings.json", "rules.json", "synonyms.json"];
     let scopes: Vec<String> = vec!["settings".into(), "rules".into(), "synonyms".into()];
     for (file, bytes) in cases {

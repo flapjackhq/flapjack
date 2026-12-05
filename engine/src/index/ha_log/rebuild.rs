@@ -26,7 +26,7 @@ pub(super) fn mark(
     // never leaves this process able to confirm another document operation.
     upload.invalidate_end();
     upload.writable.store(false, Ordering::Release);
-    *upload.held.lock().unwrap() = Some(reason.to_owned());
+    upload.set_hold(reason.to_owned());
     let mark = RebuildMark {
         format: 1,
         identity: journal.identity.clone(),

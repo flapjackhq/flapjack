@@ -316,7 +316,18 @@ fn finish_duplicate(
     Ok(())
 }
 
+#[track_caller]
 fn uncertain(ctx: &WriteQueueContext, op: &WriteOp, error: &crate::FlapjackError) {
+    // This is the observed local tail, not a new publication certificate. An
+    // append error may leave it unchanged; this task remains uncertified below.
+    let sequence = ctx.oplog.as_ref().map(|oplog| oplog.current_seq());
+    tracing::error!(
+        call_site = %std::panic::Location::caller(),
+        task_id = %op.task_id,
+        ?sequence,
+        %error,
+        "HA metadata outcome uncertain"
+    );
     #[cfg(any(test, feature = "fault-injection"))]
     if let Err(checkpoint_error) =
         metadata_named_checkpoint(ctx, "FLAPJACK_HA_TEST_METADATA_UNCERTAIN_GATE", 0)
@@ -347,9 +358,10 @@ fn uncertain(ctx: &WriteQueueContext, op: &WriteOp, error: &crate::FlapjackError
         // registration for this captured worker's uncertain durable effect.
         context.fail_pipeline(error);
         // Record publication owns its cache cleanup under the write guard.
-        // Append errors and cancelled appends have not changed vector memory;
-        // other metadata failures either leave it unchanged or clear it. This
-        // captured worker still has not completed; its writer slot may be empty.
+        // Append errors and cancelled appends have not changed vector memory.
+        // An error after successful replacement publication can retain its new,
+        // matching cache and files; the captured hold prevents serving them.
+        // This worker has not completed; its native writer slot may be empty.
     }
 }
 
@@ -420,3 +432,7 @@ fn metadata_named_checkpoint(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "ha_metadata_log_tests.rs"]
+mod log_tests;

@@ -10,11 +10,33 @@ use support::{
     flapjack_cmd, http_request, http_request_with_headers, unique_suffix, RunningServer, TempDir,
 };
 
-#[cfg(not(feature = "fault-injection"))]
 #[test]
 fn ha_upload_outcome_grace_refuses_under_sixty_seconds_in_a_serving_build() {
+    // Workspace tests can unify fault-injection in the core dependency without
+    // enabling the server crate's feature. Observe the binary we actually run.
+    let build = flapjack_cmd()
+        .args(["build-info", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let build: serde_json::Value = serde_json::from_slice(&build).unwrap();
+    let fault_injection = build["features"]
+        .as_array()
+        .expect("binary build metadata must report its core features")
+        .iter()
+        .any(|feature| feature.as_str() == Some("fault-injection"));
     for (seconds, expected) in [
-        ("59", "FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS"),
+        ("0", "FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS"),
+        (
+            "59",
+            if fault_injection {
+                "S3 configuration is required"
+            } else {
+                "FLAPJACK_HA_UPLOAD_OUTCOME_GRACE_SECS"
+            },
+        ),
         ("60", "S3 configuration is required"),
     ] {
         let root = TempDir::new("fj_ha_upload_grace");

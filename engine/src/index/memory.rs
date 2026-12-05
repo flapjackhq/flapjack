@@ -62,6 +62,9 @@ pub struct MemoryBudget {
 struct WriterWaiterState {
     next_generation: u64,
     active_generations: BTreeSet<u64>,
+    // Allocated lazily only when an HA APPLY worker subscribes. The set above, not
+    // the notification version, remains authoritative for handoff ownership.
+    changed: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 impl MemoryBudget {
@@ -121,7 +124,7 @@ impl MemoryBudget {
     }
 
     pub(crate) fn register_writer_waiter(&self) -> WriterWaiter {
-        let generation = {
+        let (generation, changed, version) = {
             let mut state = self
                 .writer_waiters
                 .lock()
@@ -129,12 +132,28 @@ impl MemoryBudget {
             let generation = state.next_generation;
             state.next_generation += 1;
             state.active_generations.insert(generation);
-            generation
+            (generation, state.changed.clone(), state.next_generation)
         };
+        if let Some(changed) = changed {
+            changed.send_replace(version);
+        }
         WriterWaiter {
             writer_waiters: Arc::clone(&self.writer_waiters),
             generation,
         }
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn writer_waiter_events(&self) -> tokio::sync::watch::Receiver<u64> {
+        let mut state = self
+            .writer_waiters
+            .lock()
+            .expect("writer waiter state poisoned");
+        let version = state.next_generation;
+        state
+            .changed
+            .get_or_insert_with(|| tokio::sync::watch::channel(version).0)
+            .subscribe()
     }
 
     #[cfg(test)]

@@ -326,21 +326,34 @@ pub(super) async fn follow_once(
     tenant: &str,
     upload: &IndexUpload,
 ) -> Result<bool> {
+    follow_group(manager, config, tenant, upload, false)
+        .await
+        .map(|(advanced, _)| advanced)
+}
+
+/// Return this group's first-missing observation, independently of later arrivals.
+async fn follow_group(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+    startup: bool,
+) -> Result<(bool, bool)> {
     let _gate = upload.apply_gate.lock().await;
     let mut journal = upload.journal.lock().await.clone();
     if journal.role != Role::Follower
         || journal.pending.is_some()
         || journal.promotion_intent.is_some()
     {
-        return Ok(false);
+        return Ok((false, false));
     }
-    let bytes = match upload.probe_next(config, tenant, &journal, false).await? {
+    let bytes = match upload.probe_next(config, tenant, &journal, startup).await? {
         Some(NextLogObject::Object(bytes)) => bytes,
         Some(NextLogObject::End) => {
             super::replay::require_committed_end(manager, tenant, upload, &journal)?;
-            return Ok(false);
+            return Ok((false, true));
         }
-        None => return Ok(false),
+        None => return Ok((false, false)),
         Some(NextLogObject::Hole) => return Err(invalid("log hole prevents follower catch-up")),
         Some(NextLogObject::RestoreRequired(_)) => {
             super::rebuild::mark(
@@ -353,16 +366,28 @@ pub(super) async fn follow_once(
             return Err(invalid("snapshot restore required on restart"));
         }
     };
-    let group = config
-        .read_replay_group(
-            tenant,
-            &journal.identity,
-            &journal.cursor,
-            &journal.leadership,
-            &bytes,
-        )
-        .await?;
-    let end_evidence = if group.reached_missing_slot && upload.full_check_due() {
+    let group = if startup {
+        config
+            .read_startup_replay_group(
+                tenant,
+                &journal.identity,
+                &journal.cursor,
+                &journal.leadership,
+                &bytes,
+            )
+            .await?
+    } else {
+        config
+            .read_replay_group(
+                tenant,
+                &journal.identity,
+                &journal.cursor,
+                &journal.leadership,
+                &bytes,
+            )
+            .await?
+    };
+    let end_evidence = if group.reached_missing_slot && (startup || upload.full_check_due()) {
         // The prefix is checked before its commit; otherwise continuous new
         // arrivals can keep a follower from ever observing its own post-commit
         // cursor at End. Never refresh this evidence from a cheap prefetch miss.
@@ -393,12 +418,13 @@ pub(super) async fn follow_once(
     } else {
         None
     };
+    let reached_missing = group.reached_missing_slot;
     super::replay::apply_group(manager, tenant, upload, &mut journal, group).await?;
     if let Some((checked, at_ms)) = end_evidence {
         super::replay::require_committed_end(manager, tenant, upload, &journal)?;
         upload.confirm_applied_end(checked, at_ms);
     }
-    Ok(true)
+    Ok((true, reached_missing))
 }
 
 pub(super) async fn validate_confirmed_cursor(
@@ -513,21 +539,40 @@ pub(super) async fn catch_up_on_start(
     tenant: &str,
     upload: &IndexUpload,
 ) -> Result<()> {
-    manager.get_or_load(tenant)?;
-    manager.drain_target_write_queue(&tenant.to_owned()).await?;
-    if upload.journal.lock().await.promotion_intent.is_some() {
-        if let Err(error) = super::promotion::drive(manager, config, tenant, upload).await {
-            upload.invalidate_end();
-            if matches!(error, FlapjackError::HaStorageUnavailable(_)) {
-                return Err(error);
+    let started = std::time::Instant::now();
+    let start_slot = upload.journal.lock().await.cursor.slot;
+    STARTUP_REPLAY_READS
+        .scope(std::cell::Cell::new(0), async {
+            manager.get_or_load(tenant)?;
+            manager.drain_target_write_queue(&tenant.to_owned()).await?;
+            if upload.journal.lock().await.promotion_intent.is_some() {
+                if let Err(error) = super::promotion::drive(manager, config, tenant, upload).await {
+                    upload.invalidate_end();
+                    if matches!(error, FlapjackError::HaStorageUnavailable(_)) {
+                        return Err(error);
+                    }
+                    tracing::warn!(tenant,%error,"pending promotion awaits authoritative settlement");
+                }
             }
-            tracing::warn!(tenant,%error,"pending promotion awaits authoritative settlement");
-        }
-    }
-    // A valid existing/restored prefix is searchable while the worker tails
-    // new arrivals. Promotion has its separate checked claim/apply boundary.
-    let _ = follow_once(manager, config, tenant, upload).await?;
-    Ok(())
+            // Cross byte-boundary groups, then stop at the first observed
+            // miss. A writer arriving after it belongs to the running follower.
+            loop {
+                if upload.stopped.load(Ordering::Acquire) {
+                    return Err(invalid("startup replay stopped"));
+                }
+                let (advanced, missing) = follow_group(manager, config, tenant, upload, true).await?;
+                if upload.stopped.load(Ordering::Acquire) {
+                    return Err(invalid("startup replay stopped"));
+                }
+                if missing || !advanced { break; }
+            }
+            let slots_applied = upload.journal.lock().await.cursor.slot.saturating_sub(start_slot);
+            let reads_made = STARTUP_REPLAY_READS.with(std::cell::Cell::get);
+            tracing::info!(tenant, slots_applied, reads_made, seconds = started.elapsed().as_secs_f64(),
+                "HA startup replay complete");
+            Ok(())
+        })
+        .await
 }
 
 impl HaLog {
@@ -589,6 +634,121 @@ impl HaLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn running_follow_once_uses_two_serial_log_gets_at_the_tail() {
+        let _credentials = super::super::tests::Credentials::local();
+        let server = wiremock::MockServer::start().await;
+        super::super::tests::mock_persistent_log(&server).await;
+        let config = super::super::tests::config(&server.uri());
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let upload = IndexUpload::new(
+            &config,
+            IndexRegistration {
+                tenant_id: "docs".into(),
+                identity: "unique-docs".into(),
+                bucket: "test".into(),
+                region: "us-east-1".into(),
+                prefix: String::new(),
+                snapshots: false,
+            },
+            uuid::Uuid::new_v4(),
+        );
+        // Establish real End evidence, then model the writer adding one object.
+        assert!(!follow_once(&manager, &config, "docs", &upload)
+            .await
+            .unwrap());
+        assert!(!upload.full_check_due());
+        let object = LogObject::new(
+            "docs",
+            "unique-docs",
+            &Cursor::default(),
+            vec![OpLogEntry {
+                seq: 1,
+                timestamp_ms: 1,
+                node_id: "source".into(),
+                tenant_id: "docs".into(),
+                op_type: "upsert".into(),
+                payload: serde_json::json!({
+                    "objectID":"tail", "body":{"objectID":"tail", "title":"accepted"}
+                }),
+            }],
+            "source",
+            0,
+        )
+        .unwrap();
+        config
+            .create(
+                &log_key("unique-docs", 1),
+                &serde_json::to_vec(&object).unwrap(),
+            )
+            .await
+            .unwrap();
+        let before = server.received_requests().await.unwrap().len();
+        let advanced = follow_once(&manager, &config, "docs", &upload)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let gets: Vec<_> = requests[before..]
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "GET" && request.url.path().contains("/log/unique-docs/")
+            })
+            .map(|request| request.url.path().to_owned())
+            .collect();
+        let record = manager.get_document("docs", "tail").unwrap().unwrap();
+        manager.graceful_shutdown().await;
+        assert!(advanced);
+        assert_eq!(record.fields["title"].as_text(), Some("accepted"));
+        assert_eq!(
+            gets.len(),
+            2,
+            "running follower used startup speculation: {gets:?}"
+        );
+        assert!(gets[0].ends_with("/00000000000000000001"));
+        assert!(gets[1].ends_with("/00000000000000000002"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_replay_checks_stop_before_starting_its_next_group() {
+        let _credentials = super::super::tests::Credentials::local();
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let server = wiremock::MockServer::start().await;
+        super::super::tests::mock_persistent_log(&server).await;
+        let config = super::super::tests::config(&server.uri());
+        // Isolate the loop's stopped flag from the serving manager's entry
+        // health guard, which already refuses a stopped registered index.
+        let upload = IndexUpload::new(
+            &config,
+            IndexRegistration {
+                tenant_id: "docs".into(),
+                identity: "unique-docs".into(),
+                bucket: "test".into(),
+                region: "us-east-1".into(),
+                prefix: String::new(),
+                snapshots: false,
+            },
+            uuid::Uuid::new_v4(),
+        );
+        upload.stopped.store(true, Ordering::Release);
+        let result = catch_up_on_start(&manager, &config, "docs", &upload).await;
+        let requests = server.received_requests().await.unwrap();
+        manager.graceful_shutdown().await;
+        assert!(
+            result.is_err(),
+            "stopped startup replay began another group"
+        );
+        assert!(
+            requests.is_empty(),
+            "stopped replay performed another storage request"
+        );
+    }
 
     #[tokio::test]
     async fn slice3_replay_skips_whole_objects_covered_by_a_committed_group() {

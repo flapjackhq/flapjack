@@ -232,6 +232,14 @@ fn search_single_sync(
         // Cold recovery may apply a replacement. Finish it before taking a
         // read guard; later runtime reloads share the same tenant boundary.
         state.manager.get_or_load(&effective_index)?;
+        #[cfg(feature = "fault-injection")]
+        if std::env::var("FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE")
+            .is_ok_and(|phase| phase == "before-record-snapshot")
+        {
+            state
+                .manager
+                .vector_read_checkpoint_for_test("before-record-snapshot")?;
+        }
         Some(state.manager.ha_record_snapshot_lock(&effective_index))
     } else {
         None

@@ -76,6 +76,8 @@ pub use epoch::{
     PublicationEpochAdmissionError, PublicationEpochAdmissionGuard, PublicationEpochError,
     PublicationEpochFence, PublicationEpochPaths,
 };
+#[cfg(feature = "test-support")]
+pub use executor::activate_publication_with_checkpoint_panic_for_test_support;
 pub(crate) use executor::retire_committed_publication_journals;
 pub use executor::{
     abort_unjournaled_publication, activate_publication, activate_publication_with_fence,

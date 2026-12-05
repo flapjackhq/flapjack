@@ -106,6 +106,7 @@ impl OpLog {
         let mut rows = Vec::new();
         let mut through = self.current_seq();
         let initial = through;
+        let size_before = segment.size;
         for (task, operations) in tasks {
             let result = self.append_entries_locked::<CAPTURE_ROWS>(
                 &mut segment,
@@ -133,10 +134,7 @@ impl OpLog {
         if let Err(error) = self.sync_row_segment(&segment) {
             return self.finish_failed_append(&mut segment, None, error);
         }
-        self.segment_maxima
-            .lock()
-            .unwrap()
-            .insert(segment.id, through);
+        self.record_segment_maximum(&segment, size_before, through);
         self.current_seq.store(through, Ordering::SeqCst);
         if segment.size >= self.segment_max_bytes.load(Ordering::Relaxed) {
             if let Err(error) = self.rotate_segment_locked(&mut segment) {

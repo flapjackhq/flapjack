@@ -251,7 +251,7 @@ impl HaIndexContext {
     pub(super) fn hold(&self, error: impl std::fmt::Display) {
         self.upload.invalidate_end();
         self.upload.writable.store(false, Ordering::Release);
-        *self.upload.held.lock().unwrap() = Some(error.to_string());
+        self.upload.set_hold(error.to_string());
     }
 }
 

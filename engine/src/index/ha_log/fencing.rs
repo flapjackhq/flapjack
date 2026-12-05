@@ -75,5 +75,5 @@ pub(super) async fn observe_writer(
 pub(super) fn hold(upload: &IndexUpload, reason: &str) {
     upload.invalidate_end();
     upload.writable.store(false, Ordering::Release);
-    *upload.held.lock().unwrap() = Some(reason.to_owned());
+    upload.set_hold(reason.to_owned());
 }

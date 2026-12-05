@@ -39,7 +39,7 @@ fn dir_size(path: &std::path::Path) -> u64 {
 /// Verify the exact appended row under the append receipt's lifecycle/finalization guards,
 /// including when peer replication is disabled. Network delivery remains best-effort.
 async fn replicate_oplog_entry(
-    state: &Arc<AppState>,
+    state: &AppState,
     index_name: &str,
     op_type: &str,
     payload: serde_json::Value,
@@ -61,7 +61,7 @@ async fn replicate_oplog_entry(
 /// to write and no row to replicate. Skipping it keeps the operation's answer
 /// and never creates a folder for a name that has no index.
 async fn replicate_index_operation_oplog_entry(
-    state: &Arc<AppState>,
+    state: &AppState,
     index_name: &str,
     op_type: &str,
     payload: serde_json::Value,
@@ -73,7 +73,7 @@ async fn replicate_index_operation_oplog_entry(
 }
 
 fn replicate_verified_oplog_entry(
-    state: &Arc<AppState>,
+    state: &AppState,
     index_name: &str,
     entry: flapjack::index::oplog::OpLogEntry,
 ) {
@@ -815,6 +815,9 @@ pub struct OperationIndexRequest {
     /// Keep the destination unchanged if an unscoped copy's source is absent.
     #[serde(rename = "requireSource")]
     pub require_source: Option<bool>,
+    /// Ordinary move only: repeats with the same id get the same task.
+    #[serde(rename = "requestId")]
+    pub request_id: Option<String>,
 }
 
 /// Move or copy an index
@@ -840,9 +843,20 @@ pub async fn operation_index(
     Path(index_name): Path<String>,
     Json(req): Json<OperationIndexRequest>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
-    if req.require_source.is_some() && (req.operation != "copy" || req.scope.is_some()) {
+    let pending_move = req.operation == "move" && state.manager.ha_log().is_none();
+    if req.require_source.is_some()
+        && (req.scope.is_some() || !(req.operation == "copy" || pending_move))
+    {
         return Err(FlapjackError::InvalidQuery(
-            "requireSource is only supported for unscoped copy".into(),
+            "requireSource is only supported for unscoped copy or move".into(),
+        ));
+    }
+    if pending_move {
+        return start_pending_move(state, index_name, req).await;
+    }
+    if req.request_id.is_some() {
+        return Err(FlapjackError::InvalidQuery(
+            "requestId is only supported for an ordinary move".into(),
         ));
     }
     let mut copied = None;
@@ -945,6 +959,146 @@ pub async fn operation_index(
     Ok(Json(response))
 }
 
+/// A failed pending move's task message starts with this; the task read
+/// answers it 400 so the stock client's `waitForTask` stops at once.
+pub(crate) const MOVE_FAILED_PREFIX: &str = "move failed: ";
+
+/// Ordinary (non-HA) move: durably accept, answer once both indexes are
+/// fenced, and finish in the background. The task id is in the source's
+/// namespace, because the stock client polls the task on the source index.
+async fn start_pending_move(
+    state: Arc<AppState>,
+    source: String,
+    req: OperationIndexRequest,
+) -> Result<Json<serde_json::Value>, FlapjackError> {
+    // The job keeps this request's mutation permit until its final record is
+    // written, so taking the release write fence waits for a running move and
+    // no move is accepted under the fence.
+    if req
+        .request_id
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || id.len() > 512)
+    {
+        return Err(FlapjackError::InvalidQuery(
+            "requestId must be 1 to 512 bytes".into(),
+        ));
+    }
+    let permit = crate::pause_registry::request_mutation_permit()
+        .or_else(|| state.global_mutation_fence.try_admit_mutation().ok())
+        .ok_or_else(|| FlapjackError::IndexPaused(source.clone()))?;
+    let accepted = state.manager.accept_pending_move(
+        &source,
+        &req.destination,
+        req.require_source == Some(true),
+        req.request_id.as_deref(),
+    )?;
+    if let Some(job) = accepted.job {
+        spawn_pending_move(Arc::clone(&state), job, permit);
+    }
+    // A repeat of the same requestId answers no earlier than the first did.
+    flapjack::index::manager::AcceptedMove::answerable(accepted.signal).await;
+    Ok(Json(serde_json::json!({
+        "taskID": accepted.task_id,
+        "updatedAt": chrono::Utc::now().to_rfc3339()
+    })))
+}
+
+/// Copy, digest and activation block: keep them off the async workers, and
+/// off the settings queue (its single consumer serves every index). A panic
+/// would leave a half-applied move behind a pending task: end the process
+/// instead, and let startup replay finish or fail it. A successful move's
+/// record is terminal before its fences drop (a record that cannot be written
+/// there aborts while they are held). A failed move changed neither index, so
+/// its record may be written after them; if even that fails, abort too.
+fn spawn_pending_move(
+    state: Arc<AppState>,
+    job: flapjack::index::manager::MoveJob,
+    permit: crate::pause_registry::MutationPermit,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    let handle = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            // The job's own permit also admits its replication row while a
+            // release fence waits for the job.
+            let run = run_pending_move(&state, job.record, Some(job.signal));
+            if let Err(error) = crate::pause_registry::scope_request_mutation(permit, run).await {
+                tracing::error!(%error, "pending move could not record its outcome; aborting");
+                std::process::abort();
+            }
+        })
+    });
+    tokio::spawn(async move {
+        if let Err(error) = handle.await {
+            if error.is_panic() {
+                tracing::error!("pending move panicked; aborting so startup replay owns it");
+                std::process::abort();
+            }
+        }
+    });
+}
+
+/// Run or replay one recorded move to a terminal task status. Startup replay
+/// calls this before the listener opens, with no answer to signal.
+pub(crate) async fn run_pending_move(
+    state: &AppState,
+    record: flapjack::index::manager::settings_tasks::SettingsTaskRecord,
+    signal: Option<Arc<tokio::sync::watch::Sender<flapjack::index::manager::MoveSignal>>>,
+) -> Result<(), FlapjackError> {
+    let field = |name: &str| record.intent[name].as_str().unwrap_or_default().to_string();
+    let (source, destination) = (field("source"), field("destination"));
+    let require_source = record.intent["requireSource"] == serde_json::json!(true);
+    #[cfg(test)]
+    state
+        .manager
+        .move_test_step(flapjack::index::manager::MoveTestStep::BeforeFences)
+        .await;
+    let result = state
+        .manager
+        .move_index_for_task(
+            &source,
+            &destination,
+            require_source,
+            record.task.numeric_id,
+            signal.clone(),
+        )
+        .await;
+    let recorded = match result {
+        // The record is already terminal on disk: it was written before the
+        // fences were released. The replication row is appended after them,
+        // so a waiting DELETE/move/copy of the destination can refuse it; task
+        // reads show `published` only after that append.
+        Ok(()) => {
+            #[cfg(test)]
+            state
+                .manager
+                .move_test_step(flapjack::index::manager::MoveTestStep::AfterFences)
+                .await;
+            if let Err(error) = replicate_index_operation_oplog_entry(
+                state,
+                &destination,
+                "move_index",
+                serde_json::json!({"source": source, "destination": destination}),
+            )
+            .await
+            {
+                tracing::warn!(%error, %destination, "move replication row not appended");
+            }
+            state
+                .manager
+                .show_published_move(record.task.numeric_id)
+                .await
+        }
+        Err(error) => state.manager.finish_pending_move(
+            &record,
+            flapjack::TaskStatus::Failed(format!("{MOVE_FAILED_PREFIX}{error}")),
+        ),
+    };
+    if let Some(signal) = signal {
+        signal.send_replace(flapjack::index::manager::MoveSignal::Ended);
+    }
+    recorded
+}
+
 #[cfg(test)]
 #[path = "indices/oplog_tests.rs"]
 mod oplog_tests;
@@ -952,3 +1106,7 @@ mod oplog_tests;
 #[cfg(test)]
 #[path = "indices/copy_require_source_tests.rs"]
 mod copy_require_source_tests;
+
+#[cfg(test)]
+#[path = "indices/move_pending_task_tests.rs"]
+mod move_pending_task_tests;

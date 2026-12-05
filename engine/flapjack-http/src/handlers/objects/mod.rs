@@ -830,6 +830,28 @@ pub async fn get_objects(
     Ok(restrictions.acknowledge(Json(GetObjectsResponse { results }), true, false))
 }
 
+#[cfg(feature = "fault-injection")]
+async fn delete_by_query_admission_checkpoint() -> Result<(), FlapjackError> {
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_DELETE_BY_QUERY_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.with_extension("armed").exists() {
+        return Ok(());
+    }
+    std::fs::write(path.with_extension("reached"), b"admitted")?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !path.with_extension("release").exists() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(FlapjackError::Io(
+                "delete-by-query admission checkpoint was not released".into(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
 /// Delete objects matching a filter query
 #[utoipa::path(
     post,
@@ -923,6 +945,8 @@ pub async fn delete_by_query(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
+    #[cfg(feature = "fault-injection")]
+    delete_by_query_admission_checkpoint().await?;
     // Replicas first: the primary keeps the matching records until every
     // replica has deleted them, so a repeat's search on the primary still
     // finds what a replica may hold.

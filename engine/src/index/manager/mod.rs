@@ -174,6 +174,7 @@ pub struct IndexManager {
     fail_next_tenant_removal: AtomicBool,
     bulk_build_writer_config: BulkBuildWriterConfig,
     deleted_names: deleted_names::DeletedNames,
+    move_requests: std::sync::Mutex<lifecycle::MoveRequests>,
 }
 
 const DEFAULT_FACET_CACHE_CAP: usize = 500;
@@ -188,7 +189,10 @@ mod oplog_append;
 use oplog_append::is_immediately_committed_op;
 pub use oplog_append::OpLogAppendReceipt;
 mod lifecycle;
+pub use lifecycle::{AcceptedMove, MoveJob, MoveSignal};
 pub use lifecycle::{GuardedIndexCopy, TenantQuiesce};
+#[cfg(feature = "test-support")]
+pub use lifecycle::{MoveTestAction, MoveTestPause, MoveTestStep};
 #[cfg(test)]
 mod lifecycle_move_tests;
 pub mod publication;
@@ -285,6 +289,7 @@ impl IndexManager {
                 fail_next_tenant_removal: AtomicBool::new(false),
                 bulk_build_writer_config,
                 deleted_names: deleted_names::DeletedNames::new(),
+                move_requests: Default::default(),
             }
         })
     }
@@ -478,6 +483,7 @@ impl IndexManager {
         self.tasks
             .get(task_id)
             .map(|task| task.clone())
+            .or_else(|| self.saved_settings_task(task_id))
             .ok_or_else(|| FlapjackError::TaskNotFound(task_id.to_string()))
     }
 

@@ -1,6 +1,10 @@
 //! One generation owns each local index and its background work.
 use super::*;
 use crate::index::manager::publication;
+use futures::{StreamExt, TryStreamExt};
+
+// Four overlaps index I/O while bounding the number of native startup appliers.
+const STARTUP_REPLAY_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub struct HaIndexWorkGuard {
@@ -40,6 +44,9 @@ impl IndexUpload {
             confirmed: AtomicU64::new(0),
             writable: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::Mutex::new(None),
+            held_wake: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            idle_stages: Default::default(),
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             apply_gate: Arc::new(Mutex::new(())),
@@ -422,45 +429,57 @@ pub(super) async fn start(
         retirements: std::sync::Mutex::new(BTreeMap::new()),
         remote_put_tracking_complete: registry.remote_put_tracking_complete,
     });
-    for (tenant, upload) in log.contexts() {
-        let context = HaIndexContext { upload };
-        if context.upload.retired.load(Ordering::Acquire) {
-            // An unfinished retirement must not reopen a writer, chase the log,
-            // or restore an absent tree. A repeated retire settles its raw journal.
-            context.upload.stopped.store(true, Ordering::Release);
-            let path = manager.base_path.join(&tenant).join(STATE_FILE);
-            let loaded = std::fs::read(&path)
-                .map_err(FlapjackError::from)
-                .and_then(|bytes| Journal::load(&bytes));
-            match loaded {
-                Ok(journal)
-                    if journal.format == 1
-                        && journal.identity == context.registration().identity
-                        && journal.prefix == context.upload.config.prefix =>
-                {
-                    match manager.raise_ha_task_floor(journal.max_task_number) {
-                        Ok(()) => *context.upload.journal.lock().await = journal,
-                        Err(error) => context.hold(error),
+    let activations = futures::stream::iter(log.contexts()).map(|(tenant, upload)| {
+        let log = &log;
+        let startup_hold = startup_holds.remove(&tenant);
+        async move {
+            let context = HaIndexContext { upload };
+            if context.upload.retired.load(Ordering::Acquire) {
+                // An unfinished retirement must not reopen a writer, chase the log,
+                // or restore an absent tree. A repeated retire settles its raw journal.
+                context.upload.stopped.store(true, Ordering::Release);
+                let path = manager.base_path.join(&tenant).join(STATE_FILE);
+                let loaded = std::fs::read(&path)
+                    .map_err(FlapjackError::from)
+                    .and_then(|bytes| Journal::load(&bytes));
+                match loaded {
+                    Ok(journal)
+                        if journal.format == 1
+                            && journal.identity == context.registration().identity
+                            && journal.prefix == context.upload.config.prefix =>
+                    {
+                        match manager.raise_ha_task_floor(journal.max_task_number) {
+                            Ok(()) => *context.upload.journal.lock().await = journal,
+                            Err(error) => context.hold(error),
+                        }
                     }
+                    _ => context.hold(invalid(
+                        "retired identity has no recoverable journal; retirement is held",
+                    )),
                 }
-                _ => context.hold(invalid(
-                    "retired identity has no recoverable journal; retirement is held",
-                )),
+                return Ok(());
             }
-            continue;
-        }
-        if let Some(reason) = startup_holds.remove(&tenant) {
-            context.fail(reason);
-            if !manager.base_path.join(&tenant).is_dir() {
-                continue; // An uninstalled restore must not create an empty copy.
+            if let Some(reason) = startup_hold {
+                context.fail(reason);
+                if !manager.base_path.join(&tenant).is_dir() {
+                    return Ok(()); // An uninstalled restore must not create an empty copy.
+                }
             }
+            match log.activate_index(manager, &context).await {
+                Err(error @ FlapjackError::HaStorageUnavailable(_)) => return Err(error),
+                Err(error) => context.fail(format!("activate {tenant}: {error}")),
+                Ok(()) => (),
+            }
+            Ok(())
         }
-        match log.activate_index(manager, &context).await {
-            Err(error @ FlapjackError::HaStorageUnavailable(_)) => return Err(error),
-            Err(error) => context.fail(format!("activate {tenant}: {error}")),
-            Ok(()) => (),
-        }
-    }
+    });
+    // A fatal storage error ends startup, so no listener is opened. Sibling
+    // activations may be dropped during fetch or apply; manager-owned replay
+    // tasks and durable cursors retain the existing restart recovery path.
+    activations
+        .buffer_unordered(STARTUP_REPLAY_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
     Ok(log)
 }
 
