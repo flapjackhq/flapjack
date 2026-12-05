@@ -934,7 +934,7 @@ pub async fn delete_by_query(
         let task = state.manager.make_noop_task_durable(&index_name).await?;
         return Ok(Json(serde_json::json!({
             "taskID": task.numeric_id,
-            "deletedAt": chrono::Utc::now().to_rfc3339()
+            "updatedAt": chrono::Utc::now().to_rfc3339()
         }))
         .into_response());
     }
@@ -973,7 +973,7 @@ pub async fn delete_by_query(
     };
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
-        "deletedAt": chrono::Utc::now().to_rfc3339()
+        "updatedAt": chrono::Utc::now().to_rfc3339()
     }))
     .into_response())
 }

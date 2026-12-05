@@ -75,6 +75,7 @@ fn unterminated_line_start(file: &mut File, mut end: u64) -> std::io::Result<u64
 
 pub(super) fn retract_suffix_segments(
     dir: &Path,
+    active_path: &Path,
     from_seq: u64,
 ) -> crate::error::Result<RetractionOutcome> {
     let mut outcome = RetractionOutcome {
@@ -95,11 +96,7 @@ pub(super) fn retract_suffix_segments(
         }
         outcome.changed = true;
         outcome.removed += segment.removed;
-        if segment.retained_bytes == 0 {
-            remove_segment_file(&path)?;
-        } else {
-            truncate_segment_file(&path, segment.retained_bytes)?;
-        }
+        retract_segment_suffix(&path, active_path, segment.retained_bytes)?;
     }
     Ok(outcome)
 }
@@ -148,6 +145,7 @@ fn scan_suffix_segment(
 
 pub(super) fn retract_task_segments(
     dir: &Path,
+    active_path: &Path,
     from_seq: u64,
     task_ids: &BTreeSet<String>,
 ) -> crate::error::Result<RetractionOutcome> {
@@ -169,7 +167,12 @@ pub(super) fn retract_task_segments(
         }
         outcome.changed = true;
         outcome.removed += segment.removed;
-        apply_task_segment_retraction(&path, file_bytes.len() as u64, &segment.rejected_ranges)?;
+        apply_task_segment_retraction(
+            &path,
+            active_path,
+            file_bytes.len() as u64,
+            &segment.rejected_ranges,
+        )?;
     }
     Ok(outcome)
 }
@@ -212,13 +215,27 @@ fn scan_task_segment(
 
 fn apply_task_segment_retraction(
     path: &Path,
+    active_path: &Path,
     file_bytes: u64,
     rejected_ranges: &[std::ops::Range<u64>],
 ) -> crate::error::Result<()> {
     match contiguous_rejected_suffix_start(rejected_ranges, file_bytes) {
-        Some(0) => remove_segment_file(path),
-        Some(suffix_start) => truncate_segment_file(path, suffix_start),
+        Some(suffix_start) => retract_segment_suffix(path, active_path, suffix_start),
         None => neutralize_segment_file_ranges(path, rejected_ranges),
+    }
+}
+
+// Both task compensation and whole-suffix rollback preserve the active inode.
+// Truncation needs no replacement allocation during ENOSPC cleanup.
+fn retract_segment_suffix(
+    path: &Path,
+    active_path: &Path,
+    retained_bytes: u64,
+) -> crate::error::Result<()> {
+    if retained_bytes == 0 && path != active_path {
+        remove_segment_file(path)
+    } else {
+        truncate_segment_file(path, retained_bytes)
     }
 }
 

@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+
+## [1.0.31] - 2026-12-05
+
+### Fixed
+- Preserve the active oplog inode and retained sequence floor after failed-task or taskless compensation, and check the floor before changing segment files.
+- Order retained oplog segments numerically across the 9999-to-10000 boundary.
+- Return the canonical `updatedAt` timestamp in delete-by-query receipts.
+
+### Changed
+- Wake idle HA uploaders from committed work while retaining required ownership probes, uncertainty retries and confirmation rules.
+- Start and observe durable internal HA replacement jobs with vector-preserving staging and log-confirmed outcomes. Concurrent-write overlay and front-door orchestration remain separate pieces.
+- Read an accepted ordinary move by its `requestId` after a lost answer, including during a release write fence.
+- Stream publication-tree digests through a fixed buffer instead of retaining every file's bytes, preserving the digest framing.
+- Rank text only for values held by matching records in bounded batches, read tie-break IDs from fast columns, and release cached columns for dropped segments.
+- HA logging and the optional pipeline remain off by default. This release does not activate either switch or deploy an engine.
+
 ## [1.0.30] - 2026-12-05
 
 ### Fixed

@@ -92,6 +92,14 @@ pub struct DocumentConverter {
     geo_lng_field: Option<Field>,
     #[cfg(test)]
     decoded_documents: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    ranked_dictionary_values: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    rank_memo_clears: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    rank_batches: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    largest_rank_batch: std::sync::atomic::AtomicUsize,
 }
 
 impl DocumentConverter {
@@ -99,6 +107,55 @@ impl DocumentConverter {
     pub(crate) fn decoded_document_count(&self) -> usize {
         self.decoded_documents
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Searchable whole values whose text ranks were computed for a query.
+    #[cfg(test)]
+    pub(crate) fn ranked_dictionary_value_count(&self) -> usize {
+        self.ranked_dictionary_values
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn note_ranked_dictionary_values(&self, _count: usize) {
+        #[cfg(test)]
+        self.ranked_dictionary_values
+            .fetch_add(_count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Times a query's value-rank memo reached its byte bound and was emptied.
+    #[cfg(test)]
+    pub(crate) fn rank_memo_clear_count(&self) -> usize {
+        self.rank_memo_clears
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn note_rank_memo_cleared(&self) {
+        #[cfg(test)]
+        self.rank_memo_clears
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Batches of matching records ranked, and the largest batch held.
+    #[cfg(test)]
+    pub(crate) fn rank_batch_counts(&self) -> (usize, usize) {
+        (
+            self.rank_batches.load(std::sync::atomic::Ordering::Relaxed),
+            self.largest_rank_batch
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn note_rank_batch(&self, _len: usize) {
+        #[cfg(test)]
+        {
+            self.rank_batches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.largest_rank_batch
+                .fetch_max(_len, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Create a converter by resolving the required Tantivy field handles from the schema.
@@ -137,6 +194,14 @@ impl DocumentConverter {
             geo_lng_field,
             #[cfg(test)]
             decoded_documents: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            ranked_dictionary_values: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rank_memo_clears: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rank_batches: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            largest_rank_batch: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

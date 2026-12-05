@@ -4,6 +4,7 @@ use crate::index::document::DocumentConverter;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
+use tantivy::columnar::{Cardinality, StrColumn};
 use tantivy::index::SegmentId;
 use tantivy::schema::Schema;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
@@ -37,7 +38,21 @@ impl RankingColumnsCache {
         let Some(position) = sets.iter().position(|set| set.fields == fields) else {
             return Ok(HashMap::new());
         };
-        let set = sets.remove(position).unwrap();
+        let mut set = sets.remove(position).unwrap();
+        // Segments a merge or deletion removed never come back: drop their
+        // columns on the first lookup after the reader moves on. A search on
+        // an older snapshot at that moment rebuilds what it needs.
+        let live: std::collections::HashSet<SegmentId> =
+            readers.iter().map(SegmentReader::segment_id).collect();
+        let mut removed = 0;
+        set.segments.retain(|id, data| {
+            let keep = live.contains(id);
+            if !keep {
+                removed += data.bytes;
+            }
+            keep
+        });
+        set.bytes -= removed;
         let result = readers
             .iter()
             .filter_map(|reader| {
@@ -48,6 +63,17 @@ impl RankingColumnsCache {
             .collect();
         sets.push_back(set);
         Ok(result)
+    }
+
+    /// Segment ids held for any field set.
+    #[cfg(test)]
+    pub(crate) fn cached_segment_ids(&self) -> std::collections::HashSet<SegmentId> {
+        self.sets
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|set| set.segments.keys().copied())
+            .collect()
     }
 
     pub(super) fn prepare(
@@ -177,9 +203,40 @@ type StaticOrder = Vec<(usize, bool)>;
 const MAX_STATIC_ORDERS: usize = 4;
 type PreparedOrder = VecDeque<(StaticOrder, Arc<Vec<DocId>>)>;
 
+/// Record ids from the `_id` fast column. Its dictionary is sorted bytewise,
+/// exactly as ids compare, so ordinals order ids without reading the store.
+/// Opened per query and never cached: a cached column would keep the files
+/// of merged-away segments mapped.
+#[derive(Clone)]
+pub(super) struct SegmentIds(StrColumn);
+
+impl SegmentIds {
+    /// `None` unless every record, deleted ones included, has exactly one id.
+    pub(super) fn open(reader: &SegmentReader) -> tantivy::Result<Option<Self>> {
+        Ok(reader
+            .fast_fields()
+            .str("_id")?
+            .filter(|ids| ids.ords().get_cardinality() == Cardinality::Full)
+            .map(Self))
+    }
+
+    pub(super) fn get(&self, doc: DocId) -> tantivy::Result<String> {
+        let mut id = String::new();
+        let found = match self.0.ords().first(doc) {
+            Some(ord) => self.0.ord_to_str(ord, &mut id)?,
+            None => false,
+        };
+        if !found {
+            return Err(tantivy::TantivyError::InvalidArgument(format!(
+                "record {doc} has no id"
+            )));
+        }
+        Ok(id)
+    }
+}
+
 pub(super) struct RankingColumns {
     pub(super) columns: Vec<RankingColumn>,
-    pub(super) ids: Vec<String>,
     pub(super) id_ranks: Vec<u32>,
     bytes: usize,
     ordered: Mutex<PreparedOrder>,
@@ -197,52 +254,46 @@ impl RankingColumns {
             fields
                 .len()
                 .saturating_mul(size_of::<RankingSortValue>() + size_of::<u32>())
-                + size_of::<String>()
                 + 2 * size_of::<u32>(),
         );
         if fixed > MAX_BYTES * 2 {
             return Ok(None);
         }
-        let store = reader.get_store_reader(8)?;
+        // Equal ids share an ordinal, and the greatest id takes rank 0.
+        let Some(SegmentIds(ids)) = SegmentIds::open(reader)? else {
+            return Ok(None);
+        };
+        let last = ids.num_terms().saturating_sub(1) as u64;
+        let id_ranks: Vec<u32> = (0..reader.max_doc())
+            .map(|doc| (last - ids.ords().first(doc).unwrap_or(last)) as u32)
+            .collect();
+        // Stored records are decoded only for configured ranking fields.
         let mut values: Vec<Vec<RankingSortValue>> =
             fields.iter().map(|_| Vec::with_capacity(count)).collect();
-        let mut ids = Vec::with_capacity(count);
-        let mut variable = 0usize;
-        for doc in 0..reader.max_doc() {
-            let stored: TantivyDocument = store.get(doc)?;
-            let document = converter
-                .from_tantivy(stored, schema, String::new())
-                .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
-            variable = variable.saturating_add(document.id.capacity());
-            for (column, field) in values.iter_mut().zip(fields) {
-                let value = extract_custom_ranking_value(&document, field);
-                variable = variable.saturating_add(text_bytes(&value));
-                column.push(value);
+        if !fields.is_empty() {
+            let store = reader.get_store_reader(8)?;
+            let mut variable = 0usize;
+            for doc in 0..reader.max_doc() {
+                let stored: TantivyDocument = store.get(doc)?;
+                let document = converter
+                    .from_tantivy(stored, schema, String::new())
+                    .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
+                for (column, field) in values.iter_mut().zip(fields) {
+                    let value = extract_custom_ranking_value(&document, field);
+                    variable = variable.saturating_add(text_bytes(&value));
+                    column.push(value);
+                }
+                if fixed.saturating_add(variable) > MAX_BYTES * 2 {
+                    return Ok(None);
+                }
             }
-            if fixed.saturating_add(variable) > MAX_BYTES * 2 {
-                return Ok(None);
-            }
-            ids.push(document.id);
         }
         let columns: Vec<_> = values.into_iter().map(RankingColumn::build).collect();
-        let mut order: Vec<_> = (0..reader.max_doc()).collect();
-        order.sort_unstable_by(|a, b| ids[*b as usize].cmp(&ids[*a as usize]));
-        let mut id_ranks = vec![0; count];
-        let mut rank = 0;
-        for (position, doc) in order.iter().copied().enumerate() {
-            if position > 0 && ids[doc as usize] != ids[order[position - 1] as usize] {
-                rank += 1;
-            }
-            id_ranks[doc as usize] = rank;
-        }
         let bytes = columns.iter().map(RankingColumn::bytes).sum::<usize>()
-            + ids.capacity() * size_of::<String>()
-            + ids.iter().map(String::capacity).sum::<usize>()
             + id_ranks.capacity() * size_of::<u32>()
             + MAX_STATIC_ORDERS * count * size_of::<DocId>();
         Ok(Some(Self {
             columns,
-            ids,
             id_ranks,
             bytes,
             ordered: Mutex::new(VecDeque::new()),
@@ -260,7 +311,7 @@ impl RankingColumns {
             cached.push_back(entry);
             return Ok(order);
         }
-        let mut order: Vec<_> = (0..self.ids.len() as u32).collect();
+        let mut order: Vec<_> = (0..self.id_ranks.len() as u32).collect();
         order.sort_unstable_by(|a, b| {
             for &(column, ascending) in fields {
                 let comparison = self.columns[column]

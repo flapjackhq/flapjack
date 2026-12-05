@@ -2093,6 +2093,75 @@ fn canonical_tree_digest_changes_for_path_type_and_content() {
     assert_ne!(content_changed, type_changed);
 }
 
+/// Pins the digest value of a tree that exercises every framing rule: nested
+/// and empty directories, an empty file, a file larger than (and not a
+/// multiple of) the hashing read buffer, and names whose byte order differs
+/// from their path-component order ("a-b/..." sorts before "a/..." by bytes).
+/// The constant was produced by the whole-file implementation, so any change
+/// to file order, path/length framing or content feeding fails here.
+#[test]
+fn canonical_tree_digest_value_is_pinned_for_a_mixed_tree() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("tree");
+    std::fs::create_dir_all(root.join("a").join("deep")).unwrap();
+    std::fs::create_dir_all(root.join("a-b")).unwrap();
+    std::fs::create_dir_all(root.join("hollow")).unwrap();
+    std::fs::write(root.join("a.dat"), b"alpha").unwrap();
+    std::fs::write(root.join("Z.dat"), b"upper case sorts first").unwrap();
+    std::fs::write(root.join("a").join("b.dat"), b"nested").unwrap();
+    std::fs::write(root.join("a").join("deep").join("empty.bin"), b"").unwrap();
+    let all_bytes: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+    std::fs::write(root.join("a-b").join("c.dat"), &all_bytes).unwrap();
+    let large: Vec<u8> = (0..(300 * 1024 + 17))
+        .map(|i: usize| (i.wrapping_mul(31).wrapping_add(7) % 251) as u8)
+        .collect();
+    std::fs::write(root.join("large.bin"), &large).unwrap();
+    let inventory = TantivyManagedInventory::new([
+        PathBuf::from("a.dat"),
+        PathBuf::from("Z.dat"),
+        PathBuf::from("a/b.dat"),
+        PathBuf::from("a/deep/empty.bin"),
+        PathBuf::from("a-b/c.dat"),
+        PathBuf::from("large.bin"),
+        // Declared but absent: lets the empty "hollow" directory be digested.
+        PathBuf::from("hollow/placeholder"),
+    ])
+    .unwrap();
+
+    let digest = canonical_tenant_tree_digest(&root, &inventory).unwrap();
+
+    assert_eq!(digest.as_str(), 
+        "sha256:5eb3fc1a765c7d932d1a40cba5866c8c2c432f898dd61d9ed86f2ac84eff8b49"
+    );
+}
+
+/// The framed length is taken when the tree is listed and the bytes are read
+/// afterwards; a file that shrinks or grows in between must fail the digest
+/// rather than produce a value whose framing contradicts its content.
+#[test]
+fn canonical_tree_digest_fails_when_a_file_changes_size_after_listing() {
+    for (case, replacement) in [("truncated", &b"0123"[..]), ("grown", &b"0123456789abcdef"[..])] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("tree");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("meta.json");
+        std::fs::write(&file, b"0123456789").unwrap();
+        let inventory = TantivyManagedInventory::new([PathBuf::from("meta.json")]).unwrap();
+
+        let result = super::digest::canonical_tenant_tree_digest_after_listing(
+            &root,
+            &inventory,
+            || std::fs::write(&file, replacement).unwrap(),
+        );
+
+        let error = result.expect_err(case);
+        assert!(
+            error.to_string().contains("changed size while being digested"),
+            "{case}: {error}"
+        );
+    }
+}
+
 #[test]
 fn canonical_tree_digest_ignores_atomic_write_temporary_files() {
     let tmp = TempDir::new().unwrap();

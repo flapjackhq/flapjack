@@ -1031,3 +1031,118 @@ async fn scoped_copy_waits_for_a_cold_settings_load_of_the_destination() {
     assert!(matches!(task.status, TaskStatus::Succeeded));
     assert_eq!(cached, 37, "the cache kept the settings the copy replaced");
 }
+
+fn finalization_fixture_document(id: &str) -> Document {
+    Document::from_json(&serde_json::json!({"objectID": id, "title": "finalization fixture"}))
+        .unwrap()
+}
+
+/// A request that finds an active batch finalization must be told to retry
+/// shortly (the transient-unavailable 503 shape), not handed a server error.
+fn assert_retryable_unavailable(error: FlapjackError, context: &str) {
+    assert_eq!(
+        error.status_code(),
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "{context}: {error}"
+    );
+    assert_eq!(
+        error.retry_after(),
+        Some(Duration::from_secs(1)),
+        "{context}: {error}"
+    );
+    #[cfg(feature = "axum-support")]
+    {
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1"),
+            "{context}: response must carry Retry-After: 1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_load_during_active_finalization_is_retryable_until_it_ends() {
+    let root = tempfile::TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let tenant = "finalizing_cold_load";
+    manager.create_tenant(tenant).unwrap();
+    manager
+        .add_documents_sync(tenant, vec![finalization_fixture_document("first")])
+        .await
+        .unwrap();
+    // Cold tenant (no cached index, write queue or oplog) whose oplog is then
+    // in the middle of a batch finalization.
+    manager.unload(&tenant.to_owned()).unwrap();
+    let oplog = manager.get_or_create_oplog_result(tenant).unwrap();
+    let mut finalization = oplog.acquire_finalization().await.unwrap();
+
+    let query = manager.search(tenant, "", None, None, 10).unwrap_err();
+    assert_retryable_unavailable(query, "cold-load query");
+    let write = manager
+        .add_documents(tenant, vec![finalization_fixture_document("second")])
+        .unwrap_err();
+    assert_retryable_unavailable(write, "cold-load write");
+    assert!(
+        manager.loaded.get(tenant).is_none(),
+        "a refused load must not publish the tenant"
+    );
+
+    finalization.mark_safe();
+    drop(finalization);
+
+    assert_eq!(manager.search(tenant, "", None, None, 10).unwrap().total, 1);
+    manager
+        .add_documents_sync(tenant, vec![finalization_fixture_document("second")])
+        .await
+        .unwrap();
+    assert_eq!(manager.search(tenant, "", None, None, 10).unwrap().total, 2);
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn stopped_task_compensation_waits_out_active_finalization_without_mutation() {
+    let root = tempfile::TempDir::new().unwrap();
+    let tenant = "finalizing_compensation";
+    let manager = IndexManager::new_with_node_id(root.path(), "local-node");
+    manager.create_tenant(tenant).unwrap();
+    let oplog = manager.get_or_create_oplog_result(tenant).unwrap();
+    let mut appended = oplog.acquire_finalization().await.unwrap();
+    oplog
+        .append_operations_for_task(
+            "task_finalizing_compensation_one",
+            vec![crate::index::oplog::OpLogOperation::local(
+                "upsert",
+                serde_json::json!({"body": {"_id": "one"}}),
+            )],
+        )
+        .unwrap();
+    appended.mark_safe();
+    drop(appended);
+    let mut active = oplog.acquire_finalization().await.unwrap();
+
+    let refused =
+        manager.compensate_stopped_uncommitted_task(tenant, "task_finalizing_compensation_one");
+
+    assert!(
+        refused.is_err(),
+        "compensation must not run beside an active finalization"
+    );
+    assert_eq!(
+        oplog.read_since(0).unwrap().len(),
+        1,
+        "a refused compensation must leave the uncommitted row in place"
+    );
+    active.mark_safe();
+    drop(active);
+    manager
+        .compensate_stopped_uncommitted_task(tenant, "task_finalizing_compensation_one")
+        .unwrap();
+    assert!(oplog.read_since(0).unwrap().is_empty());
+    let mut ordinary = oplog.acquire_finalization().await.unwrap();
+    ordinary.mark_safe();
+}

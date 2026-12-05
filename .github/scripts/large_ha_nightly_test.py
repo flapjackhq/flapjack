@@ -508,13 +508,14 @@ class PrivateNightlyGuardTests(unittest.TestCase):
                 ("gridl-dev/flapjack_dev", "refs/heads/feature", False),
                 ("gridl-dev/flapjack_dev", "refs/pull/1/merge", False),
             ]:
-                github = {"repository": repository, "ref": ref}
+                github = {"repository": repository, "ref": ref, "event_name": "workflow_dispatch"}
+                inputs = {"scenario": "all", "operation": "gate"}
 
                 def value(node):
                     if isinstance(node, ast.Constant):
                         return node.value
-                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "github":
-                        return github[node.attr]
+                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in {"github", "inputs"}:
+                        return {"github": github, "inputs": inputs}[node.value.id][node.attr]
                     if isinstance(node, ast.BoolOp):
                         operands = [value(item) for item in node.values]
                         if isinstance(node.op, ast.And):
@@ -523,6 +524,8 @@ class PrivateNightlyGuardTests(unittest.TestCase):
                             return any(operands)
                     if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
                         return value(node.left) == value(node.comparators[0])
+                    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq):
+                        return value(node.left) != value(node.comparators[0])
                     raise AssertionError("unsupported private workflow guard")
 
                 with self.subTest(job=name, repository=repository, ref=ref):
@@ -573,6 +576,41 @@ class RestoredEngineControlTests(unittest.TestCase):
                 for call in calls:
                     for key in ('FLAPJACK_MAX_RECORD_BYTES','FLAPJACK_WRITE_QUEUE_MIN_MERGE_SEGMENTS','FLAPJACK_WRITE_QUEUE_MAX_DOCS_BEFORE_MERGE'):
                         self.assertNotIn(key,call[2])
+
+    def test_vector_seed_restart_rechecks_and_retains_production_defaults(self):
+        import tempfile
+        tree = ast.parse(GATE.read_text(), filename=str(GATE))
+        start = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'start')
+        for native in (False, True):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory).resolve();output=root/'output';output.mkdir()
+                children=[];checked=[]
+                class FakeEngine:
+                    image='owned-image'
+                    def __init__(self,*_args,**_kwargs):
+                        children.append(self);self.ordinal=len(children)
+                        self.base='http://owned.invalid';self.volume_name='owned-vector-volume'
+                def defaults(child):
+                    checked.append(child.ordinal)
+                    return {'recordLimitOverride':False,'mergeOverride':False,'instance':child.ordinal}
+                scope={
+                    'A':SimpleNamespace(output=output,binary=root/'release/flapjack',restored_binary=None,
+                        native_smoke=native,scenario='vectors',seed_fixture=None,memory_mib=3400,follower_control_seconds=0,prepare_seed=Path('fixture')),
+                    'Engine':FakeEngine,'ContainerEngine':FakeEngine,'work':root/'data',
+                    'production_defaults':defaults,'env':{},'engines':[],'network':'owned',
+                    'time':__import__('time'),'datetime':__import__('datetime'),'result':{},'save':lambda:None,
+                    'request':lambda *_a,**_k:(202,b'{}',{}),
+                    'state':lambda _e:{'state':'following','end_confirmed_at_ms':1},
+                    'until':lambda predicate,*_a:self.assertTrue(predicate()),
+                    'identity':{},'bucket':'owned','prefix':'owned/',
+                    'store':SimpleNamespace(region='owned'),'promote':lambda *_a:None,'close':lambda *_a:None,
+                    'subprocess':SimpleNamespace(run=lambda *_a,**_k:None),
+                }
+                exec(compile(ast.Module(body=[start],type_ignores=[]),str(GATE),'exec'),scope)
+                child=scope['start']('primary')
+                self.assertEqual(len(children),2,'must exercise the configured vector restart')
+                self.assertEqual(child.production_defaults,{'recordLimitOverride':False,'mergeOverride':False,'instance':2})
+                self.assertEqual(checked,[1,2],'check each actual child, not copied pre-restart metadata')
 
     def test_mixed_source_cannot_be_used_for_qualification(self):
         import subprocess

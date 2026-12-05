@@ -14,6 +14,55 @@
         )
     }
 
+    fn oplog_at_five_digit_segment_boundary(root: &Path) -> OpLog {
+        let dir = root.join(OPLOG_DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("segment_9999.jsonl"), b"").unwrap();
+        let oplog = OpLog::open(&dir, "segment-boundary", "node1").unwrap();
+        assert_eq!(append_test_row(&oplog, "before", AppendDurability::Buffered).unwrap(), 1);
+        oplog.rotate_segment_for_test().unwrap();
+        assert!(dir.join("segment_10000.jsonl").exists());
+        assert_eq!(append_test_row(&oplog, "after", AppendDurability::Buffered).unwrap(), 2);
+        write_committed_seq(root, 2).unwrap();
+        oplog
+    }
+
+    #[test]
+    fn segment_9999_to_10000_keeps_replay_in_sequence_order() {
+        let tmp = TempDir::new().unwrap();
+        let oplog = oplog_at_five_digit_segment_boundary(tmp.path());
+        let rows = oplog.read_since(0).unwrap();
+        assert_eq!(rows.iter().map(|row| row.seq).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn segment_9999_to_10000_keeps_committed_uploader_prefix_contiguous() {
+        let tmp = TempDir::new().unwrap();
+        let oplog = oplog_at_five_digit_segment_boundary(tmp.path());
+        let rows = oplog.read_committed_bounded(0, 8 * 1024 * 1024).unwrap();
+        assert_eq!(rows.iter().map(|row| row.seq).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    #[cfg(feature = "s3-snapshots")]
+    fn segment_9999_to_10000_repairs_only_the_newest_crash_tail() {
+        let tmp = TempDir::new().unwrap();
+        let oplog = oplog_at_five_digit_segment_boundary(tmp.path());
+        drop(oplog);
+        let dir = tmp.path().join(OPLOG_DIR);
+        let previous = dir.join("segment_9999.jsonl");
+        let active = dir.join("segment_10000.jsonl");
+        let previous_bytes = fs::read(&previous).unwrap();
+        let committed_bytes = fs::read(&active).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&active).unwrap();
+        file.write_all(b"{\"seq\":3,\"partial\":").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        repair_unterminated_active_segment(&dir).unwrap();
+        assert_eq!(fs::read(&active).unwrap(), committed_bytes);
+        assert_eq!(fs::read(&previous).unwrap(), previous_bytes);
+    }
+
     fn pause_committed_snapshot_after_bound(
         oplog: &OpLog,
     ) -> (
@@ -2057,4 +2106,85 @@
         );
         assert_eq!(log.current_seq(), 0);
         assert_eq!(log.ha_upload_ceiling(), 0);
+    }
+
+    fn retraction_floor_read_failure_leaves_files_unchanged_and_retry_succeeds(task_scoped: bool) {
+        {
+            let root = TempDir::new().unwrap();
+            let tenant = root.path().join("tenant");
+            fs::create_dir(&tenant).unwrap();
+            let dir = tenant.join(OPLOG_DIR);
+            let oplog = OpLog::open(&dir, "floor-read", "node1").unwrap();
+            append_test_row(&oplog, "accepted", AppendDurability::Buffered).unwrap();
+            write_committed_seq(&tenant, 1).unwrap();
+            oplog.rotate_segment_for_test().unwrap();
+            oplog.truncate_before(2).unwrap();
+            oplog.append("upsert", serde_json::json!({
+                "objectID":"rejected", OPLOG_TASK_ID_FIELD:"failed-task"
+            }), AppendDurability::Buffered).unwrap();
+            oplog.segment.lock().unwrap().writer.flush().unwrap();
+            let path = dir.join("segment_0002.jsonl");
+            let before = fs::read(&path).unwrap();
+            let floor_path = dir.join(RETENTION_FLOOR_FILE);
+            let floor_bytes = fs::read(&floor_path).unwrap();
+            fs::remove_file(&floor_path).unwrap();
+            fs::create_dir(&floor_path).unwrap(); // fails for root too
+            let retract = || if task_scoped {
+                oplog.retract_tasks_from(2, ["failed-task"])
+            } else {
+                oplog.retract_from(2)
+            };
+            let result = retract();
+            let unchanged = fs::read(&path).ok() == Some(before);
+            let unchanged_sequence = oplog.current_seq();
+            fs::remove_dir(&floor_path).unwrap();
+            fs::write(&floor_path, floor_bytes).unwrap();
+            assert!(result.is_err(), "floor read must refuse retraction");
+            assert!(unchanged, "a failing floor read changed retained segment bytes");
+            assert_eq!(unchanged_sequence, 2);
+            assert_eq!(retract().unwrap(), 1, "retry must still find the rejected row");
+            assert_eq!(oplog.current_seq(), 1);
+            assert_eq!(append_test_row(&oplog, "later", AppendDurability::Buffered).unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn taskless_rollback_of_all_active_rows_keeps_inode_id_and_sequence_floor() {
+        let root = TempDir::new().unwrap();
+        let tenant = root.path().join("tenant");
+        fs::create_dir(&tenant).unwrap();
+        let dir = tenant.join(OPLOG_DIR);
+        let oplog = OpLog::open(&dir, "taskless-inode", "node1").unwrap();
+        append_test_row(&oplog, "accepted", AppendDurability::Synced).unwrap();
+        write_committed_seq(&tenant, 1).unwrap();
+        oplog.rotate_segment_for_test().unwrap();
+        oplog.truncate_before(2).unwrap();
+        let path = dir.join("segment_0002.jsonl");
+        #[cfg(unix)]
+        let inode = { use std::os::unix::fs::MetadataExt; path.metadata().unwrap().ino() };
+        let fault = crate::index::write_queue::fail_next_finalization_for_test(
+            "taskless-inode",
+            crate::index::write_queue::FinalizationFaultPoint::AfterTasklessOplogRowSyncBeforeCompletion,
+        );
+        assert!(append_test_row(&oplog, "rejected", AppendDurability::Synced).is_err());
+        assert!(fault.was_triggered());
+        assert_eq!(oplog.segment.lock().unwrap().id, 2);
+        assert_eq!(oplog.current_seq(), 1);
+        assert_eq!(read_retention_floor(&dir).unwrap(), 1);
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        #[cfg(unix)]
+        { use std::os::unix::fs::MetadataExt;
+          assert_eq!(path.metadata().unwrap().ino(), inode, "taskless rollback replaced the active inode"); }
+        drop(fault);
+        assert_eq!(append_test_row(&oplog, "later", AppendDurability::Synced).unwrap(), 2);
+    }
+
+    #[test]
+    fn suffix_retraction_floor_read_failure_is_effect_free_and_retryable() {
+        retraction_floor_read_failure_leaves_files_unchanged_and_retry_succeeds(false);
+    }
+
+    #[test]
+    fn task_retraction_floor_read_failure_is_effect_free_and_retryable() {
+        retraction_floor_read_failure_leaves_files_unchanged_and_retry_succeeds(true);
     }

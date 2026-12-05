@@ -7,9 +7,9 @@
 
 use axum::http::Method;
 
-pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 37;
+pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 39;
 pub(crate) const PEER_ALLOWED_ROUTE_COUNT: usize = 8;
-pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 29;
+pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InternalRouteTier {
@@ -202,6 +202,22 @@ pub(crate) const INTERNAL_ROUTE_CONTRACT: &[InternalRouteRow] = &[
         tier: InternalRouteTier::AdminOnly,
         high_risk_mutation: true,
         rationale: "stages or commits destination records under operator-only HA authority",
+    },
+    InternalRouteRow {
+        method: Method::POST,
+        mounted_pattern: "/internal/ha/replace/start",
+        specimen_path: "/internal/ha/replace/start",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: true,
+        rationale: "starts an engine-owned job that replaces destination records",
+    },
+    InternalRouteRow {
+        method: Method::GET,
+        mounted_pattern: "/internal/ha/replace/:id",
+        specimen_path: "/internal/ha/replace/0123abcd",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: false,
+        rationale: "operator-only replacement job state on the destination writer",
     },
     InternalRouteRow {
         method: Method::GET,

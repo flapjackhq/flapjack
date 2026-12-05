@@ -27,6 +27,7 @@ mod promotion;
 mod rebuild;
 mod registry;
 pub mod replace_commit;
+pub mod replace_job;
 pub mod replace_stage;
 mod replay;
 pub mod replica_views;
@@ -41,7 +42,13 @@ mod pipeline;
 #[cfg(test)]
 #[path = "ha_log/pipeline_tests.rs"]
 mod pipeline_tests;
+#[cfg(test)]
+#[path = "ha_log/segment_retraction_tests.rs"]
+mod segment_retraction_tests;
 mod snapshot_capture;
+#[cfg(test)]
+#[path = "ha_log/uploader_wake_tests.rs"]
+mod uploader_wake_tests;
 #[cfg(all(test, feature = "vector-search"))]
 #[path = "ha_log/vector_compensation_tests.rs"]
 mod vector_compensation_tests;
@@ -781,6 +788,9 @@ impl SnapshotNote {
     }
 }
 
+#[cfg(test)]
+type UploaderTestHook = Arc<dyn Fn() + Send + Sync>;
+
 struct IndexUpload {
     config: HaLogConfig,
     registration: std::sync::RwLock<IndexRegistration>,
@@ -798,13 +808,20 @@ struct IndexUpload {
     confirmed: AtomicU64,
     writable: std::sync::atomic::AtomicBool,
     apply_gate: Arc<Mutex<()>>,
+    // Explicit promotion/retirement controls may interrupt a pending retry.
     wake: tokio::sync::Notify,
+    // Committed work never shortens or postpones an existing retry deadline.
+    committed_wake: tokio::sync::Notify,
     stop_wake: tokio::sync::Notify,
     // Write through set_hold; otherwise idle stages can remain parked.
     held: std::sync::Mutex<Option<String>>,
     held_wake: tokio::sync::Notify,
     #[cfg(test)]
     idle_stages: pipeline::IdleStages,
+    #[cfg(test)]
+    before_upload_wait: std::sync::Mutex<Option<UploaderTestHook>>,
+    #[cfg(test)]
+    on_committed_notification: std::sync::Mutex<Option<UploaderTestHook>>,
     verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
     snapshot_archive_size: std::sync::Mutex<Option<(String, u64)>>,
     task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
@@ -858,6 +875,14 @@ impl HaLog {
             .scope(deadline, tokio::time::timeout_at(deadline, future))
             .await
             .map_err(|_| FlapjackError::WriteAckTimeout)
+    }
+
+    /// The highest source sequence of this index that is confirmed in the log
+    /// (from the durably saved journal), or None for an unregistered index.
+    pub fn confirmed_source_seq(&self, tenant: &str) -> Option<u64> {
+        self.index_upload(tenant)
+            .ok()
+            .map(|upload| upload.confirmed.load(Ordering::Acquire))
     }
 
     pub fn admit(&self, tenant: &str) -> Result<()> {
@@ -1059,23 +1084,67 @@ async fn follower_tick(
     }
 }
 
+// Retry delays remain relative to completion of the preceding attempt/trim,
+// just as before. Protocol probes use their independent absolute deadline.
+enum UploadSchedule {
+    Now,
+    At(tokio::time::Instant),
+    RetryAfter(Duration),
+}
+
+impl UploadSchedule {
+    fn after(delay: Duration) -> Self {
+        if delay.is_zero() {
+            Self::Now
+        } else {
+            Self::At(tokio::time::Instant::now() + delay)
+        }
+    }
+
+    fn retry_after(delay: Duration) -> Self {
+        if delay.is_zero() {
+            Self::Now
+        } else {
+            Self::RetryAfter(delay)
+        }
+    }
+}
+
+enum WriterProgress {
+    Retry(Duration),
+    Ready,
+    Idle,
+}
+
 async fn writer_tick(
     manager: &Arc<IndexManager>,
     config: &HaLogConfig,
     tenant: &str,
     upload: &IndexUpload,
-) -> Result<Duration> {
+) -> Result<WriterProgress> {
     #[cfg(any(test, feature = "fault-injection"))]
     if std::env::var_os("FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE")
         .is_some_and(|path| Path::new(&path).exists())
     {
-        return Ok(Duration::from_millis(10));
+        return Ok(WriterProgress::Retry(Duration::from_millis(10)));
     }
-    let result = {
+    let pending = {
         let _gate = upload.apply_gate.lock().await;
-        upload_once(manager, config, tenant, upload).await
+        upload_once(manager, config, tenant, upload).await?
     };
-    result.map(|pending| Duration::from_millis(if pending { 100 } else { 10 }))
+    if pending {
+        return Ok(WriterProgress::Retry(Duration::from_millis(100)));
+    }
+    // One notification can cover many objects, including rows committed while
+    // an uncertain slot was waiting. Drain that durable frontier without
+    // depending on another notification or a periodic upload tick.
+    let source_seq = upload.journal.lock().await.cursor.source_seq;
+    let more = committed_upload_source(manager, tenant, source_seq)?.is_some();
+    Ok(if more {
+        WriterProgress::Ready
+    } else {
+        WriterProgress::Idle
+    })
 }
 
 async fn advance_index(
@@ -1084,16 +1153,20 @@ async fn advance_index(
     tenant: &str,
     upload: &IndexUpload,
     poll_at: &mut tokio::time::Instant,
-) -> Option<Duration> {
+) -> Option<UploadSchedule> {
     let (role, promoting) = {
         let journal = upload.journal.lock().await;
         (journal.role, journal.promotion_intent.is_some())
     };
     if promoting {
-        return advance_promotion(manager, config, tenant, upload, poll_at).await;
+        return advance_promotion(manager, config, tenant, upload, poll_at)
+            .await
+            .map(UploadSchedule::retry_after);
     }
     match role {
-        Role::Follower => Some(follower_tick(manager, config, tenant, upload, poll_at).await),
+        Role::Follower => Some(UploadSchedule::after(
+            follower_tick(manager, config, tenant, upload, poll_at).await,
+        )),
         Role::Writer => advance_writer(manager, config, tenant, upload, poll_at).await,
     }
 }
@@ -1127,11 +1200,11 @@ async fn advance_writer(
     tenant: &str,
     upload: &IndexUpload,
     poll_at: &mut tokio::time::Instant,
-) -> Option<Duration> {
+) -> Option<UploadSchedule> {
     let before = upload.confirmed.load(Ordering::Acquire);
     let result = writer_tick(manager, config, tenant, upload).await;
     match result {
-        Ok(next_delay) => {
+        Ok(progress) => {
             let now = tokio::time::Instant::now();
             if upload.confirmed.load(Ordering::Acquire) != before {
                 // Every successful conditional upload already checked this
@@ -1146,7 +1219,12 @@ async fn advance_writer(
                     tracing::warn!(tenant,%error,"HA idle writer probe did not establish an outcome");
                 }
             }
-            upload.held.lock().unwrap().is_none().then_some(next_delay)
+            let schedule = match progress {
+                WriterProgress::Retry(delay) => UploadSchedule::RetryAfter(delay),
+                WriterProgress::Ready => UploadSchedule::Now,
+                WriterProgress::Idle => UploadSchedule::At(*poll_at),
+            };
+            upload.held.lock().unwrap().is_none().then_some(schedule)
         }
         Err(error) => {
             upload.invalidate_end();
@@ -1154,6 +1232,78 @@ async fn advance_writer(
             tracing::error!(tenant,%error,"HA uploader held; no further writes can be acknowledged");
             upload.set_hold(error.to_string());
             None
+        }
+    }
+}
+
+fn trace_uploader_trigger(upload: &IndexUpload, trigger: &str) {
+    tracing::debug!(target: "flapjack_write_timing", phase="ha_uploader_trigger",
+        generation=%upload.generation, trigger);
+}
+
+fn trace_upload_rows(tenant: &str, upload: &IndexUpload, since: u64, through: u64) {
+    tracing::debug!(target: "flapjack_write_timing", phase="ha_upload_rows",
+        tenant, generation=%upload.generation, since, through);
+}
+
+// Subscribe before checking authoritative facts. In particular retirement
+// uses notify_waiters (not a stored permit), and a hold must end a parked worker.
+// No manager Arc is retained while an idle uploader awaits these events.
+async fn wait_for_upload(upload: &IndexUpload, schedule: &UploadSchedule) -> bool {
+    #[cfg(test)]
+    if matches!(schedule, UploadSchedule::At(_)) {
+        // The barrier is before notification subscription: the worst-case gap
+        // between deciding there is no committed work and beginning the wait.
+        let hook = upload.before_upload_wait.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    let retry_at = match schedule {
+        UploadSchedule::RetryAfter(delay) => Some(tokio::time::Instant::now() + *delay),
+        _ => None,
+    };
+    let control = upload.wake.notified();
+    let held = upload.held_wake.notified();
+    tokio::pin!(control, held);
+    control.as_mut().enable();
+    held.as_mut().enable();
+    loop {
+        let committed = upload.committed_wake.notified();
+        tokio::pin!(committed);
+        committed.as_mut().enable();
+        if upload.stopped.load(Ordering::Acquire)
+            || upload.retired.load(Ordering::Acquire)
+            || upload.held.lock().unwrap().is_some()
+        {
+            return false;
+        }
+        let deadline = match schedule {
+            UploadSchedule::Now => {
+                trace_uploader_trigger(upload, "immediate");
+                return true;
+            }
+            UploadSchedule::At(at) => *at,
+            UploadSchedule::RetryAfter(_) => retry_at.unwrap(),
+        };
+        tokio::select! {
+            biased;
+            _ = &mut held => return false,
+            _ = &mut control => {
+                trace_uploader_trigger(upload, "control");
+                return true;
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                trace_uploader_trigger(upload, "timer");
+                return true;
+            },
+            _ = &mut committed => {},
+        }
+        // Retain the control subscription across ignored committed-work wakes.
+        // Those wakes cannot shorten or postpone writer/promotion retries.
+        if retry_at.is_none_or(|at| tokio::time::Instant::now() >= at) {
+            trace_uploader_trigger(upload, "committed");
+            return true;
         }
     }
 }
@@ -1166,10 +1316,9 @@ async fn run_uploader(
 ) {
     let config = upload.config.clone();
     let mut last_trim_confirmed = 0;
-    let mut delay = Duration::from_millis(10);
+    let mut schedule = UploadSchedule::Now;
     let mut poll_at = tokio::time::Instant::now() + upload.poll_interval(&config);
-    loop {
-        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=upload.wake.notified()=>{} }
+    while wait_for_upload(&upload, &schedule).await {
         let Some(manager) = manager.upgrade() else {
             return;
         };
@@ -1185,12 +1334,12 @@ async fn run_uploader(
         if upload.held.lock().unwrap().is_some() {
             return;
         }
-        let Some(next_delay) =
+        let Some(next_schedule) =
             advance_index(&manager, &config, &tenant, &upload, &mut poll_at).await
         else {
             return;
         };
-        delay = next_delay;
+        schedule = next_schedule;
         let confirmed = upload.confirmed.load(Ordering::Acquire);
         if confirmed != last_trim_confirmed {
             last_trim_confirmed = confirmed;
@@ -1213,6 +1362,27 @@ async fn run_uploader(
     }
 }
 
+// Object creation and the next scheduling decision use the same journal
+// coordinate. The publication atomic may lag during promotion; it is not the
+// cursor from which a new immutable object would be built.
+fn committed_upload_source(
+    manager: &IndexManager,
+    tenant: &str,
+    source_seq: u64,
+) -> Result<Option<Arc<crate::index::oplog::OpLog>>> {
+    let Some(oplog) = manager.get_existing_oplog(tenant)? else {
+        return Ok(None);
+    };
+    // Idle indexes must not rescan the growing, unretired log.
+    match oplog.committed_read_ceiling()?.cmp(&source_seq) {
+        std::cmp::Ordering::Less => Err(FlapjackError::Io(
+            "HA committed prefix moved backwards".into(),
+        )),
+        std::cmp::Ordering::Equal => Ok(None),
+        std::cmp::Ordering::Greater => Ok(Some(oplog)),
+    }
+}
+
 async fn upload_once(
     manager: &IndexManager,
     config: &HaLogConfig,
@@ -1225,18 +1395,20 @@ async fn upload_once(
         if journal.role != Role::Writer {
             return Ok(false);
         }
-        let Some(oplog) = manager.get_existing_oplog(tenant)? else {
+        let Some(oplog) = committed_upload_source(manager, tenant, journal.cursor.source_seq)?
+        else {
             return Ok(false);
         };
-        // Idle indexes must not rescan the growing, unretired log on every tick.
-        let committed = oplog.committed_read_ceiling()?;
-        if committed == journal.cursor.source_seq {
-            return Ok(false);
-        }
         let entries = oplog.read_committed_bounded(journal.cursor.source_seq, MAX_ENTRIES_BYTES)?;
         if entries.is_empty() {
             return Err(invalid("committed HA suffix is missing"));
         }
+        trace_upload_rows(
+            tenant,
+            upload,
+            journal.cursor.source_seq,
+            entries.last().unwrap().seq,
+        );
         let object = LogObject::new(
             tenant,
             &journal.identity,
@@ -2614,11 +2786,16 @@ pub(crate) mod tests {
             writable: std::sync::atomic::AtomicBool::new(true),
             apply_gate: Arc::new(Mutex::new(())),
             wake: tokio::sync::Notify::new(),
+            committed_wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),
             held: std::sync::Mutex::new(None),
             held_wake: tokio::sync::Notify::new(),
             #[cfg(test)]
             idle_stages: Default::default(),
+            #[cfg(test)]
+            before_upload_wait: Default::default(),
+            #[cfg(test)]
+            on_committed_notification: Default::default(),
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),

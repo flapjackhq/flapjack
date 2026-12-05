@@ -151,7 +151,7 @@ fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {
     observation
 }
 
-fn map_task_status_to_algolia(
+pub(crate) fn map_task_status_to_algolia(
     task_status: &TaskStatus,
 ) -> Result<AlgoliaTaskResponse, FlapjackError> {
     Ok(match task_status {

@@ -171,6 +171,8 @@ mod batch_acl_tests;
 mod key_store_tests;
 #[path = "auth_tests/middleware_tests.rs"]
 mod middleware_tests;
+#[path = "auth_tests/move_read_acl_tests.rs"]
+mod move_read_acl_tests;
 #[path = "auth_tests/peer_boundary_route_contract.rs"]
 pub(crate) mod peer_boundary_route_contract;
 #[path = "auth_tests/restrict_sources_tests.rs"]

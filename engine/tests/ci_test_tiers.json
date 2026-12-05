@@ -11,6 +11,7 @@
     "manual_evidence"
   ],
   "infrastructure_jobs": [
+    ".github/workflows/large-ha-nightly.yml#build",
     ".github/workflows/ci.yml#check-repo",
     ".github/workflows/ci.yml#build-server",
     ".github/workflows/ci.yml#public-candidate-gate",
@@ -204,6 +205,8 @@
     },
     {"id": "private_ha_build", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#ha-build"], "required_fragments": ["cargo build --locked --profile test -p flapjack-server --features fault-injection,vector-search", "python3 tests/verify_ha_artifact.py", "ha-fault-engine"], "risks": ["test_harness_integrity", "startup_wiring"]},
     {"id": "private_ha_protocol", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#ha"], "required_fragments": ["python3 engine/tests/ha_slice2/test_support.py", "python3 tests/ha_slice2/run.py", "--shard", "python3 engine/tests/verify_ha_artifact.py"], "risks": ["durability", "process_global_isolation", "startup_wiring"]},
+    {"id": "nightly_large_ha", "minimum_tier": "nightly", "owner_jobs": [".github/workflows/large-ha-nightly.yml#gate"], "required_fragments": ["python3 .github/scripts/large_ha_fixture.py run", "--memory-mib 3400"], "risks": ["durability", "test_harness_integrity"]},
+    {"id": "nightly_search_speed", "minimum_tier": "nightly", "owner_jobs": [".github/workflows/large-ha-nightly.yml#search"], "required_fragments": ["python3 engine/tests/search_speed/test_gate.py", "python3 engine/tests/search_speed/test_known_red.py", "python3 engine/tests/search_speed/run.py", "--known-red engine/tests/nightly_known_red.json", "--expected-revision"], "risks": ["core_search_index", "test_harness_integrity"]},
     {"id": "private_source_quality", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#clippy"], "required_fragments": ["cargo clippy"], "risks": ["test_harness_integrity"]},
     {"id": "private_candidate", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#candidate"], "required_fragments": ["name: Private candidate tests", "exec python3 tests/extract_candidate_binary.py --build candidate_build.json", "python3 engine/tests/test_extract_candidate_binary.py", "timeout --kill-after=60s 300s", "bash engine/tests/ci_test_timeout_cap_acceptance.sh"], "risks": ["core_search_index", "durability", "test_harness_integrity"]}
   ],
@@ -221,6 +224,7 @@
     {"source": "engine/src/index/write_queue_tests.rs", "name": "merge_policy_candidate_matrix_selects_first_passing_policy", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/index/write_queue_tests.rs", "name": "selected_default_idle_writer_eviction_releases_budget_and_allows_more_tenants", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/index/manager/publication/tests/repair_cli_contract.rs", "name": "publication_repair_cli_generates_owner_authentic_layouts", "minimum_tier": "manual_evidence"},
+    {"source": "engine/src/index/manager/ranking/text_rank_bench.rs", "name": "text_rank_cost_at_size", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-http/src/handlers/migration/algolia_client_tests.rs", "name": "live_algolia_client_lists_indexes_with_canonical_credentials", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-http/src/handlers/migration/preview_tests.rs", "name": "meilisearch_live_preview_reports_exact_seeded_counts_and_codes", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-http/src/handlers/migration/spool_gc_probe_tests.rs", "name": "seed_migration_spool_gc_probe_fixture", "minimum_tier": "manual_evidence"},

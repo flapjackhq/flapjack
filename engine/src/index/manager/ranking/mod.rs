@@ -10,6 +10,8 @@ pub(crate) use fast::FastRankingComputer;
 pub(crate) use prepared::RankingColumnsCache;
 #[cfg(test)]
 mod performance_tests;
+#[cfg(test)]
+mod text_rank_bench;
 pub(crate) use collector::{GlobalRankingCollector, RankingCollectionMode};
 
 pub(super) use comparison::*;
