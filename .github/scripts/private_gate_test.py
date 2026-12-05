@@ -36,6 +36,10 @@ class PrivateGate(unittest.TestCase):
         for event in ("pull_request", "workflow_dispatch", "unknown"):
             self.assertFalse(gate_succeeds(self.results(**skipped), "true", event))
 
+    def test_nightly_measurements_are_not_private_prerequisites(self):
+        self.assertTrue(gate_succeeds(self.results(), "true"))
+        self.assertFalse(gate_succeeds(dict(self.results(), **{'search-speed': {'result': 'success'}}), "true"))
+
     def test_missing_or_unexpected_jobs_cannot_disappear(self):
         for missing in self.results():
             jobs = self.results()

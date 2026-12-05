@@ -53,6 +53,8 @@ jobs:
           persist-credentials: false
       - name: CI routing and aggregate regression tests
         run: python3 -m unittest discover -s .github/scripts -p '*_test.py'
+      - name: Search speed gate contracts
+        run: python3 engine/tests/search_speed/test_gate.py
       - name: Test-tier ownership contracts
         run: python3 engine/tests/test_ci_test_tiers.py
       - name: CI execution budget contracts

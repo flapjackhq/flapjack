@@ -95,7 +95,7 @@ impl OpLog {
         tasks: Vec<(String, Vec<OpLogOperation>)>,
     ) -> crate::error::Result<AppendedTaskGroup> {
         #[cfg(test)]
-        run_after_batch_sequence_snapshot_hook_for_test();
+        run_after_batch_sequence_snapshot_hook_for_test(self);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -141,7 +141,8 @@ impl OpLog {
                 return self.finish_failed_append(&mut segment, None, error);
             }
         }
-        // Only committed/recovered rows raise the ceiling in this slice.
+        // NUMBERING may raise the durable row ceiling. Upload also requires
+        // committed_read_ceiling's separately published committed watermark.
         Ok(AppendedTaskGroup {
             receipts: groups,
             rows,

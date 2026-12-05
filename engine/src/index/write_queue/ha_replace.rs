@@ -93,6 +93,12 @@ pub(crate) fn apply(
     #[cfg(any(test, feature = "fault-injection"))]
     crate::index::ha_log::replace_commit::checkpoint(sequence, "after_commit")?;
     commit.write_marker(&path, sequence)?;
+    // Live, follower and recovery effects all end here: note the applied row
+    // for its job. The job reads `committed` only once the log holds the row
+    // (`IndexManager::decide_replace_jobs`); the note never fails the commit.
+    manager
+        .ha_replace_jobs()
+        .record_applied(tenant, &commit.id, sequence);
     Ok(())
 }
 

@@ -308,7 +308,10 @@ async fn observe_pending_metadata_reply(
                     if let std::task::Poll::Ready(result) = futures::poll!(wait.as_mut()) {
                         return result;
                     }
-                    std::fs::write(path.with_extension("numbering-waiting"), task)?;
+                    crate::index::utils::atomic_write(
+                        &path.with_extension("numbering-waiting"),
+                        task.as_bytes(),
+                    )?;
                     return wait.await;
                 }
             }

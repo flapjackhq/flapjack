@@ -1342,6 +1342,51 @@
       }
     },
     "/1/indexes/{indexName}/operation": {
+      "get": {
+        "tags": [
+          "indices"
+        ],
+        "summary": "Read the move this engine accepted under a `requestId`, for a client that\nlost the move's answer. Changes nothing, takes no fence or admission.",
+        "operationId": "read_move_request",
+        "parameters": [
+          {
+            "name": "indexName",
+            "in": "path",
+            "description": "Source index name the move was sent to",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "description": "The `requestId` the move was sent with.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The move's task: `taskID`, and `status` (`notPublished`, `published` or `failed` with `message`)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "description": "No move was accepted under this requestId for this index (`code`: `move_request_unknown`)"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      },
       "post": {
         "tags": [
           "indices"

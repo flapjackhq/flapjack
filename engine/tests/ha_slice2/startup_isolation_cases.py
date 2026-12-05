@@ -621,47 +621,33 @@ class StartupIsolationCases:
 
     def test_startup_isolation_chat_hold_after_settings_is_retryable(self):
         import concurrent.futures
-        import errno
+        gate = self.root/'chat-settings-gate'
         writer = self.isolation_pair(extra_env={'FLAPJACK_AI_BASE_URL': 'stub',
-            'FLAPJACK_AI_API_KEY': 'local-chat-stub', 'TOKIO_WORKER_THREADS': '4'})
+            'FLAPJACK_AI_API_KEY': 'local-chat-stub', 'TOKIO_WORKER_THREADS': '4',
+            'FLAPJACK_HA_TEST_CHAT_SETTINGS_GATE': str(gate)})
         task = self.metadata_call(writer, 'PUT', 'settings', {'mode': 'neuralSearch'})
         self.wait_settings_published(writer, task['taskID'])
         self.assertEqual(request(writer.base+'/1/indexes/docs/chat', 'POST', {'query': 'kept'})[0], 200)
-        folder = self.root/'data/docs'; file = folder/'settings.json'
-        policy = file.read_bytes(); file.rename(folder/'retained-chat-settings.json')
-        os.mkfifo(file, 0o600)
-        descriptor = None
+        gate.with_suffix('.armed').touch()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             chat = pool.submit(request, writer.base+'/1/indexes/docs/chat', 'POST', {'query': 'kept'}, None, 15)
             try:
                 deadline = time.monotonic()+5
-                while descriptor is None:
-                    try:
-                        descriptor = os.open(file, os.O_WRONLY | os.O_NONBLOCK)
-                    except OSError as error:
-                        self.assertEqual(error.errno, errno.ENXIO)
-                        self.assertFalse(chat.done(), 'chat did not reach its policy read')
-                        self.assertLess(time.monotonic(), deadline, 'chat never opened its policy FIFO')
-                        time.sleep(.01)
-                # Opening a nonblocking writer proves the settings reader has
-                # passed its initial health check and is waiting for these bytes.
-                folder.rename(self.root/'retained-chat-docs')
+                while not gate.with_suffix('.reached').exists():
+                    self.assertFalse(chat.done(), 'chat did not reach its post-settings checkpoint')
+                    self.assertLess(time.monotonic(), deadline, 'chat never reached its post-settings checkpoint')
+                    time.sleep(.01)
+                # Only this request is parked, after the initial health/settings
+                # read and before retrieval checks health again. Other consumers
+                # retain a regular settings file and cannot block on our barrier.
+                self.assertFalse(chat.done(), 'post-settings checkpoint did not park chat')
+                (self.root/'data/docs').rename(self.root/'retained-chat-docs')
                 deadline = time.monotonic()+5
                 while self.status(writer)['state'] != 'needs_rebuild':
                     self.assertLess(time.monotonic(), deadline, 'folder loss never held the loaded chat index')
                     time.sleep(.01)
             finally:
-                if descriptor is not None:
-                    try:
-                        offset = 0; write_deadline = time.monotonic()+5
-                        while offset < len(policy):
-                            self.assertLess(time.monotonic(), write_deadline, 'chat policy reader stopped consuming bytes')
-                            try:
-                                offset += os.write(descriptor, policy[offset:])
-                            except BlockingIOError:
-                                time.sleep(.001)
-                    finally:
-                        os.close(descriptor)
+                gate.with_suffix('.release').touch()
             code, raw, headers = chat.result(timeout=15)
             self.assertEqual(code, 503, raw)
             self.assertIn('retry-after', {key.lower(): value for key, value in headers.items()})

@@ -26,7 +26,7 @@ on:
       scenario:
         description: Case to run with its no-snapshot baseline
         type: choice
-        options: [replace, vectors, all]
+        options: [replace, vectors, search, all]
         default: replace
 
 permissions:
@@ -83,7 +83,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-source/engine
-          shared-key: large-ha-release-vector-v1
+          shared-key: large-ha-release-vector-workspace-v2
+          cache-workspace-crates: true
       - name: Build release engine for the local gate
         working-directory: engine-source/engine
         run: |
@@ -107,7 +108,7 @@ jobs:
   gate:
     name: Large HA (${{ matrix.scenario }}, ${{ inputs.fixture_profile || 'T' }}, 3400 MiB)
     needs: build
-    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main'
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.scenario != 'search'
     runs-on: flapjack-archive-8
     timeout-minutes: 240
     permissions:
@@ -211,5 +212,41 @@ jobs:
         with:
           name: large-ha-nightly-${{ matrix.scenario }}-${{ inputs.fixture_profile || 'T' }}-3400
           path: ${{ runner.temp }}/large-ha-results
+          if-no-files-found: warn
+          retention-days: 7
+
+  search:
+    name: Large search (3 GB)
+    needs: build
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.operation != 'prepare-seed' && (github.event_name == 'schedule' || inputs.scenario == 'search' || inputs.scenario == 'all')
+    runs-on: flapjack-archive-8
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: large-ha-nightly-engine
+          path: engine/target/large-ha-nightly
+      - name: Verify and restore the local executable
+        working-directory: engine/target/large-ha-nightly
+        run: |
+          sha256sum --check SHA256SUMS
+          chmod +x release/flapjack
+      - name: Search verdict controls
+        run: |
+          python3 engine/tests/search_speed/test_gate.py
+          python3 engine/tests/search_speed/test_known_red.py
+      - name: Measure SMALL, LARGE and 3 GB search
+        run: |
+          revision="$(cat engine/target/large-ha-nightly/ENGINE_COMMIT)"
+          python3 engine/tests/search_speed/run.py engine/target/large-ha-nightly/release/flapjack --expected-revision "$revision" --nightly --known-red engine/tests/nightly_known_red.json --output "$RUNNER_TEMP/search-speed-nightly"
+      - name: Retain small search measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: search-speed-nightly
+          path: ${{ runner.temp }}/search-speed-nightly
           if-no-files-found: warn
           retention-days: 7

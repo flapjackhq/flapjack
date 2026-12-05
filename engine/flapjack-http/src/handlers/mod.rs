@@ -105,6 +105,7 @@ pub use facets::{parse_facet_params, search_facet_values};
 pub use health::health;
 pub use indices::{
     clear_index, compact_index, create_index, delete_index, list_indices, operation_index,
+    read_move_request,
 };
 pub use keys::{
     create_key, delete_key, generate_secured_key, get_key, list_keys, restore_key, update_key,

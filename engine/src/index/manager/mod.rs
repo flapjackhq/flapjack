@@ -141,6 +141,8 @@ pub struct IndexManager {
     #[cfg(feature = "s3-snapshots")]
     pub(crate) ha_replica_view_gate: OnceLock<std::sync::Mutex<()>>,
     #[cfg(feature = "s3-snapshots")]
+    pub(crate) ha_replace_jobs: OnceLock<crate::index::ha_log::replace_job::ReplaceJobs>,
+    #[cfg(feature = "s3-snapshots")]
     ha_record_snapshot_locks: OnceLock<DashMap<TenantId, Arc<std::sync::RwLock<()>>>>,
     node_id: String,
     pub(crate) loaded: DashMap<TenantId, Arc<Index>>,
@@ -261,6 +263,8 @@ impl IndexManager {
                 ha_log: OnceLock::new(),
                 #[cfg(feature = "s3-snapshots")]
                 ha_replica_view_gate: OnceLock::new(),
+                #[cfg(feature = "s3-snapshots")]
+                ha_replace_jobs: OnceLock::new(),
                 #[cfg(feature = "s3-snapshots")]
                 ha_record_snapshot_locks: OnceLock::new(),
                 node_id: node_id.into(),

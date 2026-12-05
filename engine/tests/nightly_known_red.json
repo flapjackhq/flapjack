@@ -1,0 +1,46 @@
+{
+  "search": {
+    "prefix-1": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    },
+    "prefix-2": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    },
+    "word": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    },
+    "two-words": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    },
+    "typo": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    },
+    "filtered-facet": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    },
+    "empty-facet": {
+      "owner": "postings ranker",
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+    }
+  },
+  "write": {
+    "idle-first": {
+      "owner": "idle first-write admission",
+      "reference": "https://github.com/gridl-dev/flapjack_dev/pull/324"
+    },
+    "copy-settings": {
+      "owner": "one-index-copy fix",
+      "reference": "coordinator ONE INDEX COPY READY"
+    },
+    "settings-facets-rebuild": {
+      "owner": "facets rebuild design owed",
+      "reference": "coordinator Dec 5 4:54 pm ruling"
+    }
+  }
+}

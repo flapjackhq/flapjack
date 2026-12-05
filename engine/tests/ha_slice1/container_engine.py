@@ -34,6 +34,8 @@ class ContainerEngine:
     target_volume='fj-ha-slice1c-target'
     network=None
     output=None
+    memory='1500m'
+    cpus=None
     live=[]
     def __init__(self,binary,folder,env,startup_timeout=3600,phase=None):
         self.binary,self.folder,self.env=binary,Path(folder),dict(env)
@@ -55,7 +57,7 @@ class ContainerEngine:
         environment['FLAPJACK_ADMIN_KEY']=_TEST_ADMIN_KEY
         # Keep PID 1 alive after OOM/SIGKILL so memory.peak/events remain readable.
         command=f'/ha-target/release/flapjack --bind-addr 0.0.0.0:7700 --data-dir /ha-run/{self.folder.name} > /ha-run/{logfile.name} 2>&1 & engine=$!; echo "$engine" > /ha-run/{self.pidfile.name}; wait "$engine"; echo "$?" > /ha-run/{self.status.name}; while :; do sleep 3600; done'
-        arguments=['docker','run','-d','--name',self.name,'--memory=1500m','--memory-swap=1500m',
+        arguments=['docker','run','-d','--name',self.name,f'--memory={self.memory}',f'--memory-swap={self.memory}',*([f'--cpus={self.cpus}'] if self.cpus else []),
             '--network',self.network,'-p','127.0.0.1::7700','-v',str(self.folder.parent)+':/ha-run',
             '-v',self.target_volume+':/ha-target:ro']
         for key,value in environment.items():arguments+=['-e',key+'='+str(value)]

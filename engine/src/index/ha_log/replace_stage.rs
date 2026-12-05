@@ -13,6 +13,31 @@ pub const EMBEDDING_UNAVAILABLE: &str = "HA replacement embedding unavailable: "
 
 pub type RecordVectors = Option<std::collections::BTreeMap<String, Vec<f32>>>;
 
+/// Walk every live record of a local index in doc-store order. Each segment's
+/// doc store is read block by block (each compressed block is decompressed
+/// once), so the cost is linear in the number of records. One searcher pins a
+/// point-in-time segment set for the whole walk. Returns false when the sink
+/// stops early. Stored documents never hold `_vectors`: a caller that needs
+/// them reads the vector index (`replace_job::SourceVectors`).
+pub fn read_local_records(
+    index: &crate::index::Index,
+    mut sink: impl FnMut(Value) -> bool,
+) -> Result<bool> {
+    let searcher = index.reader().searcher();
+    let schema = index.inner().schema();
+    let converter = index.converter();
+    for segment in searcher.segment_readers() {
+        let store = segment.get_store_reader(1)?;
+        for document in store.iter::<tantivy::TantivyDocument>(segment.alive_bitset()) {
+            let document = converter.from_tantivy(document?, &schema, String::new())?;
+            if !sink(document.to_json()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,

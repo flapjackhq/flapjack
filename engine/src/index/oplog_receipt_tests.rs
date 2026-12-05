@@ -206,13 +206,57 @@ fn append_operations_preserves_mixed_order_and_missing_object_receipts() {
 }
 
 #[test]
+fn batch_sequence_hook_ignores_other_oplogs() {
+    let owner_root = TempDir::new().unwrap();
+    let other_root = TempDir::new().unwrap();
+    let owner = std::sync::Arc::new(OpLog::open(owner_root.path(), "owner", "local").unwrap());
+    let other = OpLog::open(other_root.path(), "other", "local").unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _hook = set_after_batch_sequence_snapshot_hook_for_test(&owner, {
+        let calls = std::sync::Arc::clone(&calls);
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let operation = || {
+        vec![OpLogOperation::local(
+            "upsert",
+            serde_json::json!({"body":{"_id":"doc"}}),
+        )]
+    };
+    other
+        .append_operations_for_task("unrelated", operation())
+        .unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an unrelated log must not consume the receipt test's one-shot barrier"
+    );
+    owner
+        .append_operations_for_task("owner", operation())
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    #[cfg(feature = "s3-snapshots")]
+    {
+        other
+            .append_task_group_with_rows(vec![("other-group".into(), operation())])
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        owner
+            .append_task_group_with_rows(vec![("owner-group".into(), operation())])
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
 fn olr_concurrent_batch_and_single_append_allocate_unique_sequences() {
     let tmp = TempDir::new().unwrap();
     let oplog = std::sync::Arc::new(OpLog::open(tmp.path(), "t1", "local-node").unwrap());
     let batch_snapshot_entered = std::sync::Arc::new(std::sync::Barrier::new(2));
     let release_batch = std::sync::Arc::new(std::sync::Barrier::new(2));
     let intercepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _hook = set_after_batch_sequence_snapshot_hook_for_test({
+    let _hook = set_after_batch_sequence_snapshot_hook_for_test(&oplog, {
         let batch_snapshot_entered = std::sync::Arc::clone(&batch_snapshot_entered);
         let release_batch = std::sync::Arc::clone(&release_batch);
         let intercepted = std::sync::Arc::clone(&intercepted);

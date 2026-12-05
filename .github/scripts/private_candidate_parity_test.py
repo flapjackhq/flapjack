@@ -128,6 +128,12 @@ class CandidateParity(unittest.TestCase):
         self.assertLess(publisher.index('assert_private_candidate_ci_is_publishable "$DEV_REPO_SLUG" "$DEV_SHA"'),
                         publisher.index('work_root="$(mktemp'))
 
+    def test_size_measurements_are_nightly_not_pull_request_prerequisites(self):
+        private = parser._jobs_from_workflow((ROOT / '.github/workflows/private-ci.yml').read_text())
+        self.assertNotIn('search-speed', private)
+        nightly = parser._jobs_from_workflow((ROOT / '.github/workflows/large-ha-nightly.yml').read_text())
+        self.assertIn('--known-red engine/tests/nightly_known_red.json', nightly['search'])
+
     def test_main_push_reuses_the_graph_without_slowing_the_queue_or_duplicating_archives(self):
         self.assertIn("workflow_call", parser._workflow_events(self.ci))
         private = parser._jobs_from_workflow((ROOT / ".github/workflows/private-ci.yml").read_text())

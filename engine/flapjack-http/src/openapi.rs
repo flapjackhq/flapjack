@@ -58,6 +58,7 @@ pub const DOCUMENTED_INTERNAL_PATHS: [&str; 5] = [
         crate::handlers::indices::list_indices,
         crate::handlers::indices::clear_index,
         crate::handlers::indices::operation_index,
+        crate::handlers::indices::read_move_request,
         crate::handlers::search::search,
         crate::handlers::search::search_get,
         crate::handlers::search::batch_search,

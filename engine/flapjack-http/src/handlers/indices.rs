@@ -963,6 +963,60 @@ pub async fn operation_index(
 /// answers it 400 so the stock client's `waitForTask` stops at once.
 pub(crate) const MOVE_FAILED_PREFIX: &str = "move failed: ";
 
+/// Query of [`read_move_request`].
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+pub struct MoveRequestQuery {
+    /// The `requestId` the move was sent with.
+    #[serde(rename = "requestId")]
+    pub request_id: String,
+}
+
+/// Read the move this engine accepted under a `requestId`, for a client that
+/// lost the move's answer. Changes nothing, takes no fence or admission.
+#[utoipa::path(
+    get,
+    path = "/1/indexes/{indexName}/operation",
+    tag = "indices",
+    params(
+        ("indexName" = String, Path, description = "Source index name the move was sent to"),
+        MoveRequestQuery
+    ),
+    responses(
+        (status = 200, description = "The move's task: `taskID`, and `status` (`notPublished`, `published` or `failed` with `message`)", body = serde_json::Value),
+        (status = 404, description = "No move was accepted under this requestId for this index (`code`: `move_request_unknown`)")
+    ),
+    security(
+        ("api_key" = [])
+    )
+)]
+pub async fn read_move_request(
+    State(state): State<Arc<AppState>>,
+    Path(index_name): Path<String>,
+    Query(query): Query<MoveRequestQuery>,
+) -> Result<Json<serde_json::Value>, crate::error_response::HandlerError> {
+    let Some(task_id) = state
+        .manager
+        .accepted_move_task(&index_name, &query.request_id)?
+    else {
+        return Err(crate::error_response::HandlerError::Coded {
+            status: axum::http::StatusCode::NOT_FOUND,
+            code: "move_request_unknown".into(),
+            message: "No move was accepted with this requestId for this index".into(),
+        });
+    };
+    let task = state.manager.get_task(&task_id.to_string())?;
+    // The task read answers a failed move as an error; here it is a status.
+    Ok(Json(match &task.status {
+        flapjack::TaskStatus::Failed(message) => {
+            serde_json::json!({"taskID": task_id, "status": "failed", "message": message})
+        }
+        status => serde_json::json!({
+            "taskID": task_id,
+            "status": super::tasks::map_task_status_to_algolia(status)?.status,
+        }),
+    }))
+}
+
 /// Ordinary (non-HA) move: durably accept, answer once both indexes are
 /// fenced, and finish in the background. The task id is in the source's
 /// namespace, because the stock client polls the task on the source index.
