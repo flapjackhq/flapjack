@@ -148,6 +148,20 @@ impl IndexManager {
         })
     }
 
+    /// The task of the move accepted under `request_id` whose source is
+    /// `source`, if any. Takes only the request map's mutex, which is never
+    /// held across a fence, drain or copy: an accept holds it for one record
+    /// write, a prune for its expired-record removals. Changes nothing.
+    pub fn accepted_move_task(&self, source: &str, request_id: &str) -> Result<Option<i64>> {
+        let mut requests = self.move_requests.lock().unwrap();
+        self.load_move_requests_locked(&mut requests)?;
+        Ok(requests
+            .by_request
+            .get(request_id)
+            .filter(|accepted| accepted.source == source)
+            .map(|accepted| accepted.task_id))
+    }
+
     /// Startup, after replay: remove expired finished moves and index the rest
     /// by request id.
     pub fn load_move_requests(&self) -> Result<()> {

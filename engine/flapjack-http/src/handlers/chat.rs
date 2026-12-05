@@ -47,6 +47,33 @@ pub struct ChatResponse {
     pub query_id: String,
 }
 
+// Pause this request, not the shared policy file or other settings consumers.
+// Release builds contain neither the checkpoint nor its environment setting.
+#[cfg(feature = "fault-injection")]
+async fn chat_settings_checkpoint(index: &str) -> flapjack::error::Result<()> {
+    if index != "docs" {
+        return Ok(());
+    }
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_CHAT_SETTINGS_GATE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.with_extension("armed").exists() {
+        return Ok(());
+    }
+    std::fs::write(path.with_extension("reached"), b"settings loaded\n")?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !path.with_extension("release").exists() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(flapjack::FlapjackError::Io(
+                "chat post-settings checkpoint was not released".into(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
 /// Handle `POST /:indexName/chat` requests.
 ///
 /// Validate that the target index exists and is in NeuralSearch mode, resolve the AI provider configuration, perform keyword retrieval for RAG context, and return either a JSON response or an SSE stream depending on the `Accept` header and `stream` flag.
@@ -85,6 +112,13 @@ pub async fn chat_index(
             );
         }
     };
+
+    #[cfg(feature = "fault-injection")]
+    if state.manager.ha_log().is_some() {
+        if let Err(error) = chat_settings_checkpoint(&index_name).await {
+            return error.into_response();
+        }
+    }
 
     if !settings.is_neural_search_active() {
         return json_error(

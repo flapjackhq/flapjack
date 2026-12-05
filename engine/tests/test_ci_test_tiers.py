@@ -19,6 +19,7 @@ MANIFEST_PATH = ROOT / "engine/tests/ci_test_tiers.json"
 WORKFLOWS = (
     ".github/workflows/ci.yml",
     ".github/workflows/private-ci.yml",
+    ".github/workflows/large-ha-nightly.yml",
     ".github/workflows/ci-red.yml",
     ".github/workflows/candidate-lifecycle.yml",
     ".github/workflows/rust-tests.yml",
@@ -652,7 +653,7 @@ def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=Non
             or "name: Private candidate gate" not in private_gate
             or "if: always()" not in private_gate
             or "python3 .github/scripts/private_gate.py" not in private_gate):
-        raise ContractError("the protected private gate must require routing, candidate, Clippy, shared HA build, HA shards and broad Rust tests")
+        raise ContractError("the protected private gate must require routing, candidate, Clippy, shared HA build, HA shards, broad Rust tests")
     for fragment in ("id: partitions", "python3 .github/scripts/rust_partitions.py", "RUST_TEST_PARTITIONS: ${{ inputs.partitions }}", "partitions: ${{ steps.partitions.outputs.partitions }}", "partition-count: ${{ steps.partitions.outputs.count }}"):
         if fragment not in archive:
             raise ContractError(f"Rust partition plan is not validated and bound: {fragment}")
@@ -710,10 +711,21 @@ class TestTierContract(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "Rust partition plan"):
             verify(jobs=jobs)
 
+    def test_nightly_search_cannot_drop_its_shrinking_known_red_verdict(self):
+        jobs = workflow_job_blocks()
+        key = ".github/workflows/large-ha-nightly.yml#search"
+        original = jobs[key]
+        jobs[key] = jobs[key].replace("--known-red engine/tests/nightly_known_red.json", "", 1)
+        self.assertNotEqual(jobs[key], original)
+        with self.assertRaises(ContractError):
+            verify(jobs=jobs)
+
     def test_private_gate_cannot_drop_clippy(self):
         jobs = workflow_job_blocks()
         owner = ".github/workflows/private-ci.yml#check"
-        jobs[owner] = jobs[owner].replace("needs: [paths, candidate, clippy, ha-build, ha, rust-all]", "needs: [paths, candidate, ha-build, ha, rust-all]")
+        original = jobs[owner]
+        jobs[owner] = jobs[owner].replace(", clippy", "", 1)
+        self.assertNotEqual(jobs[owner], original)
         with self.assertRaisesRegex(ContractError, "protected private gate"):
             verify(jobs=jobs)
 

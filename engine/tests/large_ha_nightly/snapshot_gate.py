@@ -85,10 +85,9 @@ def start(label,rate_writer=None):
    K=ContainerEngine;K.target_volume=str(binary.parents[1]);K.network=network;K.output=out;K.memory_limit=str(A.memory_mib)+'m';K.cpu_limit=2;K.data_volume=True;K.reuse_volume=reuse
    try:e=K(binary,folder,configuration,startup_timeout=1800);e.output=out
    finally:K.reuse_volume=None
-  engines.append(e);return e
+  engines.append(e);e.production_defaults=production_defaults(e);return e
  configuration=env
  e=construct(configuration)
- e.production_defaults=production_defaults(e)
  code,raw,_=request(e.base+'/internal/ha/indexes','POST',{'tenant_id':'docs','identity':identity,'bucket':bucket,'region':store.region,'prefix':prefix,'snapshots':label=='primary' and not (A.follower_control_seconds or A.prepare_seed)})
  if code!=202:raise RuntimeError('registration '+str(code)+raw.decode()[:200])
  began=time.monotonic();registration={'label':label,'seconds':None,'lastState':None,'progress':[],'startedUtc':datetime.datetime.now(datetime.timezone.utc).isoformat()};result.setdefault('registrations',[]).append(registration)

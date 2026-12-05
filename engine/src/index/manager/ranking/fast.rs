@@ -1,19 +1,28 @@
-//! Column-backed keys for Tantivy's bounded top-K collector.
-use super::complex_text::{ComplexText, TextMetrics, MAX_TERMS};
+//! Column-backed keys for a bounded top-K collector over matching records.
+use super::complex_text::{ComplexRanks, ComplexText, TextMetrics, MAX_TERMS};
 use super::fast_filters::{descending_score_rank, OptionalColumns};
-use super::fast_text::{TextColumn, TextRank};
-use super::prepared::RankingColumns;
+use super::fast_text::{BasicRanks, TextColumn};
+use super::prepared::{RankingColumns, SegmentIds};
 use super::*;
 use crate::index::document::DocumentConverter;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use tantivy::collector::sort_key::NaturalComparator;
-use tantivy::collector::{SegmentSortKeyComputer, SortKeyComputer};
+use tantivy::collector::{
+    Collector, SegmentCollector, SegmentSortKeyComputer, SortKeyComputer, TopNComputer,
+};
 use tantivy::index::SegmentId;
 use tantivy::schema::Schema;
 use tantivy::{DocAddress, DocId, Score, Searcher, SegmentReader};
 
 const KEY_WIDTH: usize = 16;
+
+/// Matching records are ranked in batches of this many per segment, so a
+/// query holds at most one batch of record ids and ordinals at a time.
+/// Ranks are memoized per value, so a batch needs only its own new values
+/// ranked before its pushes. Larger batches decode each dictionary block
+/// fewer times; tests use small batches to cross batch edges.
+const RANK_BATCH: usize = if cfg!(test) { 64 } else { 65_536 };
 
 #[derive(Clone, Copy)]
 enum Part {
@@ -26,11 +35,26 @@ enum Part {
     Static { column: usize, ascending: bool },
 }
 
+/// Query text columns of one segment. Nothing is ranked when prepared.
+#[derive(Clone)]
+enum Text {
+    Basic(Arc<Vec<TextColumn>>),
+    Complex(Arc<ComplexText>),
+}
+
+/// Per query and segment: text columns with the ranks of the values that
+/// matching records hold, filled as those records are met.
+enum SegmentText {
+    Basic(Arc<Vec<TextColumn>>, BasicRanks),
+    Complex(Arc<ComplexText>, ComplexRanks),
+}
+
 #[derive(Clone)]
 struct PreparedSegment {
     columns: Arc<RankingColumns>,
-    text: Vec<TextColumn>,
-    complex: Option<Arc<ComplexText>>,
+    // Opened per query: the shared column cache must not map segment files.
+    ids: SegmentIds,
+    text: Option<Text>,
     filters: Option<Arc<OptionalColumns>>,
 }
 
@@ -83,22 +107,23 @@ impl FastRankingComputer {
             )
         });
         let needs_filters = parts.iter().any(|part| matches!(part, Part::Filters));
-        // This limits temporary dictionary summaries, never matching records.
-        // Oversized/unsupported formulas keep the complete exact collector.
+        // Optional-filter summaries still cover whole dictionaries; past this
+        // bound the complete exact collector ranks instead.
         let mut budget = 32 * 1024 * 1024;
         let mut text = Vec::new();
         for reader in searcher.segment_readers() {
-            let basic =
-                if needs_text && plan.query_terms.len() == 1 && !plan.all_query_words_optional {
-                    plan.prepare_text_columns(reader)?
-                } else {
-                    None
-                };
-            let complex = if needs_text && basic.is_none() {
-                let Some(columns) = ComplexText::prepare(&plan, reader, &mut budget)? else {
+            let segment_text = if needs_text {
+                let Some(columns) = plan.searchable_text_columns(reader)? else {
                     return Ok(None);
                 };
-                Some(Arc::new(columns))
+                if plan.query_terms.len() == 1 && !plan.all_query_words_optional {
+                    Some(Text::Basic(Arc::new(columns)))
+                } else {
+                    let Some(complex) = ComplexText::prepare(&plan, columns) else {
+                        return Ok(None);
+                    };
+                    Some(Text::Complex(Arc::new(complex)))
+                }
             } else {
                 None
             };
@@ -110,7 +135,10 @@ impl FastRankingComputer {
             } else {
                 None
             };
-            text.push((basic.unwrap_or_default(), complex, filters));
+            let Some(ids) = SegmentIds::open(reader)? else {
+                return Ok(None);
+            };
+            text.push((ids, segment_text, filters));
         }
         let Some(columns) =
             cache.prepare(&fields, searcher.segment_readers(), converter, schema)?
@@ -122,13 +150,13 @@ impl FastRankingComputer {
             .iter()
             .zip(columns)
             .zip(text)
-            .map(|((reader, columns), (text, complex, filters))| {
+            .map(|((reader, columns), (ids, text, filters))| {
                 (
                     reader.segment_id(),
                     PreparedSegment {
                         columns,
+                        ids,
                         text,
-                        complex,
                         filters,
                     },
                 )
@@ -142,6 +170,19 @@ impl FastRankingComputer {
             schema: schema.clone(),
             errors: Arc::new(std::sync::Mutex::new(None)),
         }))
+    }
+
+    /// The bounded top `window` over the matching records, in exactly the
+    /// order of `TopDocs::with_limit(window).order_by(self)`. A segment's
+    /// matching records are buffered in batches, so each batch's new text
+    /// values are ranked in one ordered dictionary pass instead of one block
+    /// decode per newly met value.
+    pub(crate) fn collector(&self, window: usize) -> FastRankingCollector {
+        FastRankingCollector {
+            computer: self.clone(),
+            window,
+            batch: RANK_BATCH,
+        }
     }
 
     pub(crate) fn is_static(&self) -> bool {
@@ -302,47 +343,75 @@ pub(crate) struct FastRankingSegment {
     plan: Arc<GlobalRankingPlan>,
     parts: Arc<Vec<Part>>,
     prepared: PreparedSegment,
+    text: Option<SegmentText>,
     converter: Arc<DocumentConverter>,
     schema: Schema,
+    // Opened on the first record that needs its stored fields, which is rare.
+    reader: SegmentReader,
     store: Option<tantivy::store::StoreReader>,
     errors: Arc<std::sync::Mutex<Option<String>>>,
+    // Batched collection bounds the value memo between batches. One record
+    // at a time (`TopDocs::order_by`), it is bounded before each record.
+    batched: bool,
 }
 
 impl FastRankingSegment {
-    fn metrics(&self, doc: DocId, score: Score) -> tantivy::Result<(TextMetrics, f32)> {
-        let metrics = if let Some(complex) = &self.prepared.complex {
-            complex.rank(doc, &self.plan)
-        } else {
-            let mut text = TextRank::default();
-            for column in &self.prepared.text {
-                let part = column.rank(doc);
-                text.typo = text.typo.min(part.typo);
-                text.attribute = text.attribute.min(part.attribute);
-                text.exact |= part.exact;
-                text.fallback |= part.fallback;
-                text.non_empty |= part.non_empty;
+    fn bound_memo(&mut self) {
+        match &mut self.text {
+            Some(SegmentText::Basic(_, ranks)) => ranks.bound_memo(&self.converter),
+            Some(SegmentText::Complex(text, ranks)) => text.bound_memo(ranks, &self.converter),
+            None => {}
+        }
+    }
+
+    /// Ranks, in one ordered pass per column, the values `docs` hold.
+    fn rank_values_of(&mut self, docs: &[DocId]) -> tantivy::Result<()> {
+        match &mut self.text {
+            Some(SegmentText::Basic(columns, ranks)) => {
+                ranks.rank_values_of(&self.plan, columns, docs, &self.converter)
             }
-            TextMetrics {
-                typo: text.typo,
-                attribute: self
-                    .plan
-                    .attribute_configs
-                    .get(text.attribute)
-                    .copied()
-                    .flatten()
-                    .map(|(rank, _)| rank as u32)
-                    .unwrap_or(u32::MAX),
-                exact: u8::from(!text.exact && text.fallback),
-                nonempty: text.non_empty,
-                ..Default::default()
+            Some(SegmentText::Complex(text, ranks)) => {
+                text.rank_values_of(ranks, docs, &self.plan, &self.converter)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn metrics(&mut self, doc: DocId, score: Score) -> tantivy::Result<(TextMetrics, f32)> {
+        if !self.batched {
+            self.bound_memo();
+        }
+        let metrics = match &mut self.text {
+            None => TextMetrics::default(),
+            Some(SegmentText::Complex(text, ranks)) => {
+                text.rank(ranks, doc, &self.plan, &self.converter)?
+            }
+            Some(SegmentText::Basic(columns, ranks)) => {
+                let text = ranks.rank(&self.plan, columns, doc, &self.converter)?;
+                TextMetrics {
+                    typo: text.typo,
+                    attribute: self
+                        .plan
+                        .attribute_configs
+                        .get(text.attribute)
+                        .copied()
+                        .flatten()
+                        .map(|(rank, _)| rank as u32)
+                        .unwrap_or(u32::MAX),
+                    exact: u8::from(!text.exact && text.fallback),
+                    nonempty: text.non_empty,
+                    ..Default::default()
+                }
             }
         };
-        if self.prepared.complex.is_some() && !metrics.nonempty {
-            // A broadened query can match a row with no configured text. Its
-            // canonical all-field fallback is rare and must remain exact.
-            let store = self.store.as_ref().ok_or_else(|| {
-                tantivy::TantivyError::InvalidArgument("sparse ranking store missing".into())
-            })?;
+        if self.text.is_some() && !metrics.nonempty {
+            // A row can match without configured text, for example through a
+            // broadened query or a filter. Its canonical all-field fallback is
+            // rare and must remain exact.
+            if self.store.is_none() {
+                self.store = Some(self.reader.get_store_reader(8)?);
+            }
+            let store = self.store.as_ref().expect("opened above");
             let stored: tantivy::TantivyDocument = store.get(doc)?;
             let document = self
                 .converter
@@ -430,10 +499,14 @@ impl SegmentSortKeyComputer for FastRankingSegment {
                 _ => (RankingSortValue::Integer(i64::from(key.ranks[index])), true),
             })
             .collect();
-        GlobalRankKey {
-            values,
-            id: self.prepared.columns.ids[key.doc as usize].clone(),
-        }
+        let id = self.prepared.ids.get(key.doc).unwrap_or_else(|error| {
+            // Sort callbacks cannot return Result; fail the query after collection.
+            if let Ok(mut errors) = self.errors.lock() {
+                errors.get_or_insert_with(|| error.to_string());
+            }
+            String::new()
+        });
+        GlobalRankKey { values, id }
     }
 }
 
@@ -452,12 +525,141 @@ impl SortKeyComputer for FastRankingComputer {
             prepared: prepared.clone(),
             converter: Arc::clone(&self.converter),
             schema: self.schema.clone(),
-            store: if prepared.complex.is_some() {
-                Some(reader.get_store_reader(8)?)
-            } else {
-                None
-            },
+            reader: reader.clone(),
+            store: None,
+            text: prepared.text.clone().map(|text| match text {
+                Text::Basic(columns) => {
+                    let ranks = BasicRanks::new(&columns);
+                    SegmentText::Basic(columns, ranks)
+                }
+                Text::Complex(text) => {
+                    let ranks = text.ranks();
+                    SegmentText::Complex(text, ranks)
+                }
+            }),
             errors: Arc::clone(&self.errors),
+            batched: false,
         })
+    }
+}
+
+pub(crate) struct FastRankingCollector {
+    computer: FastRankingComputer,
+    window: usize,
+    batch: usize,
+}
+
+pub(crate) struct FastRankingSegmentCollector {
+    segment: FastRankingSegment,
+    segment_ord: u32,
+    batch: usize,
+    docs: Vec<DocId>,
+    top: Option<TopNComputer<LocalRankKey, DocId, NaturalComparator>>,
+    failed: Option<tantivy::TantivyError>,
+}
+
+impl FastRankingSegmentCollector {
+    /// Ranks the new values of the buffered batch in one ordered dictionary
+    /// pass, then pushes the batch's keys in document order.
+    fn flush(&mut self) {
+        let Some(top) = self.top.as_mut() else {
+            self.docs.clear();
+            return;
+        };
+        if self.failed.is_none() && !self.docs.is_empty() {
+            self.segment.converter.note_rank_batch(self.docs.len());
+            match self.segment.rank_values_of(&self.docs) {
+                Ok(()) => {
+                    for &doc in &self.docs {
+                        top.push(self.segment.segment_sort_key(doc, 0.0), doc);
+                    }
+                }
+                Err(error) => self.failed = Some(error),
+            }
+        }
+        self.docs.clear();
+    }
+}
+
+impl SegmentCollector for FastRankingSegmentCollector {
+    type Fruit = tantivy::Result<Vec<(GlobalRankKey, DocAddress)>>;
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        if self.top.is_none() {
+            return;
+        }
+        self.docs.push(doc);
+        if self.docs.len() >= self.batch {
+            self.flush();
+        }
+    }
+
+    /// Same pushes in the same document order, with the same comparator, as
+    /// tantivy's own segment collector for `TopDocs::order_by`.
+    fn harvest(mut self) -> Self::Fruit {
+        self.flush();
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
+        let Some(top) = self.top.take() else {
+            return Ok(Vec::new());
+        };
+        Ok(top
+            .into_vec()
+            .into_iter()
+            .map(|hit| {
+                (
+                    self.segment.convert_segment_sort_key(hit.sort_key),
+                    DocAddress::new(self.segment_ord, hit.doc),
+                )
+            })
+            .collect())
+    }
+}
+
+impl Collector for FastRankingCollector {
+    type Fruit = Vec<(GlobalRankKey, DocAddress)>;
+    type Child = FastRankingSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment_ord: u32,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let mut segment = self.computer.segment_sort_key_computer(reader)?;
+        segment.batched = true;
+        Ok(FastRankingSegmentCollector {
+            segment,
+            segment_ord,
+            batch: self.batch,
+            docs: Vec::new(),
+            top: (self.window > 0)
+                .then(|| TopNComputer::new_with_comparator(self.window, NaturalComparator)),
+            failed: None,
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(
+        &self,
+        fruits: Vec<tantivy::Result<Vec<(GlobalRankKey, DocAddress)>>>,
+    ) -> tantivy::Result<Self::Fruit> {
+        if self.window == 0 {
+            return Ok(Vec::new());
+        }
+        let mut top = TopNComputer::new_with_comparator(self.window, NaturalComparator);
+        for fruit in fruits {
+            for (key, address) in fruit? {
+                top.push(key, address);
+            }
+        }
+        Ok(top
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| (hit.sort_key, hit.doc))
+            .collect())
     }
 }

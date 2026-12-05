@@ -78,41 +78,33 @@ enum TasklessRecoveryState {
 type AfterBatchSequenceSnapshotHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
-static AFTER_BATCH_SEQUENCE_SNAPSHOT_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<AfterBatchSequenceSnapshotHook>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(test)]
 struct AfterBatchSequenceSnapshotHookGuard {
+    oplog: std::sync::Arc<OpLog>,
     previous: Option<AfterBatchSequenceSnapshotHook>,
 }
 
 #[cfg(test)]
 impl Drop for AfterBatchSequenceSnapshotHookGuard {
     fn drop(&mut self) {
-        *after_batch_sequence_snapshot_hook().lock().unwrap() = self.previous.take();
+        *self.oplog.after_batch_sequence_snapshot.lock().unwrap() = self.previous.take();
     }
 }
 
 #[cfg(test)]
-fn after_batch_sequence_snapshot_hook(
-) -> &'static std::sync::Mutex<Option<AfterBatchSequenceSnapshotHook>> {
-    AFTER_BATCH_SEQUENCE_SNAPSHOT_HOOK.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-#[cfg(test)]
 fn set_after_batch_sequence_snapshot_hook_for_test(
+    oplog: &std::sync::Arc<OpLog>,
     hook: impl Fn() + Send + Sync + 'static,
 ) -> AfterBatchSequenceSnapshotHookGuard {
-    let mut slot = after_batch_sequence_snapshot_hook().lock().unwrap();
+    let mut slot = oplog.after_batch_sequence_snapshot.lock().unwrap();
     AfterBatchSequenceSnapshotHookGuard {
+        oplog: std::sync::Arc::clone(oplog),
         previous: slot.replace(std::sync::Arc::new(hook)),
     }
 }
 
 #[cfg(test)]
-fn run_after_batch_sequence_snapshot_hook_for_test() {
-    let hook = after_batch_sequence_snapshot_hook().lock().unwrap().clone();
+fn run_after_batch_sequence_snapshot_hook_for_test(oplog: &OpLog) {
+    let hook = oplog.after_batch_sequence_snapshot.lock().unwrap().clone();
     if let Some(hook) = hook {
         hook();
     }
@@ -300,6 +292,10 @@ pub struct OpLog {
     ha_pipeline: Mutex<Option<crate::index::ha_log::HaIndexContext>>,
     #[cfg(test)]
     row_syncs: AtomicU64,
+    #[cfg(test)]
+    after_batch_sequence_snapshot: Mutex<Option<AfterBatchSequenceSnapshotHook>>,
+    #[cfg(test)]
+    before_committed_mark: Mutex<Option<BeforeCommittedMarkHook>>,
     #[cfg(feature = "s3-snapshots")]
     ha_copy_gate: Option<std::sync::Arc<Mutex<()>>>,
     segment: Mutex<ActiveSegment>,
@@ -311,6 +307,28 @@ pub struct OpLog {
     read_segments: AtomicU64,
     finalization_gate: std::sync::Arc<Semaphore>,
     recovery_required: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+pub(crate) type BeforeCommittedMarkHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) struct BeforeCommittedMarkGuard {
+    oplog: std::sync::Arc<OpLog>,
+    hook: BeforeCommittedMarkHook,
+}
+
+#[cfg(test)]
+impl Drop for BeforeCommittedMarkGuard {
+    fn drop(&mut self) {
+        let mut current = self.oplog.before_committed_mark.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|hook| std::sync::Arc::ptr_eq(hook, &self.hook))
+        {
+            *current = None;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -386,10 +404,21 @@ impl OpLogFinalizationPermit {
             &self.oplog.tenant_id,
             crate::index::write_queue::FinalizationFaultPoint::BeforeCommittedSeqPublication,
         )?;
+        #[cfg(test)]
+        self.oplog.before_committed_mark_for_test();
         write_committed_seq(tenant_path, committed)?;
         #[cfg(feature = "s3-snapshots")]
         if self.oplog.ha_append_checks_enabled() {
             self.oplog.raise_ha_upload_ceiling(committed)?;
+            // NUMBERING may already have raised the row ceiling. Only this
+            // durable watermark makes those rows eligible for the uploader.
+            if committed > existing {
+                if let Some(context) = self.oplog.ha_index_context() {
+                    tracing::debug!(target: "flapjack_write_timing", phase="ha_committed_notify",
+                        tenant=%self.oplog.tenant_id, generation=%context.generation(), through=committed);
+                    context.notify_committed();
+                }
+            }
         }
         Ok(committed)
     }
@@ -434,7 +463,9 @@ impl OpLogFinalizationPermit {
             )));
         }
         #[cfg(feature = "s3-snapshots")]
-        if self.oplog.ha_append_checks_enabled() {
+        let ha = self.oplog.ha_append_checks_enabled();
+        #[cfg(feature = "s3-snapshots")]
+        if ha {
             if self
                 .oplog
                 .segment
@@ -449,6 +480,15 @@ impl OpLogFinalizationPermit {
         }
         self.safe = true;
         self.oplog.recovery_required.store(false, Ordering::Release);
+        #[cfg(feature = "s3-snapshots")]
+        if ha {
+            // A live recovery must clear its read guard before waking I/O.
+            if let Some(context) = self.oplog.ha_index_context() {
+                tracing::debug!(target: "flapjack_write_timing", phase="ha_committed_notify",
+                    tenant=%self.oplog.tenant_id, generation=%context.generation(), through=current);
+                context.notify_committed();
+            }
+        }
         Ok(())
     }
 }
@@ -889,9 +929,11 @@ impl OpLog {
     fn restore_taskless_append_boundary(
         dir: &Path,
         intent: &TasklessAppendIntent,
-    ) -> crate::error::Result<()> {
+    ) -> crate::error::Result<u64> {
+        // Read fallible retained coordinates before changing any segment bytes.
+        let retention_floor = read_retention_floor(dir)?;
         let segment_path = Self::validate_recovery_boundary(dir, intent)?;
-        retract_suffix_segments(dir, intent.prior_seq.saturating_add(1))?;
+        retract_suffix_segments(dir, &segment_path, intent.prior_seq.saturating_add(1))?;
         for entry in sorted_segment_entries(dir)? {
             let Some(segment_id) = segment_id_from_path(&entry.path()) else {
                 continue;
@@ -931,7 +973,7 @@ impl OpLog {
                 resulting_seq: Some(intent.prior_seq),
             },
         )?;
-        Ok(())
+        Ok(retention_floor)
     }
 
     /// Open or create an operation log rooted at `dir`.
@@ -1061,6 +1103,10 @@ impl OpLog {
             ha_pipeline: Mutex::new(None),
             #[cfg(test)]
             row_syncs: AtomicU64::new(0),
+            #[cfg(test)]
+            after_batch_sequence_snapshot: Mutex::new(None),
+            #[cfg(test)]
+            before_committed_mark: Mutex::new(None),
             #[cfg(feature = "s3-snapshots")]
             ha_copy_gate: ha_copy_gate.clone(),
             segment: Mutex::new(ActiveSegment {
@@ -1122,6 +1168,9 @@ impl OpLog {
         })
     }
 
+    /// Recovery never waits for a finalization (callers are synchronous). An
+    /// active one is a transient state that ends with its batch commit, so the
+    /// refusal is the retryable `IndexPaused` (503, Retry-After 1), not a 500.
     pub(crate) fn acquire_recovery(
         self: &std::sync::Arc<Self>,
     ) -> crate::error::Result<OpLogFinalizationPermit> {
@@ -1130,7 +1179,10 @@ impl OpLog {
             .clone()
             .try_acquire_owned()
             .map_err(|_| {
-                crate::error::FlapjackError::Io("oplog finalization is still active".to_string())
+                crate::error::FlapjackError::IndexPaused(format!(
+                    "{}: oplog finalization is still active",
+                    self.tenant_id
+                ))
             })?;
         Ok(OpLogFinalizationPermit {
             oplog: std::sync::Arc::clone(self),
@@ -1138,6 +1190,29 @@ impl OpLog {
             safe: false,
             recovery: true,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_committed_mark_hook_for_test(
+        self: &std::sync::Arc<Self>,
+        hook: BeforeCommittedMarkHook,
+    ) -> BeforeCommittedMarkGuard {
+        let mut current = self.before_committed_mark.lock().unwrap();
+        assert!(current.is_none(), "commit-mark hook already installed");
+        *current = Some(std::sync::Arc::clone(&hook));
+        BeforeCommittedMarkGuard {
+            oplog: std::sync::Arc::clone(self),
+            hook,
+        }
+    }
+
+    #[cfg(test)]
+    fn before_committed_mark_for_test(&self) {
+        // Release the hook lock before a barrier blocks the native writer.
+        let hook = self.before_committed_mark.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub fn committed_seq(&self) -> crate::error::Result<Option<u64>> {
@@ -1317,7 +1392,7 @@ impl OpLog {
         I: IntoIterator<Item = OpLogOperation>,
     {
         #[cfg(test)]
-        run_after_batch_sequence_snapshot_hook_for_test();
+        run_after_batch_sequence_snapshot_hook_for_test(self);
         let ops: Vec<_> = ops.into_iter().collect();
         if ops.is_empty() {
             #[cfg(feature = "s3-snapshots")]
@@ -1680,8 +1755,8 @@ impl OpLog {
         segment: &mut ActiveSegment,
         intent: &TasklessAppendIntent,
     ) -> crate::error::Result<()> {
-        Self::restore_taskless_append_boundary(&self.dir, intent)?;
-        self.reopen_active_segment_after_retraction(segment)?;
+        let retention_floor = Self::restore_taskless_append_boundary(&self.dir, intent)?;
+        self.reopen_active_segment_after_retraction(segment, retention_floor)?;
         self.current_seq.store(intent.prior_seq, Ordering::SeqCst);
         Ok(())
     }
@@ -1723,6 +1798,7 @@ impl OpLog {
     /// any I/O error, leaving the caller to treat the batch as non-terminal.
     pub fn retract_from(&self, from_seq: u64) -> crate::error::Result<u64> {
         let mut segment = self.segment.lock().unwrap();
+        let retention_floor = read_retention_floor(&self.dir)?;
         segment.writer.flush().map_err(|error| {
             oplog_io_error(
                 "flush active oplog segment before retraction",
@@ -1731,9 +1807,9 @@ impl OpLog {
             )
         })?;
 
-        let outcome = retract_suffix_segments(&self.dir, from_seq)?;
+        let outcome = retract_suffix_segments(&self.dir, &segment.path, from_seq)?;
         if outcome.changed {
-            self.reopen_active_segment_after_retraction(&mut segment)?;
+            self.reopen_active_segment_after_retraction(&mut segment, retention_floor)?;
         }
         Ok(outcome.removed)
     }
@@ -1750,6 +1826,7 @@ impl OpLog {
         }
 
         let mut segment = self.segment.lock().unwrap();
+        let retention_floor = read_retention_floor(&self.dir)?;
         segment.writer.flush().map_err(|error| {
             oplog_io_error(
                 "flush active oplog segment before task retraction",
@@ -1758,9 +1835,9 @@ impl OpLog {
             )
         })?;
 
-        let outcome = retract_task_segments(&self.dir, from_seq, &task_ids)?;
+        let outcome = retract_task_segments(&self.dir, &segment.path, from_seq, &task_ids)?;
         if outcome.changed {
-            self.reopen_active_segment_after_retraction(&mut segment)?;
+            self.reopen_active_segment_after_retraction(&mut segment, retention_floor)?;
         }
         Ok(outcome.removed)
     }
@@ -1768,8 +1845,12 @@ impl OpLog {
     fn reopen_active_segment_after_retraction(
         &self,
         segment: &mut ActiveSegment,
+        retention_floor: u64,
     ) -> crate::error::Result<()> {
-        let (max_seq, max_segment_id, bounds) = Self::scan_existing(&self.dir)?;
+        let (scanned_max_seq, max_segment_id, bounds) = Self::scan_existing(&self.dir)?;
+        // The verified retention floor remains authoritative after the last
+        // uncommitted rows are compensated, just as when opening the log.
+        let max_seq = scanned_max_seq.max(retention_floor);
         let active_segment_id = max_segment_id.max(1);
         let active_segment_path = self
             .dir
@@ -2246,7 +2327,8 @@ fn sorted_segment_entries(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>>
                 .unwrap_or(false)
         })
         .collect();
-    entries.sort_by_key(|entry| entry.file_name());
+    // The four-digit filename width is a minimum; segment IDs keep growing.
+    entries.sort_by_key(|entry| segment_id_from_path(&entry.path()).unwrap());
     Ok(entries)
 }
 

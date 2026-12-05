@@ -40,8 +40,8 @@ use crate::handlers::{
     delete_by_query, delete_index, delete_object, delete_rule, delete_security_source,
     delete_synonym, get_object, get_objects, get_rule, get_security_sources, get_synonym, get_task,
     get_task_for_index, health, list_algolia_indexes, list_indices, migrate_from_algolia,
-    operation_index, partial_update_object, put_object, query_suggestions, ready,
-    replace_security_sources, save_rule, save_rules, save_synonym, save_synonyms, search,
+    operation_index, partial_update_object, put_object, query_suggestions, read_move_request,
+    ready, replace_security_sources, save_rule, save_rules, save_synonym, save_synonyms, search,
     search_facet_values, search_get, search_rules, search_synonyms, AppState,
 };
 use crate::handlers::{dashboard::dashboard_handler, internal, metrics};
@@ -407,7 +407,10 @@ fn build_protected_routes(state: Arc<AppState>, data_dir: &Path, auth_enabled: b
         .route("/1/indexes/:indexName/rules/batch", post(save_rules))
         .route("/1/indexes/:indexName/rules/clear", post(clear_rules))
         .route("/1/indexes/:indexName/rules/search", post(search_rules))
-        .route("/1/indexes/:indexName/operation", post(operation_index))
+        .route(
+            "/1/indexes/:indexName/operation",
+            post(operation_index).get(read_move_request),
+        )
         .route(
             "/1/indexes/:indexName/export",
             get(handlers::snapshot::export_snapshot),
@@ -689,6 +692,14 @@ fn build_internal_routes(
             admin_internal_routes.merge(
                 Router::new()
                     .route("/internal/ha/replace", post(handlers::ha_control::replace))
+                    .route(
+                        "/internal/ha/replace/start",
+                        post(handlers::ha_control::replace_start),
+                    )
+                    .route(
+                        "/internal/ha/replace/:id",
+                        get(handlers::ha_control::replace_status),
+                    )
                     .route(
                         "/internal/ha/indexes",
                         post(handlers::ha_control::register_index)

@@ -47,10 +47,15 @@ impl IndexUpload {
             held_wake: tokio::sync::Notify::new(),
             #[cfg(test)]
             idle_stages: Default::default(),
+            #[cfg(test)]
+            before_upload_wait: Default::default(),
+            #[cfg(test)]
+            on_committed_notification: Default::default(),
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             apply_gate: Arc::new(Mutex::new(())),
             wake: tokio::sync::Notify::new(),
+            committed_wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),
             end_check: std::sync::Mutex::new(end_check::EndCheck::default()),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),

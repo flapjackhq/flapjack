@@ -1189,7 +1189,10 @@ async fn delete_by_not_cut_answers_200_and_clears_every_copy() {
     assert_eq!(response.status(), StatusCode::OK);
     let payload = response_json(response).await;
     extract_numeric_task_id(&payload, "delete-by");
-    assert!(payload["deletedAt"].is_string(), "{payload}");
+    let stamp = payload["updatedAt"]
+        .as_str()
+        .expect("delete-by requires updatedAt");
+    chrono::DateTime::parse_from_rfc3339(stamp).expect("valid delete-by timestamp");
     wait_until_idle(&state.manager, &DBQ_COPIES).await;
     assert_no_copy_holds_a_match(&state, "uncut delete-by");
 }

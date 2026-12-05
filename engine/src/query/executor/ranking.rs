@@ -7,7 +7,7 @@ use crate::index::manager::{
 };
 use crate::types::ScoredDocument;
 use std::sync::Arc;
-use tantivy::collector::{Count, TopDocs};
+use tantivy::collector::Count;
 use tantivy::query::{AllQuery, BooleanQuery, EnableScoring, Occur, Query};
 use tantivy::Searcher;
 use tantivy::{DocAddress, DocSet};
@@ -47,7 +47,7 @@ impl QueryExecutor {
                 &self.converter,
                 &self.tantivy_schema,
             )? {
-                let collector = TopDocs::with_limit(window).order_by(computer.clone());
+                let collector = computer.collector(window);
                 let (total, selected, facets) =
                     if facets.is_none() && computer.is_static() && is_all_matches(query.as_ref()) {
                         (

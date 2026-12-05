@@ -45,6 +45,13 @@ pub(super) async fn apply(
         if let Plan::Settings(settings) = &plan {
             manager.prepare_ha_replica_settings(&ctx.tenant_id, settings.as_ref().clone())?;
         }
+        if let (Plan::ReplaceStage(stage), None) = (&plan, &action.replay) {
+            // Another id's part 0 would discard an open job's stage on every
+            // peer. Refused here, at the serial admission point, with no row.
+            manager
+                .ha_replace_jobs()
+                .refuse_foreign_stage(&ctx.tenant_id, &stage.id)?;
+        }
         let duplicate = plan.prior_stage_sequence(&path, action.replay.is_some())?;
         #[cfg(feature = "vector-search")]
         if action.replay.is_none() && duplicate.is_none() {

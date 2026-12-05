@@ -94,6 +94,13 @@ fn ha_control_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
     if *method == Method::GET && path == "/internal/ha/status" {
         return Some(required("admin", RouteEffect::Read));
     }
+    // Engine-owned replacement job: start on the destination writer, read its state.
+    if *method == Method::POST && path == "/internal/ha/replace/start" {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
+    if *method == Method::GET && path.starts_with("/internal/ha/replace/") {
+        return Some(required("admin", RouteEffect::Read));
+    }
     None
 }
 
@@ -325,6 +332,9 @@ fn index_nested_policy(method: &Method, parts: &[&str]) -> Option<RoutePolicy> {
         }
         "browse" => Some(required("browse", RouteEffect::Read)),
         "chat" => Some(required("inference", RouteEffect::Read)),
+        // Reading a move by its requestId takes the move's own ACL, but is a
+        // read: it must answer while a release write fence is held.
+        "operation" if is_read_method(method) => Some(required("addObject", RouteEffect::Read)),
         "batch" | "operation" => Some(required("addObject", RouteEffect::Mutation)),
         "clear" | "deleteByQuery" => Some(required("deleteObject", RouteEffect::Mutation)),
         "compact" | "export" | "import" | "snapshot" | "restore" | "snapshots" => {

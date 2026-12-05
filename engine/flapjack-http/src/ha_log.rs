@@ -44,6 +44,7 @@ pub(crate) async fn scope_guard(
                 | "/internal/ha/promote"
                 | "/internal/ha/indexes"
                 | "/internal/ha/replace"
+                | "/internal/ha/replace/start"
         ) | ("PUT" | "DELETE", "/1/indexes/:indexName/:objectID")
             | ("POST" | "PUT", "/1/indexes/:indexName/:objectID/partial")
             | (
@@ -81,6 +82,7 @@ pub(crate) async fn scope_guard(
             route,
             "/1/indexes/:indexName/snapshot"
                 | "/internal/ha/promote"
+                | "/internal/ha/replace/start"
                 | "/internal/ha/indexes"
                 | "/internal/application-configuration"
                 | "/1/indexes/:indexName/settings"

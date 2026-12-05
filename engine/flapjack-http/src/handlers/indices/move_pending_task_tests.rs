@@ -2248,3 +2248,6 @@ async fn published_is_shown_only_after_the_replication_row() {
     );
     state.manager.drain_all_write_queues().await.unwrap();
 }
+
+#[path = "move_read_tests.rs"]
+mod move_read_tests;

@@ -124,6 +124,24 @@ impl IndexUpload {
 }
 
 impl HaIndexContext {
+    /// The durable upload frontier, not an uncommitted append, wakes this
+    /// captured registration. Notify keeps a permit across the idle transition.
+    pub(crate) fn notify_committed(&self) {
+        #[cfg(test)]
+        {
+            let observer = self
+                .upload
+                .on_committed_notification
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
+        self.upload.committed_wake.notify_one();
+    }
+
     #[cfg(test)]
     pub(crate) fn idle_stage_observation(&self) -> ([usize; 2], [bool; 2]) {
         let stages = &self.upload.idle_stages;

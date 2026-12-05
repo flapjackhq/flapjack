@@ -1397,48 +1397,63 @@ async fn test_faceted_search() {
 
 #[tokio::test]
 async fn test_delete_by_query() {
+    delete_by_query_client_contract(true).await;
+}
+
+#[tokio::test]
+async fn test_delete_by_query_no_matches() {
+    delete_by_query_client_contract(false).await;
+}
+
+async fn delete_by_query_client_contract(matches: bool) {
     let (addr, _dir) = spawn_server().await;
     let client = algolia_client();
     let base = format!("http://{}", addr);
-
-    h(client.put(format!("{}/1/indexes/products/settings", base)))
+    let settings = h(client.put(format!("{}/1/indexes/products/settings", base)))
         .json(&json!({"attributesForFaceting": ["filterOnly(category)"]}))
         .send()
         .await
         .unwrap();
-
-    seed_index(
-        &base,
-        "products",
-        vec![
-            json!({"objectID": "1", "name": "A", "category": "x"}),
-            json!({"objectID": "2", "name": "B", "category": "y"}),
-            json!({"objectID": "3", "name": "C", "category": "x"}),
-        ],
-    )
-    .await;
-
+    wait_for_response_task(&client, &addr, settings).await;
+    let records = vec![
+        json!({"objectID": "1", "name": "A", "category": "x"}),
+        json!({"objectID": "2", "name": "B", "category": "y"}),
+        json!({"objectID": "3", "name": "C", "category": "x"}),
+    ];
+    seed_index(&base, "products", records.clone()).await;
     let res = h(client.post(format!("{}/1/indexes/products/deleteByQuery", base)))
-        .json(&json!({"filters": "category:x"}))
+        .json(&json!({"filters": if matches {"category:x"} else {"category:absent"}}))
         .send()
         .await
         .unwrap();
     assert!(res.status().is_success(), "deleteByQuery: {}", res.status());
-
-    wait_for_response_task(&client, &addr, res).await;
-
-    // Only "B" should remain
-    let res = h(client.get(format!("{}/1/indexes/products/1", base)))
+    let receipt: serde_json::Value = res.json().await.unwrap();
+    let task = common::extract_task_id(&receipt);
+    assert!(task > 0);
+    // The official Python client decodes this as UpdatedAtResponse. A
+    // deletedAt-only receipt rejects a successful deletion in that client.
+    let updated_at = receipt["updatedAt"]
+        .as_str()
+        .expect("deleteBy requires updatedAt");
+    chrono::DateTime::parse_from_rfc3339(updated_at).expect("valid deletion timestamp");
+    assert!(receipt.get("deletedAt").is_none());
+    wait_for_task(&client, &addr, task).await;
+    for record in records {
+        let res = h(client.get(format!(
+            "{}/1/indexes/products/{}",
+            base,
+            record["objectID"].as_str().unwrap()
+        )))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 404, "object 1 should be deleted");
-
-    let res = h(client.get(format!("{}/1/indexes/products/2", base)))
-        .send()
-        .await
-        .unwrap();
-    assert!(res.status().is_success(), "object 2 should still exist");
+        if matches && record["category"] == "x" {
+            assert_eq!(res.status(), 404, "matching record must be removed");
+        } else {
+            assert!(res.status().is_success());
+            assert_eq!(res.json::<serde_json::Value>().await.unwrap(), record);
+        }
+    }
 }
 
 // ── Partial Update Built-in Operations ──────────────────────────────────
