@@ -10,8 +10,8 @@ use std::sync::Arc;
 use super::{
     index_resource_store::{
         clear_resource_store, delete_resource_item_and_publish, forward_store_to_replicas,
-        load_existing_store, load_store_or_empty, resource_read_error, resource_write_error,
-        save_resource_batch_with_cause, save_resource_item_with_cause,
+        load_existing_store_async, load_store_or_empty_async, resource_read_error,
+        resource_write_error, save_resource_batch_with_cause, save_resource_item_with_cause,
     },
     safe_nb_pages,
     settings::parse_bool_query_param,
@@ -43,7 +43,8 @@ pub async fn get_rule(
     Path((index_name, object_id)): Path<(String, String)>,
 ) -> Result<Json<Rule>, HandlerError> {
     validate_index_http(&index_name)?;
-    let Some(store) = load_existing_store::<RuleStore>(state.manager.as_ref(), &index_name)
+    let Some(store) = load_existing_store_async::<RuleStore>(&state, &index_name)
+        .await
         .map_err(resource_read_error)?
     else {
         return Err(HandlerError::not_found(format!(
@@ -337,7 +338,8 @@ pub async fn search_rules(
     ValidatedIndexName(index_name): ValidatedIndexName,
     Json(req): Json<SearchRulesRequest>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
-    let store = load_store_or_empty::<RuleStore>(state.manager.as_ref(), &index_name)
+    let store = load_store_or_empty_async::<RuleStore>(&state, &index_name)
+        .await
         .map_err(resource_read_error)?;
 
     let (hits, total) = store.search(&req.query, req.page, req.hits_per_page);

@@ -12,8 +12,7 @@ use crate::index::write_queue::{
     create_write_queue, ReplicatedWriteOrigin, VectorWriteContext, WriteAction, WriteOp,
     WriteQueue, WriteQueueContext, WriteTaskHandle,
 };
-use crate::index::BulkBuildWriterConfig;
-use crate::index::Index;
+use crate::index::{memory::MemoryBudget, BulkBuildWriterConfig, Index};
 use crate::query::algolia_filters::{
     facet_filters_to_ast, numeric_filters_to_ast, parse_optional_filters_grouped,
     tag_filters_to_ast,
@@ -63,8 +62,7 @@ const SERVER_OWNED_DATA_ROOT_NAMES: &[&str] = &[
     "ssl",
 ];
 
-use super::OptionalFilterSpecs;
-use super::SearchOptions;
+use super::{OptionalFilterSpecs, SearchOptions};
 
 /// Validate that a tenant/index name is safe in the server's shared data root.
 /// Rejects path traversal, unsafe characters, and names owned by server storage.
@@ -149,7 +147,7 @@ pub struct IndexManager {
     tenant_load_locks: DashMap<TenantId, Arc<std::sync::Mutex<()>>>,
     replication_apply_locks: DashMap<TenantId, Arc<tokio::sync::Mutex<()>>>,
     admission_stores: DashMap<TenantId, Arc<WriteAdmissionStore>>,
-    pub(crate) write_queues: DashMap<TenantId, WriteQueue>,
+    pub(crate) write_queues: DashMap<TenantId, write::TenantWriteQueue>,
     pub(crate) write_task_handles: DashMap<TenantId, WriteTaskHandle>,
     pub(crate) oplogs: DashMap<TenantId, Arc<OpLog>>,
     tasks: Arc<DashMap<String, TaskInfo>>,
@@ -161,10 +159,9 @@ pub struct IndexManager {
     synonyms_cache: DashMap<TenantId, Arc<SynonymStore>>,
     pub facet_cache: super::FacetCacheMap,
     pub facet_cache_cap: std::sync::atomic::AtomicUsize,
-    /// Vector indices per tenant. Uses std::sync::RwLock (not tokio) because
-    /// vector search is called from spawn_blocking. Read lock for search,
-    /// write lock for add/remove (stage 7). Wrapped in Arc for sharing with
-    /// the write queue (commit_batch needs access for auto-embedding).
+    pub tag_budget: Arc<crate::index::tag_budget::TagBudget>,
+    /// Vector indices per tenant, behind std::sync::RwLock (not tokio: search runs in
+    /// spawn_blocking), in an Arc shared with the write queue (commit_batch auto-embeds).
     #[cfg(feature = "vector-search")]
     vector_indices:
         Arc<DashMap<TenantId, Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>>>,
@@ -175,8 +172,10 @@ pub struct IndexManager {
     #[cfg(test)]
     fail_next_tenant_removal: AtomicBool,
     bulk_build_writer_config: BulkBuildWriterConfig,
+    writer_budget: Arc<MemoryBudget>,
     deleted_names: deleted_names::DeletedNames,
     move_requests: std::sync::Mutex<lifecycle::MoveRequests>,
+    claimed_names: dashmap::DashSet<TenantId>,
 }
 
 const DEFAULT_FACET_CACHE_CAP: usize = 500;
@@ -185,26 +184,25 @@ mod config;
 #[cfg(any(test, feature = "test-support"))]
 mod config_test_hooks;
 mod deleted_names;
+mod retired_indexes;
 pub use deleted_names::CreateCause;
 mod oplog_append;
 #[cfg(test)]
 use oplog_append::is_immediately_committed_op;
 pub use oplog_append::OpLogAppendReceipt;
 mod lifecycle;
-pub use lifecycle::{AcceptedMove, MoveJob, MoveSignal};
-pub use lifecycle::{GuardedIndexCopy, TenantQuiesce};
+pub use lifecycle::{AcceptedMove, GuardedIndexCopy, MoveJob, MoveSignal, TenantQuiesce};
 #[cfg(feature = "test-support")]
 pub use lifecycle::{MoveTestAction, MoveTestPause, MoveTestStep};
-#[cfg(test)]
-mod lifecycle_move_tests;
 pub mod publication;
 mod publication_startup;
-#[cfg(test)]
-mod publication_startup_tests;
 mod query;
 mod ranking;
-pub(crate) use ranking::{FastRankingComputer, RankingColumnsCache};
-pub(crate) use ranking::{GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode};
+pub use ranking::UnbuiltRanks;
+pub(crate) use ranking::{
+    ranking_route, tagged_route, tagged_word, FastRankingComputer, GlobalRankingCollector,
+    GlobalRankingPlan, RankingCollectionMode, RankingColumnsCache, Route, RouteRequest,
+};
 #[cfg(feature = "s3-snapshots")]
 mod ha_recovery;
 #[cfg(feature = "s3-snapshots")]
@@ -223,10 +221,8 @@ mod write;
 pub(crate) use write::HaReplayTask;
 
 // Re-export sub-module items for use within the manager module
-use query::*;
-use ranking::*;
 use task_retention::TaskRetention;
-use tokenization::*;
+use {query::*, ranking::*, tokenization::*};
 
 impl IndexManager {
     /// Create a new IndexManager with the given base directory.
@@ -253,6 +249,7 @@ impl IndexManager {
         node_id: S,
         bulk_build_writer_config: BulkBuildWriterConfig,
     ) -> Arc<Self> {
+        retired_indexes::sweep_at_startup(base_path.as_ref());
         Arc::new_cyclic(|weak| {
             let tasks = Arc::new(DashMap::new());
             let task_retention = Arc::new(TaskRetention::new());
@@ -284,6 +281,7 @@ impl IndexManager {
                 synonyms_cache: DashMap::new(),
                 facet_cache: Arc::new(DashMap::new()),
                 facet_cache_cap: std::sync::atomic::AtomicUsize::new(DEFAULT_FACET_CACHE_CAP),
+                tag_budget: Arc::new(crate::index::tag_budget::TagBudget::from_environment()),
                 #[cfg(feature = "vector-search")]
                 vector_indices: Arc::new(DashMap::new()),
                 dictionary_manager: OnceLock::new(),
@@ -292,8 +290,10 @@ impl IndexManager {
                 #[cfg(test)]
                 fail_next_tenant_removal: AtomicBool::new(false),
                 bulk_build_writer_config,
+                writer_budget: crate::index::manager_writer_budget(),
                 deleted_names: deleted_names::DeletedNames::new(),
                 move_requests: Default::default(),
+                claimed_names: Default::default(),
             }
         })
     }
@@ -334,15 +334,10 @@ impl IndexManager {
 
     /// Bind the running analytics mutation owner to index lifecycle deletion.
     pub fn set_analytics_collector(&self, collector: Arc<crate::analytics::AnalyticsCollector>) {
+        retired_indexes::sweep_root_at_startup(&collector.config().retired_index_deletions_dir());
         collector.bind_index_data_dir(self.base_path.clone());
         let _ = self.analytics_config.set(collector.config().clone());
         let _ = self.analytics_collector.set(collector);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_tenant_removal_for_test(&self) {
-        self.fail_next_tenant_removal
-            .store(true, AtomicOrdering::SeqCst);
     }
 
     pub(super) fn publication_analytics_config(&self) -> crate::analytics::AnalyticsConfig {
@@ -547,37 +542,42 @@ impl IndexManager {
 
         // A missing tenant has no recovery state to serialize. Reject it before
         // allocating a per-name mutex so arbitrary lookup names cannot become
-        // permanent registry entries. A concurrent create may make this one
-        // request observe NotFound; its retry will take the normal locked path.
+        // permanent registry entries; a publication's rename gap is waited out.
+        // A concurrent create may make this one request observe NotFound; its
+        // retry will take the normal locked path.
         let path = self.base_path.join(tenant_id);
-        if !path.exists() {
+        let Some(load_lock) = self.load_lock_if_present(tenant_id) else {
             return Err(FlapjackError::TenantNotFound(tenant_id.to_string()));
-        }
+        };
 
         // Recovery mutates on-disk state and acquires a writer; only one thread
         // may initialize a tenant at a time or concurrent startup/search requests
         // can replay the same oplog twice and trip Tantivy's writer lock.
-        let load_lock = self
-            .tenant_load_locks
-            .entry(tenant_id.to_string())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-            .clone();
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "index-before-load-lock");
         let _guard = load_lock.lock().map_err(|_| {
             FlapjackError::Tantivy(format!("tenant load lock poisoned for '{}'", tenant_id))
         })?;
-
+        #[cfg(any(test, feature = "test-support"))]
+        let _probe = self.probe_load_lock_for_test(tenant_id, "index");
+        if !path.exists() {
+            return Err(FlapjackError::TenantNotFound(tenant_id.to_string()));
+        }
         if let Some(index) = self.loaded.get(tenant_id) {
             return Ok(Arc::clone(&index));
         }
 
         let participation = self.reserve_runtime_load(tenant_id);
+        if let Some(index) = self.adopt_live_write_queue_index(tenant_id, participation.as_ref()) {
+            return Ok(index);
+        }
         let index_languages = Self::read_index_languages(&path);
         let indexed_separators = Self::read_indexed_separators(&path);
         let keep_diacritics_on_characters = Self::read_keep_diacritics_on_characters(&path);
         let custom_normalization = Self::read_custom_normalization(&path);
         let index = match Index::open_with_languages_indexed_separators_and_keep_diacritics(
             &path,
-            crate::index::get_global_budget(),
+            Arc::clone(&self.writer_budget),
             &index_languages,
             &indexed_separators,
             &keep_diacritics_on_characters,
@@ -588,20 +588,20 @@ impl IndexManager {
                 let oplog_dir = path.join("oplog");
                 if participation.is_some() && oplog_dir.exists() {
                     tracing::warn!("[RECOVERY {}] Index::open failed ({}), but oplog exists — creating fresh index for replay", tenant_id, e);
-                    let cs_path = path.join("committed_seq");
-                    if cs_path.exists() {
+                    if path.join("committed_seq").exists() {
                         tracing::info!(
-                            "[RECOVERY {}] Resetting committed_seq to 0 for full replay",
-                            tenant_id
+                            "[RECOVERY {tenant_id}] Resetting committed_seq to 0 for full replay"
                         );
                         let _ = write_committed_seq(&path, 0);
                     }
+                    // The log rebuilds only the records it retains; drop the rest's vectors.
+                    Self::remove_persisted_vectors(&path)?;
                     let schema = crate::index::schema::Schema::builder().build();
                     Arc::new(
                         Index::create_with_languages_indexed_separators_and_keep_diacritics(
                             &path,
                             schema,
-                            crate::index::get_global_budget(),
+                            Arc::clone(&self.writer_budget),
                             &index_languages,
                             &indexed_separators,
                             &keep_diacritics_on_characters,
@@ -633,9 +633,7 @@ impl IndexManager {
         publication::reserve_unfenced_publication_operation(&self.base_path, &target)
     }
 
-    /// Get the number of loaded indexes.
-    ///
-    /// Useful for monitoring and debugging.
+    /// The number of loaded indexes, for monitoring and debugging.
     pub fn loaded_count(&self) -> usize {
         self.loaded.len()
     }
@@ -760,14 +758,8 @@ impl IndexManager {
 }
 
 #[cfg(test)]
-mod deleted_index_hold_tests;
-#[cfg(test)]
-mod load_tests;
-#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-#[cfg(test)]
-mod write_to_missing_index_tests;
 
 impl Drop for IndexManager {
     /// Abort all background write tasks when the manager is dropped.

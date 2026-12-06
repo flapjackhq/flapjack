@@ -307,9 +307,19 @@ async fn cold_load_finishes_after_move(kind: &'static str) {
     let release_rx = Mutex::new(release_rx);
     let hook_armed = Arc::clone(&armed);
     let hook_fired = Arc::clone(&fired);
+    let hook_release = release_tx.clone();
     HOOKS.get_or_init(Default::default).lock().unwrap().insert(
         root.path().to_owned(),
         Arc::new(move |tenant, loaded_kind| {
+            // An index load holds the source's load lock, which the move's
+            // source retirement waits for: release the load there, after
+            // publication and before the source leaves the namespace.
+            if tenant == "source"
+                && kind == "index"
+                && loaded_kind == "move-source-before-load-lock"
+            {
+                hook_release.send(()).unwrap();
+            }
             if tenant == "source"
                 && loaded_kind == kind
                 && hook_armed.load(Ordering::SeqCst)

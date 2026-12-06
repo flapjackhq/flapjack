@@ -3,7 +3,7 @@ use crate::handlers::migration::spool::{SpoolError, SpoolLimits, SpoolStore};
 use crate::handlers::AppState;
 use crate::server_init::InfrastructureState;
 use crate::ssl_background::{ssl_background_plan, ConfiguredSsl};
-use crate::tenant_dirs::{has_visible_tenant_dirs, visible_tenant_dir_names};
+use crate::tenant_dirs::durable_tenant_dir_names;
 use flapjack::index::manager::publication::CrawlerRunStore;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -135,13 +135,10 @@ impl BackgroundTaskIntervals {
 /// Failures for individual tenants are logged but do not abort the remaining
 /// restores.
 pub(crate) async fn auto_restore_from_s3(
-    data_dir: &str,
     s3_config: &flapjack::index::s3::S3Config,
     manager: &std::sync::Arc<flapjack::IndexManager>,
 ) {
-    let data_path = std::path::Path::new(data_dir);
-    let has_tenants = has_visible_tenant_dirs(data_path).unwrap_or(false);
-    if has_tenants {
+    if data_dir_has_tenants(manager) {
         tracing::info!("Data dir has existing tenants, skipping S3 auto-restore");
         return;
     }
@@ -154,6 +151,20 @@ pub(crate) async fn auto_restore_from_s3(
 
     for tid in &tenant_ids {
         restore_tenant_from_s3(manager, s3_config, tid).await;
+    }
+}
+
+/// A folder abandoned before its index existed holds nothing, so it does not
+/// make the data directory non-empty. A listing error (a symlinked index
+/// folder, an unreadable entry) counts as "has tenants": restoring would
+/// replace live indexes with older snapshots.
+fn data_dir_has_tenants(manager: &flapjack::IndexManager) -> bool {
+    match durable_tenant_dir_names(manager) {
+        Ok(names) => !names.is_empty(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot list index folders; skipping S3 auto-restore");
+            true
+        }
     }
 }
 
@@ -410,7 +421,7 @@ async fn run_scheduled_s3_backup_pass(
 ) {
     tracing::info!("[BACKUP] Starting scheduled S3 snapshot...");
 
-    let tenant_dirs = match visible_tenant_dir_names(data_path) {
+    let tenant_dirs = match durable_tenant_dir_names(manager) {
         Ok(dirs) => dirs,
         Err(error) => {
             tracing::error!("[BACKUP] Failed to read data dir: {}", error);
@@ -1159,7 +1170,7 @@ pub(crate) fn refresh_metrics_snapshot(
     manager: &flapjack::IndexManager,
     metrics_state: &crate::handlers::metrics::MetricsState,
 ) -> std::io::Result<()> {
-    let tenant_ids = visible_tenant_dir_names(&manager.base_path)?;
+    let tenant_ids = durable_tenant_dir_names(manager)?;
     let previous = metrics_state.index_gauge_snapshot();
     let mut next = crate::handlers::metrics::IndexGaugeSnapshot::new();
 
@@ -1292,5 +1303,187 @@ mod tests {
             .await
         );
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The scheduled backup uploads an archive for a real index and none for a
+    /// folder abandoned before its index existed (it holds nothing to restore).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn scheduled_backup_uploads_no_archive_for_an_abandoned_folder() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated></ListBucketResult>",
+            ))
+            .mount(&server)
+            .await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = flapjack::IndexManager::new(temp.path());
+        manager.create_tenant("alpha").unwrap();
+        manager
+            .add_documents_sync("alpha", vec![document("a1")])
+            .await
+            .unwrap();
+        std::fs::create_dir(temp.path().join("zeta")).unwrap();
+        let s3_config = flapjack::index::s3::S3Config {
+            bucket_name: "snapshot-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(server.uri()),
+        };
+        {
+            let _lock = ENV_MUTEX.lock().expect("env mutex poisoned");
+            let _key = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "test");
+            let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "test");
+            super::run_scheduled_s3_backup_pass(&manager, &s3_config, temp.path()).await;
+        }
+        let uploads: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .map(|request| request.url.path().to_string())
+            .collect();
+        assert!(
+            uploads
+                .iter()
+                .any(|path| path.contains("/snapshots/alpha/")),
+            "{uploads:?}"
+        );
+        assert!(
+            uploads.iter().all(|path| !path.contains("zeta")),
+            "{uploads:?}"
+        );
+    }
+
+    /// An abandoned folder gets no metrics series; a real index beside it does.
+    #[tokio::test(start_paused = true)]
+    async fn metrics_refresh_has_no_series_for_an_abandoned_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let creator = flapjack::IndexManager::new(tmp.path());
+        creator.create_tenant("alpha").unwrap();
+        creator
+            .add_documents_sync("alpha", vec![document("a1")])
+            .await
+            .unwrap();
+        std::fs::create_dir(tmp.path().join("zeta")).unwrap();
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        spawn_metrics_refresh_task(&state);
+        let_metrics_refresh_run().await;
+        let text = metrics_text(Arc::clone(&state)).await;
+        let storage = metric_values(&text, "flapjack_storage_bytes");
+        assert!(storage.contains_key("alpha"), "{storage:?}");
+        assert!(!storage.contains_key("zeta"), "{storage:?}");
+    }
+
+    /// A data folder holding only hidden folders and an abandoned folder is empty
+    /// for startup restore, so restore looks for snapshots; a folder with real content still
+    /// counts as existing data and restore is skipped as before.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn startup_restore_is_not_blocked_by_an_abandoned_folder() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated></ListBucketResult>",
+            ))
+            .mount(&server)
+            .await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = flapjack::IndexManager::new(temp.path());
+        std::fs::create_dir(temp.path().join("zeta")).unwrap();
+        std::fs::create_dir(temp.path().join(".publication_quarantine")).unwrap();
+        let s3_config = flapjack::index::s3::S3Config {
+            bucket_name: "snapshot-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(server.uri()),
+        };
+        let _lock = ENV_MUTEX.lock().expect("env mutex poisoned");
+        let _key = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "test");
+        let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "test");
+        super::auto_restore_from_s3(&s3_config, &manager).await;
+        let looked = server.received_requests().await.unwrap().len();
+        assert!(looked > 0, "restore did not look for snapshots");
+
+        std::fs::create_dir(temp.path().join("yotta")).unwrap();
+        std::fs::write(temp.path().join("yotta/records.bin"), b"records").unwrap();
+        super::auto_restore_from_s3(&s3_config, &manager).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), looked);
+    }
+
+    /// When the index folders cannot be listed (here a symlinked index folder),
+    /// startup restore must treat the data folder as in use: restoring would
+    /// replace the live `alpha` with its older snapshot and lose a later record.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn startup_restore_does_not_run_when_index_folders_cannot_be_listed() {
+        use wiremock::matchers::{path, query_param};
+        let snapshot_home = tempfile::TempDir::new().unwrap();
+        let snapshot_manager = flapjack::IndexManager::new(snapshot_home.path());
+        snapshot_manager.create_tenant("alpha").unwrap();
+        snapshot_manager
+            .add_documents_sync("alpha", vec![document("in-the-snapshot")])
+            .await
+            .unwrap();
+        let snapshot =
+            crate::test_helpers::quiesced_snapshot_bytes(&snapshot_manager, "alpha").await;
+        let key = "snapshots/alpha/20260101T000000Z.tar.gz";
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(query_param("prefix", "snapshots/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListBucketResult><Name>snapshot-bucket</Name><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>snapshots/alpha/</Prefix></CommonPrefixes></ListBucketResult>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(query_param("prefix", "snapshots/alpha/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<ListBucketResult><Name>snapshot-bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>1</Size></Contents></ListBucketResult>"
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/snapshot-bucket/{key}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(snapshot))
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let manager = flapjack::IndexManager::new(temp.path());
+        manager.create_tenant("alpha").unwrap();
+        manager
+            .add_documents_sync(
+                "alpha",
+                vec![
+                    document("in-the-snapshot"),
+                    document("written-after-the-snapshot"),
+                ],
+            )
+            .await
+            .unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), temp.path().join("linked")).unwrap();
+        let s3_config = flapjack::index::s3::S3Config {
+            bucket_name: "snapshot-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(server.uri()),
+        };
+        let _lock = ENV_MUTEX.lock().expect("env mutex poisoned");
+        let _key = EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "test");
+        let _secret = EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "test");
+        super::auto_restore_from_s3(&s3_config, &manager).await;
+        assert_eq!(manager.tenant_durable_doc_count("alpha").unwrap(), 2);
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.is_empty(),
+            "restore ran: {:?}",
+            requests
+                .iter()
+                .map(|r| r.url.to_string())
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -1,46 +1,112 @@
 {
   "search": {
-    "prefix-1": {
+    "prefix-1@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth",
+        "tail"
+      ]
     },
-    "prefix-2": {
+    "prefix-2@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth",
+        "tail"
+      ]
     },
-    "word": {
+    "word@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth",
+        "tail"
+      ]
     },
-    "two-words": {
+    "two-words@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth",
+        "tail"
+      ]
     },
-    "typo": {
+    "typo@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth"
+      ]
     },
-    "filtered-facet": {
+    "filtered-facet@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth",
+        "tail"
+      ]
     },
-    "empty-facet": {
+    "empty-facet@64MB": {
       "owner": "postings ranker",
-      "reference": "2026-12-05_search_speed_design_fresh_eyes.md"
+      "reference": "2026-12-05_search_speed_design_fresh_eyes.md",
+      "failure_kinds": [
+        "growth",
+        "tail"
+      ]
     }
   },
   "write": {
     "idle-first": {
       "owner": "idle first-write admission",
-      "reference": "https://github.com/gridl-dev/flapjack_dev/pull/324"
+      "reference": "https://github.com/gridl-dev/flapjack_dev/pull/324",
+      "failure_kinds": [
+        "refused 503"
+      ]
     },
     "copy-settings": {
       "owner": "one-index-copy fix",
-      "reference": "coordinator ONE INDEX COPY READY"
+      "reference": "coordinator ONE INDEX COPY READY",
+      "failure_kinds": [
+        "published probe missing"
+      ]
     },
     "settings-facets-rebuild": {
       "owner": "facets rebuild design owed",
-      "reference": "coordinator Dec 5 4:54 pm ruling"
+      "reference": "coordinator Dec 5 4:54 pm ruling",
+      "failure_kinds": [
+        "headers timeout"
+      ]
+    },
+    "steady-40s-LARGE": {
+      "owner": "steady write admission",
+      "reference": "https://github.com/gridl-dev/flapjack_dev/pull/324",
+      "failure_kinds": [
+        "refused 503"
+      ]
+    },
+    "steady-40s-NIGHTLY": {
+      "owner": "steady write admission",
+      "reference": "https://github.com/gridl-dev/flapjack_dev/pull/324",
+      "failure_kinds": [
+        "refused 503"
+      ]
+    },
+    "steady-10s-NIGHTLY": {
+      "owner": "steady write admission",
+      "reference": "https://github.com/gridl-dev/flapjack_dev/pull/324",
+      "failure_kinds": [
+        "refused 503"
+      ]
+    }
+  },
+  "client_retention": {
+    "import-1001": {
+      "owner": "coordinator design",
+      "reference": "2026-12-05_task_read_restart_design.md",
+      "failure_kinds": [
+        "first task 404"
+      ]
     }
   }
 }

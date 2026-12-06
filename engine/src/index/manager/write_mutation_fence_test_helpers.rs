@@ -1,3 +1,18 @@
+    // Test-only admission without waiting for remote confirmation. Keep the
+    // same durable admission record used by the document-save test seam.
+    #[cfg(feature = "s3-snapshots")]
+    impl IndexManager {
+        pub(crate) fn admit_deletions_durable_for_test(
+            &self,
+            tenant: &str,
+            ids: Vec<String>,
+        ) -> Result<TaskInfo> {
+            let index = self.get_or_load(tenant)?;
+            let actions = ids.into_iter().map(WriteAction::Delete).collect();
+            self.admit_write_actions(tenant, &index, actions, WriteAdmissionMode::Durable)
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn replace_index_contents_evicts_replay_opened_staging_oplog_before_source_reuse() {
         let temp_dir = TempDir::new().unwrap();
@@ -306,14 +321,18 @@
         release_drain
     }
 
+    /// The replacement advances the destination's epoch on the blocking pool
+    /// (lock wait and fsyncs) before its drain removes the queue, so a count
+    /// of task yields can run out on a loaded machine; wait by the clock.
     async fn wait_for_destination_queue_removed(manager: &IndexManager, tenant_id: &str) {
-        for _ in 0..ADMISSION_WAIT_YIELDS {
-            if !manager.write_queues.contains_key(tenant_id) {
-                return;
-            }
-            tokio::task::yield_now().await;
+        let deadline = tokio::time::Instant::now() + DESTINATION_DRAIN_REACH_TIMEOUT;
+        while manager.write_queues.contains_key(tenant_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "replacement did not reach destination drain for {tenant_id}"
+            );
+            tokio::time::sleep(ADMISSION_POLL_INTERVAL).await;
         }
-        panic!("replacement did not reach destination drain for {tenant_id}");
     }
 
     async fn assert_task_stays_pending<T>(task: &tokio::task::JoinHandle<T>) {

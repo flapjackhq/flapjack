@@ -2,7 +2,7 @@
 use super::super::*;
 use super::query_execution::{
     execute_expanded_queries, maybe_cache_facets, resolve_total_hits,
-    ExpandedQueryExecutionContext, FacetResultCache, PreparedSearchFilters,
+    ExpandedQueryExecutionContext, FacetResultCache, PreparedSearchFilters, TagRouteRequest,
 };
 use super::{
     apply_rule_effects, count_ordinary_rule_effects, sort_with_stage2_ranking, PreprocessedQuery,
@@ -17,6 +17,8 @@ pub(super) struct ZeroLimitSearchContext<'a> {
     pub facet_result: Option<FacetResultCache>,
     pub effective_around_lat_lng: Option<String>,
     pub effective_around_radius: Option<serde_json::Value>,
+    /// Distinct, passed on only when exactly 1: the count is then of groups.
+    pub distinct: Option<u32>,
 }
 
 pub(super) struct RankedSearchContext<'a, 'b> {
@@ -29,12 +31,16 @@ pub(super) struct RankedSearchContext<'a, 'b> {
     pub query_text: &'a str,
     pub facet_cache_key: Option<&'a FacetCacheKey>,
     pub facet_result: Option<FacetResultCache>,
+    /// The routed search's own cached counts (`FacetCacheKey::tagged`).
+    pub tagged_facet_result: Option<FacetResultCache>,
     pub effective_limit: usize,
     pub allow_split_alternatives: bool,
 }
 
 pub(super) struct RankedSearchOutput {
+    pub tag_report: Option<crate::types::TagReport>,
     pub ruled_result: RuleEffectsResult,
+    pub exhaustive_nb_hits: bool,
     pub geo: Option<crate::query::geo::GeoSearchInfo>,
     pub facet_result: Option<FacetResultCache>,
 }
@@ -131,14 +137,17 @@ pub(super) fn execute_zero_limit_search(
     parser: &QueryParser,
     context: ZeroLimitSearchContext<'_>,
 ) -> Result<SearchResult> {
-    let (total, facets_map, facets_stats, exhaustive_facet_values) = match context.facet_result {
-        Some((count, facets, stats, exhaustive_facets)) => {
-            (count, facets, stats, exhaustive_facets)
-        }
-        None => execute_uncached_zero_limit_search(manager, resolved, prepared, parser, &context)?,
-    };
+    let ((total, facets_map, facets_stats, exhaustive_facet_values), exhaustive_nb_hits) =
+        match context.facet_result {
+            // The facet cache is never consulted when distinct is set.
+            Some(cached) => (cached, true),
+            None => {
+                execute_uncached_zero_limit_search(manager, resolved, prepared, parser, &context)?
+            }
+        };
 
     Ok(SearchResult {
+        tag_report: None,
         documents: Vec::new(),
         total,
         facets: facets_map,
@@ -153,6 +162,7 @@ pub(super) fn execute_zero_limit_search(
         geo: None,
         effective_around_lat_lng: context.effective_around_lat_lng,
         effective_around_radius: context.effective_around_radius,
+        exhaustive_nb_hits,
     })
 }
 
@@ -162,7 +172,7 @@ fn execute_uncached_zero_limit_search(
     prepared: &PreparedSearchFilters,
     parser: &QueryParser,
     context: &ZeroLimitSearchContext<'_>,
-) -> Result<FacetResultCache> {
+) -> Result<(FacetResultCache, bool)> {
     let primary_query = crate::types::Query {
         text: prepared.query_text_rewritten.clone(),
     };
@@ -181,7 +191,7 @@ fn execute_uncached_zero_limit_search(
             offset: 0,
             has_text_query: !prepared.query_text_rewritten.trim().is_empty(),
             facet_requests: context.facets,
-            distinct_count: None,
+            distinct_count: context.distinct.filter(|distinct| *distinct == 1),
         },
     )?;
 
@@ -197,10 +207,13 @@ fn execute_uncached_zero_limit_search(
     }
 
     Ok((
-        result.total,
-        result.facets,
-        result.facets_stats,
-        result.exhaustive_facet_values,
+        (
+            result.total,
+            result.facets,
+            result.facets_stats,
+            result.exhaustive_facet_values,
+        ),
+        result.exhaustive_nb_hits,
     ))
 }
 
@@ -243,7 +256,7 @@ pub(super) fn execute_ranked_search(
     } else {
         None
     };
-    let (mut all_results, query_counts, facet_result, geo) = execute_expanded_queries(
+    let (mut all_results, query_counts, facet_result, geo, tag_report) = execute_expanded_queries(
         prepared.expanded_queries.clone(),
         context.facet_result,
         &ExpandedQueryExecutionContext {
@@ -264,10 +277,20 @@ pub(super) fn execute_ranked_search(
             max_values_per_facet: context.max_values_per_facet,
             effective_limit: context.effective_limit,
             facet_cache_key: context.facet_cache_key,
+            tagged_facet_result: context.tagged_facet_result.as_ref(),
             allow_split_alternatives: context.allow_split_alternatives,
             query_text: context.query_text,
             json_exact_field: prepared.json_exact_field,
             searchable_paths: &prepared.searchable_paths,
+            tag_route: TagRouteRequest {
+                requires_todays_ranking: context.opts.requires_todays_ranking,
+                rules_shape_results: prepared
+                    .rule_effects
+                    .as_ref()
+                    .is_some_and(rules_shape_results),
+                tokenization_changed: tokenization_changed(resolved, preprocessed),
+                fan_out: context.opts.tag_fan_out,
+            },
         },
     )?;
 
@@ -283,6 +306,7 @@ pub(super) fn execute_ranked_search(
     }
 
     let query_totals: Vec<_> = query_counts.iter().map(|query| query.total).collect();
+    let exhaustive_nb_hits = query_counts.iter().all(|query| query.exhaustive);
     let total = resolve_total_hits(&query_totals, all_results.len(), context.effective_limit);
     let ruled_result = apply_rule_effects(
         all_results,
@@ -302,10 +326,41 @@ pub(super) fn execute_ranked_search(
     )?;
 
     Ok(RankedSearchOutput {
+        tag_report,
         geo,
         ruled_result,
+        exhaustive_nb_hits,
         facet_result,
     })
+}
+
+/// R21: a rule that pins, hides, rewrites the query or restricts attributes.
+fn rules_shape_results(effects: &crate::index::rules::RuleEffects) -> bool {
+    !effects.pins.is_empty()
+        || !effects.hidden.is_empty()
+        || effects.rewritten_query.is_some()
+        || effects.query_edits.is_some()
+        || effects.restrict_searchable_attributes.is_some()
+}
+
+/// R18, the parts the parser cannot see: camelCase or decompounded
+/// attributes, or a query that decompounds.
+fn tokenization_changed(resolved: &ResolvedSearch, preprocessed: &PreprocessedQuery) -> bool {
+    let settings = resolved.settings.as_deref();
+    let attributes = settings.is_some_and(|s| {
+        !s.camel_case_attributes.is_empty()
+            || s.decompounded_attributes
+                .as_ref()
+                .is_some_and(|attributes| !attributes.is_empty())
+    });
+    #[cfg(feature = "decompound")]
+    let query = preprocessed.decompound_enabled && !preprocessed.decompound_langs.is_empty();
+    #[cfg(not(feature = "decompound"))]
+    let query = {
+        let _ = preprocessed;
+        false
+    };
+    attributes || query
 }
 
 /// Retention and pagination capacity. Configured global ranking evaluates every
@@ -569,6 +624,10 @@ mod tests {
             facet_cardinality: 0,
             cold: true,
             execution_path: "relevance",
+            // The captured run recorded prepare, collect, rank and fetch
+            // (bits 0-3, in `QueryPhase` order); facets were not requested.
+            observed_phases: 0b1111,
+            ranking_route: "fast",
         }
     }
 

@@ -39,7 +39,7 @@ async fn ranking_warm_queries_decode_only_the_retained_window() {
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let opts = SearchOptions {
         limit: 20,
         ..Default::default()
@@ -85,7 +85,7 @@ async fn ranking_warm_queries_decode_only_the_retained_window() {
         .unwrap();
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let before = index.converter().decoded_document_count();
     let result = manager
         .search_with_options("ranked", "anchor", &opts)
@@ -151,28 +151,29 @@ async fn ranking_columns_merge_canonical_mixed_values_across_segments() {
         writer.commit().unwrap();
     }
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 2);
     for query in ["", "anchor"] {
         let result = manager
             .search_with_options("ranked", query, &SearchOptions::default())
             .unwrap();
+        // Deliberate difference from the stored-record ranker this replaced:
+        // G's one-element array `[0]` ranks as 0, not as missing, because a
+        // fast column stores `[0]` and `0` alike.
         assert_eq!(
             result
                 .documents
                 .iter()
                 .map(|d| d.document.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["F", "C", "D", "A", "B", "G", "E"]
+            vec!["G", "F", "C", "D", "A", "B", "E"]
         );
     }
 }
 
 #[tokio::test]
 async fn fast_keys_match_the_complete_ranker_across_formulas_and_segments() {
-    use super::{
-        FastRankingComputer, GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode,
-    };
+    use super::{GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode};
     use std::sync::Arc;
     use tantivy::collector::TopDocs;
     use tantivy::query::AllQuery;
@@ -196,11 +197,14 @@ async fn fast_keys_match_the_complete_ranker_across_formulas_and_segments() {
         json!({"objectID":"C","title":"anchors","subtitle":"other","price":2.5,"tie":0}),
         json!({"objectID":"D","title":"anhor","subtitle":"anchor more","price":null,"tie":1}),
         json!({"objectID":"E","title":"other","subtitle":"anchor","tie":2}),
-        json!({"objectID":"F","title":"anchor","subtitle":"other","price":9007199254740993_u64,"tie":1}),
-        json!({"objectID":"G","title":"anchor","subtitle":"other","price":9007199254740992.0,"tie":2}),
+        // Integers and floats near the edge of exact float integers. Past
+        // 2^53 a shared float column rounds, so such a segment takes the
+        // exact ranker (pinned in `integers_beyond_float_precision_take_the_existing_path`).
+        json!({"objectID":"F","title":"anchor","subtitle":"other","price":4503599627370497_u64,"tie":1}),
+        json!({"objectID":"G","title":"anchor","subtitle":"other","price":4503599627370496.0,"tie":2}),
         json!({"objectID":"H","title":"anchor","subtitle":"other","price":"2","tie":0}),
         json!({"objectID":"I","title":"anchor","subtitle":"other","price":[0],"tie":1}),
-        json!({"objectID":"J","title":"anchor","subtitle":"other","price":18446744073709551615_u64,"tie":2}),
+        json!({"objectID":"J","title":"anchor","subtitle":"other","price":-9007199254740991_i64,"tie":2}),
     ];
     for batch in bodies.chunks(5) {
         for body in batch {
@@ -212,7 +216,9 @@ async fn fast_keys_match_the_complete_ranker_across_formulas_and_segments() {
         writer.commit().unwrap();
     }
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
+    // The plans below rank under settings the index never saved.
+    index.build_static_ranks_for_test(&["price", "tie"]);
     let searcher = index.reader().searcher();
     assert_eq!(searcher.segment_readers().len(), 2);
     for formula in [
@@ -231,7 +237,7 @@ async fn fast_keys_match_the_complete_ranker_across_formulas_and_segments() {
                     GlobalRankingPlan::basic(query, &paths, Some(&settings))
                         .with_column_cache(Arc::clone(&index.ranking_columns)),
                 );
-                let fast = FastRankingComputer::prepare(
+                let fast = prepare_fast(
                     Arc::clone(&plan),
                     &searcher,
                     &index.converter(),
@@ -287,7 +293,7 @@ async fn fast_keys_match_the_complete_ranker_across_formulas_and_segments() {
 
 #[tokio::test]
 async fn fast_text_defers_nested_and_multivalued_paths_to_the_exact_ranker() {
-    use super::{FastRankingComputer, GlobalRankingPlan};
+    use super::GlobalRankingPlan;
     use std::sync::Arc;
     for title in [json!({"nested":"anchor"}), json!(["anchor", "other"])] {
         let temp = tempfile::TempDir::new().unwrap();
@@ -315,12 +321,14 @@ async fn fast_text_defers_nested_and_multivalued_paths_to_the_exact_ranker() {
         }
         writer.commit().unwrap();
         drop(writer);
-        index.reader().reload().unwrap();
+        index.reload().unwrap().build();
+        // Static arrays exist, so only the text shape can refuse the fast key.
+        index.build_static_ranks_for_test(&["price"]);
         let plan = Arc::new(
             GlobalRankingPlan::basic("anchor", &paths, Some(&settings))
                 .with_column_cache(Arc::clone(&index.ranking_columns)),
         );
-        assert!(FastRankingComputer::prepare(
+        assert!(prepare_fast(
             plan,
             &index.reader().searcher(),
             &index.converter(),
@@ -418,18 +426,18 @@ fn extended_ranking_fixture() -> (
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     (temp, manager, index, settings)
 }
 
 #[tokio::test]
 async fn multiword_optional_and_sparse_ranking_use_exact_fast_fields() {
-    use super::{
-        FastRankingComputer, GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode,
-    };
+    use super::{GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode};
     use std::sync::Arc;
     use tantivy::{collector::TopDocs, query::AllQuery};
     let (_temp, _manager, index, settings) = extended_ranking_fixture();
+    // The plans below also rank by `tie`, which the saved settings do not.
+    index.build_static_ranks_for_test(&["price", "tie"]);
     let searcher = index.reader().searcher();
     assert!(searcher.segment_readers().len() >= 2);
     for query in [
@@ -475,7 +483,7 @@ async fn multiword_optional_and_sparse_ranking_use_exact_fast_fields() {
                     ]);
                 }
                 let plan = Arc::new(plan);
-                let fast = FastRankingComputer::prepare(
+                let fast = prepare_fast(
                     Arc::clone(&plan),
                     &searcher,
                     &index.converter(),
@@ -594,15 +602,12 @@ async fn alternating_static_formulas_reuse_bounded_complete_orders() {
     use std::sync::Arc;
     let (_temp, _manager, index, _settings) = extended_ranking_fixture();
     let readers = index.reader().searcher();
+    index.build_static_ranks_for_test(&["price", "tie"]);
     let columns = index
         .ranking_columns
-        .prepare(
-            &["price".into(), "tie".into()],
-            readers.segment_readers(),
-            &index.converter(),
-            &index.inner().schema(),
-        )
+        .lookup(&["price".into(), "tie".into()], readers.segment_readers())
         .unwrap()
+        .ok()
         .unwrap();
     for data in columns {
         let ascending = data.complete_order(&[(0, true)]).unwrap();
@@ -777,7 +782,7 @@ async fn text_ranks_cover_only_values_that_matching_records_hold() {
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 3);
     let opts = SearchOptions {
         limit: 20,
@@ -803,7 +808,11 @@ async fn text_ranks_cover_only_values_that_matching_records_hold() {
 }
 
 /// One random record. Array and nested values appear only when `shapes`.
-fn random_record(rng: &mut rand::rngs::StdRng, id: &str, shapes: bool) -> serde_json::Value {
+pub(super) fn random_record(
+    rng: &mut rand::rngs::StdRng,
+    id: &str,
+    shapes: bool,
+) -> serde_json::Value {
     use rand::seq::SliceRandom;
     use rand::Rng;
     const WORDS: &[&str] = &[
@@ -865,7 +874,7 @@ fn random_record(rng: &mut rand::rngs::StdRng, id: &str, shapes: bool) -> serde_
     body
 }
 
-fn random_query(rng: &mut rand::rngs::StdRng) -> String {
+pub(super) fn random_query(rng: &mut rand::rngs::StdRng) -> String {
     use rand::seq::SliceRandom;
     use rand::Rng;
     const WORDS: &[&str] = &[
@@ -920,9 +929,7 @@ fn random_query(rng: &mut rand::rngs::StdRng) -> String {
 /// values) and random queries, formulas and matching sets.
 #[tokio::test]
 async fn fast_keys_match_the_complete_ranker_on_random_corpora() {
-    use super::{
-        FastRankingComputer, GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode,
-    };
+    use super::{GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode};
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
@@ -979,7 +986,9 @@ async fn fast_keys_match_the_complete_ranker_on_random_corpora() {
         }
         writer.commit().unwrap();
         drop(writer);
-        index.reader().reload().unwrap();
+        index.reload().unwrap().build();
+        // Random formulas rank under settings the index never saved.
+        index.build_static_ranks_for_test(&["price", "tie"]);
         let searcher = index.reader().searcher();
         assert!(
             searcher.segment_readers().len() > 1,
@@ -1109,7 +1118,7 @@ async fn fast_keys_match_the_complete_ranker_on_random_corpora() {
                     .into_iter()
                     .map(|d| d.document.id)
                     .collect();
-                let Some(fast) = FastRankingComputer::prepare(
+                let Some(fast) = prepare_fast(
                     Arc::clone(&plan),
                     &searcher,
                     &index.converter(),
@@ -1194,7 +1203,7 @@ async fn cold_ranking_without_custom_fields_decodes_only_the_returned_window() {
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 3);
     let before = index.converter().decoded_document_count();
     let result = manager
@@ -1234,7 +1243,7 @@ fn reference_and_fast(
     query: &dyn tantivy::query::Query,
     window: usize,
 ) -> (Vec<String>, Option<Vec<String>>) {
-    use super::{FastRankingComputer, GlobalRankingCollector, RankingCollectionMode};
+    use super::{GlobalRankingCollector, RankingCollectionMode};
     let searcher = index.reader().searcher();
     let expected = searcher
         .search(
@@ -1256,8 +1265,7 @@ fn reference_and_fast(
         .map(|d| d.document.id)
         .collect();
     let Some(fast) =
-        FastRankingComputer::prepare(plan, &searcher, &index.converter(), &index.inner().schema())
-            .unwrap()
+        prepare_fast(plan, &searcher, &index.converter(), &index.inner().schema()).unwrap()
     else {
         return (expected, None);
     };
@@ -1355,7 +1363,7 @@ async fn multiword_queries_keep_fast_keys_past_the_whole_dictionary_bound() {
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let searcher = index.reader().searcher();
     assert!(searcher.segment_readers().len() > 1);
     let values: usize = searcher
@@ -1494,7 +1502,7 @@ async fn batched_ranking_matches_the_complete_ranker_across_batch_edges() {
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let segments = index.reader().searcher().segment_readers().len();
     assert_eq!(segments, 2);
     let converter = index.converter();
@@ -1600,7 +1608,7 @@ async fn ranking_cache_keeps_no_columns_for_segments_the_reader_dropped() {
             live.len()
         );
     };
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 3);
     assert_eq!(search().total, 300);
     // Every record of the second segment is deleted: no new segment appears.
@@ -1611,14 +1619,14 @@ async fn ranking_cache_keeps_no_columns_for_segments_the_reader_dropped() {
         ));
     }
     writer.commit().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 2);
     assert_eq!(search().total, 200);
     assert_only_live("after deleting a whole segment");
     let ids = index.inner().searchable_segment_ids().unwrap();
     writer.merge(&ids).wait().unwrap();
     writer.commit().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 1);
     assert_eq!(search().total, 200);
     assert_only_live("after a merge");
@@ -1661,7 +1669,7 @@ async fn long_ids_sharing_a_prefix_keep_bytewise_order() {
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let result = manager
         .search_with_options(
             "ranked",
@@ -1683,4 +1691,39 @@ async fn long_ids_sharing_a_prefix_keep_bytewise_order() {
             .collect::<Vec<_>>(),
         ids
     );
+    // That order must come from the fast keys' `_id` ordinals, not from the
+    // exact collector's decoded strings.
+    let paths: Vec<String> = vec!["title".into()];
+    let plan = std::sync::Arc::new(
+        super::GlobalRankingPlan::basic("anchor", &paths, Some(&settings))
+            .with_column_cache(std::sync::Arc::clone(&index.ranking_columns)),
+    );
+    let (expected, fast) =
+        reference_and_fast(&index, plan, text_query(&index, &["anchor"]).as_ref(), 10);
+    assert_eq!(expected, ids);
+    assert_eq!(
+        fast.as_deref(),
+        Some(ids.as_slice()),
+        "long shared-prefix ids must take the fast path and keep byte order"
+    );
+}
+
+/// `FastRankingComputer::prepare` behind the plan-only checks of
+/// `ranking_route`, as the executor applies them.
+fn prepare_fast(
+    plan: std::sync::Arc<super::GlobalRankingPlan>,
+    searcher: &tantivy::Searcher,
+    converter: &std::sync::Arc<crate::index::document::DocumentConverter>,
+    schema: &tantivy::schema::Schema,
+) -> tantivy::Result<Option<super::FastRankingComputer>> {
+    let request = super::RouteRequest {
+        window: 1,
+        facets: false,
+        all_matches: false,
+        grouped: false,
+    };
+    if let super::Route::Collector(_) = super::ranking_route(&plan, request) {
+        return Ok(None);
+    }
+    Ok(super::FastRankingComputer::prepare(plan, searcher, converter, schema)?.ok())
 }

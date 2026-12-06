@@ -176,3 +176,19 @@ async fn ha_rows_recovery_vector_save_failure_cannot_advance_committed() {
     assert_eq!(vectors.read().unwrap().len(), 2);
     manager.graceful_shutdown().await;
 }
+
+/// Test 7: the HA rows writer stamps each record it recovers.
+#[tokio::test]
+#[serial_test::serial]
+async fn ha_rows_recovery_stamps_every_recovered_record() {
+    let _env = Credentials::local();
+    let root = crash_image(vec![
+        json!({"objectID":"tail-a","title":"lamp"}),
+        json!({"objectID":"tail-b","title":"red lamp"}),
+    ])
+    .await;
+    let manager = recovery_manager(root.path()).await;
+    super::tag_writer_tests::assert_fully_stamped(&manager, "docs", "HA rows recovery");
+    assert!(manager.get_document("docs", "tail-b").unwrap().is_some());
+    manager.graceful_shutdown().await;
+}

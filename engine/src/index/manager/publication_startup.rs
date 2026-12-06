@@ -136,11 +136,14 @@ impl IndexManager {
         targets.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         let mut reports = Vec::new();
         for target in targets {
+            // A purge marker alone is a repair candidate: a delete that kept
+            // it (or stopped before clearing it) is finished here.
             if !legacy.contains(target.as_str())
                 && !super::publication::publication_target_has_repair_candidate(
                     &self.base_path,
                     &target,
                 )?
+                && !super::publication::analytics_purge_is_pending(&self.base_path, &target)?
             {
                 continue;
             }

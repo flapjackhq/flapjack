@@ -15,4 +15,5 @@ mod test_perf;
 mod test_query;
 mod test_ranking;
 mod test_rules;
+mod test_short_words;
 mod test_tokenizer;

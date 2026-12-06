@@ -305,13 +305,46 @@ fn bounded_aggregate_concurrency_across_simultaneous_requests() {
     wait_for_pool_quiescence(&pool);
     pool.reset_counters();
 
+    // Hold each first query after the production admission decision. The
+    // parent observes all sixteen callers together, including the fourteen
+    // fallback searches, before releasing any collector work.
+    #[derive(Debug, Clone)]
+    struct AdmissionWitness {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl tantivy::query::Query for AdmissionWitness {
+        fn weight(
+            &self,
+            scoring: tantivy::query::EnableScoring<'_>,
+        ) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
+            self.entered.send(()).expect("admission observer");
+            let (lock, ready) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = ready.wait(released).unwrap();
+            }
+            tantivy::query::Query::weight(&tantivy::query::AllQuery, scoring)
+        }
+    }
+    let (entered, arrivals) = std::sync::mpsc::channel();
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let start = Arc::new(Barrier::new(WORKERS));
-    std::thread::scope(|scope| {
+    let held = std::thread::scope(|scope| {
         for worker in 0..WORKERS {
             let start = Arc::clone(&start);
             let fixture = &fixture;
+            let witness = AdmissionWitness {
+                entered: entered.clone(),
+                release: Arc::clone(&release),
+            };
             scope.spawn(move || {
                 start.wait();
+                let count = fixture
+                    .executor("")
+                    .search_bounded(fixture.searcher(), &witness, &tantivy::collector::Count)
+                    .unwrap();
+                assert_eq!(count as u64, fixture.searcher().num_docs());
                 for spec in TEXT_SPECS
                     .iter()
                     .cycle()
@@ -330,14 +363,36 @@ fn bounded_aggregate_concurrency_across_simultaneous_requests() {
                 }
             });
         }
+        drop(entered);
+        let observed = (0..WORKERS).try_for_each(|_| {
+            arrivals
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .map(|_| ())
+        });
+        let held = pool.counters();
+        // Release before asserting, so an admission failure cannot strand the
+        // scoped workers and hide its diagnostic behind a test-runner timeout.
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        (observed, held)
     });
+    held.0
+        .expect("all sixteen requests must reach query evaluation");
+    assert_eq!(
+        held.1.in_flight, TEST_THREAD_COUNT,
+        "two real queries admitted; the other fourteen use fallback"
+    );
+    assert_eq!(
+        held.1.multithread_executions, TEST_THREAD_COUNT,
+        "only the bounded budget may enter before release"
+    );
 
     let counters = wait_for_pool_quiescence(&pool);
     assert_eq!(counters.budget, TEST_THREAD_COUNT);
     assert_eq!(counters.in_flight, 0);
     assert!(
-        counters.multithread_executions >= WORKERS,
-        "too few requests reached the bounded executor: {:?}",
+        counters.multithread_executions >= TEST_THREAD_COUNT,
+        "held real queries never reached the bounded executor: {:?}",
         counters
     );
     assert_eq!(

@@ -24,6 +24,7 @@ mod ha_publication;
 pub(crate) mod ha_replace;
 #[cfg(feature = "s3-snapshots")]
 pub(crate) mod ha_rows;
+pub mod timing;
 #[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
 mod vector_compensation_tests;
 use facet_rebuild::rebuild_facets;
@@ -44,6 +45,8 @@ pub(crate) use compensation::{
 pub(crate) use compensation::{
     fail_next_compensation_for_test, set_compensation_before_oplog_retraction_hook_for_test,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use facet_rebuild::facet_rebuild_rewritten_records_for_test;
 #[cfg(test)]
 pub(crate) use finalization::fail_finalization_sequence_for_test;
 #[cfg(any(test, feature = "fault-injection"))]
@@ -388,6 +391,7 @@ impl Drop for WritePhaseTimer {
 }
 
 pub(super) fn observe_write_queue_phase(phase: &str, started_at: Instant) {
+    timing::observe(phase, started_at.elapsed());
     WRITE_QUEUE_PHASE_SECONDS
         .with_label_values(&[phase])
         .observe(started_at.elapsed().as_secs_f64());
@@ -779,6 +783,7 @@ pub(crate) struct WriteQueueContext {
     pub tenant_id: String,
     pub index: Arc<crate::index::Index>,
     pub tasks: Arc<dashmap::DashMap<String, TaskInfo>>,
+    pub task_retention: Arc<crate::index::manager::task_retention::TaskRetention>,
     pub base_path: std::path::PathBuf,
     pub oplog: Option<Arc<crate::index::oplog::OpLog>>,
     pub admission_store: Arc<WriteAdmissionStore>,
@@ -1209,10 +1214,15 @@ pub(crate) fn create_write_queue(
             .unwrap_or_default()
     };
     let replay_records = reconcile_records(ctx.admission_store.as_ref(), &applied_task_ids)?;
+    // Re-driven tasks are listed like any admitted task, so they count against
+    // the index's cap and are evicted once finished.
     for record in &replay_records {
-        let task = record.task_info();
-        ctx.tasks.insert(task.id.clone(), task.clone());
-        ctx.tasks.insert(task.numeric_id.to_string(), task);
+        ctx.task_retention.insert(
+            &ctx.tasks,
+            &ctx.tenant_id,
+            record.task_info(),
+            crate::index::manager::MAX_TASKS_PER_TENANT,
+        );
     }
     run_replay_startup(&ctx, replay_records, &cancellation)?;
 
@@ -1437,28 +1447,40 @@ fn apply_usize_merge_policy_override(
     }
 }
 
-/// Try to acquire a writer slot, retrying on contention for up to 30 seconds.
-///
-/// Returns an error if the slot cannot be acquired within the deadline so the
-/// queue can surface the failure instead of hanging indefinitely.
 async fn acquire_writer_for_queue(
     index: &Arc<crate::index::Index>,
     tenant_id: &str,
     writer_buffer_size: usize,
 ) -> crate::error::Result<crate::index::ManagedIndexWriter> {
+    let writer = wait_for_writer_slot(index.memory_budget(), tenant_id, || {
+        index.writer_with_size(writer_buffer_size)
+    })?;
+    observe_write_queue_writer_opened(tenant_id);
+    Ok(writer)
+}
+
+/// Retry `acquire` while the budget is full, for up to the writer-acquire
+/// timeout (30 seconds by default). The registered waiter asks idle queue
+/// writers to yield their slots. Blocks the calling thread.
+///
+/// Queue writers and the manager's clear take slots here. Returns the typed
+/// contention error once the deadline passes so callers surface the failure
+/// instead of hanging indefinitely.
+pub(crate) fn wait_for_writer_slot<T>(
+    budget: &crate::index::memory::MemoryBudget,
+    tenant_id: &str,
+    mut acquire: impl FnMut() -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
     const RETRY_INTERVAL: Duration = Duration::from_millis(5);
     let acquire_timeout = writer_acquire_timeout();
     let deadline = Instant::now() + acquire_timeout;
     let mut retries = 0usize;
     let mut writer_waiter = None;
     loop {
-        match index.writer_with_size(writer_buffer_size) {
-            Ok(writer) => {
-                observe_write_queue_writer_opened(tenant_id);
-                return Ok(writer);
-            }
+        match acquire() {
+            Ok(acquired) => return Ok(acquired),
             Err(crate::error::FlapjackError::TooManyConcurrentWrites { current, max }) => {
-                writer_waiter.get_or_insert_with(|| index.memory_budget().register_writer_waiter());
+                writer_waiter.get_or_insert_with(|| budget.register_writer_waiter());
                 retries += 1;
                 if Instant::now() >= deadline {
                     tracing::error!(
@@ -1507,6 +1529,23 @@ async fn flush_pending_batch(
     pending: &mut Vec<WriteOp>,
     cancellation: &WriteQueueCancellation,
 ) -> crate::error::Result<()> {
+    timing::BATCH_TIMING
+        .scope(
+            std::cell::Cell::new(timing::WriteTiming {
+                batch_started_at: Some(Instant::now()),
+                ..Default::default()
+            }),
+            flush_pending_batch_inner(ctx, writer, pending, cancellation),
+        )
+        .await
+}
+
+async fn flush_pending_batch_inner(
+    ctx: &WriteQueueContext,
+    writer: &mut Option<crate::index::ManagedIndexWriter>,
+    pending: &mut Vec<WriteOp>,
+    cancellation: &WriteQueueCancellation,
+) -> crate::error::Result<()> {
     let phase_start = Instant::now();
     if pending.is_empty() {
         observe_write_queue_phase(PHASE_FLUSH_PENDING_BATCH, phase_start);
@@ -1529,7 +1568,7 @@ async fn flush_pending_batch(
     };
     let result = match result {
         Ok(()) => {
-            backpressure::sample_after_worker_event(ctx);
+            backpressure::sample_after_worker_event(ctx, writer.as_ref());
             // A successful commit is a safe yield boundary: Tantivy has accepted
             // the batch, and merge quiescence preserves its background merge owner
             // before a real waiter receives the global writer permit.
@@ -1847,6 +1886,55 @@ async fn next_write_queue_event(
     }
 }
 
+/// Run a `Compact` op: commit the pending batch, then force-merge with the
+/// worker's writer.
+async fn handle_compact_op(
+    ctx: &WriteQueueContext,
+    writer: &mut Option<crate::index::ManagedIndexWriter>,
+    pending: &mut Vec<WriteOp>,
+    op: &WriteOp,
+    cancellation: &WriteQueueCancellation,
+) -> crate::error::Result<bool> {
+    flush_pending_batch(ctx, writer, pending, cancellation).await?;
+    // Compact reuses the tenant worker writer so background merge
+    // ownership stays single-source instead of racing a second writer.
+    let compacted = {
+        let writer = writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await?;
+        finalization::compact_segments(&ctx.index, &ctx.tasks, &op.task_id, writer, &ctx.tenant_id)
+    };
+    if let Err(error) = compacted {
+        // The batch before it is committed and a compaction changes no
+        // records, so a failed one (its task already marked failed) need
+        // not stop the queue: close the writer as a failed commit does
+        // and carry on. A held HA writer is closed by its outer worker.
+        #[cfg(feature = "s3-snapshots")]
+        if held_ha_writer_context(ctx).is_some() {
+            return Err(error);
+        }
+        tracing::error!(
+            "[WQ {}] compaction task {} failed: {}",
+            ctx.tenant_id,
+            op.task_id,
+            error
+        );
+        if let Err(close_error) = writer_lifecycle::close_writer_after_commit_failure(ctx, writer) {
+            tracing::error!(
+                "[WQ {}] failed to quiesce writer after compaction error: {}",
+                ctx.tenant_id,
+                close_error
+            );
+        }
+        ctx.admission_store.remove_task(&op.task_id)?;
+        return Ok(true);
+    }
+    if let Err(error) = ctx.admission_store.remove_task(&op.task_id) {
+        finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
+        return Err(error);
+    }
+    finalization::mark_compact_task_succeeded(&ctx.tasks, &op.task_id);
+    Ok(true)
+}
+
 /// Route an incoming `WriteOp`: flush the pending batch and run compaction
 /// immediately for `Compact` ops; otherwise buffer the op and flush when the
 /// batch threshold (resolved from `FLAPJACK_WRITE_QUEUE_BATCH_SIZE`) is reached.
@@ -1903,17 +1991,7 @@ async fn handle_received_write_op(
     );
 
     if is_compact {
-        flush_pending_batch(ctx, writer, pending, cancellation).await?;
-        let writer = writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await?;
-        // Compact reuses the tenant worker writer so background merge
-        // ownership stays single-source instead of racing a second writer.
-        finalization::compact_segments(&ctx.index, &ctx.tasks, &op.task_id, writer, tenant_id)?;
-        if let Err(error) = ctx.admission_store.remove_task(&op.task_id) {
-            finalization::mark_tasks_failed(&ctx.tasks, std::slice::from_ref(&op.task_id), &error);
-            return Err(error);
-        }
-        finalization::mark_compact_task_succeeded(&ctx.tasks, &op.task_id);
-        return Ok(true);
+        return handle_compact_op(ctx, writer, pending, &op, cancellation).await;
     }
 
     pending.push(op);
@@ -1953,7 +2031,7 @@ async fn handle_write_queue_timeout(
         // contended yield waits for Tantivy merges before releasing the writer.
         writer_lifecycle::yield_writer_to_waiter_after_merge_quiescence(ctx, writer, cancellation)?;
         writer_lifecycle::close_idle_writer_after_timeout(ctx, writer, *writer_idle_since)?;
-        backpressure::sample_after_worker_event(ctx);
+        backpressure::sample_after_worker_event(ctx, writer.as_ref());
         if writer.is_none() {
             *writer_idle_since = None;
         }
@@ -2305,12 +2383,14 @@ fn publish_committed_batch(
         finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
         return Err(error);
     }
+    let publication_started = Instant::now();
     if let Err(error) = finalization::finalize_committed_batch(
         context,
         finalization_permit,
         prepared_ops,
         build_secs,
     ) {
+        timing::record_publication(publication_started);
         if !finalization::ha_vector_save_failure(&error) {
             finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
         }
@@ -2321,14 +2401,20 @@ fn publish_committed_batch(
             .iter()
             .map(|prepared| prepared.task_id.as_str()),
     ) {
+        timing::record_publication(publication_started);
         finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
         return Err(error);
     }
     finalization::forget_finalized_tasks(context.base_path, context.tenant_id, prepared_ops);
-    for prepared in prepared_ops {
-        record_delete_term_observation(context.tasks, prepared);
-        finalization::mark_task_succeeded(context.tasks, prepared);
-    }
+    timing::record_publication(publication_started);
+    let logs: Vec<_> = prepared_ops
+        .iter()
+        .filter_map(|prepared| {
+            record_delete_term_observation(context.tasks, prepared);
+            finalization::mark_task_succeeded(context.tasks, prepared)
+        })
+        .collect();
+    drop(logs);
     Ok(())
 }
 
@@ -2407,6 +2493,8 @@ async fn stage_write_op_for_commit(
     let numeric_id = mark_task_processing(context.tasks, &op.task_id);
     let id_field = context.index.inner().schema().get_field("_id").unwrap();
     let mut prepared = PreparedWriteOperation::new(op.task_id, numeric_id);
+    #[cfg(feature = "s3-snapshots")]
+    let source_rows = source_numbered_rows(&op.actions);
     {
         let mut preparation_context = WritePreparationContext {
             index: context.index,
@@ -2418,6 +2506,8 @@ async fn stage_write_op_for_commit(
         };
         prepare_write_actions(&mut preparation_context, &mut prepared, op.actions)?;
     }
+    #[cfg(feature = "s3-snapshots")]
+    refuse_rejected_source_rows(context, &prepared, &source_rows)?;
     #[cfg(feature = "vector-search")]
     vectors::process_vectors_for_write_op(context, &mut prepared).await?;
     #[cfg(all(feature = "s3-snapshots", feature = "fault-injection"))]
@@ -2463,6 +2553,68 @@ async fn stage_write_op_for_commit(
         finalization::FinalizationFaultPoint::AfterOplogAppendBeforeTantivyCommit,
     )?;
     Ok(prepared)
+}
+
+/// (objectID, source sequence) of each row replayed from this index's HA log:
+/// another node numbered it, so it carries its HA task frame. A peer write
+/// (`/internal/replicate`) also carries an origin but no frame; it is a fresh
+/// write, and its records are rejected one by one like any client record.
+#[cfg(feature = "s3-snapshots")]
+fn source_numbered_rows(actions: &[WriteAction]) -> Vec<(String, Option<u64>)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            WriteAction::UpsertWithOrigin { doc, origin } if origin.ha_task.is_some() => {
+                Some((doc.id.clone(), origin.origin_seq))
+            }
+            WriteAction::DeleteWithOrigin { object_id, origin } if origin.ha_task.is_some() => {
+                Some((object_id.clone(), origin.origin_seq))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An HA node replaying rows another node numbered cannot drop one of them:
+/// committing the rest would leave this copy without that row while its
+/// cursor moves past it, and a restart would carry on from there. As the
+/// pipeline does, hold this index (it then refuses promotion and reports
+/// needs_rebuild) and fail the whole operation, so the failed-batch path
+/// commits none of it and retracts its admission. A restart replays the same
+/// rows and holds again; the row is never skipped.
+#[cfg(feature = "s3-snapshots")]
+fn refuse_rejected_source_rows(
+    context: &WriteFinalizationContext<'_>,
+    prepared: &PreparedWriteOperation,
+    source_rows: &[(String, Option<u64>)],
+) -> crate::error::Result<()> {
+    if source_rows.is_empty() || prepared.rejected.is_empty() {
+        return Ok(());
+    }
+    let Some(ha_context) = context.oplog.and_then(|log| log.ha_index_context()) else {
+        return Ok(());
+    };
+    let rejected = &prepared.rejected[0];
+    let source_seq = source_rows
+        .iter()
+        .find(|(object_id, _)| *object_id == rejected.doc_id)
+        .and_then(|(_, seq)| *seq);
+    tracing::error!(
+        tenant_id = context.tenant_id,
+        source_seq,
+        object_id = %rejected.doc_id,
+        reason = %rejected.message,
+        "HA index held: a row numbered by another node cannot be applied here"
+    );
+    let error = crate::FlapjackError::InvalidDocument(format!(
+        "HA index {} cannot apply source row {} (record {}): {}",
+        context.tenant_id,
+        source_seq.map_or_else(|| "unknown".to_string(), |seq| seq.to_string()),
+        rejected.doc_id,
+        rejected.message
+    ));
+    ha_context.fail_pipeline(&error);
+    Err(error)
 }
 
 fn mark_task_processing(tasks: &Arc<dashmap::DashMap<String, TaskInfo>>, task_id: &str) -> String {
@@ -2573,8 +2725,8 @@ fn prepare_delete_action(
 }
 
 /// Validate a document (size limit, vector schema, Tantivy conversion), strip
-/// `_vectors`, delete the existing term on upsert, and push to the prepared
-/// batch or reject list.
+/// `_vectors`, and push it to the reject list, or to the prepared batch after
+/// staging the delete of its earlier version on upsert.
 fn prepare_document_write(
     preparation_context: &mut WritePreparationContext<'_>,
     prepared: &mut PreparedWriteOperation,
@@ -2611,18 +2763,6 @@ fn prepare_document_write(
         return;
     }
 
-    if document_write_mode.deletes_existing() {
-        let phase_start = Instant::now();
-        preparation_context
-            .writer
-            .delete_term(tantivy::Term::from_field_text(
-                preparation_context.id_field,
-                &doc.id,
-            ));
-        prepared.document_write_delete_term_count += 1;
-        observe_write_queue_phase(PHASE_DELETE_STAGING, phase_start);
-    }
-
     let conversion_start = Instant::now();
     let conversion_result = preparation_context
         .index
@@ -2632,6 +2772,21 @@ fn prepare_document_write(
 
     match conversion_result {
         Ok(tantivy_doc) => {
+            // The earlier version is deleted only once the new one converted.
+            // A record rejected at conversion stages nothing, so the commit of
+            // the rest of its batch keeps the earlier version. The add is
+            // staged after every delete of the operation, so ordering holds.
+            if document_write_mode.deletes_existing() {
+                let phase_start = Instant::now();
+                preparation_context
+                    .writer
+                    .delete_term(tantivy::Term::from_field_text(
+                        preparation_context.id_field,
+                        &doc.id,
+                    ));
+                prepared.document_write_delete_term_count += 1;
+                observe_write_queue_phase(PHASE_DELETE_STAGING, phase_start);
+            }
             if let Some(operation) = oplog_operation(
                 "upsert",
                 serde_json::json!({"objectID": doc.id.clone(), "body": doc_json.clone()}),

@@ -67,7 +67,7 @@ pub(super) struct SearchParamsInput<'a> {
     pub(super) sum_or_filters_scores: bool,
     pub(super) exact_on_single_word_query_override: Option<&'a str>,
     pub(super) disable_exact_on_attributes_override: Option<&'a [String]>,
-    pub(super) configured_facet_set: Option<&'a std::collections::HashSet<String>>,
+    pub(super) configured_settings: Option<&'a crate::index::settings::IndexSettings>,
     pub(super) rule_effects: Option<&'a RuleEffects>,
     pub(super) hits_per_page_cap: Option<usize>,
 }
@@ -93,7 +93,7 @@ pub(super) fn build_effective_search_params(
     let sum_or_filters_scores = input.sum_or_filters_scores;
     let exact_on_single_word_query_override = input.exact_on_single_word_query_override;
     let disable_exact_on_attributes_override = input.disable_exact_on_attributes_override;
-    let configured_facet_set = input.configured_facet_set;
+    let configured_settings = input.configured_settings;
     let rule_effects = input.rule_effects;
     let hits_per_page_cap = input.hits_per_page_cap;
     let request_page = request_offset.checked_div(request_limit).unwrap_or(0);
@@ -141,7 +141,7 @@ pub(super) fn build_effective_search_params(
                     .next()
                     .unwrap_or("")
                     .to_string();
-                if !configured_facet_set.is_some_and(|facets| facets.contains(&facet_attr)) {
+                if !configured_settings.is_some_and(|settings| settings.facet_covers(&facet_attr)) {
                     continue;
                 }
                 let parsed = crate::filter_parser::parse_filter(&gff.expression).map_err(|e| {
@@ -176,7 +176,7 @@ pub(super) fn build_effective_search_params(
 
         // Wire generated optional facet filters from automaticOptionalFacetFilters
         for (facet, value, score) in &effects.generated_optional_facet_filters {
-            if !configured_facet_set.is_some_and(|facets| facets.contains(facet)) {
+            if !configured_settings.is_some_and(|settings| settings.facet_covers(facet)) {
                 continue;
             }
             optional_filter_specs.push(vec![(facet.clone(), value.clone(), *score as f32)]);

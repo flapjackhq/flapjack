@@ -61,6 +61,22 @@ fn route_policy_distinguishes_safe_post_reads_from_mutations() {
 }
 
 #[test]
+fn post_metadata_reads_keep_their_existing_acl() {
+    for (path, acl) in [
+        ("/1/indexes/products/synonyms/search", "editSettings"),
+        ("/1/indexes/products/rules/search", "editSettings"),
+        ("/1/keys/generateSecuredApiKey", "admin"),
+    ] {
+        assert_required_acl(Method::POST, path, acl);
+        assert_route_effect(Method::POST, path, RouteEffect::Read);
+        for method in [Method::PUT, Method::DELETE] {
+            assert_required_acl(method.clone(), path, acl);
+            assert_route_effect(method, path, RouteEffect::Mutation);
+        }
+    }
+}
+
+#[test]
 fn release_fence_controls_are_the_only_control_bypass() {
     for path in [
         "/internal/release-write-fence/status",

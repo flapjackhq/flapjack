@@ -61,6 +61,8 @@ impl IndexManager {
         // they must pass through the same retention owner as queued writes.
         self.task_retention
             .insert(&self.tasks, index_name, task.clone(), MAX_TASKS_PER_TENANT);
+        // A move or copy answering for an absent name lists its task there.
+        self.retire_tasks_of_absent_index(index_name);
         task
     }
 }

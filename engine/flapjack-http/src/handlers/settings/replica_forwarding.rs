@@ -41,7 +41,7 @@ pub(super) async fn forward_settings_to_replicas(
         replica_settings.primary = preserved_primary;
         replica_settings.replicas = preserved_replicas;
 
-        if super::document_indexing_settings_changed(&previous, &replica_settings)
+        if replica_settings.requires_record_rewrite_from(&previous)
             && settings_path
                 .parent()
                 .is_some_and(|dir| dir.join("meta.json").exists())

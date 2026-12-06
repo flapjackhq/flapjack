@@ -62,9 +62,30 @@ def queries():
     }
 
 
+def valid_timing(sample):
+    return all(type(sample[key]) in (int, float) and math.isfinite(sample[key])
+               and (sample[key] > 0 if key == 'wall_ms' else sample[key] >= 0)
+               for key in ('wall_ms', 'processing_ms'))
+
+
+# Words every product's description holds; numbers that name one product.
+EVERY_RECORD_WORDS = ('comfortable light reading corner product hand finished shade adjustable '
+                      'solid base surface complements warm natural interiors designed everyday '
+                      'living room bedroom quiet workspace durable lamp combines careful '
+                      'engineering simple controls').split()
+
+
+def tag_queries():
+    """One-word rows for the posting-list tag route (`--tag-rows`)."""
+    def q(text): return {'query': text, 'hitsPerPage': 20}
+    return {
+        'every-record-word': [q(word) for word in EVERY_RECORD_WORDS],
+        'rare-word': [q(str(1000 + 7 * k)) for k in range(30)],
+    }
+
+
 def summarize(samples):
-    if len(samples) != 30 or any(not math.isfinite(r['wall_ms']) or r['wall_ms'] <= 0
-                                 or not math.isfinite(r['processing_ms']) or r['processing_ms'] < 0 for r in samples):
+    if len(samples) != 30 or any(not valid_timing(r) for r in samples):
         raise ValueError('expected thirty complete, positive wall-time measurements')
     result = {}
     for field, key in [('wall_ms', 'wall'), ('processing_ms', 'processing')]:
@@ -74,17 +95,46 @@ def summarize(samples):
     return result
 
 
-def violations(table):
-    errors = []
+class MeasurementFailure(RuntimeError):
+    def __init__(self, raw, kind, size, sample, body, elapsed_ms, error):
+        self.raw = raw
+        self.detail = dict(kind=kind, size=size, sample=sample, request=body,
+                           elapsed_ms=elapsed_ms, error_type=type(error).__name__, error=str(error)[:1000])
+        # The public API helper reports non-200 answers as (path, status, bytes).
+        if error.args and isinstance(error.args[0], tuple) and len(error.args[0]) == 3:
+            path, status, data = error.args[0]
+            if type(status) is int and isinstance(data, bytes):
+                prefix = data[:200].decode('utf-8', errors='replace')
+                self.detail.update(http_status=status, body_prefix=prefix, error=f'{path}: HTTP {status}: {prefix}')
+        super().__init__(f'{kind} {size} sample {sample}: query {body["query"]!r} failed ({type(error).__name__}): {self.detail["error"]}')
+
+
+def measurement_table(raw):
+    return {kind: {size: summarize(rows) if len(rows) == 30 else {
+        'measured': False, 'samples': len(rows), 'wall_median_ms': None,
+        'wall_p95_ms': None, 'processing_median_ms': None, 'processing_p95_ms': None,
+    } for size, rows in sizes.items()} for kind, sizes in raw.items()}
+
+
+def row_failures(table):
+    result = {}
     for kind, sizes in table.items():
         pairs = [('SMALL', 'LARGE')] + ([('LARGE', 'NIGHTLY')] if 'NIGHTLY' in sizes else [])
         for before, after in pairs:
             previous, current = sizes[before], sizes[after]
-            if current['wall_median_ms'] > 3 * previous['wall_median_ms']:
-                errors.append(f'{kind} {after} median > 3x {before}')
-            if current['wall_p95_ms'] > 100:
-                errors.append(f'{kind} {after} p95 > 100 ms')
-    return errors
+            errors = []
+            if previous.get('measured') is False or current.get('measured') is False:
+                errors.append('unmeasured: comparison requires thirty samples per size')
+            elif current['wall_median_ms'] > 3 * previous['wall_median_ms']:
+                errors.append('growth')
+            if current.get('measured') is not False and current['wall_p95_ms'] > 100:
+                errors.append('tail')
+            result[kind+'@'+{'LARGE':'64MB','NIGHTLY':'3GB'}[after]] = errors
+    return result
+
+
+def violations(table):
+    return [kind+': '+error for kind, errors in row_failures(table).items() for error in errors]
 
 
 def published(engine, index, result):
@@ -122,10 +172,13 @@ def seed(engine, index, target_bytes):
     return result
 
 
-def measure(engine, sizes):
-    raw = {kind: {size: [] for size in sizes} for kind in queries()}
+def measure(engine, sizes, kinds=None, concurrency=1):
+    kinds = kinds or queries()
+    raw = {kind: {size: [] for size in sizes} for kind in kinds}
+    if concurrency > 1:
+        return measure_at_once(engine, sizes, kinds, concurrency, raw)
     # Interleave sizes and rotate which goes first: no cold-large/warm-small bias.
-    for kind, requests in queries().items():
+    for kind, requests in kinds.items():
         print(f'Measuring {kind}: 30 distinct requests per size', flush=True)
         for n, body in enumerate(requests):
             order = list(sizes)
@@ -134,13 +187,34 @@ def measure(engine, sizes):
                 began = time.perf_counter_ns()
                 try:
                     response = api(engine.base, f'/1/indexes/search_speed_{size.lower()}/query', 'POST', body)
+                    wall = (time.perf_counter_ns() - began) / 1e6
+                    if kind not in ('prefix-1', 'prefix-2', 'typo') and response['nbHits'] == 0:
+                        raise AssertionError(f'{kind}: seeded query unexpectedly matched nothing: {body}')
+                    sample = {'wall_ms': wall, 'processing_ms': response['processingTimeMS'],
+                              'hits': response['nbHits'], 'request': body}
+                    if not valid_timing(sample):
+                        raise ValueError('expected a positive finite wall time and non-negative finite engine time')
+                    raw[kind][size].append(sample)
                 except Exception as error:
-                    raise RuntimeError(f'{kind} {size} sample {n}: query {body["query"]!r} failed') from error
-                wall = (time.perf_counter_ns() - began) / 1e6
-                if kind not in ('prefix-1', 'prefix-2', 'typo') and response['nbHits'] == 0:
-                    raise AssertionError(f'{kind}: seeded query unexpectedly matched nothing: {body}')
-                raw[kind][size].append({'wall_ms': wall, 'processing_ms': response['processingTimeMS'],
-                                        'hits': response['nbHits'], 'request': body})
+                    raise MeasurementFailure(raw, kind, size, n, body, (time.perf_counter_ns() - began) / 1e6, error) from error
+    return raw
+
+
+def measure_at_once(engine, sizes, kinds, concurrency, raw):
+    """Each kind's thirty requests, `concurrency` in flight at once, per size."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(size, body):
+        began = time.perf_counter_ns()
+        response = api(engine.base, f'/1/indexes/search_speed_{size.lower()}/query', 'POST', body)
+        return {'wall_ms': (time.perf_counter_ns() - began) / 1e6,
+                'processing_ms': response['processingTimeMS'], 'hits': response['nbHits'], 'request': body}
+
+    for kind, requests in kinds.items():
+        print(f'Measuring {kind}: 30 requests, {concurrency} at once, per size', flush=True)
+        for size in sizes:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                raw[kind][size] = list(pool.map(lambda body: one(size, body), requests))
     return raw
 
 
@@ -149,7 +223,7 @@ def render(table):
              '| --- | --- | ---: | ---: | ---: | ---: |']
     for kind, sizes in table.items():
         for size, row in sizes.items():
-            lines.append(f'| {kind} | {size} | ' + ' | '.join(f'{row[key]:.3f}' for key in (
+            lines.append(f'| {kind} | {size} | ' + ' | '.join('unmeasured' if row[key] is None else f'{row[key]:.3f}' for key in (
                 'wall_median_ms', 'wall_p95_ms', 'processing_median_ms', 'processing_p95_ms')) + ' |')
     return '\n'.join(lines)
 
@@ -161,6 +235,8 @@ def main():
     parser.add_argument('--known-red', type=Path, help='enforce the shrinking nightly row list')
     parser.add_argument('--nightly', action='store_true', help='also compare 3 GB against LARGE')
     parser.add_argument('--output', required=True, type=Path, help='small measurements only; fixture data is temporary')
+    parser.add_argument('--tag-rows', action='store_true', help='measure the one-word tag rows instead')
+    parser.add_argument('--concurrency', type=int, default=1, help='requests in flight at once per kind')
     args = parser.parse_args()
     began = time.monotonic()
     binary = args.binary.resolve()
@@ -171,6 +247,7 @@ def main():
     sizes = {'SMALL': 8_000_000, 'LARGE': 64_000_000}
     if args.nightly: sizes['NIGHTLY'] = 3_000_000_000
     args.output.mkdir(parents=True, exist_ok=True)
+    measurement_error = None
     with tempfile.TemporaryDirectory(prefix='flapjack-search-speed-') as tmp:
         engine = Engine(binary, Path(tmp) / 'data', {'FLAPJACK_ENV': 'development', 'AWS_EC2_METADATA_DISABLED': 'true'})
         try:
@@ -178,23 +255,27 @@ def main():
             for size in sizes:
                 tree = Path(tmp) / 'data' / ('search_speed_' + size.lower())
                 fixtures[size]['disk_bytes_before_queries'] = sum(p.stat().st_size for p in tree.rglob('*') if p.is_file())
-            raw = measure(engine, sizes)
+            try:
+                raw = measure(engine, sizes, tag_queries() if args.tag_rows else None, args.concurrency)
+            except MeasurementFailure as error:
+                raw, measurement_error = error.raw, error.detail
+                print(str(error), flush=True)
         finally:
             engine.close()
             (args.output / 'engine.log').write_bytes(Path(engine.log.name).read_bytes())
-    table = {kind: {size: summarize(rows) for size, rows in values.items()} for kind, values in raw.items()}
+    table = measurement_table(raw)
     errors = violations(table)
     result = {'engine': info, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
-              'fixtures': fixtures, 'samples': raw, 'table': table, 'failures': errors,
+              'fixtures': fixtures, 'samples': raw, 'table': table, 'row_failures': row_failures(table), 'failures': errors,
               'seconds': time.monotonic() - began,
               'clock': 'wall includes loopback HTTP; processingTimeMS is also recorded without a quantization floor'}
+    if measurement_error is not None:
+        result['measurement_error'] = measurement_error
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     if args.known_red:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from nightly_verdict import evaluate
-        result['nightly_verdict'] = evaluate('search', {
-            kind: [error for error in errors if error.startswith(kind+' ')] for kind in table
-        }, args.known_red)
+        result['nightly_verdict'] = evaluate('search', result['row_failures'], args.known_red)
         (args.output / 'result.json').write_text(json.dumps(result, indent=2)+'\n')
     report = render(table)
     print(report, flush=True)

@@ -437,3 +437,49 @@ fn production_shutdown_receipt_path_is_outside_customer_data() {
         std::path::Path::new("/var/lib/flapjack/shutdown-inventory.json")
     );
 }
+
+/// A folder abandoned before its index existed beside a healthy index does not
+/// fail the server's own graceful stop: the release inventory skips it, the write
+/// queues drain, and the stop is clean, the condition the updater requires
+/// before it activates a new engine.
+#[allow(clippy::await_holding_lock)] // Process-global env guard must span startup.
+#[tokio::test(flavor = "current_thread")]
+async fn graceful_stop_with_an_abandoned_folder_drains_and_stops_cleanly() {
+    let _env_lock = crate::test_helpers::ENV_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let data_dir = tempfile::tempdir().unwrap();
+    let server_config =
+        crate::server_init::server_bootstrap_tests::server_config_for_data_dir(&data_dir, None);
+    let mut infrastructure = super::initialize_server_infrastructure(
+        &server_config,
+        data_dir.path(),
+        None,
+        server_config.node_config.clone(),
+    )
+    .await
+    .unwrap();
+    let state = crate::server_init::initialize_state(
+        &infrastructure,
+        None,
+        &server_config.data_dir,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    state.manager.create_tenant("alpha").unwrap();
+    state
+        .manager
+        .add_documents_sync(
+            "alpha",
+            vec![flapjack::types::Document::from_json(
+                &serde_json::json!({"objectID": "kept", "title": "kept"}),
+            )
+            .unwrap()],
+        )
+        .await
+        .unwrap();
+    std::fs::create_dir(data_dir.path().join("zeta")).unwrap();
+    let outcome = super::run_graceful_shutdown(&mut infrastructure, &state, 30).await;
+    assert_eq!(outcome, ShutdownWaitOutcome::Drained);
+    require_drained_shutdown(outcome).expect("a drained stop is a clean stop");
+}

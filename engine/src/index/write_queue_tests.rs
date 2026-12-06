@@ -273,7 +273,7 @@ fn setup_gated_write_queue(tmp: &tempfile::TempDir, tenant_id: &str) -> GatedWri
     setup_gated_write_queue_with_index(tmp, tenant_id, index)
 }
 
-fn setup_write_queue_with_index_and_overrides(
+pub(super) fn setup_write_queue_with_index_and_overrides(
     tmp: &tempfile::TempDir,
     tenant_id: &str,
     index: Arc<crate::index::Index>,
@@ -294,6 +294,7 @@ fn setup_write_queue_with_index_and_overrides(
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: tmp.path().to_path_buf(),
         oplog: None,
         admission_store,
@@ -342,6 +343,7 @@ fn setup_write_queue_with_oplog_and_overrides(
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: tmp.path().to_path_buf(),
         oplog: Some(Arc::clone(&oplog)),
         admission_store,
@@ -1606,7 +1608,7 @@ fn searchable_segment_count(index: &crate::index::Index) -> usize {
 }
 
 fn observed_segments(index: &crate::index::Index) -> segment_observation::SegmentObservation {
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     segment_observation::observe_segments(index).unwrap()
 }
 
@@ -3215,7 +3217,7 @@ fn segment_health_reports_live_stale_and_docs_per_segment() {
     ));
     writer.commit().unwrap();
     writer.wait_merging_threads().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
 
     let orphan_segment_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let orphan_path = tenant_path.join(format!("{orphan_segment_id}.store"));
@@ -4157,6 +4159,7 @@ fn newest_replacement_drop_keeps_older_queue_metric_labels_registered() {
     let observation = segment_observation::SegmentObservation {
         live_segment_ids: BTreeSet::from(["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()]),
         live_segment_count: 1,
+        has_merge_candidate: false,
         live_docs: 3,
         per_segment_doc_counts: BTreeMap::from([(
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
@@ -4328,7 +4331,7 @@ async fn test_write_queue_close_flush_commits_once() {
     drop(tx);
     handle.await.unwrap().unwrap();
 
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(
         indexed_document_count(index.as_ref()),
         10,
@@ -4499,7 +4502,7 @@ async fn test_write_queue_amortizes_commits_under_fast_push() {
     drop(tx);
     handle.await.unwrap().unwrap();
 
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(
         indexed_document_count(index.as_ref()),
         FAST_PUSH_OPS,
@@ -5103,6 +5106,7 @@ fn startup_replay_closes_measured_writer_lifecycle() {
         tenant_id: tenant_id.clone(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: tmp.path().to_path_buf(),
         oplog: None,
         admission_store,
@@ -5199,6 +5203,7 @@ async fn test_create_write_queue_with_vector_indices() {
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: tmp.path().to_path_buf(),
         oplog: None,
         admission_store,

@@ -443,7 +443,11 @@ impl IndexManager {
         }
 
         writer.commit()?;
-        context.index.reader().reload()?;
+        // Return the shared writer slot before the vector load and save below.
+        drop(writer);
+        // Replay runs under its caller's load lock; the caller builds after
+        // releasing it (`get_or_load` on a separate thread).
+        drop(context.index.reload()?);
         context.index.invalidate_searchable_paths_cache();
 
         #[cfg(feature = "vector-search")]
@@ -736,8 +740,8 @@ impl IndexManager {
         ))
     }
 
-    /// Rebuild the in-memory VectorIndex by replaying all oplog entries (upsert, delete,
-    /// clear). Persists the rebuilt index to disk only if any vectors were modified.
+    /// Apply replayed oplog entries (upsert, delete, clear) on top of the persisted
+    /// vectors. Persists the result to disk only if any vectors were modified.
     #[cfg(feature = "vector-search")]
     pub(super) fn rebuild_vector_index(
         &self,
@@ -745,7 +749,15 @@ impl IndexManager {
         tenant_path: &Path,
         ops: &[OpLogEntry],
     ) {
-        let mut vector_index: Option<crate::vector::index::VectorIndex> = None;
+        // `ops` is a tail above committed_seq: start from the vectors an
+        // ordinary load would publish, or the save below would replace every
+        // vector committed before the tail. A tail without vector effects
+        // leaves that load to `load_vector_index`.
+        let mut vector_index = ops
+            .iter()
+            .any(|entry| entry.op_type != "upsert" || !Self::recovered_vectors(entry).is_empty())
+            .then(|| Self::read_vector_index(tenant_id, tenant_path))
+            .flatten();
         let mut vectors_modified = false;
         let ha_recovery = self.ha_recovery_enabled(tenant_path);
 
@@ -756,7 +768,21 @@ impl IndexManager {
 
         if vectors_modified {
             self.persist_rebuilt_vector_index(tenant_id, tenant_path, vector_index);
+        } else if let Some(loaded) = vector_index.filter(|index| !index.is_empty()) {
+            // Loaded for the tail but unchanged by it: publish it, not read it twice.
+            self.set_vector_index(tenant_id, loaded);
         }
+    }
+
+    /// Remove a tenant's persisted vectors folder; a missing one is not an error.
+    pub(super) fn remove_persisted_vectors(tenant_path: &Path) -> Result<()> {
+        let vectors = tenant_path.join(crate::index::write_queue::PERSISTED_VECTORS_DIR);
+        match std::fs::remove_dir_all(vectors) {
+            Ok(()) => crate::index::utils::sync_directory(tenant_path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     #[cfg(feature = "vector-search")]
@@ -1503,3 +1529,7 @@ mod tests {
 #[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
 #[path = "recovery_ha_rows_tests.rs"]
 mod ha_rows_tests;
+
+#[cfg(test)]
+#[path = "tag_writer_tests.rs"]
+pub(super) mod tag_writer_tests;

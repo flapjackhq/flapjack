@@ -1663,7 +1663,7 @@ fn test_algolia_hierarchical_facets_top_level() {
     index.add_documents_simple(&docs).unwrap();
 
     let reader = index.reader();
-    reader.reload().unwrap();
+    index.reload().unwrap().build();
     let searcher = reader.searcher();
 
     let query = Box::new(tantivy::query::AllQuery);
@@ -1719,7 +1719,7 @@ fn test_facet_drill_down() {
     index.add_documents_simple(&docs).unwrap();
 
     let reader = index.reader();
-    reader.reload().unwrap();
+    index.reload().unwrap().build();
     let searcher = reader.searcher();
 
     let query = Box::new(tantivy::query::AllQuery);
@@ -1762,7 +1762,7 @@ fn test_facet_drill_down() {
 }
 
 // ============================================================
-// searchable_facet_set() unit tests
+// facet_search_allowed() unit tests
 // ============================================================
 
 #[test]
@@ -1771,10 +1771,8 @@ fn test_searchable_facet_set_only_searchable_modifier() {
         attributes_for_faceting: vec!["searchable(brand)".into(), "searchable(category)".into()],
         ..Default::default()
     };
-    let set = settings.searchable_facet_set();
-    assert!(set.contains("brand"));
-    assert!(set.contains("category"));
-    assert_eq!(set.len(), 2);
+    assert!(settings.facet_search_allowed("brand"));
+    assert!(settings.facet_search_allowed("category"));
 }
 
 #[test]
@@ -1783,12 +1781,11 @@ fn test_searchable_facet_set_excludes_bare_names() {
         attributes_for_faceting: vec!["brand".into(), "searchable(category)".into()],
         ..Default::default()
     };
-    let set = settings.searchable_facet_set();
     assert!(
-        !set.contains("brand"),
+        !settings.facet_search_allowed("brand"),
         "bare 'brand' must NOT be searchable"
     );
-    assert!(set.contains("category"));
+    assert!(settings.facet_search_allowed("category"));
 }
 
 #[test]
@@ -1797,9 +1794,11 @@ fn test_searchable_facet_set_excludes_filter_only() {
         attributes_for_faceting: vec!["filterOnly(price)".into(), "searchable(brand)".into()],
         ..Default::default()
     };
-    let set = settings.searchable_facet_set();
-    assert!(!set.contains("price"), "filterOnly must NOT be searchable");
-    assert!(set.contains("brand"));
+    assert!(
+        !settings.facet_search_allowed("price"),
+        "filterOnly must NOT be searchable"
+    );
+    assert!(settings.facet_search_allowed("brand"));
 }
 
 #[test]
@@ -1808,9 +1807,8 @@ fn test_searchable_facet_set_excludes_after_distinct() {
         attributes_for_faceting: vec!["afterDistinct(status)".into(), "searchable(brand)".into()],
         ..Default::default()
     };
-    let set = settings.searchable_facet_set();
-    assert!(!set.contains("status"));
-    assert!(set.contains("brand"));
+    assert!(!settings.facet_search_allowed("status"));
+    assert!(settings.facet_search_allowed("brand"));
 }
 
 #[test]
@@ -1819,7 +1817,7 @@ fn test_searchable_facet_set_empty_when_no_searchable() {
         attributes_for_faceting: vec!["brand".into(), "filterOnly(price)".into()],
         ..Default::default()
     };
-    assert!(settings.searchable_facet_set().is_empty());
+    assert!(!settings.facet_search_allowed("brand") && !settings.facet_search_allowed("price"));
 }
 
 #[test]
@@ -1977,7 +1975,7 @@ async fn test_facet_search_rejects_non_searchable() {
     let (_tmp, _mgr) = setup_facet_search_env(vec!["filterOnly(brand)"]).await;
     let settings = IndexSettings::load(_tmp.path().join("test/settings.json")).unwrap();
     assert!(
-        !settings.searchable_facet_set().contains("brand"),
+        !settings.facet_search_allowed("brand"),
         "filterOnly(brand) should not be in searchable set"
     );
 }

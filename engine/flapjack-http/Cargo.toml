@@ -1,6 +1,6 @@
 [package]
 name = "flapjack-http"
-version = "1.0.31"
+version = "1.0.32"
 edition = "2021"
 license = "Elastic-2.0"
 
@@ -76,6 +76,7 @@ aws-config = "1"
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a"] }
 
 [dev-dependencies]
+tantivy = "0.26.2"
 flapjack = { path = "..", default-features = false, features = ["test-support", "fault-injection"] }
 tempfile = "3"
 tokio = { version = "1.35", features = ["test-util"] }

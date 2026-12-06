@@ -2,12 +2,14 @@
 use crate::error::Result;
 use crate::index::settings::IndexSettings;
 use crate::types::Filter;
-use std::collections::HashSet;
 use tantivy::query::{AllQuery, BooleanQuery, Occur, Query};
 use tantivy::schema::Schema;
 
 pub struct FilterCompiler {
     query_parser: tantivy::query::QueryParser,
+    /// Whether the schema has the `_facets` field that long string values are
+    /// matched against by their cut facet value.
+    has_facets_field: bool,
 }
 
 impl FilterCompiler {
@@ -16,13 +18,17 @@ impl FilterCompiler {
             .get_field("_json_filter")
             .expect("_json_filter field must exist in schema");
 
+        let has_facets_field = schema.get_field("_facets").is_ok();
         let query_parser = tantivy::query::QueryParser::new(
             schema,
             vec![json_filter_field],
             tantivy::tokenizer::TokenizerManager::default(),
         );
 
-        FilterCompiler { query_parser }
+        FilterCompiler {
+            query_parser,
+            has_facets_field,
+        }
     }
 
     const MAX_FILTER_DEPTH: usize = 10;
@@ -30,6 +36,7 @@ impl FilterCompiler {
 
     /// Allow only identifier-like JSON filter paths so user-controlled field names
     /// cannot inject Tantivy query syntax into `_json_filter.<field>:...`.
+    /// Each dot-separated part must be non-empty.
     fn json_filter_field_path(&self, field: &str) -> Result<String> {
         if field.is_empty()
             || !field
@@ -45,10 +52,13 @@ impl FilterCompiler {
         Ok(format!("_json_filter.{}", field))
     }
 
+    /// Letters and digits in any script, `_` and `-`. None is Tantivy query syntax in
+    /// a field name; Tantivy refuses `-` only as a name's first character, and the
+    /// name built here always starts with `_json_filter.`.
     fn is_safe_field_segment(segment: &str) -> bool {
         segment
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
     }
 
     fn escape_quoted_query_value(value: &str) -> String {
@@ -75,9 +85,16 @@ impl FilterCompiler {
             )));
         }
 
-        let facet_set = settings.map(|s| s.facet_set()).unwrap_or_default();
-
-        if !self.is_valid_for_facet_set(filter, &facet_set) {
+        // An index without saved settings still filters on `objectID` and `_tags`.
+        let no_settings;
+        let settings = match settings {
+            Some(settings) => settings,
+            None => {
+                no_settings = IndexSettings::default();
+                &no_settings
+            }
+        };
+        if !self.is_valid_for_facet_set(filter, settings) {
             return Ok(Box::new(tantivy::query::EmptyQuery));
         }
 
@@ -91,21 +108,22 @@ impl FilterCompiler {
         }
     }
 
-    /// Check that every text-equality field in the filter tree exists in the facet set;
-    /// numeric and range filters are always valid.
-    fn is_valid_for_facet_set(&self, filter: &Filter, facet_set: &HashSet<String>) -> bool {
+    /// Check that every text-equality field in the filter tree is covered by
+    /// `attributesForFaceting` (`IndexSettings::facet_covers`); numeric and range
+    /// filters are always valid.
+    fn is_valid_for_facet_set(&self, filter: &Filter, settings: &IndexSettings) -> bool {
         match filter {
             Filter::Equals { field, value } => {
                 if matches!(value, crate::types::FieldValue::Text(_)) {
-                    facet_set.contains(field)
+                    settings.facet_covers(field)
                 } else {
                     true
                 }
             }
             Filter::And(filters) | Filter::Or(filters) => filters
                 .iter()
-                .all(|f| self.is_valid_for_facet_set(f, facet_set)),
-            Filter::Not(inner) => self.is_valid_for_facet_set(inner, facet_set),
+                .all(|f| self.is_valid_for_facet_set(f, settings)),
+            Filter::Not(inner) => self.is_valid_for_facet_set(inner, settings),
             _ => true,
         }
     }
@@ -199,6 +217,25 @@ impl FilterCompiler {
             crate::types::FieldValue::Integer(i) => Ok(format!("{}:[{} TO {}]", field_path, i, i)),
             crate::types::FieldValue::Float(f) => Ok(format!("{}:[{} TO {}]", field_path, f, f)),
             crate::types::FieldValue::Date(d) => Ok(format!("{}:[{} TO {}]", field_path, d, d)),
+            crate::types::FieldValue::Text(s) | crate::types::FieldValue::Facet(s)
+                if self.has_facets_field
+                    && crate::index::facet_translation::reaches_facet_cut(s) =>
+            {
+                // Facet values are cut to 1,000 characters, and a refinement
+                // sends back the cut value the facet list showed. The record
+                // field keeps the full text, so match either the full text or
+                // the facet term the value is indexed under (built by the same
+                // function indexing uses). Records whose values share those
+                // first 1,000 characters share the facet value and match alike.
+                let formatted = self.format_value(value)?;
+                let facet_path = crate::index::facet_translation::facet_value_path(field, s);
+                Ok(format!(
+                    "({}:{} OR _facets:\"{}\")",
+                    field_path,
+                    formatted,
+                    Self::escape_quoted_query_value(&facet_path)
+                ))
+            }
             _ => {
                 let formatted = self.format_value(value)?;
                 Ok(format!("{}:{}", field_path, formatted))

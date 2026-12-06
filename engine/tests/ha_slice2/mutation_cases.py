@@ -154,12 +154,30 @@ class MutationCases:
     def test_ha_router_generated_mutation_closed_list(self):
      # Privileged migration has a deliberately separate ACL absent from ordinary
      # admin credentials. Seed that permission only in this disposable test store.
-     bootstrap=self.engine(enabled=False);bootstrap.close()
+     bootstrap=self.engine(enabled=False)
+     code,raw,_=request(bootstrap.base+'/1/keys','POST',{'acl':['search']})
+     self.assertEqual(code,200)
+     parent_key=json.loads(raw)['key']
+     bootstrap.close()
      keys_path=self.root/'data/keys.json';keys=json.loads(keys_path.read_text())
      admin=next(key for key in keys['keys'] if key['description']=='Admin API Key')
      admin['acl'].append('privateMigration');keys_path.write_text(json.dumps(keys))
      engine=self.engine();rows=router_inventory(ENGINE);statuses={};engine_controls={}
+     code,raw,_=self.batch(engine,[{'objectID':'key-read-proof','marker':'present'}])
+     self.assertEqual(code,200,raw)
+     self.wait_settings_published(engine,json.loads(raw)['taskID'])
      before=self.logs(include_takeovers=True)
+     # Derivation is a read: it returns a usable restricted key without adding
+     # a stored key or an HA index row. Exercise it instead of only skipping it.
+     stored_keys=keys_path.read_bytes()
+     code,raw,_=request(engine.base+'/1/keys/generateSecuredApiKey','POST',
+                        {'parentApiKey':parent_key,'restrictions':{'restrictIndices':['docs']}})
+     self.assertEqual(code,200)
+     derived_key=json.loads(raw)['securedApiKey']
+     code,raw,_=request(engine.base+'/1/indexes/docs/query',headers={'X-Algolia-API-Key':derived_key})
+     self.assertEqual(code,200)
+     self.assertEqual(json.loads(raw)['hits'][0]['objectID'],'key-read-proof')
+     self.assertTrue(keys_path.read_bytes()==stored_keys,'derivation must not change stored keys')
      self.assertEqual((READS|CONTROL|LOGGED)-set(rows),set(), 'declared closed-list routes must remain mounted')
      for method,path in rows:
       if (method,path) in FENCE_CONTROLS:
@@ -232,6 +250,7 @@ class MutationCases:
 # Reads with POST are explicitly listed from the public/API contract, not inferred
 # from the middleware being tested. Any new route defaults to refusal.
 READS={
+ ('POST','/1/keys/generateSecuredApiKey'),
  ('POST','/1/algolia-list-indexes'),('POST','/1/dictionaries/:dictionaryName/search'),
  ('POST','/1/indexes/:_wildcard/recommendations'),('POST','/1/indexes/:indexName/:model/recommend/rules/search'),
  ('POST','/1/indexes/:indexName/browse'),('POST','/1/indexes/:indexName/chat'),

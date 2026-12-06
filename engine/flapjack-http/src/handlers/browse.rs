@@ -204,7 +204,7 @@ pub async fn browse_index(
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let privacy_settings = if restrictions.hide {
-        super::restrictions::settings_for_read(&state, &index_name)?
+        super::restrictions::settings_for_read_async(&state, &index_name).await?
     } else {
         None
     };
@@ -267,6 +267,8 @@ pub async fn browse_index(
             filter: filter.as_ref(),
             limit: hits_per_page,
             offset,
+            // R26: a cursor walks today's order.
+            requires_todays_ranking: true,
             ..Default::default()
         },
     )?;

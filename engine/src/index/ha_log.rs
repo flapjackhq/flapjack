@@ -43,6 +43,9 @@ mod pipeline;
 #[path = "ha_log/pipeline_tests.rs"]
 mod pipeline_tests;
 #[cfg(test)]
+#[path = "ha_log/poison_record_tests.rs"]
+mod poison_record_tests;
+#[cfg(test)]
 #[path = "ha_log/segment_retraction_tests.rs"]
 mod segment_retraction_tests;
 mod snapshot_capture;

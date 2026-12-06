@@ -10,6 +10,9 @@ pub mod parser;
 pub mod plurals;
 pub mod splitting;
 pub mod stopwords;
+pub mod typo_terms;
+#[cfg(test)]
+mod typo_terms_tests;
 
 pub use executor::QueryExecutor;
 pub use filter::FilterCompiler;

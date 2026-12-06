@@ -95,6 +95,20 @@ impl MemoryBudget {
         })
     }
 
+    /// A budget with this one's size limits that admits one writer at a time.
+    /// A caller that already holds a slot of this budget opens its index with
+    /// it, so that index's writers (one at a time, as Tantivy's lock allows)
+    /// run on the held slot instead of asking this budget for a second one.
+    pub(crate) fn one_writer_budget(&self) -> MemoryBudget {
+        MemoryBudget {
+            max_buffer_size_bytes: self.max_buffer_size_bytes,
+            max_concurrent_writers: 1,
+            max_document_size_bytes: self.max_document_size_bytes,
+            active_writers: Arc::new(AtomicUsize::new(0)),
+            writer_waiters: Arc::new(Mutex::new(WriterWaiterState::default())),
+        }
+    }
+
     pub fn validate_buffer_size(&self, requested_size: usize) -> Result<usize> {
         if requested_size > self.max_buffer_size_bytes {
             return Err(FlapjackError::BufferSizeExceeded {
@@ -320,6 +334,34 @@ mod tests {
             ..Default::default()
         });
         assert!(budget.validate_buffer_size(2 * 1024 * 1024).is_err());
+    }
+
+    /// The clear's index draws its writers from a one-writer budget; that
+    /// budget must refuse a writer buffer or document the server's budget
+    /// refuses (`FLAPJACK_MAX_BUFFER_MB` under the 20 MB default writer).
+    #[test]
+    fn one_writer_budget_keeps_the_size_limits_and_admits_one_writer() {
+        let server = MemoryBudget::new(MemoryBudgetConfig {
+            max_buffer_mb: 10,
+            max_doc_mb: 1,
+            ..Default::default()
+        });
+        let _held = server.acquire_writer().unwrap();
+        let lent = server.one_writer_budget();
+        assert!(matches!(
+            lent.validate_buffer_size(crate::index::Index::DEFAULT_BUFFER_SIZE),
+            Err(FlapjackError::BufferSizeExceeded { .. })
+        ));
+        assert!(lent.validate_document_size(2 * 1024 * 1024).is_err());
+        let first = lent.acquire_writer().unwrap();
+        assert!(lent.acquire_writer().is_err());
+        drop(first);
+        drop(lent.acquire_writer().unwrap());
+        assert_eq!(
+            server.active_writers(),
+            1,
+            "the lent writers use the held slot"
+        );
     }
 
     // ── acquire_writer / WriterGuard ─────────────────────────────────────

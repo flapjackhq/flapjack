@@ -333,13 +333,18 @@ impl IndexManager {
             // Reachable only from a crash between the mark and the terminal
             // record, during which the dead process held both fences: nothing
             // can have recreated the source name since.
+            let mut retired_source = None;
             if src_path.exists() {
-                if let Err(error) = self.remove_replayed_move_source(source, destination).await {
-                    tracing::warn!(%error, source, "move committed; source left behind");
+                match self.remove_replayed_move_source(source, destination).await {
+                    Ok(retired) => retired_source = Some(retired),
+                    Err(error) => {
+                        tracing::warn!(%error, source, "move committed; source left behind")
+                    }
                 }
                 self.clear_tenant_runtime_state(&source.to_string());
             }
             self.publish_pending_move_or_abort(task_id).await;
+            self.erase_moved_source(source, retired_source);
             return Ok(());
         }
         if !src_path.exists() {
@@ -372,7 +377,13 @@ impl IndexManager {
 }
 
 impl IndexManager {
-    async fn remove_replayed_move_source(&self, source: &str, destination: &str) -> Result<()> {
+    /// Returns the retired source tree; the caller erases it once this
+    /// function's fence is released.
+    async fn remove_replayed_move_source(
+        &self,
+        source: &str,
+        destination: &str,
+    ) -> Result<PathBuf> {
         let _quiesce = self.quiesce_tenant(&source.to_string()).await?;
         let transaction = PublicationTransactionId::new(format!(
             "move_cleanup_{}",
@@ -386,36 +397,57 @@ impl IndexManager {
             &transaction,
         )?
         .remove_source()?;
-        self.deleted_names.record_if(true, source);
-        std::fs::remove_dir_all(self.base_path.join(source))?;
-        Ok(())
+        self.retire_moved_source(source, true)
     }
 
-    /// Remove a moved source after activation committed. For a pending move,
-    /// the destination already holds the moved records, so the task ends
-    /// published: a source that cannot be removed is left behind (the API's
-    /// cleanup DELETE of its temp index removes it).
+    /// Take a moved source out of the live namespace through index
+    /// retirement (one rename under its load lock). The caller still holds
+    /// the move's fences and erases the returned tree after releasing them.
+    fn retire_moved_source(&self, source: &str, record_name: bool) -> Result<PathBuf> {
+        let retired = self.retire_live_index(&source.to_string(), record_name, "move-source")?;
+        // Durability only: the live name is already gone for every reader.
+        if let Err(error) = crate::index::manager::retired_indexes::sync_rename(&self.base_path) {
+            tracing::error!(%error, source, "retirement fsync failed after move");
+        }
+        Ok(retired)
+    }
+
+    /// Erase a moved source's retired tree, once the move's fences are released.
+    pub(super) fn erase_moved_source(&self, source: &str, retired: Option<PathBuf>) {
+        if let Some(retired) = retired {
+            self.erase_retired_index(source, "move-source", retired, || Ok(()));
+        }
+    }
+
+    /// Retire a moved source after activation committed and return its
+    /// retired tree. For a pending move, the destination already holds the
+    /// moved records, so the task ends published: a source that cannot be
+    /// retired is left behind (the API's cleanup DELETE of its temp index
+    /// removes it) and nothing is returned.
     pub(super) async fn remove_moved_source(
         &self,
         source: &str,
         pending: Option<&PendingMove>,
         artifacts: Option<&PublicationArtifactPlan>,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         let Some(pending) = pending else {
             if let Some(artifacts) = artifacts {
                 artifacts.remove_source()?;
             }
-            std::fs::remove_dir_all(self.base_path.join(source))?;
-            return Ok(());
+            return self.retire_moved_source(source, false).map(Some);
         };
-        if let Err(error) = self
+        let retired = match self
             .remove_committed_move_source(source, pending.task_id, artifacts)
             .await
         {
-            tracing::warn!(%error, source, "move committed; source left behind");
-        }
+            Ok(retired) => Some(retired),
+            Err(error) => {
+                tracing::warn!(%error, source, "move committed; source left behind");
+                None
+            }
+        };
         self.publish_pending_move_or_abort(pending.task_id).await;
-        Ok(())
+        Ok(retired)
     }
 
     /// Make a pending move's record terminal (`published`) while its fences
@@ -441,14 +473,14 @@ impl IndexManager {
     }
 
     /// After a pending move's activation committed: mark the record, then
-    /// remove the source and its sidecars. The caller ends the task published
-    /// whatever this returns.
+    /// remove the sidecars and retire the source. The caller ends the task
+    /// published whatever this returns.
     async fn remove_committed_move_source(
         &self,
         source: &str,
         task_id: i64,
         artifacts: Option<&PublicationArtifactPlan>,
-    ) -> Result<()> {
+    ) -> Result<PathBuf> {
         #[cfg(feature = "test-support")]
         self.move_test_step(MoveTestStep::BeforeCommitMark).await;
         // From here a restart finishes by removing the source, never by
@@ -466,9 +498,7 @@ impl IndexManager {
         }
         // The source name is held as after an HTTP DELETE, recorded while
         // the source quiesce still fences creation (see `delete_tenant`).
-        self.deleted_names.record_if(true, source);
-        std::fs::remove_dir_all(self.base_path.join(source))?;
-        Ok(())
+        self.retire_moved_source(source, true)
     }
 }
 
@@ -561,12 +591,23 @@ impl IndexManager {
         }
     }
 
-    pub(super) fn take_move_publication_kill_point(&self) -> Option<PublicationFaultPoint> {
-        let (_, (step, _)) = MOVE_TEST_HOOKS.remove_if(&self.base_path, |_, hook| {
-            matches!(hook, (MoveTestStep::Publication(_), MoveTestAction::Panic))
+    /// A publication step's hook: `Panic` simulates process loss at that
+    /// checkpoint; `Run` runs the test's action there (for example, hold the
+    /// publication between its two renames).
+    pub(super) fn take_move_publication_test_hook(
+        &self,
+    ) -> Option<(PublicationFaultPoint, MoveTestAction)> {
+        let (_, (step, action)) = MOVE_TEST_HOOKS.remove_if(&self.base_path, |_, hook| {
+            matches!(
+                hook,
+                (
+                    MoveTestStep::Publication(_),
+                    MoveTestAction::Panic | MoveTestAction::Run(_)
+                )
+            )
         })?;
         match step {
-            MoveTestStep::Publication(point) => Some(point),
+            MoveTestStep::Publication(point) => Some((point, action)),
             _ => None,
         }
     }

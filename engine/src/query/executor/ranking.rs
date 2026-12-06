@@ -1,9 +1,11 @@
+use super::distinct::{group_count, DistinctGroups};
 use super::facet_collector::{PreparedFacetCollector, PreparedFacetCounts};
 use super::metrics::QueryPhase;
 use super::QueryExecutor;
 use crate::error::Result;
 use crate::index::manager::{
-    FastRankingComputer, GlobalRankingCollector, GlobalRankingPlan, RankingCollectionMode,
+    ranking_route, FastRankingComputer, GlobalRankingCollector, GlobalRankingPlan,
+    RankingCollectionMode, Route, RouteRequest,
 };
 use crate::types::ScoredDocument;
 use std::sync::Arc;
@@ -15,6 +17,14 @@ use tantivy::{DocAddress, DocSet};
 impl QueryExecutor {
     pub(crate) fn with_global_ranking(mut self, plan: Option<Arc<GlobalRankingPlan>>) -> Self {
         self.global_ranking = plan;
+        self
+    }
+
+    pub(crate) fn with_tagged(
+        mut self,
+        tagged: Option<Arc<crate::index::manager::tagged_route::Routed>>,
+    ) -> Self {
+        self.tagged = tagged;
         self
     }
 
@@ -37,50 +47,88 @@ impl QueryExecutor {
         plan: Arc<GlobalRankingPlan>,
         (limit, offset): (usize, usize),
         facets: Option<PreparedFacetCollector>,
+        groups: Option<&Arc<DistinctGroups>>,
     ) -> Result<(Vec<ScoredDocument>, usize, PreparedFacetCounts)> {
         let start = std::time::Instant::now();
         let window = limit.saturating_add(offset);
-        if window > 0 {
-            if let Some(computer) = FastRankingComputer::prepare(
-                Arc::clone(&plan),
-                searcher,
-                &self.converter,
-                &self.tantivy_schema,
-            )? {
-                let collector = computer.collector(window);
-                let (total, selected, facets) =
-                    if facets.is_none() && computer.is_static() && is_all_matches(query.as_ref()) {
+        let mut route = ranking_route(
+            &plan,
+            RouteRequest {
+                window,
+                facets: facets.is_some(),
+                all_matches: is_all_matches(query.as_ref()),
+                grouped: groups.is_some(),
+            },
+        );
+        if !matches!(route, Route::Collector(_)) {
+            let prepared = match &self.tagged {
+                // Prepared over the same plan by the one-word route.
+                Some(routed) => Ok(routed.computer.clone()),
+                None => FastRankingComputer::prepare(
+                    Arc::clone(&plan),
+                    searcher,
+                    &self.converter,
+                    &self.tantivy_schema,
+                )?,
+            };
+            match prepared {
+                Err(reason) => route = Route::Collector(reason),
+                Ok(computer) => {
+                    self.set_ranking_route(route);
+                    let collector = computer.collector(window).grouped(groups.cloned());
+                    let counted = group_count(groups, searcher);
+                    let (records, selected, facets, grouped) = if route == Route::Static {
                         (
                             searcher.num_docs() as usize,
                             computer.all_matches(searcher, window)?,
                             PreparedFacetCounts::default(),
+                            None,
                         )
                     } else if let Some(facets) = facets {
-                        self.search_bounded(searcher, query.as_ref(), &(Count, collector, facets))?
+                        self.search_bounded(
+                            searcher,
+                            query.as_ref(),
+                            &(Count, collector, facets, counted),
+                        )?
                     } else {
-                        let (total, selected) =
-                            self.search_bounded(searcher, query.as_ref(), &(Count, collector))?;
-                        (total, selected, PreparedFacetCounts::default())
+                        let (records, selected, grouped) = self.search_bounded(
+                            searcher,
+                            query.as_ref(),
+                            &(Count, collector, counted),
+                        )?;
+                        (records, selected, PreparedFacetCounts::default(), grouped)
                     };
-                computer.check_errors()?;
-                self.observe_phase(QueryPhase::Collect, start);
-                self.set_matched_docs(total);
-                self.set_candidates_collected(total);
-                let start = std::time::Instant::now();
-                let addresses = selected
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|(_, address)| address)
-                    .collect();
-                let scored = score_retained(searcher, query.as_ref(), addresses)?;
-                self.observe_phase(QueryPhase::Rank, start);
-                let start = std::time::Instant::now();
-                let documents = self.reconstruct_documents(searcher, scored)?;
-                self.observe_phase(QueryPhase::Fetch, start);
-                return Ok((documents, total, facets));
+                    computer.check_errors()?;
+                    self.observe_phase(QueryPhase::Collect, start);
+                    self.set_matched_docs(records);
+                    self.set_candidates_collected(records);
+                    let total = grouped.unwrap_or(records);
+                    let start = std::time::Instant::now();
+                    let addresses: Vec<DocAddress> = selected
+                        .into_iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|(_, address)| address)
+                        .collect();
+                    // D4: a routed answer's score is 0.0. Callers that read the
+                    // score (R12, R13, R26) keep today's path.
+                    let scored = if self.tagged.is_some() {
+                        addresses
+                            .into_iter()
+                            .map(|address| (0.0, address))
+                            .collect()
+                    } else {
+                        score_retained(searcher, query.as_ref(), addresses)?
+                    };
+                    self.observe_phase(QueryPhase::Rank, start);
+                    let start = std::time::Instant::now();
+                    let documents = self.reconstruct_documents(searcher, scored)?;
+                    self.observe_phase(QueryPhase::Fetch, start);
+                    return Ok((documents, total, facets));
+                }
             }
         }
+        self.set_ranking_route(route);
         let make = |mode| {
             GlobalRankingCollector::new(
                 Arc::clone(&plan),
@@ -113,17 +161,24 @@ impl QueryExecutor {
             window: limit.saturating_add(offset),
             average,
             threshold,
-        });
-        let (total, selection, facets) = if let Some(facets) = facets {
-            self.search_bounded(searcher, query.as_ref(), &(Count, collector, facets))?
+        })
+        .grouped(groups.cloned());
+        let counted = group_count(groups, searcher);
+        let (records, selection, facets, grouped) = if let Some(facets) = facets {
+            self.search_bounded(
+                searcher,
+                query.as_ref(),
+                &(Count, collector, facets, counted),
+            )?
         } else {
-            let (count, selection) =
-                self.search_bounded(searcher, query.as_ref(), &(Count, collector))?;
-            (count, selection, PreparedFacetCounts::default())
+            let (records, selection, grouped) =
+                self.search_bounded(searcher, query.as_ref(), &(Count, collector, counted))?;
+            (records, selection, PreparedFacetCounts::default(), grouped)
         };
         self.observe_phase(QueryPhase::Collect, start);
-        self.set_matched_docs(total);
-        self.set_candidates_collected(total);
+        self.set_matched_docs(records);
+        self.set_candidates_collected(records);
+        let total = grouped.unwrap_or(records);
         let start = std::time::Instant::now();
         let documents = selection
             .documents

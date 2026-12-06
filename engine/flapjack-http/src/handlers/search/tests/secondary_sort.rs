@@ -42,7 +42,7 @@ fn seed(state: &Arc<AppState>, count: usize) {
         }
         writer.commit().unwrap();
     }
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
 }
 
 fn expected(count: usize, offset: usize, rank_desc: bool, position_desc: bool) -> Vec<String> {

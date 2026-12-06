@@ -8,10 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SegmentObservation {
     pub live_segment_ids: BTreeSet<String>,
     pub live_segment_count: usize,
+    pub has_merge_candidate: bool,
     pub live_docs: u64,
     pub per_segment_doc_counts: BTreeMap<String, u64>,
     pub managed_index_file_count: u64,
@@ -23,6 +24,10 @@ pub(crate) fn observe_segments(
     index: &crate::index::Index,
 ) -> crate::error::Result<SegmentObservation> {
     let metas = index.inner().searchable_segment_metas()?;
+    let has_merge_candidate = !index
+        .writer_merge_policy()?
+        .compute_merge_candidates(&metas)
+        .is_empty();
     let mut live_segment_ids = BTreeSet::new();
     let mut live_docs = 0u64;
     let mut per_segment_doc_counts = BTreeMap::new();
@@ -43,6 +48,7 @@ pub(crate) fn observe_segments(
 
     Ok(SegmentObservation {
         live_segment_count: live_segment_ids.len(),
+        has_merge_candidate,
         live_segment_ids,
         live_docs,
         per_segment_doc_counts,

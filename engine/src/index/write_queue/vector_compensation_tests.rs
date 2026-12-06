@@ -42,6 +42,7 @@ async fn compensation_ordinary_later_operation_undoes_prior_staged_vectors() {
         tenant_id: tenant.into(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: root.path().into(),
         oplog: Some(Arc::clone(&oplog)),
         admission_store: Arc::new(WriteAdmissionStore::open(root.path(), tenant).unwrap()),

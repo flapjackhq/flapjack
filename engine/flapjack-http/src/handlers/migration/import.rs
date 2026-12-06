@@ -43,7 +43,8 @@ use std::collections::HashSet;
 use std::env;
 #[cfg(test)]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::mpsc::SendError;
 use std::sync::Arc;
 #[cfg(test)]
@@ -80,6 +81,8 @@ type AfterAcceptedExportHook = Arc<dyn Fn(&SpoolStore, Uuid) + Send + Sync>;
 #[cfg(test)]
 type BeforeActivationHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
+type AfterPrimaryCommitHook = Arc<dyn Fn() -> Result<(), FlapjackError> + Send + Sync>;
+#[cfg(test)]
 type BeforeReplicaMaterializationHook =
     Arc<dyn Fn(&str) -> Result<(), FlapjackError> + Send + Sync>;
 
@@ -91,6 +94,7 @@ pub(super) struct ImportTestHooks {
     after_document_batch_write: Option<AfterDocumentBatchWriteHook>,
     document_write_retry_cap: Option<Duration>,
     before_activation: Option<BeforeActivationHook>,
+    after_primary_commit: Option<AfterPrimaryCommitHook>,
     before_replica_materialization: Option<BeforeReplicaMaterializationHook>,
     bulk_build: BulkBuildTestHooks,
 }
@@ -213,6 +217,16 @@ impl ImportTestHooks {
         self
     }
 
+    /// Fails the import after its primary is committed, where refreshing the
+    /// target could fail, before any replica sidecar is written.
+    pub(super) fn with_after_primary_commit(
+        mut self,
+        hook: impl Fn() -> Result<(), FlapjackError> + Send + Sync + 'static,
+    ) -> Self {
+        self.after_primary_commit = Some(Arc::new(hook));
+        self
+    }
+
     pub(super) fn with_bulk_build_event_hook(
         mut self,
         hook: impl Fn(BulkBuildTestEvent) + Send + Sync + 'static,
@@ -272,6 +286,13 @@ impl ImportTestHooks {
     fn run_before_activation(&self) {
         if let Some(hook) = &self.before_activation {
             hook();
+        }
+    }
+
+    fn run_after_primary_commit(&self) -> Result<(), MigrateError> {
+        match &self.after_primary_commit {
+            Some(hook) => hook().map_err(flapjack_error),
+            None => Ok(()),
         }
     }
 
@@ -537,12 +558,12 @@ async fn import_accepted_export_inner(
     let (staged, publication) =
         abort_publication_on_error(spool, job_uuid, staging_result, publication)?;
 
-    let (reservation, publication) = abort_publication_on_error(
+    let (mut reservation, publication) = abort_publication_on_error(
         spool,
         job_uuid,
         cancellation.check().and_then(|()| {
             ReplicaNameReservation::claim(
-                &state_manager.base_path,
+                state_manager,
                 staged
                     .replica_settings
                     .iter()
@@ -590,9 +611,10 @@ async fn import_accepted_export_inner(
             LiveImportBarrier::PostCommit,
         ),
     )?;
-    // The primary is committed, so the claims are now the sidecar homes rather
-    // than releasable reservations. Disarm before any further fallible step.
-    reservation.disarm();
+    // The claims stay held until each sidecar is written. An error from here
+    // on drops the reservation, which frees every name still claimed.
+    #[cfg(test)]
+    settle_import_result(spool, job_uuid, hooks.run_after_primary_commit())?;
     settle_import_result(spool, job_uuid, refresh_target(state_manager, target_index))?;
     let activated_counts = settle_import_result(spool, job_uuid, bulk_build.activated_counts())?;
 
@@ -600,6 +622,7 @@ async fn import_accepted_export_inner(
         state_manager,
         target_index,
         &staged.replica_settings,
+        &mut reservation,
         #[cfg(test)]
         &hooks,
     );
@@ -883,6 +906,7 @@ fn materialize_replica_sidecars(
     state_manager: &Arc<IndexManager>,
     target_index: &str,
     replica_settings: &[super::translation::ReplicaSettingsTranslation],
+    reservation: &mut ReplicaNameReservation,
     #[cfg(test)] hooks: &ImportTestHooks,
 ) -> Vec<MigrateWarning> {
     let mut sidecar_warnings = Vec::new();
@@ -901,6 +925,9 @@ fn materialize_replica_sidecars(
                 Some(&replica_translation.settings),
             )
         });
+        // The claim ends here: a written sidecar keeps its folder, and a
+        // failed one leaves the name free (the warning says how to repair).
+        reservation.release(derived_name);
         if materialized.is_err() {
             sidecar_warnings.push(replica_sidecar_not_materialized(derived_name, target_index));
         }
@@ -909,36 +936,36 @@ fn materialize_replica_sidecars(
 }
 
 /// Claims each derived replica directory before the primary is published, so a
-/// concurrent import cannot take a name this attempt is about to use.
+/// concurrent import cannot take a name this attempt is about to use. A claimed
+/// name is held in the engine's memory until its sidecar is written, so a
+/// create of that name in the meantime builds no index in the claimed folder.
 ///
 /// Release is driven by `Drop` rather than explicit calls because cleanup must
-/// survive every early return *and* every unwind between reservation and
-/// activation; an explicit call site can only cover the returns it knows about.
+/// survive every early return *and* every unwind after the claim; an explicit
+/// call site can only cover the returns it knows about.
 struct ReplicaNameReservation {
-    claimed: Vec<PathBuf>,
-    armed: bool,
+    manager: Arc<IndexManager>,
+    claimed: Vec<String>,
 }
 
 impl ReplicaNameReservation {
-    /// Claims `base_path/<derived_name>` for each name, releasing everything
-    /// already claimed if any name is taken.
+    /// Claims `<derived_name>` for each name, releasing everything already
+    /// claimed if any name is taken.
     fn claim<'a>(
-        base_path: &Path,
+        manager: &Arc<IndexManager>,
         derived_names: impl Iterator<Item = &'a str>,
     ) -> Result<Self, MigrateError> {
         let mut reservation = Self {
+            manager: Arc::clone(manager),
             claimed: Vec::new(),
-            armed: true,
         };
         for derived_name in derived_names {
             validate_index_name(derived_name).map_err(flapjack_error)?;
-            let replica_path = base_path.join(derived_name);
-            // create_dir (never create_dir_all) makes the claim atomic: the
-            // AlreadyExists arm *is* the collision check, so there is no
-            // window between testing for the name and taking it.
-            match std::fs::create_dir(&replica_path) {
-                Ok(()) => reservation.claimed.push(replica_path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // The folder is made with create_dir (never create_dir_all), so the
+            // claim is atomic: an existing folder *is* the collision.
+            match manager.claim_index_folder(derived_name) {
+                Ok(true) => reservation.claimed.push(derived_name.to_string()),
+                Ok(false) => {
                     return Err(flapjack_error(FlapjackError::IndexAlreadyExists(
                         derived_name.to_string(),
                     )));
@@ -954,22 +981,22 @@ impl ReplicaNameReservation {
         Ok(reservation)
     }
 
-    /// Hands the claimed directories to the sidecar writer once the primary is
-    /// committed: from here they are replica homes, not releasable claims.
-    fn disarm(mut self) {
-        self.armed = false;
+    /// Ends the claim on one name, once: its folder stays only if the
+    /// claimer wrote into it.
+    fn release(&mut self, derived_name: &str) {
+        if let Some(position) = self.claimed.iter().position(|name| name == derived_name) {
+            self.claimed.swap_remove(position);
+            self.manager.release_index_folder_claim(derived_name);
+        }
     }
 }
 
 impl Drop for ReplicaNameReservation {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        for replica_path in &self.claimed {
-            // remove_dir only succeeds while the claim is still empty, so a
-            // directory that somehow gained content is never destroyed here.
-            let _ = std::fs::remove_dir(replica_path);
+        for derived_name in &self.claimed {
+            // The folder goes only while it is empty, so a directory that
+            // somehow gained content is never destroyed here.
+            self.manager.release_index_folder_claim(derived_name);
         }
     }
 }
@@ -1336,12 +1363,13 @@ mod tests {
     use std::io;
     use tempfile::TempDir;
 
-    #[test]
-    fn replica_name_reservation_rejects_path_traversal_names() {
+    #[tokio::test]
+    async fn replica_name_reservation_rejects_path_traversal_names() {
         let tmp = TempDir::new().unwrap();
         let escaped_path = tmp.path().parent().unwrap().join("escape");
+        let manager = std::sync::Arc::new(flapjack::IndexManager::new(tmp.path()));
 
-        let error = ReplicaNameReservation::claim(tmp.path(), ["../escape"].into_iter())
+        let error = ReplicaNameReservation::claim(&manager, ["../escape"].into_iter())
             .err()
             .expect("reservation must reject path traversal names");
 

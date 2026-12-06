@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use flapjack::types::{ScoredDocument, SearchResult};
@@ -94,6 +94,16 @@ pub(super) fn apply_reranking_and_transforms(
     TransformOutputs::new(geo_distances, automatic_radius, search_phase_witness)
 }
 
+/// Whether CTR re-ranking is on for this request (request, then settings).
+pub(super) fn ctr_reranking_enabled(
+    req: &SearchRequest,
+    settings: Option<&flapjack::index::settings::IndexSettings>,
+) -> bool {
+    req.enable_re_ranking
+        .or(settings.and_then(|s| s.enable_re_ranking))
+        .unwrap_or(true)
+}
+
 /// Applies click-through-rate re-ranking when `enableReRanking` is active, fetching
 /// click counts from the analytics engine and adjusting document order by CTR signals.
 fn apply_ctr_reranking(
@@ -104,15 +114,9 @@ fn apply_ctr_reranking(
     effective_index: &str,
     is_interleaving: bool,
 ) {
-    let enable_re_ranking = req
-        .enable_re_ranking
-        .or(params
-            .loaded_settings
-            .as_ref()
-            .and_then(|s| s.enable_re_ranking))
-        .unwrap_or(true);
-
-    if !enable_re_ranking || is_interleaving {
+    // `ctr_events` already holds `ctr_reranking_enabled`: the route read the
+    // same answer, so a search ranked from tags never reaches this point.
+    if !params.ctr_events || is_interleaving {
         return;
     }
 
@@ -286,6 +290,7 @@ fn apply_geo_filtering(
         .collect();
 
     *result = SearchResult {
+        tag_report: None,
         documents: docs,
         total: total_geo,
         facets: std::mem::take(&mut result.facets),
@@ -300,6 +305,7 @@ fn apply_geo_filtering(
         geo: None,
         effective_around_lat_lng: result.effective_around_lat_lng.clone(),
         effective_around_radius: result.effective_around_radius.clone(),
+        exhaustive_nb_hits: result.exhaustive_nb_hits,
     };
 
     (geo_distances, automatic_radius)
@@ -387,7 +393,11 @@ fn recompute_facets_after_distinct(
         let mut counts: HashMap<String, u64> = HashMap::new();
         for doc in &result.documents {
             if let Some(fv) = doc.document.fields.get(field) {
-                collect_facet_values(fv, &mut counts);
+                let mut values = HashSet::new();
+                collect_facet_values(fv, &mut values);
+                for value in values {
+                    *counts.entry(value).or_insert(0) += 1;
+                }
             }
         }
         let mut facet_counts: Vec<flapjack::types::FacetCount> = counts

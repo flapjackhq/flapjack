@@ -5,13 +5,13 @@ import sys
 
 
 def gate_succeeds(jobs, rust_needed, event="pull_request"):
-    if (set(jobs) != {"paths", "candidate", "clippy", "ha-build", "ha", "rust-all"}
+    if (set(jobs) != {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all"}
             or rust_needed not in {"true", "false"}
             or event not in {"pull_request", "workflow_dispatch", "merge_group", "push"}):
         return False
     skipped = set()
     if rust_needed == "false":
-        skipped.update({"clippy", "ha-build", "ha", "rust-all"})
+        skipped.update({"core", "clippy", "ha-build", "ha", "rust-all"})
     elif event == "merge_group":
         skipped.update({"ha-build", "ha", "rust-all"})
     elif event == "push":

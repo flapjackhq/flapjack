@@ -84,16 +84,11 @@ impl super::IndexManager {
         if self.ha_log().is_some() {
             return mutation();
         }
-        if !self.base_path.join(tenant).is_dir() {
+        let Some(load_lock) = self.load_lock_if_present(tenant) else {
             return mutation();
-        }
+        };
         #[cfg(any(test, feature = "test-support"))]
         self.cache_load_checkpoint(tenant, "configuration-before-load");
-        let load_lock = self
-            .tenant_load_locks
-            .entry(tenant.to_owned())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-            .clone();
         let _loading = load_lock
             .lock()
             .map_err(|_| FlapjackError::Io("configuration load lock poisoned".into()))?;
@@ -162,6 +157,24 @@ impl super::IndexManager {
         })
     }
 
+    /// A read made while a publication fences `tenant_id`. Such reads open
+    /// files by path, and the publication's renames leave the folder briefly
+    /// absent: read as one tree (`read_index_files`), so that gap never means
+    /// no settings, rules or synonyms, and a restricted search never runs
+    /// without its hidden attributes. No lock is held while reading, so
+    /// searches do not wait on a scoped copy that publishes under the load lock.
+    pub(super) fn read_while_fenced<T>(
+        &self,
+        tenant_id: &str,
+        fenced: bool,
+        mut read: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        if !fenced {
+            return read();
+        }
+        self.read_index_files(tenant_id, read)
+    }
+
     fn tenant_dir_if_valid(&self, tenant_id: &str) -> Option<PathBuf> {
         if let Err(e) = validate_index_name(tenant_id) {
             tracing::warn!("Rejected invalid tenant/index name '{}': {}", tenant_id, e);
@@ -176,6 +189,10 @@ impl super::IndexManager {
         validate_index_name(tenant_id)?;
         #[cfg(feature = "s3-snapshots")]
         self.check_ha_read_health(tenant_id)?;
+        self.with_configuration_load_lock(tenant_id, || self.read_settings_for_policy(tenant_id))
+    }
+
+    fn read_settings_for_policy(&self, tenant_id: &str) -> Result<Option<Arc<IndexSettings>>> {
         let path = self.base_path.join(tenant_id).join(SETTINGS_FILE);
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -196,6 +213,8 @@ impl super::IndexManager {
                     FlapjackError::Config("Index settings disappeared during policy read".into())
                 });
         }
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "settings-before-policy-read");
         IndexSettings::load(&path)
             .map(|settings| Some(Arc::new(settings)))
             .map_err(unavailable)
@@ -215,19 +234,19 @@ impl super::IndexManager {
         }
         let path = self.tenant_dir_if_valid(tenant_id)?.join(SETTINGS_FILE);
         let participation = self.reserve_runtime_load(tenant_id);
-        if path.exists() {
-            if let Ok(s) = IndexSettings::load(&path) {
-                let arc = Arc::new(s);
-                #[cfg(test)]
-                self.cache_load_checkpoint(tenant_id, "settings");
-                if participation.is_some() {
-                    self.settings_cache
-                        .insert(tenant_id.to_string(), Arc::clone(&arc));
-                }
-                return Some(arc);
-            }
+        let loaded = self.read_while_fenced(tenant_id, participation.is_none(), || {
+            path.exists()
+                .then(|| IndexSettings::load(&path).ok())
+                .flatten()
+        })?;
+        let arc = Arc::new(loaded);
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "settings");
+        if participation.is_some() {
+            self.settings_cache
+                .insert(tenant_id.to_string(), Arc::clone(&arc));
         }
-        None
+        Some(arc)
     }
 
     pub fn get_rules(&self, tenant_id: &str) -> Option<Arc<RuleStore>> {
@@ -249,19 +268,17 @@ impl super::IndexManager {
         }
         let path = self.tenant_dir_if_valid(tenant_id)?.join(RULES_FILE);
         let participation = self.reserve_runtime_load(tenant_id);
-        if path.exists() {
-            if let Ok(s) = RuleStore::load(&path) {
-                let arc = Arc::new(s);
-                #[cfg(test)]
-                self.cache_load_checkpoint(tenant_id, "rules");
-                if participation.is_some() {
-                    self.rules_cache
-                        .insert(tenant_id.to_string(), Arc::clone(&arc));
-                }
-                return Some(arc);
-            }
+        let loaded = self.read_while_fenced(tenant_id, participation.is_none(), || {
+            path.exists().then(|| RuleStore::load(&path).ok()).flatten()
+        })?;
+        let arc = Arc::new(loaded);
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "rules");
+        if participation.is_some() {
+            self.rules_cache
+                .insert(tenant_id.to_string(), Arc::clone(&arc));
         }
-        None
+        Some(arc)
     }
 
     pub fn get_synonyms(&self, tenant_id: &str) -> Option<Arc<SynonymStore>> {
@@ -283,25 +300,26 @@ impl super::IndexManager {
         }
         let path = self.tenant_dir_if_valid(tenant_id)?.join(SYNONYMS_FILE);
         let participation = self.reserve_runtime_load(tenant_id);
-        if path.exists() {
-            if let Ok(s) = SynonymStore::load(&path) {
-                let arc = Arc::new(s);
-                #[cfg(test)]
-                self.cache_load_checkpoint(tenant_id, "synonyms");
-                if participation.is_some() {
-                    self.synonyms_cache
-                        .insert(tenant_id.to_string(), Arc::clone(&arc));
-                }
-                return Some(arc);
-            }
+        let loaded = self.read_while_fenced(tenant_id, participation.is_none(), || {
+            path.exists()
+                .then(|| SynonymStore::load(&path).ok())
+                .flatten()
+        })?;
+        let arc = Arc::new(loaded);
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "synonyms");
+        if participation.is_some() {
+            self.synonyms_cache
+                .insert(tenant_id.to_string(), Arc::clone(&arc));
         }
-        None
+        Some(arc)
     }
 
     /// Remove the cached settings for a tenant and reload languages/separators
     /// from disk so subsequent searches pick up the latest configuration.
     pub fn invalidate_settings_cache(&self, tenant_id: &str) {
         self.settings_cache.remove(tenant_id);
+        self.build_static_ranks_for_settings(tenant_id);
         if let Some(index) = self.loaded.get(tenant_id) {
             let Some(path) = self.tenant_dir_if_valid(tenant_id) else {
                 return;
@@ -316,6 +334,24 @@ impl super::IndexManager {
                 &keep_diacritics_on_characters,
                 &custom_normalization,
             );
+        }
+    }
+
+    /// Settings may name new ranking attributes: build their arrays for the
+    /// loaded index the settings rank (a virtual replica ranks its primary)
+    /// on a separate thread. Requests take the exact ranker until it ends.
+    fn build_static_ranks_for_settings(&self, tenant_id: &str) {
+        let Some(path) = self.tenant_dir_if_valid(tenant_id) else {
+            return;
+        };
+        let target = IndexSettings::load(path.join(SETTINGS_FILE))
+            .ok()
+            .and_then(|settings| settings.primary)
+            .unwrap_or_else(|| tenant_id.to_string());
+        // Not under the map's shard lock: `spawn` reads the settings files.
+        let index = self.loaded.get(&target).map(|index| Arc::clone(&index));
+        if let Some(index) = index {
+            index.unbuilt_ranks().spawn();
         }
     }
 

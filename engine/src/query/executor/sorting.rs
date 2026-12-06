@@ -1,9 +1,11 @@
 //! Global field ordering using exact numeric keys and bounded per-segment windows.
+use super::distinct::{group_count, DistinctGroups};
 use super::facet_collector::{PreparedFacetCollector, PreparedFacetCounts};
 use super::metrics::{QueryExecutionPath, QueryPhase};
 use super::QueryExecutor;
 use crate::error::Result;
 use crate::types::{ScoredDocument, SearchResult, Sort, SortOrder};
+use std::sync::Arc;
 use tantivy::collector::Count;
 use tantivy::query::Query as TantivyQuery;
 use tantivy::Searcher;
@@ -43,7 +45,7 @@ impl QueryExecutor {
 
             let (documents, total) = match sort {
                 None | Some(Sort::ByRelevance) => {
-                    self.execute_relevance_sort(searcher, final_query, limit, 0)?
+                    self.execute_relevance_sort(searcher, final_query, limit, 0, None)?
                 }
                 Some(Sort::ByField { field, order }) => {
                     if has_text_query {
@@ -65,6 +67,7 @@ impl QueryExecutor {
                         final_query,
                         fields.clone(),
                         (limit, 0),
+                        None,
                         None,
                     )?;
                     (documents, total)
@@ -107,6 +110,7 @@ impl QueryExecutor {
                 offset,
             },
             None,
+            None,
         )?;
         Ok((documents, total))
     }
@@ -129,6 +133,7 @@ impl QueryExecutor {
         query: Box<dyn TantivyQuery>,
         params: &SortExecutionParams<'_>,
         facets: Option<PreparedFacetCollector>,
+        groups: Option<&Arc<DistinctGroups>>,
     ) -> Result<(Vec<ScoredDocument>, usize, PreparedFacetCounts)> {
         self.execute_exact_field_sort(
             searcher,
@@ -136,6 +141,7 @@ impl QueryExecutor {
             vec![(params.field.to_string(), params.order.clone())],
             (params.limit, params.offset),
             facets,
+            groups,
         )
     }
 
@@ -147,6 +153,7 @@ impl QueryExecutor {
         fields: Vec<(String, SortOrder)>,
         (limit, offset): (usize, usize),
         facets: Option<PreparedFacetCollector>,
+        groups: Option<&Arc<DistinctGroups>>,
     ) -> Result<(Vec<ScoredDocument>, usize, PreparedFacetCounts)> {
         let prepare_started_at = std::time::Instant::now();
         for (name, _) in &fields {
@@ -166,19 +173,26 @@ impl QueryExecutor {
             fields,
             window,
             self.tantivy_schema.get_field("_json_filter")?,
-        );
+        )
+        .grouped(groups.cloned());
         self.observe_phase(QueryPhase::Prepare, prepare_started_at);
         let collect_started_at = std::time::Instant::now();
-        let (total, top_docs, facets) = if let Some(facets) = facets {
-            self.search_bounded(searcher, query.as_ref(), &(Count, collector, facets))?
+        let counted = group_count(groups, searcher);
+        let (records, top_docs, facets, grouped) = if let Some(facets) = facets {
+            self.search_bounded(
+                searcher,
+                query.as_ref(),
+                &(Count, collector, facets, counted),
+            )?
         } else {
-            let (total, docs) =
-                self.search_bounded(searcher, query.as_ref(), &(Count, collector))?;
-            (total, docs, PreparedFacetCounts::default())
+            let (records, docs, grouped) =
+                self.search_bounded(searcher, query.as_ref(), &(Count, collector, counted))?;
+            (records, docs, PreparedFacetCounts::default(), grouped)
         };
         self.observe_phase(QueryPhase::Collect, collect_started_at);
-        self.set_matched_docs(total);
-        self.set_candidates_collected(total);
+        self.set_matched_docs(records);
+        self.set_candidates_collected(records);
+        let total = grouped.unwrap_or(records);
         let rank_started_at = std::time::Instant::now();
         let page = top_docs.into_iter().skip(offset).take(limit).collect();
         self.observe_phase(QueryPhase::Rank, rank_started_at);

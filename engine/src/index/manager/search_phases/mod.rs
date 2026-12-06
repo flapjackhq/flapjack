@@ -11,6 +11,8 @@ mod search_helpers;
 #[cfg(feature = "decompound")]
 use plural_expansion::apply_decompound;
 use plural_expansion::build_plural_map;
+#[cfg(test)]
+pub(crate) use query_execution::ROUTED_FACET_CACHE_READS;
 use query_execution::{FacetResultCache, PreparedSearchFilters};
 use rule_counts::RuleCountContext;
 use search_helpers::{
@@ -254,7 +256,6 @@ pub(super) fn prepare_search_filters(
         (query_text.to_string(), None)
     };
 
-    let configured_facet_set = resolved.settings.as_ref().map(|s| s.facet_set());
     let effective_params = build_effective_search_params(&SearchParamsInput {
         request_filter: filter,
         request_limit: limit,
@@ -270,7 +271,7 @@ pub(super) fn prepare_search_filters(
                 .effective_disable_exact_on_attributes
                 .as_slice(),
         ),
-        configured_facet_set: configured_facet_set.as_ref(),
+        configured_settings: resolved.settings.as_deref(),
         rule_effects: rule_effects.as_ref(),
         hits_per_page_cap: secured_hits_per_page_cap,
     })?;
@@ -367,6 +368,8 @@ pub(super) fn execute_search_query(
     let parser = build_search_parser(resolved, preprocessed, prepared, opts);
     let (facet_cache_key, facet_result) =
         lookup_cached_facets(manager, tenant_id, resolved, prepared, opts);
+    let tagged_facet_result =
+        lookup_tagged_facets(manager, facet_cache_key.as_ref(), resolved, prepared, opts);
 
     let effective_around_lat_lng = effective_params.around_lat_lng.clone();
     let effective_around_radius = effective_params.around_radius.clone();
@@ -386,6 +389,7 @@ pub(super) fn execute_search_query(
                 facet_result,
                 effective_around_lat_lng,
                 effective_around_radius,
+                distinct,
             },
         );
     }
@@ -409,19 +413,22 @@ pub(super) fn execute_search_query(
             query_text,
             facet_cache_key: facet_cache_key.as_ref(),
             facet_result,
+            tagged_facet_result,
             effective_limit,
             allow_split_alternatives,
         },
     )?;
 
-    Ok(finalize_search_result(
+    let mut result = finalize_search_result(
         prepared,
-        ranked_search.ruled_result,
+        (ranked_search.ruled_result, ranked_search.exhaustive_nb_hits),
         ranked_search.facet_result,
         ranked_search.geo,
         effective_around_lat_lng,
         effective_around_radius,
-    ))
+    );
+    result.tag_report = ranked_search.tag_report;
+    Ok(result)
 }
 
 struct RuleEffectsResult {
@@ -478,7 +485,32 @@ fn lookup_cached_facets(
     } else {
         cache_key
     };
-    let cached_result = manager.facet_cache.get(&cache_key).and_then(|cached| {
+    let cached_result = cached_facet_entry(manager, &cache_key, resolved, prepared, opts);
+    (Some(cache_key), cached_result)
+}
+
+/// The routed search's own cached counts: the entry `execute_global_queries`
+/// stores for a routed search, under `key.clone().tagged()`.
+fn lookup_tagged_facets(
+    manager: &super::IndexManager,
+    key: Option<&FacetCacheKey>,
+    resolved: &ResolvedSearch,
+    prepared: &PreparedSearchFilters,
+    opts: &SearchOptions<'_>,
+) -> Option<FacetResultCache> {
+    cached_facet_entry(manager, &key?.clone().tagged(), resolved, prepared, opts)
+}
+
+/// A fresh entry under `cache_key`, trimmed to this request.
+fn cached_facet_entry(
+    manager: &super::IndexManager,
+    cache_key: &FacetCacheKey,
+    resolved: &ResolvedSearch,
+    prepared: &PreparedSearchFilters,
+    opts: &SearchOptions<'_>,
+) -> Option<FacetResultCache> {
+    let facet_reqs = opts.facets?;
+    manager.facet_cache.get(cache_key).and_then(|cached| {
         let (timestamp, count, facets_map, facets_stats, cached_exhaustive_facets) =
             cached.as_ref();
         if timestamp.elapsed() >= std::time::Duration::from_secs(5) {
@@ -508,9 +540,7 @@ fn lookup_cached_facets(
             facets_stats.clone(),
             *cached_exhaustive_facets && !trimmed_further,
         ))
-    });
-
-    (Some(cache_key), cached_result)
+    })
 }
 
 fn facet_cache_filter_identity(
@@ -572,6 +602,9 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         min_proximity: _,
         ranking_synonym_store: _,
         ranking_plural_map: _,
+        // The route is part of the cache key (`FacetCacheKey::tagged`).
+        requires_todays_ranking: _,
+        tag_fan_out: _,
     } = opts;
 
     distinct.is_none()
@@ -750,7 +783,7 @@ fn count_ordinary_rule_effects(
 /// TODO: Document finalize_search_result.
 fn finalize_search_result(
     prepared: &PreparedSearchFilters,
-    ruled_result: RuleEffectsResult,
+    (ruled_result, exhaustive_nb_hits): (RuleEffectsResult, bool),
     facet_result: Option<FacetResultCache>,
     geo: Option<crate::query::geo::GeoSearchInfo>,
     effective_around_lat_lng: Option<String>,
@@ -766,6 +799,7 @@ fn finalize_search_result(
     };
 
     SearchResult {
+        tag_report: None,
         documents: final_docs,
         total: ruled_result.total,
         facets: facets_map,
@@ -780,6 +814,7 @@ fn finalize_search_result(
         geo,
         effective_around_lat_lng,
         effective_around_radius,
+        exhaustive_nb_hits,
     }
 }
 

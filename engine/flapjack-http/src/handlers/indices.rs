@@ -469,29 +469,61 @@ pub(crate) async fn clear_index_impl(
     let replica_names = standard_replicas_for_primary(state, index_name)?;
 
     // Only the path's index is the request's target; its standard replicas
-    // are cleared (and created) as today.
-    clear_single_index_preserving_settings(
-        state,
-        index_name,
-        flapjack::index::manager::CreateCause::WriteTarget,
-    )
-    .await?;
-    for replica_name in replica_names {
-        clear_single_index_preserving_settings(
-            state,
-            &replica_name,
-            flapjack::index::manager::CreateCause::Other,
-        )
-        .await?;
-    }
-
-    replicate_oplog_entry(
-        state,
-        index_name,
-        "clear_index",
-        serde_json::json!({ "index_name": index_name }),
-    )
-    .await?;
+    // are cleared (and created) as today. Record the primary's clear before
+    // touching replicas: followers replay this row, so a replica clear that
+    // fails must not leave the primary cleared here while followers keep its
+    // old records. The clear, its row and the replica clears run as one
+    // spawned unit, so a client that disconnects (dropping this handler)
+    // cannot split them either; the unit logs its own failure, which nobody
+    // may be waiting for. A crash, or a shutdown, before the unit ends can
+    // still split them. The unit keeps the request's mutation permit, so a
+    // release fence still waits for it after the handler is gone.
+    let unit = {
+        let (state, index_name) = (Arc::clone(state), index_name.clone());
+        let permit = crate::pause_registry::request_mutation_permit();
+        let unit = async move {
+            let result = async {
+                clear_single_index_preserving_settings(
+                    &state,
+                    &index_name,
+                    flapjack::index::manager::CreateCause::WriteTarget,
+                )
+                .await
+                .map_err(|error| ("clear the index".to_string(), error))?;
+                replicate_oplog_entry(
+                    &state,
+                    &index_name,
+                    "clear_index",
+                    serde_json::json!({ "index_name": index_name }),
+                )
+                .await
+                .map_err(|error| ("record the clear row".to_string(), error))?;
+                for replica_name in replica_names {
+                    clear_single_index_preserving_settings(
+                        &state,
+                        &replica_name,
+                        flapjack::index::manager::CreateCause::Other,
+                    )
+                    .await
+                    .map_err(|error| (format!("clear replica {replica_name}"), error))?;
+                }
+                Ok::<(), (String, FlapjackError)>(())
+            }
+            .await;
+            result.map_err(|(step, error)| {
+                tracing::error!(index = %index_name, step = %step, %error, "clear did not finish");
+                error
+            })
+        };
+        tokio::spawn(async move {
+            match permit {
+                Some(permit) => crate::pause_registry::scope_request_mutation(permit, unit).await,
+                None => unit.await,
+            }
+        })
+    };
+    unit.await
+        .map_err(|error| FlapjackError::Tantivy(format!("clear task: {error}")))??;
 
     let task = state.manager.make_noop_task(index_name)?;
     Ok(task.numeric_id)

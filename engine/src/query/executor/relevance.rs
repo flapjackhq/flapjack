@@ -26,10 +26,11 @@ impl QueryExecutor {
         query: Box<dyn TantivyQuery>,
         limit: usize,
         offset: usize,
+        groups: Option<&std::sync::Arc<super::distinct::DistinctGroups>>,
     ) -> Result<(Vec<ScoredDocument>, usize)> {
         if let Some(plan) = self.ranking_plan() {
             let (documents, total, _) =
-                self.execute_global_ranking(searcher, query, plan, (limit, offset), None)?;
+                self.execute_global_ranking(searcher, query, plan, (limit, offset), None, groups)?;
             return Ok((documents, total));
         }
         let prelim_limit = if self
@@ -74,6 +75,10 @@ impl QueryExecutor {
             std::time::Duration::from_nanos(report.fetch_ns),
             total
         );
+        if groups.is_some() {
+            // No column ranker here: group the page as before, by stored value.
+            return self.apply_distinct(documents, total, 1);
+        }
         Ok((documents, total))
     }
 

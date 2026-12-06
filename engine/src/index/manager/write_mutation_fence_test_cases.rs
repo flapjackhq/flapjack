@@ -11,6 +11,7 @@
     const ADMISSION_WAIT_YIELDS: usize = 10_000;
     const ADMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
     const ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const DESTINATION_DRAIN_REACH_TIMEOUT: Duration = Duration::from_secs(10);
     const CONTROL_TENANT_ID: &str = "mutation_fence_control";
 
     #[derive(Debug)]

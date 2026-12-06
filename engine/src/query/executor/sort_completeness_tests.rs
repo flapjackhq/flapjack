@@ -62,7 +62,7 @@ impl Fixture {
             }
             writer.commit().unwrap();
         }
-        index.reader().reload().unwrap();
+        index.reload().unwrap().build();
         Self {
             _directory: directory,
             index,

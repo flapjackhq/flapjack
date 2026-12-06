@@ -503,6 +503,7 @@ async fn settings_accepted_while_the_delete_drains_fail_their_task_and_create_no
         .await
         .unwrap()
         .expect("the write must reach its commit");
+    let epoch_before_delete = state.manager.observe_index_epoch(name).unwrap();
     let delete = {
         let app = app.clone();
         tokio::spawn(async move {
@@ -515,16 +516,24 @@ async fn settings_accepted_while_the_delete_drains_fail_their_task_and_create_no
             .await
         })
     };
-    // Let the DELETE take its fence and start draining.
-    for _ in 0..200 {
-        if flapjack::index::manager::publication::publication_admission_is_fenced(
-            tmp.path(),
-            &flapjack::index::manager::publication::PublicationTarget::new(name).unwrap(),
-        ) {
+    // Let the DELETE advance the index's epoch and start draining. Its fence
+    // is registered before the advance (which runs on the blocking pool), so
+    // a settings request sent on the fence alone can capture the old epoch;
+    // its task then fails the stale-epoch guard and never reaches the
+    // deleted-name check this test is about.
+    let mut advanced = false;
+    for _ in 0..1000 {
+        if state.manager.observe_index_epoch(name).unwrap() != epoch_before_delete {
+            advanced = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(advanced, "the DELETE must advance the index's epoch");
+    assert!(
+        tmp.path().join(name).exists(),
+        "the DELETE must still be draining"
+    );
 
     let (status, body) = send(
         &app,

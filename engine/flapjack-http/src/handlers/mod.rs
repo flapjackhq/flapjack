@@ -30,6 +30,8 @@ pub mod experiments;
 pub mod facets;
 pub mod ha_control;
 pub mod health;
+#[cfg(test)]
+mod index_delete_retirement_tests;
 mod index_resource_store;
 pub mod indices;
 pub mod insights;
@@ -147,3 +149,9 @@ mod write_to_missing_index_tests;
 
 #[cfg(test)]
 mod deleted_index_hold_tests;
+
+#[cfg(test)]
+mod long_facet_value_tests;
+
+#[cfg(test)]
+mod poison_record_tests;

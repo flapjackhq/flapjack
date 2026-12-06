@@ -4,6 +4,9 @@ use super::*;
 #[path = "settings_tests/serde_optional_roundtrip.rs"]
 mod serde_optional_roundtrip;
 
+#[path = "settings_tests/record_rewrite_rule.rs"]
+mod record_rewrite_rule;
+
 fn roundtrip_settings(settings: &IndexSettings) -> IndexSettings {
     let temp_dir = tempfile::tempdir().unwrap();
     let path = temp_dir.path().join("settings.json");
@@ -11,11 +14,102 @@ fn roundtrip_settings(settings: &IndexSettings) -> IndexSettings {
     IndexSettings::load(&path).unwrap()
 }
 
+/// Every wrapper Algolia documents, in any nesting, reads to one name and
+/// flags. One `name(` and one `)` are stripped per wrapper; an entry without its
+/// closing `)` and an unknown wrapper read as they always have.
 #[test]
-fn test_parse_modifiers() {
-    assert_eq!(parse_facet_modifier("category"), "category");
-    assert_eq!(parse_facet_modifier("filterOnly(price)"), "price");
-    assert_eq!(parse_facet_modifier("searchable(brand)"), "brand");
+fn facet_modifier_parser_reads_every_wrapper_order_to_one_name_and_flags() {
+    // (entry, name, filter_only, searchable, after_distinct)
+    let table = [
+        ("brand", "brand", false, false, false),
+        ("searchable(brand)", "brand", false, true, false),
+        ("filterOnly(brand)", "brand", true, false, false),
+        ("afterDistinct(brand)", "brand", false, false, true),
+        (
+            "afterDistinct(searchable(brand))",
+            "brand",
+            false,
+            true,
+            true,
+        ),
+        (
+            "searchable(afterDistinct(brand))",
+            "brand",
+            false,
+            true,
+            true,
+        ),
+        ("filterOnly(searchable(brand))", "brand", true, true, false),
+        ("searchable(filterOnly(brand))", "brand", true, true, false),
+        (
+            "afterDistinct(filterOnly(brand))",
+            "brand",
+            true,
+            false,
+            true,
+        ),
+        ("searchable(author.name)", "author.name", false, true, false),
+        // A name that itself ends in `)` keeps it.
+        ("searchable(size (cm))", "size (cm)", false, true, false),
+        // Malformed: no closing `)`, read as before.
+        ("searchable(brand", "brand", false, true, false),
+        (
+            "afterDistinct(searchable(brand)",
+            "brand",
+            false,
+            true,
+            true,
+        ),
+        // Unknown or differently cased wrappers are part of the name, as before.
+        ("unknown(brand)", "unknown(brand)", false, false, false),
+        (
+            "Searchable(brand)",
+            "Searchable(brand)",
+            false,
+            false,
+            false,
+        ),
+    ];
+    for (entry, name, filter_only, searchable, after_distinct) in table {
+        assert_eq!(
+            FacetAttribute::parse(entry),
+            FacetAttribute {
+                name: name.to_string(),
+                filter_only,
+                searchable,
+                after_distinct,
+            },
+            "{entry}"
+        );
+    }
+    // Filter-only wins over searchable.
+    assert!(FacetAttribute::parse("searchable(brand)").facet_searchable());
+    assert!(!FacetAttribute::parse("filterOnly(searchable(brand))").facet_searchable());
+    assert!(!FacetAttribute::parse("searchable(filterOnly(brand))").facet_searchable());
+}
+
+#[test]
+fn facet_covers_a_declared_name_and_its_children_only() {
+    let settings = IndexSettings::default_with_facets(vec![
+        "searchable(author)".into(),
+        "categories.lvl0".into(),
+    ]);
+    for covered in ["author", "author.name", "author.a.b", "categories.lvl0"] {
+        assert!(settings.facet_covers(covered), "{covered}");
+    }
+    for not_covered in [
+        "authors.name",
+        "authorx",
+        "categories",
+        "categories.lvl1",
+        "aut",
+    ] {
+        assert!(!settings.facet_covers(not_covered), "{not_covered}");
+    }
+    // Algolia keeps `objectID` and `_tags` filterable without declaring them.
+    let undeclared = IndexSettings::default();
+    assert!(undeclared.facet_covers("objectID") && undeclared.facet_covers("_tags"));
+    assert!(!undeclared.facet_covers("objectID.x") && !undeclared.facet_covers("brand"));
 }
 
 /// TODO: Document ranking_criterion_token_classifier_accepts_only_runtime_textual_criteria.

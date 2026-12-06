@@ -87,9 +87,17 @@ impl IndexManager {
             return None;
         }
         // Fenced reads use persisted vectors without publishing shared runtime,
-        // including when their fence ends during I/O.
-        Self::read_vector_index(tenant_id, &self.base_path.join(tenant_id))
-            .map(|index| Arc::new(std::sync::RwLock::new(index)))
+        // including when their fence ends during I/O. Loading them grows with
+        // the index, so it holds no lock: a read that overlapped a
+        // publication's renames reads again, so all files come from one tree
+        // and none reads as missing.
+        let tenant_path = self.base_path.join(tenant_id);
+        self.read_index_files(tenant_id, || {
+            #[cfg(any(test, feature = "test-support"))]
+            self.cache_load_checkpoint(tenant_id, "fenced-vectors-read");
+            Self::read_vector_index(tenant_id, &tenant_path)
+        })
+        .map(|index| Arc::new(std::sync::RwLock::new(index)))
     }
 
     /// Return total memory used by all loaded vector indices, in bytes.
@@ -127,7 +135,7 @@ impl IndexManager {
         }
     }
 
-    fn read_vector_index(
+    pub(super) fn read_vector_index(
         tenant_id: &str,
         tenant_path: &Path,
     ) -> Option<crate::vector::index::VectorIndex> {

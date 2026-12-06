@@ -154,3 +154,7 @@ engine/dashboard/.evidence/
 
 # Beads physical-root workspace gate (local runtime state)
 /.beads.gate.lock*
+
+# Keep the pinned Tantivy source in private and public layouts.
+!/engine/vendor/tantivy/
+!/engine/vendor/tantivy/**

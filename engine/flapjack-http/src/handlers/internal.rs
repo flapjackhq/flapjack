@@ -184,10 +184,9 @@ pub(crate) fn release_inventory_excludes_ha_copy(
 }
 
 fn physical_release_inventory_names(manager: &IndexManager) -> Result<Vec<String>, String> {
-    let names =
-        crate::tenant_dirs::visible_tenant_dir_names(&manager.base_path).map_err(|error| {
-            format!("release inventory could not enumerate durable tenants: {error}")
-        })?;
+    let names = crate::tenant_dirs::durable_tenant_dir_names(manager).map_err(|error| {
+        format!("release inventory could not enumerate durable tenants: {error}")
+    })?;
     let mut physical = Vec::new();
     for name in names {
         if manager.ha_log().is_some() {
@@ -1534,11 +1533,12 @@ fn release_ops_response(
 }
 
 /// GET /internal/tenants
-/// Return visible tenant directory names for startup catch-up discovery.
+/// Return tenant directory names for startup catch-up discovery, without folders
+/// abandoned before their index existed (a peer asked for one would answer 404).
 pub async fn list_tenants(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListTenantsResponse>, crate::error_response::HandlerError> {
-    let mut tenants = crate::tenant_dirs::visible_tenant_dir_names(&state.manager.base_path)?;
+    let mut tenants = crate::tenant_dirs::durable_tenant_dir_names(&state.manager)?;
     tenants.sort();
     Ok(Json(ListTenantsResponse { tenants }))
 }

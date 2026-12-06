@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["vendor/tantivy-sstable"]
+exclude = ["vendor/tantivy-sstable", "vendor/tantivy"]
 members = [
     ".",
     "flapjack-ssl",
@@ -10,7 +10,7 @@ members = [
 
 [package]
 name = "flapjack"
-version = "1.0.31"
+version = "1.0.32"
 edition = "2021"
 build = "build.rs"
 description = "Full-text search engine library with typo tolerance, faceting, and Algolia-compatible conventions"
@@ -34,6 +34,10 @@ test-support = []
 
 [dependencies]
 tantivy = "0.26.2"
+# The automaton and bitset types tantivy's own fuzzy query uses (same versions).
+levenshtein_automata = "0.2.1"
+tantivy-common = "0.11.0"
+tantivy-fst = "0.5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
 unicode-normalization = "0.1"
@@ -84,6 +88,7 @@ fastembed = { version = "5", optional = true, default-features = false, features
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"], optional = true }
 
 [patch.crates-io]
+tantivy = { git = "https://github.com/stuartcrobinson/tantivy", rev = "faf32ee6b48c19ce2dd7f8454af5fa85781694ef" }
 tantivy-sstable = { path = "vendor/tantivy-sstable" }
 paste = { git = "https://github.com/esrauch/paste", tag = "1.0.15" }
 

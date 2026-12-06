@@ -69,7 +69,12 @@ fn clamp_limit(limit: usize) -> usize {
 /// Supports Hive-style date partitioning for efficient range queries.
 pub struct AnalyticsQueryEngine {
     config: AnalyticsConfig,
+    /// Per index: when click-event presence was read, and the answer.
+    event_presence: dashmap::DashMap<String, (std::time::Instant, bool)>,
 }
+
+/// How long an index's click-event presence answer is reused.
+pub const EVENT_PRESENCE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A registered raw analytics session and the stable per-index filesystem
 /// snapshot it reads. Keeping ownership together prevents callers from dropping
@@ -171,7 +176,26 @@ impl Deref for AnalyticsSession {
 
 impl AnalyticsQueryEngine {
     pub fn new(config: AnalyticsConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            event_presence: dashmap::DashMap::new(),
+        }
+    }
+
+    /// Whether `index` has any click-event file, read from disk at most once
+    /// per `EVENT_PRESENCE_TTL`. A stale answer is safe: one request's search
+    /// route and its CTR re-ranking take the same answer. A read error
+    /// answers yes, which keeps today's ranking.
+    pub fn has_event_files(&self, index: &str) -> bool {
+        if let Some(entry) = self.event_presence.get(index) {
+            if entry.0.elapsed() < EVENT_PRESENCE_TTL {
+                return entry.1;
+            }
+        }
+        let present = contains_parquet_file(&self.config.events_dir(index)).unwrap_or(true);
+        self.event_presence
+            .insert(index.to_string(), (std::time::Instant::now(), present));
+        present
     }
 
     pub fn config(&self) -> &AnalyticsConfig {

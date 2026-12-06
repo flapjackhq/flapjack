@@ -250,6 +250,35 @@ pub struct FacetRequest {
     pub value_query: Option<String>,
 }
 
+/// How the one-word route served each execution of a search: the first
+/// variants, then the split alternatives' second run when there is one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagReport {
+    pub executions: Vec<TagExecution>,
+}
+
+/// One execution: routed or today's path, and what its tags cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TagExecution {
+    pub routed: bool,
+    /// Segments whose tags were built, and segments that reused them.
+    pub builds: u64,
+    pub reuses: u64,
+    pub dense: u64,
+    pub sparse: u64,
+    /// Tag bytes built.
+    pub bytes: u64,
+    /// Bytes the planned list maps held: the part the route's fixed
+    /// allowance must cover besides the tags.
+    pub list_map_bytes: u64,
+}
+
+impl TagExecution {
+    pub fn todays_path() -> Self {
+        Self::default()
+    }
+}
+
 /// Results returned by [`IndexManager::search`](crate::IndexManager::search).
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -284,6 +313,11 @@ pub struct SearchResult {
     pub effective_around_lat_lng: Option<String>,
     /// Effective `aroundRadius` after applying rule consequences.
     pub effective_around_radius: Option<serde_json::Value>,
+    /// Set when an execution of this search ranked one word from tags.
+    pub tag_report: Option<TagReport>,
+    /// False when `total` is an upper bound: the distinct group count passed
+    /// its memory cap. Rendered as `exhaustive.nbHits` and `exhaustiveNbHits`.
+    pub exhaustive_nb_hits: bool,
 }
 
 /// A single facet value and its document count.
@@ -332,6 +366,8 @@ pub struct TaskInfo {
     // The local log tail observed when an issuer-only no-row task was accepted.
     #[serde(skip)]
     pub(crate) ha_noop_source_seq: Option<u64>,
+    #[serde(skip)]
+    pub(crate) write_timing: Option<std::sync::Arc<crate::index::write_queue::timing::TaskTiming>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,6 +410,7 @@ impl TaskInfo {
             committed_oplog_seqs: None,
             ha_registration_generation: None,
             ha_noop_source_seq: None,
+            write_timing: None,
         }
     }
 }

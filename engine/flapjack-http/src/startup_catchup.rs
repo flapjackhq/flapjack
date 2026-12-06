@@ -226,7 +226,7 @@ async fn catchup_all_tenants(
     }
 
     let mut tenant_ids: BTreeSet<String> =
-        match crate::tenant_dirs::visible_tenant_dir_names(&state.manager.base_path) {
+        match crate::tenant_dirs::durable_tenant_dir_names(&state.manager) {
             Ok(ids) => ids.into_iter().collect(),
             Err(e) => {
                 let error = format!("cannot read data dir for startup catch-up: {e}");
@@ -1165,6 +1165,109 @@ mod tests {
             "strict pre-serve catchup must fail on partial peer coverage, got: {:?}",
             result
         );
+    }
+
+    /// Runs strict (default) pre-serve catch-up for a node whose data folder holds
+    /// `local` (name, optional file) against one peer serving `/internal/tenants`
+    /// and `/internal/ops` from a data folder holding only an empty `omega` folder.
+    /// Returns the catch-up result, every URI the peer saw, and the node's listing.
+    async fn strict_catchup_beside_abandoned_peer_folder(
+        local: &[(&str, Option<&str>)],
+    ) -> (Result<(), String>, Vec<String>, Vec<String>) {
+        let _env_guard = env_lock().lock().await;
+        // SAFETY: env access is serialized by `env_lock`; strict is the default.
+        unsafe {
+            std::env::remove_var("FLAPJACK_STARTUP_CATCHUP_STRICT");
+            std::env::remove_var("FLAPJACK_STARTUP_CATCHUP_TIMEOUT_SECS");
+        }
+        let peer_tmp = TempDir::new().unwrap();
+        let peer_state = crate::test_helpers::TestStateBuilder::new(&peer_tmp).build_shared();
+        std::fs::create_dir(peer_state.manager.base_path.join("omega")).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorder = Arc::clone(&seen);
+        let app = Router::new()
+            .route(
+                "/internal/tenants",
+                get(crate::handlers::internal::list_tenants),
+            )
+            .route("/internal/ops", get(crate::handlers::internal::get_ops))
+            .with_state(peer_state)
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    recorder.lock().unwrap().push(request.uri().to_string());
+                    next.run(request)
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp = TempDir::new().unwrap();
+        let mut state = crate::test_helpers::TestStateBuilder::new(&tmp).build();
+        for (name, file) in local {
+            let folder = state.manager.base_path.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            if let Some(file) = file {
+                std::fs::write(folder.join(file), b"records").unwrap();
+            }
+        }
+        state.replication_manager = Some(ReplicationManager::new(
+            NodeConfig {
+                node_id: "test-node".to_string(),
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertise_addr: None,
+                bootstrap_peer: None,
+                peers: vec![PeerConfig {
+                    node_id: "listing-peer".to_string(),
+                    addr: format!("http://{peer_addr}"),
+                }],
+            },
+            None,
+            tmp.path().to_path_buf(),
+        ));
+        let result = super::run_pre_serve_catchup(&state).await;
+        server.abort();
+        let listing = crate::handlers::internal::list_tenants(State(Arc::new(state)))
+            .await
+            .ok()
+            .expect("node lists its tenants")
+            .0
+            .tenants;
+        let seen = seen.lock().unwrap().clone();
+        (result, seen, listing)
+    }
+
+    /// A folder abandoned before its index existed (here or on the peer) is not a
+    /// tenant: strict catch-up does not ask a peer for it, so the node starts, and
+    /// `/internal/tenants` does not offer it to other nodes.
+    #[tokio::test]
+    async fn strict_catchup_starts_beside_abandoned_folders_and_does_not_list_them() {
+        let (result, seen, listing) =
+            strict_catchup_beside_abandoned_peer_folder(&[("zeta", None)]).await;
+        assert_eq!(result, Ok(()), "peer saw {seen:?}");
+        assert!(
+            seen.iter()
+                .all(|uri| !uri.contains("zeta") && !uri.contains("omega")),
+            "catch-up asked the peer for an abandoned folder: {seen:?}"
+        );
+        assert!(listing.is_empty(), "node listed {listing:?}");
+    }
+
+    /// A folder with real content and no index is still a tenant: it is listed and
+    /// strict catch-up still asks the peer for it, failing as it did before.
+    #[tokio::test]
+    async fn strict_catchup_still_asks_for_a_folder_with_real_content() {
+        let (result, seen, listing) =
+            strict_catchup_beside_abandoned_peer_folder(&[("yotta", Some("records.bin"))]).await;
+        assert!(
+            result.as_ref().is_err_and(|error| error.contains("yotta")),
+            "got {result:?}"
+        );
+        assert!(
+            seen.iter().any(|uri| uri.contains("tenant_id=yotta")),
+            "{seen:?}"
+        );
+        assert_eq!(listing, vec!["yotta".to_string()]);
     }
 
     #[test]

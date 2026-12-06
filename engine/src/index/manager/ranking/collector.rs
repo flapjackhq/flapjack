@@ -1,5 +1,6 @@
 use super::{tune_bm25_score_for_short_fields, GlobalRankingPlan, RankedDoc};
 use crate::index::document::DocumentConverter;
+use crate::query::executor::distinct::{DistinctGroups, GroupTop, HitKeys, LocalKey};
 use crate::types::ScoredDocument;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -69,6 +70,8 @@ pub(crate) struct RankingSelection {
 }
 pub(crate) struct RankingSegmentFruit {
     heap: BinaryHeap<Hit>,
+    /// Under grouping: each held group's best hit and the group's key text.
+    groups: Vec<(Hit, Box<[u8]>)>,
     count: usize,
     length_sum: u64,
     maximum: f32,
@@ -78,6 +81,7 @@ pub(crate) struct GlobalRankingCollector {
     converter: Arc<DocumentConverter>,
     schema: Schema,
     mode: RankingCollectionMode,
+    groups: Option<Arc<DistinctGroups>>,
 }
 impl GlobalRankingCollector {
     pub(crate) fn new(
@@ -91,7 +95,15 @@ impl GlobalRankingCollector {
             converter,
             schema,
             mode,
+            groups: None,
         }
+    }
+
+    /// Under `distinct: 1`, `Top` holds the best `window` groups, each with
+    /// its best record, instead of the best `window` records.
+    pub(crate) fn grouped(mut self, groups: Option<Arc<DistinctGroups>>) -> Self {
+        self.groups = groups;
+        self
     }
 }
 pub(crate) struct RankingSegment {
@@ -101,6 +113,7 @@ pub(crate) struct RankingSegment {
     mode: RankingCollectionMode,
     store: StoreReader,
     fruit: RankingSegmentFruit,
+    groups: Option<(HitKeys, GroupTop<Hit, LocalKey>)>,
     error: Option<tantivy::TantivyError>,
 }
 impl RankingSegment {
@@ -133,14 +146,18 @@ impl RankingSegment {
                         return Ok(());
                     }
                 }
-                retain(
-                    &mut self.fruit.heap,
-                    Hit {
-                        key,
-                        plan: Arc::clone(&self.plan),
-                    },
-                    window,
-                );
+                let hit = Hit {
+                    key,
+                    plan: Arc::clone(&self.plan),
+                };
+                match &mut self.groups {
+                    None => retain(&mut self.fruit.heap, hit, window),
+                    Some((keys, groups)) => {
+                        if groups.admits(&hit) {
+                            groups.offer(keys.read(id)?, hit);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -155,14 +172,20 @@ impl SegmentCollector for RankingSegment {
             }
         }
     }
-    fn harvest(self) -> Self::Fruit {
-        self.error.map_or(Ok(self.fruit), Err)
+    fn harvest(mut self) -> Self::Fruit {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        if let Some((keys, groups)) = self.groups {
+            self.fruit.groups = keys.harvest(groups)?;
+        }
+        Ok(self.fruit)
     }
 }
 impl Collector for GlobalRankingCollector {
     type Fruit = RankingSelection;
     type Child = RankingSegment;
-    fn for_segment(&self, _segment: u32, reader: &SegmentReader) -> tantivy::Result<Self::Child> {
+    fn for_segment(&self, segment: u32, reader: &SegmentReader) -> tantivy::Result<Self::Child> {
         Ok(RankingSegment {
             plan: Arc::clone(&self.plan),
             converter: Arc::clone(&self.converter),
@@ -171,9 +194,17 @@ impl Collector for GlobalRankingCollector {
             store: reader.get_store_reader(8)?,
             fruit: RankingSegmentFruit {
                 heap: BinaryHeap::new(),
+                groups: Vec::new(),
                 count: 0,
                 length_sum: 0,
                 maximum: f32::NEG_INFINITY,
+            },
+            groups: match (&self.groups, self.mode) {
+                (Some(groups), RankingCollectionMode::Top { window, .. }) => Some((
+                    HitKeys::open(reader, segment, groups)?,
+                    GroupTop::new(window),
+                )),
+                _ => None,
             },
             error: None,
         })
@@ -186,6 +217,8 @@ impl Collector for GlobalRankingCollector {
         fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
     ) -> tantivy::Result<Self::Fruit> {
         let mut heap = BinaryHeap::new();
+        // Each segment's best groups suffice; join them on the key text.
+        let mut groups = GroupTop::new(self.mode.window());
         let mut count = 0;
         let mut length_sum = 0;
         let mut maximum = f32::NEG_INFINITY;
@@ -197,13 +230,17 @@ impl Collector for GlobalRankingCollector {
             for hit in fruit.heap {
                 retain(&mut heap, hit, self.mode.window());
             }
+            for (hit, text) in fruit.groups {
+                groups.offer(text, hit);
+            }
         }
+        let hits = if self.groups.is_some() {
+            groups.into_hits()
+        } else {
+            heap.into_sorted_vec()
+        };
         Ok(RankingSelection {
-            documents: heap
-                .into_sorted_vec()
-                .into_iter()
-                .map(|h| h.key.doc)
-                .collect(),
+            documents: hits.into_iter().map(|h| h.key.doc).collect(),
             count,
             length_sum,
             maximum,

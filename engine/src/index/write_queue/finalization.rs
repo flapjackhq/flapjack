@@ -257,6 +257,7 @@ pub(super) fn commit_writer_with_panic_guard(
     rejected_count: usize,
 ) -> crate::error::Result<u64> {
     let phase_start = std::time::Instant::now();
+    let _timing = super::timing::CommitTimer(phase_start);
     tracing::info!(
         "[WQ {}] committing {} adds, {} deletes, {} rejected",
         tenant_id,
@@ -349,7 +350,16 @@ pub(super) fn finalize_committed_batch(
         oplog_state_start,
     );
     let reload_start = std::time::Instant::now();
-    refresh_search_state(context.index, context.facet_cache, context.tenant_id)?;
+    let written = prepared_ops
+        .iter()
+        .map(|prepared| prepared.valid_docs.len())
+        .sum::<usize>();
+    refresh_search_state(
+        context.index,
+        context.facet_cache,
+        context.tenant_id,
+        written,
+    )?;
     super::observe_write_queue_phase(super::PHASE_READER_RELOAD, reload_start);
     record_segment_health(context.tenant_id, context.index);
     super::observe_write_queue_phase(super::PHASE_FINALIZE_COMMITTED_BATCH, phase_start);
@@ -378,10 +388,16 @@ fn refresh_search_state(
     index: &Arc<crate::index::Index>,
     facet_cache: &super::super::FacetCacheMap,
     tenant_id: &str,
+    written: usize,
 ) -> crate::error::Result<()> {
-    index.reader().reload()?;
+    let unbuilt = index.reload()?;
     index.invalidate_searchable_paths_cache();
     facet_cache.retain(|cache_key, _| !cache_key.belongs_to_tenant(tenant_id));
+    // On the writer thread, only the commit's own segment (no larger than
+    // what it wrote); a merged segment this reload reveals, or segments a
+    // cold open's or settings change's build holds, go to a background build
+    // so the commit's task never waits for them.
+    unbuilt.build_own(u32::try_from(written).unwrap_or(u32::MAX));
     Ok(())
 }
 
@@ -598,7 +614,7 @@ fn persist_oplog_commit_state(
 pub(super) fn mark_task_succeeded(
     tasks: &Arc<dashmap::DashMap<String, TaskInfo>>,
     prepared: &PreparedWriteOperation,
-) {
+) -> Option<super::timing::Completed> {
     let (total_rejected, rejected_documents) = prepared.finalized_rejections();
     let sequences = (std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")).then(|| {
         prepared
@@ -607,7 +623,9 @@ pub(super) fn mark_task_succeeded(
             .map(|receipt| receipt.seq)
             .collect::<std::sync::Arc<[u64]>>()
     });
+    let mut timing = None;
     tasks.alter(&prepared.task_id, |_, mut task| {
+        timing = task.write_timing.take();
         task.committed_oplog_seqs = sequences.clone();
         task.status = TaskStatus::Succeeded;
         task.indexed_documents = prepared.indexed_document_count();
@@ -616,6 +634,7 @@ pub(super) fn mark_task_succeeded(
         task
     });
     tasks.alter(&prepared.numeric_id, |_, mut task| {
+        task.write_timing = None;
         task.committed_oplog_seqs = sequences.clone();
         task.status = TaskStatus::Succeeded;
         task.indexed_documents = prepared.indexed_document_count();
@@ -623,6 +642,7 @@ pub(super) fn mark_task_succeeded(
         task.rejected_count = total_rejected;
         task
     });
+    super::timing::finish(timing, "succeeded")
 }
 
 pub(super) fn mark_compact_task_succeeded(
@@ -653,8 +673,10 @@ fn apply_failed_status(
     task_id: &str,
     numeric_id: &str,
     message: &str,
-) {
+) -> Option<super::timing::Completed> {
+    let mut timing = None;
     tasks.alter(task_id, |_, mut task| {
+        timing = task.write_timing.take();
         task.status = TaskStatus::Failed(message.to_string());
         task.indexed_documents = 0;
         task.rejected_documents.clear();
@@ -662,12 +684,14 @@ fn apply_failed_status(
         task
     });
     tasks.alter(numeric_id, |_, mut task| {
+        task.write_timing = None;
         task.status = TaskStatus::Failed(message.to_string());
         task.indexed_documents = 0;
         task.rejected_documents.clear();
         task.rejected_count = 0;
         task
     });
+    super::timing::finish(timing, "failed")
 }
 
 /// Mark every task in a failed batch as failed before the write worker exits.
@@ -682,10 +706,14 @@ pub(super) fn mark_tasks_failed(
     error: &crate::error::FlapjackError,
 ) {
     let message = error.to_string();
-    for task_id in task_ids {
-        let numeric_id = numeric_task_id(tasks, task_id);
-        apply_failed_status(tasks, task_id, &numeric_id, &message);
-    }
+    let logs: Vec<_> = task_ids
+        .iter()
+        .filter_map(|task_id| {
+            let numeric_id = numeric_task_id(tasks, task_id);
+            apply_failed_status(tasks, task_id, &numeric_id, &message)
+        })
+        .collect();
+    drop(logs);
 }
 
 /// Force-merge all segments into one and garbage-collect stale files.
@@ -701,14 +729,23 @@ pub(super) fn compact_segments(
         t
     });
 
-    let segment_ids = index.inner().searchable_segment_ids()?;
-    tracing::info!(
-        "[WQ {}] compacting {} segments",
-        tenant_id,
-        segment_ids.len()
-    );
-
+    // A background merge still running over segments this compaction would
+    // merge again makes whichever of the two ends second fail ("segments that
+    // were merged could not be found"), and that error would stop the
+    // index's write worker. Wait for running merges first: this worker is the
+    // writer's only committer, so none starts again before the merge below.
+    while writer.is_merging() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Every error below marks the task failed: the worker carries on after a
+    // failed compaction, so an unmarked task would read Processing for ever.
     let result: crate::error::Result<()> = (|| {
+        let segment_ids = index.inner().searchable_segment_ids()?;
+        tracing::info!(
+            "[WQ {}] compacting {} segments",
+            tenant_id,
+            segment_ids.len()
+        );
         if segment_ids.len() > 1 {
             let merge_future = writer.merge(&segment_ids);
             // Block on the merge (runs in Tantivy's merge thread pool).
@@ -734,8 +771,11 @@ pub(super) fn compact_segments(
             gc_result.deleted_files.len() as u64,
         );
 
-        index.reader().reload()?;
+        let unbuilt = index.reload()?;
         index.invalidate_searchable_paths_cache();
+        // The merged segment is built off the writer thread: the queue's next
+        // writes must not wait for a whole-index build.
+        unbuilt.build_own(0);
         if let Some(observation) = record_segment_health(tenant_id, index) {
             super::observe_write_queue_settled_index_bytes(tenant_id, &observation);
         }

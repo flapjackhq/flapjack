@@ -9,12 +9,13 @@ use axum::{
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::auth::{route_policy, RouteEffect};
 use flapjack::{IndexManager, PressureLevel};
 
 /// Middleware that rejects requests under memory pressure and sheds caches.
 ///
 /// - `Normal`: all requests proceed; restore original cache cap.
-/// - `Elevated`: reject writes (POST/PUT/DELETE), allow reads and health;
+/// - `Elevated`: reject writes, allow GET and read POST requests except chat, plus health;
 ///   reduce facet cache cap to 50%.
 /// - `Critical`: reject all except `/health` and `/internal/status`;
 ///   clear facet cache entirely.
@@ -55,7 +56,17 @@ pub async fn memory_pressure_guard(
                 return next.run(request).await;
             }
 
-            if method == axum::http::Method::GET {
+            // Chat retains conversation exchanges in memory; keep it shed
+            // even though its access policy classifies it as a read.
+            let is_chat = path
+                .strip_prefix("/1/indexes/")
+                .and_then(|index_path| index_path.split_once('/'))
+                .is_some_and(|(_, action)| action == "chat");
+            if method == axum::http::Method::GET
+                || (method == axum::http::Method::POST
+                    && !is_chat
+                    && route_policy(&method, &path).effect == RouteEffect::Read)
+            {
                 return next.run(request).await;
             }
 
@@ -100,3 +111,7 @@ fn reject_memory_pressure(observer: &flapjack::MemoryObserver) -> Response {
         .insert("Retry-After", "5".parse().unwrap());
     response
 }
+
+#[cfg(test)]
+#[path = "memory_middleware_tests.rs"]
+mod tests;
