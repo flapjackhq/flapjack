@@ -55,7 +55,7 @@ pub(crate) use finalization::PERSISTED_VECTORS_DIR;
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) use finalization::{
     fail_next_commit_for_test, fail_next_finalization_for_test, finalization_fault_is_armed,
-    inject_finalization_fault, FinalizationFaultPoint,
+    inject_finalization_fault, set_client_task_bound_for_test, FinalizationFaultPoint,
 };
 #[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
 pub(crate) use writer_lifecycle::set_tenant_writer_close_hook_for_test;
@@ -95,6 +95,18 @@ const DEFAULT_WRITE_QUEUE_BATCH_SIZE: usize = 32;
 // Canonical runtime config key for write queue batching behavior.
 const WRITE_QUEUE_BATCH_SIZE_ENV_VAR: &str = "FLAPJACK_WRITE_QUEUE_BATCH_SIZE";
 const DEFAULT_WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a client batch waits for a writer slot (with a registered waiter,
+/// so idle holders give way) before its writes are refused with 503 and
+/// Retry-After 1 s and the worker takes the next batch. A number to tune. A
+/// single wait still answers inside the 2 s the stock client waits for
+/// headers, and a handoff from an idle writer (the common path on a server
+/// with more than 40 written indexes) that takes up to 1.5 s on a loaded host
+/// lands instead of being refused. The cost: under real saturation a write
+/// queued behind another wait can be answered at about 3 s, after its client
+/// gave up; it was never applied. A shorter writer-acquire bound still
+/// applies. The startup replay, HA, compaction, facet rebuild and clear keep
+/// the full bound.
+pub(crate) const CLIENT_BATCH_SLOT_WAIT: Duration = Duration::from_millis(1_500);
 const WRITER_ACQUIRE_TIMEOUT_ENV_VAR: &str = "FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS";
 const WRITE_QUEUE_MIN_MERGE_SEGMENTS_ENV_VAR: &str = "FLAPJACK_WRITE_QUEUE_MIN_MERGE_SEGMENTS";
 const WRITE_QUEUE_MAX_DOCS_BEFORE_MERGE_ENV_VAR: &str =
@@ -1148,6 +1160,9 @@ struct WriteFinalizationContext<'a> {
     tenant_id: &'a str,
     index: &'a Arc<crate::index::Index>,
     tasks: &'a Arc<dashmap::DashMap<String, TaskInfo>>,
+    /// False on an HA engine: its writers and followers write no client task
+    /// rows until their own piece (task read design rule 3).
+    client_task_rows: bool,
     base_path: &'a std::path::Path,
     oplog: Option<&'a Arc<crate::index::oplog::OpLog>>,
     admission_store: &'a Arc<WriteAdmissionStore>,
@@ -1342,6 +1357,7 @@ fn run_replay_startup(
                 ))
             })
             .and_then(|runtime| {
+                STARTUP_REPLAY.with(|replay| replay.set(true));
                 runtime.block_on(async move {
                     let mut pending = Vec::new();
                     // Replay runs to completion before the steady-state worker
@@ -1451,8 +1467,9 @@ async fn acquire_writer_for_queue(
     index: &Arc<crate::index::Index>,
     tenant_id: &str,
     writer_buffer_size: usize,
+    slot_wait: Duration,
 ) -> crate::error::Result<crate::index::ManagedIndexWriter> {
-    let writer = wait_for_writer_slot(index.memory_budget(), tenant_id, || {
+    let writer = wait_for_writer_slot_within(index.memory_budget(), tenant_id, slot_wait, || {
         index.writer_with_size(writer_buffer_size)
     })?;
     observe_write_queue_writer_opened(tenant_id);
@@ -1469,10 +1486,19 @@ async fn acquire_writer_for_queue(
 pub(crate) fn wait_for_writer_slot<T>(
     budget: &crate::index::memory::MemoryBudget,
     tenant_id: &str,
+    acquire: impl FnMut() -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    wait_for_writer_slot_within(budget, tenant_id, writer_acquire_timeout(), acquire)
+}
+
+/// `wait_for_writer_slot` with the bound passed in instead of read from the env.
+fn wait_for_writer_slot_within<T>(
+    budget: &crate::index::memory::MemoryBudget,
+    tenant_id: &str,
+    acquire_timeout: Duration,
     mut acquire: impl FnMut() -> crate::error::Result<T>,
 ) -> crate::error::Result<T> {
     const RETRY_INTERVAL: Duration = Duration::from_millis(5);
-    let acquire_timeout = writer_acquire_timeout();
     let deadline = Instant::now() + acquire_timeout;
     let mut retries = 0usize;
     let mut writer_waiter = None;
@@ -1516,6 +1542,64 @@ pub(crate) fn wait_for_writer_slot<T>(
     }
 }
 
+thread_local! {
+    /// Set on the startup replay thread. Its records were admitted before the
+    /// restart and some may already be acknowledged to clients, so a batch it
+    /// cannot start keeps them for the next load instead of forgetting them.
+    static STARTUP_REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Answer a batch the worker could not start (no writer slot came free within
+/// the bound, or the settings could not be read) and carry on. Nothing of it
+/// was staged, logged to the oplog or committed, so the worker holds no state
+/// for it. Its writes read failed with `refusal(error)`, a retryable 503, and
+/// they leave both `pending` and the admission store: neither a later flush
+/// nor a restart may apply a write already answered as failed. The startup
+/// replay and HA indexes still stop the worker with `error`, as before; a
+/// record that cannot be removed stops it with the removal error.
+fn settle_unstarted_batch(
+    ctx: &WriteQueueContext,
+    pending: &mut Vec<WriteOp>,
+    error: crate::error::FlapjackError,
+    refusal: impl FnOnce(crate::error::FlapjackError) -> crate::error::FlapjackError,
+) -> crate::error::Result<()> {
+    let task_ids: Vec<String> = pending.iter().map(|op| op.task_id.clone()).collect();
+    if !settles_unstarted_batches(ctx) {
+        finalization::mark_tasks_failed(&ctx.tasks, &task_ids, &error);
+        return Err(error);
+    }
+    // Records first: a write answered as failed must not stay replayable. If
+    // removal fails the tasks stay unfinished and the worker stops, so the
+    // waiter's stopped-task compensation decides them, as for a failed batch.
+    ctx.admission_store
+        .remove_tasks(task_ids.iter().map(String::as_str))?;
+    let error = refusal(error);
+    finalization::mark_tasks_failed(&ctx.tasks, &task_ids, &error);
+    pending.clear();
+    tracing::warn!(
+        "[WQ {}] answered {} unstarted writes as failed and carries on: {}",
+        ctx.tenant_id,
+        task_ids.len(),
+        error
+    );
+    Ok(())
+}
+
+/// Client batches of an ordinary index: not the startup replay, not HA.
+fn settles_unstarted_batches(ctx: &WriteQueueContext) -> bool {
+    #[cfg(not(feature = "s3-snapshots"))]
+    let _ = ctx;
+    #[cfg(feature = "s3-snapshots")]
+    if ctx
+        .oplog
+        .as_ref()
+        .is_some_and(|oplog| oplog.ha_index_context().is_some())
+    {
+        return false;
+    }
+    !STARTUP_REPLAY.with(std::cell::Cell::get)
+}
+
 /// Acquire a writer slot and commit all pending write operations in a single batch.
 ///
 /// Drains `pending` and delegates to `commit_batch`. Returns early with `Ok(())` when `pending` is empty.
@@ -1529,13 +1613,31 @@ async fn flush_pending_batch(
     pending: &mut Vec<WriteOp>,
     cancellation: &WriteQueueCancellation,
 ) -> crate::error::Result<()> {
+    let slot_wait = if settles_unstarted_batches(ctx) {
+        CLIENT_BATCH_SLOT_WAIT.min(writer_acquire_timeout())
+    } else {
+        writer_acquire_timeout()
+    };
+    flush_pending_batch_within(ctx, writer, pending, cancellation, slot_wait).await
+}
+
+/// `flush_pending_batch` waiting at most `slot_wait` for a writer slot. The
+/// drain after the channel closed (shutdown, quiesce, delete, move) passes the
+/// full bound, so it commits what was accepted instead of refusing it.
+async fn flush_pending_batch_within(
+    ctx: &WriteQueueContext,
+    writer: &mut Option<crate::index::ManagedIndexWriter>,
+    pending: &mut Vec<WriteOp>,
+    cancellation: &WriteQueueCancellation,
+    slot_wait: Duration,
+) -> crate::error::Result<()> {
     timing::BATCH_TIMING
         .scope(
             std::cell::Cell::new(timing::WriteTiming {
                 batch_started_at: Some(Instant::now()),
                 ..Default::default()
             }),
-            flush_pending_batch_inner(ctx, writer, pending, cancellation),
+            flush_pending_batch_inner(ctx, writer, pending, cancellation, slot_wait),
         )
         .await
 }
@@ -1545,6 +1647,7 @@ async fn flush_pending_batch_inner(
     writer: &mut Option<crate::index::ManagedIndexWriter>,
     pending: &mut Vec<WriteOp>,
     cancellation: &WriteQueueCancellation,
+    slot_wait: Duration,
 ) -> crate::error::Result<()> {
     let phase_start = Instant::now();
     if pending.is_empty() {
@@ -1553,8 +1656,13 @@ async fn flush_pending_batch_inner(
     }
     let result = {
         let active_writer =
-            match writer_lifecycle::writer_for_queue(ctx, writer, cancellation).await {
+            match writer_lifecycle::writer_for_queue_within(ctx, writer, cancellation, slot_wait)
+                .await
+            {
                 Ok(active_writer) => active_writer,
+                Err(error @ crate::error::FlapjackError::TooManyConcurrentWrites { .. }) => {
+                    return settle_unstarted_batch(ctx, pending, error, std::convert::identity);
+                }
                 Err(error) => {
                     let pending_task_ids = pending
                         .iter()
@@ -1628,6 +1736,13 @@ async fn process_writes(
         &mut writer,
     )
     .await;
+    if let Err(error) = &result {
+        tracing::error!(
+            "[WQ {}] write worker stopped: {}; the index refuses writes until restart",
+            ctx.tenant_id,
+            error
+        );
+    }
     #[cfg(feature = "s3-snapshots")]
     if result.is_err() {
         if let Some(context) = held_ha_writer_context(&ctx) {
@@ -2226,8 +2341,12 @@ async fn commit_batch_inner(
             if let Some(permit) = &mut finalization_permit {
                 permit.mark_safe();
             }
-            finalization::mark_tasks_failed(&ctx.tasks, &batch_task_ids, &error);
-            return Err(error);
+            return settle_unstarted_batch(ctx, ops, error, |error| {
+                crate::error::FlapjackError::ApplicationConfigurationUnavailable(format!(
+                    "settings of index {} cannot be read: {error}",
+                    ctx.tenant_id
+                ))
+            });
         }
     };
     #[cfg(feature = "vector-search")]
@@ -2238,6 +2357,17 @@ async fn commit_batch_inner(
         tenant_id: &ctx.tenant_id,
         index: &ctx.index,
         tasks: &ctx.tasks,
+        // Read per commit, as the task id floor reads it: startup can open
+        // this queue before the HA log is enabled. A queue built without a
+        // manager (unit tests) is an ordinary engine; so is a build without
+        // the HA log.
+        #[cfg(feature = "s3-snapshots")]
+        client_task_rows: ctx
+            .manager
+            .upgrade()
+            .is_none_or(|manager| manager.ha_log().is_none()),
+        #[cfg(not(feature = "s3-snapshots"))]
+        client_task_rows: true,
         base_path: ctx.base_path.as_path(),
         oplog: ctx.oplog.as_ref(),
         admission_store: &ctx.admission_store,

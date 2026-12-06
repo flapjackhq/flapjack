@@ -54,6 +54,8 @@ pub(super) struct HybridFusionContext<'a> {
     pub(super) state: &'a Arc<AppState>,
     pub(super) effective_index: &'a str,
     pub(super) hybrid_inputs: HybridSearchInputs<'a>,
+    /// The keyword search's filter: request filters AND secured-key filters.
+    pub(super) filter: Option<&'a flapjack::types::Filter>,
     pub(super) hits_per_page: usize,
     pub(super) offset: usize,
     pub(super) is_interleaving: bool,
@@ -87,22 +89,36 @@ pub(super) fn missing_hybrid_query_vector_fallback(
 /// Fusion (RRF), weighted by `semantic_ratio`, then paginates the fused list.
 #[cfg(feature = "vector-search")]
 fn fuse_hybrid_search_results(
-    state: &Arc<AppState>,
-    effective_index: &str,
+    context: &HybridFusionContext<'_>,
     result: &mut SearchResult,
     vector_results: &[flapjack::vector::VectorSearchResult],
     semantic_ratio: f64,
-    hits_per_page: usize,
-    offset: usize,
 ) -> Result<(), flapjack::FlapjackError> {
+    let (state, effective_index) = (context.state, context.effective_index);
     let bm25_ids: Vec<String> = result
         .documents
         .iter()
         .map(|document| document.document.id.clone())
         .collect();
+    // Vector neighbours are found without the filter. Drop the ones it refuses
+    // before fusion, so ranks, the page and nbHits hold only admitted records.
+    let admitted_vector_results;
+    let vector_results = match context.filter {
+        Some(filter) => {
+            admitted_vector_results =
+                admit_vector_hits(state, effective_index, result, vector_results, filter)?;
+            &admitted_vector_results[..]
+        }
+        None => vector_results,
+    };
     let fused_results = crate::fusion::rrf_fuse(&bm25_ids, vector_results, semantic_ratio, 60);
     let fused_documents = build_fused_documents(state, effective_index, result, &fused_results)?;
-    replace_with_fused_page(result, fused_documents, hits_per_page, offset);
+    replace_with_fused_page(
+        result,
+        fused_documents,
+        context.hits_per_page,
+        context.offset,
+    );
     Ok(())
 }
 
@@ -158,6 +174,50 @@ fn fused_scored_document(
         document,
         score: fused_result.fused_score as f32,
     }
+}
+
+/// Keeps the vector hits `filter` admits, checking all vector-only hits in one
+/// query. Admitted records join the keyword documents, so fusion hydrates them
+/// without a second lookup.
+#[cfg(feature = "vector-search")]
+fn admit_vector_hits(
+    state: &Arc<AppState>,
+    effective_index: &str,
+    result: &mut SearchResult,
+    vector_results: &[flapjack::vector::VectorSearchResult],
+    filter: &flapjack::types::Filter,
+) -> Result<Vec<flapjack::vector::VectorSearchResult>, flapjack::FlapjackError> {
+    #[cfg(feature = "fault-injection")]
+    state
+        .manager
+        .vector_read_checkpoint_for_test("hybrid-hydrate")?;
+    let keyword_ids: std::collections::HashSet<String> = result
+        .documents
+        .iter()
+        .map(|hit| hit.document.id.clone())
+        .collect();
+    let vector_only_ids: Vec<&str> = vector_results
+        .iter()
+        .map(|hit| hit.doc_id.as_str())
+        .filter(|id| !keyword_ids.contains(*id))
+        .collect();
+    let admitted =
+        state
+            .manager
+            .get_documents_matching_filter(effective_index, &vector_only_ids, filter)?;
+    let kept = vector_results
+        .iter()
+        .filter(|hit| keyword_ids.contains(&hit.doc_id) || admitted.contains_key(&hit.doc_id))
+        .cloned()
+        .collect();
+    let admitted = admitted.into_values();
+    result
+        .documents
+        .extend(admitted.map(|document| flapjack::types::ScoredDocument {
+            document,
+            score: 0.0, // replaced by the fused score
+        }));
+    Ok(kept)
 }
 
 /// Fetches a document that appeared only in vector results (not in BM25 hits)
@@ -328,15 +388,18 @@ async fn resolve_hybrid_query_vector(
         }
     }
 
+    let settings = settings?;
+    // Indexes name embedders independently, so the cache is keyed by the
+    // configuration that produces the vector (in memory only), not its name.
+    let embedder_identity = settings.embedders.as_ref()?.get(embedder_name)?.to_string();
     if let Some(cached_vector) = state
         .embedder_store
         .query_cache
-        .get(embedder_name, &req.query)
+        .get(&embedder_identity, &req.query)
     {
         return Some(cached_vector);
     }
 
-    let settings = settings?;
     let embedder =
         match state
             .embedder_store
@@ -356,7 +419,7 @@ async fn resolve_hybrid_query_vector(
     match embedder.embed_query(&req.query).await {
         Ok(query_vector) => {
             state.embedder_store.query_cache.insert(
-                embedder_name,
+                &embedder_identity,
                 &req.query,
                 query_vector.clone(),
             );
@@ -434,13 +497,10 @@ pub(super) fn apply_hybrid_fusion(
     };
 
     fuse_hybrid_search_results(
-        context.state,
-        context.effective_index,
+        context,
         result,
         &vector_results,
         hybrid_params.semantic_ratio,
-        context.hits_per_page,
-        context.offset,
     )?;
     Ok(None)
 }

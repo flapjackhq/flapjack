@@ -44,10 +44,17 @@ fn default_browse_hits_per_page() -> usize {
     1000
 }
 
+/// The continuation a browse page returns. Pages walk matches in objectID
+/// order, so the next page starts strictly after `after` on whatever reader
+/// serves it: commits, merges and another node cannot repeat or skip a
+/// record that existed and matched for the whole browse.
 #[derive(Serialize, Deserialize)]
 struct BrowseCursor {
-    offset: usize,
-    generation: u64,
+    /// The last objectID returned.
+    after: String,
+    /// The first page's exact match count, so later pages need no count.
+    #[serde(rename = "nbHits")]
+    nb_hits: usize,
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
@@ -79,26 +86,19 @@ impl BrowseRequest {
     }
 }
 
-/// TODO: Document decode_and_validate_cursor.
-fn decode_and_validate_cursor(
-    cursor_str: &str,
-    current_gen_hash: u64,
-) -> Result<BrowseCursor, FlapjackError> {
+fn decode_cursor(cursor_str: &str) -> Result<BrowseCursor, FlapjackError> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(cursor_str)
         .map_err(|_| FlapjackError::InvalidQuery("Invalid cursor".to_string()))?;
     let cursor_json = String::from_utf8(decoded)
         .map_err(|_| FlapjackError::InvalidQuery("Invalid cursor encoding".to_string()))?;
-    let cursor: BrowseCursor = serde_json::from_str(&cursor_json)
-        .map_err(|_| FlapjackError::InvalidQuery("Invalid cursor format".to_string()))?;
+    serde_json::from_str(&cursor_json)
+        .map_err(|_| FlapjackError::InvalidQuery("Invalid cursor format".to_string()))
+}
 
-    if cursor.generation != current_gen_hash {
-        return Err(FlapjackError::InvalidQuery(
-            "Cursor is not valid anymore (index modified)".to_string(),
-        ));
-    }
-
-    Ok(cursor)
+fn encode_cursor(cursor: &BrowseCursor) -> String {
+    let cursor_json = serde_json::to_string(cursor).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(cursor_json.as_bytes())
 }
 
 /// TODO: Document resolve_browse_params.
@@ -123,19 +123,19 @@ fn resolve_browse_params(
 
 /// TODO: Document shape_browse_hits.
 fn shape_browse_hits(
-    documents: &[flapjack::types::ScoredDocument],
+    documents: &[flapjack::types::Document],
     attributes_to_retrieve: Option<&[String]>,
 ) -> Vec<serde_json::Value> {
     documents
         .iter()
-        .map(|scored_doc| {
+        .map(|document| {
             let mut doc_map = serde_json::Map::new();
             doc_map.insert(
                 "objectID".to_string(),
-                serde_json::Value::String(scored_doc.document.id.clone()),
+                serde_json::Value::String(document.id.clone()),
             );
 
-            for (key, value) in &scored_doc.document.fields {
+            for (key, value) in &document.fields {
                 if let Some(attrs) = attributes_to_retrieve {
                     if !attrs.contains(key) && !attrs.iter().any(|a| a == "*") {
                         continue;
@@ -147,30 +147,6 @@ fn shape_browse_hits(
             serde_json::Value::Object(doc_map)
         })
         .collect()
-}
-
-/// TODO: Document build_next_cursor.
-fn build_next_cursor(
-    next_offset: usize,
-    total: usize,
-    current_gen_hash: u64,
-    query: &str,
-    filters: Option<&str>,
-    hits_per_page: usize,
-) -> Option<String> {
-    if next_offset >= total {
-        return None;
-    }
-
-    let cursor = BrowseCursor {
-        offset: next_offset,
-        generation: current_gen_hash,
-        query: Some(query.to_string()),
-        filters: filters.map(ToString::to_string),
-        hits_per_page: Some(hits_per_page),
-    };
-    let cursor_json = serde_json::to_string(&cursor).unwrap();
-    Some(base64::engine::general_purpose::STANDARD.encode(cursor_json.as_bytes()))
 }
 
 /// Browse all documents in an index with cursor-based pagination.
@@ -215,30 +191,7 @@ pub async fn browse_index(
         required_configuration.map(|Extension(required)| required),
     )?;
 
-    let index = state.manager.get_or_load(&index_name)?;
-    let reader = index.reader();
-    let searcher = reader.searcher();
-    let current_generation = searcher
-        .segment_readers()
-        .iter()
-        .map(|sr| sr.segment_id().uuid_string())
-        .collect::<Vec<_>>()
-        .join("-");
-    let current_gen_hash = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        current_generation.hash(&mut hasher);
-        hasher.finish()
-    };
-
-    let cursor = if let Some(cursor_str) = req.cursor.as_deref() {
-        Some(decode_and_validate_cursor(cursor_str, current_gen_hash)?)
-    } else {
-        None
-    };
-
-    let offset = cursor.as_ref().map(|c| c.offset).unwrap_or(0);
+    let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
     let (effective_query, effective_filters, effective_hits_per_page) =
         resolve_browse_params(&req, cursor.as_ref());
 
@@ -258,42 +211,38 @@ pub async fn browse_index(
         ));
     }
 
-    let result = state.manager.search_with_options(
+    // An exact walk: no ranking and no search total, so paginationLimitedTo
+    // does not apply (Algolia browse semantics expect all docs can be scanned).
+    let page = state.manager.browse_page(
         &index_name,
         &effective_query,
         &SearchOptions {
             dictionary_application_id: application.as_ref().map(|Extension(id)| id.0.as_str()),
             dictionary_snapshot: dictionary_snapshot.as_deref(),
             filter: filter.as_ref(),
-            limit: hits_per_page,
-            offset,
-            // R26: a cursor walks today's order.
-            requires_todays_ranking: true,
             ..Default::default()
         },
+        (cursor.as_ref().map(|c| c.after.as_str()), hits_per_page),
+        cursor.as_ref().map(|cursor| cursor.nb_hits),
     )?;
-    // Browsing is cursor-based iteration across the full result set; paginationLimitedTo is
-    // intentionally not enforced here (Algolia browse semantics expect all docs can be scanned).
+    let total = page.count;
 
-    let total = result.total;
-    let page_docs = &result.documents;
-
-    let mut hits = shape_browse_hits(page_docs, req.attributes_to_retrieve.as_deref());
+    let mut hits = shape_browse_hits(&page.documents, req.attributes_to_retrieve.as_deref());
     if let Some(settings) = privacy_settings {
         for hit in &mut hits {
             super::restrictions::hide_record(hit, &settings);
         }
     }
 
-    let next_offset = offset + hits.len();
-    let next_cursor = build_next_cursor(
-        next_offset,
-        total,
-        current_gen_hash,
-        &effective_query,
-        effective_filters.as_deref(),
-        hits_per_page,
-    );
+    let next_cursor = page.documents.last().filter(|_| page.more).map(|last| {
+        encode_cursor(&BrowseCursor {
+            after: last.id.clone(),
+            nb_hits: total,
+            query: Some(effective_query.clone()),
+            filters: effective_filters.clone(),
+            hits_per_page: Some(hits_per_page),
+        })
+    });
 
     let nb_pages = if total == 0 {
         0
@@ -319,13 +268,11 @@ pub async fn browse_index(
         serde_json::Value::String(effective_query),
     );
     response.insert("params".to_string(), serde_json::Value::String(params_echo));
-    response.insert(
-        "cursor".to_string(),
-        match next_cursor {
-            Some(cursor) => serde_json::Value::String(cursor),
-            None => serde_json::Value::Null,
-        },
-    );
+    // The last page leaves `cursor` out: Algolia clients' `browseObjects`
+    // stops only when it is absent, and asks for page one again on null.
+    if let Some(cursor) = next_cursor {
+        response.insert("cursor".to_string(), serde_json::Value::String(cursor));
+    }
 
     Ok(restrictions.acknowledge(Json(serde_json::Value::Object(response)), true, false))
 }
@@ -334,161 +281,84 @@ pub async fn browse_index(
 mod tests {
     use super::*;
 
-    fn encode_cursor(cursor: BrowseCursor) -> String {
-        let cursor_json = serde_json::to_string(&cursor).expect("cursor json");
-        base64::engine::general_purpose::STANDARD.encode(cursor_json.as_bytes())
+    fn cursor(query: &str, filters: Option<&str>, hits_per_page: usize) -> BrowseCursor {
+        BrowseCursor {
+            after: "r00015".to_string(),
+            nb_hits: 40,
+            query: Some(query.to_string()),
+            filters: filters.map(str::to_string),
+            hits_per_page: Some(hits_per_page),
+        }
     }
 
-    /// TODO: Document decode_and_validate_cursor_accepts_valid_cursor.
     #[test]
-    fn decode_and_validate_cursor_accepts_valid_cursor() {
-        let current_gen_hash = 777_u64;
-        let encoded = encode_cursor(BrowseCursor {
-            offset: 15,
-            generation: current_gen_hash,
-            query: Some("hello".to_string()),
-            filters: Some("category:books".to_string()),
-            hits_per_page: Some(33),
-        });
-
-        let parsed = decode_and_validate_cursor(&encoded, current_gen_hash).expect("valid cursor");
-        assert_eq!(parsed.offset, 15);
-        assert_eq!(parsed.generation, current_gen_hash);
+    fn cursor_round_trips_position_count_and_context() {
+        let encoded = encode_cursor(&cursor("hello", Some("category:books"), 33));
+        let parsed = decode_cursor(&encoded).expect("valid cursor");
+        assert_eq!(parsed.after, "r00015");
+        assert_eq!(parsed.nb_hits, 40);
         assert_eq!(parsed.query.as_deref(), Some("hello"));
         assert_eq!(parsed.filters.as_deref(), Some("category:books"));
         assert_eq!(parsed.hits_per_page, Some(33));
     }
 
-    #[test]
-    fn decode_and_validate_cursor_rejects_invalid_base64() {
-        let err = match decode_and_validate_cursor("%%%not-base64%%%", 123_u64) {
-            Ok(_) => panic!("expected invalid cursor"),
-            Err(err) => err,
-        };
-        match err {
-            FlapjackError::InvalidQuery(message) => assert_eq!(message, "Invalid cursor"),
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    /// TODO: Document decode_and_validate_cursor_rejects_mismatched_generation.
-    #[test]
-    fn decode_and_validate_cursor_rejects_mismatched_generation() {
-        let encoded = encode_cursor(BrowseCursor {
-            offset: 0,
-            generation: 99,
-            query: None,
-            filters: None,
-            hits_per_page: None,
-        });
-        let err = match decode_and_validate_cursor(&encoded, 100) {
-            Ok(_) => panic!("expected stale cursor"),
-            Err(err) => err,
-        };
-        match err {
-            FlapjackError::InvalidQuery(message) => {
-                assert_eq!(message, "Cursor is not valid anymore (index modified)")
-            }
-            other => panic!("unexpected error: {other:?}"),
+    fn invalid_query_message(cursor: &str) -> String {
+        match decode_cursor(cursor) {
+            Err(FlapjackError::InvalidQuery(message)) => message,
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("expected an invalid cursor"),
         }
     }
 
     #[test]
-    fn decode_and_validate_cursor_rejects_invalid_utf8_payload() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe, 0xfd]);
-        let err = match decode_and_validate_cursor(&encoded, 123_u64) {
-            Ok(_) => panic!("expected invalid utf-8 cursor payload"),
-            Err(err) => err,
-        };
-        match err {
-            FlapjackError::InvalidQuery(message) => {
-                assert_eq!(message, "Invalid cursor encoding")
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+    fn decode_cursor_rejects_malformed_tokens() {
+        let engine = base64::engine::general_purpose::STANDARD;
+        assert_eq!(invalid_query_message("%%%not-base64%%%"), "Invalid cursor");
+        assert_eq!(
+            invalid_query_message(&engine.encode([0xff, 0xfe, 0xfd])),
+            "Invalid cursor encoding"
+        );
+        assert_eq!(
+            invalid_query_message(&engine.encode("not-json")),
+            "Invalid cursor format"
+        );
+        // An offset cursor from an earlier build has no position to resume.
+        assert_eq!(
+            invalid_query_message(&engine.encode(r#"{"offset":15,"generation":7}"#)),
+            "Invalid cursor format"
+        );
     }
 
-    #[test]
-    fn decode_and_validate_cursor_rejects_invalid_json_payload() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode("not-json");
-        let err = match decode_and_validate_cursor(&encoded, 123_u64) {
-            Ok(_) => panic!("expected invalid json cursor payload"),
-            Err(err) => err,
-        };
-        match err {
-            FlapjackError::InvalidQuery(message) => {
-                assert_eq!(message, "Invalid cursor format")
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    /// TODO: Document resolve_browse_params_prefers_cursor_values.
-    #[test]
-    fn resolve_browse_params_prefers_cursor_values() {
-        let req = BrowseRequest {
+    fn request() -> BrowseRequest {
+        BrowseRequest {
             cursor: None,
             query: "from-request".to_string(),
             filters: Some("brand:acme".to_string()),
             hits_per_page: 50,
             attributes_to_retrieve: None,
             params: None,
-        };
-        let cursor = BrowseCursor {
-            offset: 10,
-            generation: 1,
-            query: Some("from-cursor".to_string()),
-            filters: Some("brand:globex".to_string()),
-            hits_per_page: Some(70),
-        };
+        }
+    }
 
-        let (query, filters, hits_per_page) = resolve_browse_params(&req, Some(&cursor));
+    #[test]
+    fn resolve_browse_params_prefers_cursor_values() {
+        let cursor = cursor("from-cursor", Some("brand:globex"), 70);
+        let (query, filters, hits_per_page) = resolve_browse_params(&request(), Some(&cursor));
         assert_eq!(query, "from-cursor");
         assert_eq!(filters.as_deref(), Some("brand:globex"));
         assert_eq!(hits_per_page, 70);
     }
 
-    /// TODO: Document resolve_browse_params_cursor_without_filters_clears_request_filters.
     #[test]
     fn resolve_browse_params_cursor_without_filters_clears_request_filters() {
-        let req = BrowseRequest {
-            cursor: None,
-            query: "from-request".to_string(),
-            filters: Some("brand:acme".to_string()),
-            hits_per_page: 50,
-            attributes_to_retrieve: None,
-            params: None,
-        };
-        let cursor = BrowseCursor {
-            offset: 10,
-            generation: 1,
-            query: Some("from-cursor".to_string()),
-            filters: None,
-            hits_per_page: Some(70),
-        };
-
-        let (query, filters, hits_per_page) = resolve_browse_params(&req, Some(&cursor));
+        let cursor = cursor("from-cursor", None, 70);
+        let (query, filters, hits_per_page) = resolve_browse_params(&request(), Some(&cursor));
         assert_eq!(query, "from-cursor");
         assert!(filters.is_none());
         assert_eq!(hits_per_page, 70);
     }
-
-    #[test]
-    fn build_next_cursor_returns_none_when_offset_reaches_total() {
-        let next = build_next_cursor(20, 20, 42, "q", Some("category:books"), 20);
-        assert!(next.is_none());
-    }
-
-    #[test]
-    fn build_next_cursor_encodes_query_and_filters_context() {
-        let encoded = build_next_cursor(3, 10, 42, "q", Some("category:books"), 20)
-            .expect("next cursor should exist");
-        let parsed = decode_and_validate_cursor(&encoded, 42).expect("roundtrip");
-
-        assert_eq!(parsed.offset, 3);
-        assert_eq!(parsed.generation, 42);
-        assert_eq!(parsed.query.as_deref(), Some("q"));
-        assert_eq!(parsed.filters.as_deref(), Some("category:books"));
-        assert_eq!(parsed.hits_per_page, Some(20));
-    }
 }
+
+#[cfg(test)]
+#[path = "browse_exact_tests.rs"]
+mod exact_tests;

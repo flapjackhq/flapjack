@@ -245,6 +245,9 @@ fn apply_response_and_display_fields(
     if let Some(v) = payload.enable_re_ranking.take() {
         settings.enable_re_ranking = Some(v);
     }
+    if let Some(v) = payload.dynamic_re_ranking.take() {
+        settings.dynamic_re_ranking = Some(v);
+    }
     if let Some(v) = payload.disable_typo_tolerance_on_words.take() {
         settings.disable_typo_tolerance_on_words = Some(v);
     }

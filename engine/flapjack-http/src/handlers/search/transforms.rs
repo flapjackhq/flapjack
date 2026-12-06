@@ -94,13 +94,18 @@ pub(super) fn apply_reranking_and_transforms(
     TransformOutputs::new(geo_distances, automatic_radius, search_phase_witness)
 }
 
-/// Whether CTR re-ranking is on for this request (request, then settings).
+/// Whether CTR re-ranking is on for this request. Only an index that turned
+/// it on (`dynamicReRanking`) is re-ranked; there `enableReRanking` (request,
+/// then settings, default true) can turn it off, as in Algolia.
 pub(super) fn ctr_reranking_enabled(
     req: &SearchRequest,
     settings: Option<&flapjack::index::settings::IndexSettings>,
 ) -> bool {
+    let Some(settings) = settings.filter(|s| s.dynamic_re_ranking == Some(true)) else {
+        return false;
+    };
     req.enable_re_ranking
-        .or(settings.and_then(|s| s.enable_re_ranking))
+        .or(settings.enable_re_ranking)
         .unwrap_or(true)
 }
 

@@ -1046,7 +1046,6 @@ fn timed_build(m: &IndexManager, tenant: &str, records: usize, stamped: bool) ->
     writer.commit().unwrap();
     drop(writer);
     index.reload().unwrap().build();
-    index.invalidate_searchable_paths_cache();
     let seconds = started.elapsed().as_secs_f64();
     let bytes = walk_bytes(&m.base_path.join(tenant));
     (seconds, bytes)

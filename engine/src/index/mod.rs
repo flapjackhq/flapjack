@@ -16,6 +16,7 @@ pub mod rules;
 #[cfg(feature = "s3-snapshots")]
 pub mod s3;
 pub mod schema;
+mod searchable_paths;
 pub mod settings;
 #[cfg(feature = "s3-snapshots")]
 pub mod snapshot;
@@ -378,7 +379,7 @@ pub struct Index {
     budget: Arc<MemoryBudget>,
     // Last opened managed writer's actual policy; Tantivy's default until open.
     merge_policy: writer::SharedMergePolicy,
-    searchable_paths_cache: std::sync::RwLock<Option<Vec<String>>>,
+    searchable_paths: searchable_paths::SearchablePaths,
     pub(crate) settings_snapshot_lock: std::sync::RwLock<()>,
     ranking_columns: Arc<manager::RankingColumnsCache>,
 }
@@ -717,7 +718,7 @@ impl Index {
             schema,
             converter,
             budget,
-            searchable_paths_cache: std::sync::RwLock::new(None),
+            searchable_paths: Default::default(),
             merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
@@ -751,7 +752,7 @@ impl Index {
             schema,
             converter,
             budget,
-            searchable_paths_cache: std::sync::RwLock::new(None),
+            searchable_paths: Default::default(),
             merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
@@ -833,7 +834,7 @@ impl Index {
             schema,
             converter,
             budget,
-            searchable_paths_cache: std::sync::RwLock::new(None),
+            searchable_paths: Default::default(),
             merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
@@ -865,7 +866,7 @@ impl Index {
             schema,
             converter,
             budget,
-            searchable_paths_cache: std::sync::RwLock::new(None),
+            searchable_paths: Default::default(),
             merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
@@ -1023,58 +1024,21 @@ impl Index {
 
         writer.commit()?;
         let unbuilt = self.reload()?;
-        self.invalidate_searchable_paths_cache();
         unbuilt.build();
         Ok(())
     }
 
-    /// Return the list of field paths that contain indexed text.
+    /// The sorted field paths that hold indexed text in the current reader.
     ///
-    /// Results are cached; call [`Index::invalidate_searchable_paths_cache`]
-    /// after adding documents to refresh.
+    /// Each segment is read once, by the first call that sees it, and the
+    /// set is keyed by the reader's segments, so it is never stale (see the
+    /// `searchable_paths` module).
     pub fn searchable_paths(&self) -> Vec<String> {
-        {
-            let cache = self.searchable_paths_cache.read().unwrap();
-            if let Some(paths) = cache.as_ref() {
-                return paths.clone();
-            }
-        }
-
-        let searcher = self.reader.searcher();
-        let schema = self.inner.schema();
-        let json_search_field = match schema.get_field("_json_search") {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
+        let Ok(field) = self.inner.schema().get_field("_json_search") else {
+            return Vec::new();
         };
-
-        let mut paths = std::collections::HashSet::new();
-        for segment in searcher.segment_readers() {
-            if let Ok(inv_index) = segment.inverted_index(json_search_field) {
-                if let Ok(mut terms) = inv_index.terms().stream() {
-                    while terms.advance() {
-                        let term_bytes = terms.key();
-                        if let Some(pos) = term_bytes.windows(2).position(|w| w == b"\0s") {
-                            let path = String::from_utf8_lossy(&term_bytes[..pos]).to_string();
-                            paths.insert(path);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut result: Vec<String> = paths.into_iter().collect();
-        result.sort();
-        {
-            let mut cache = self.searchable_paths_cache.write().unwrap();
-            *cache = Some(result.clone());
-        }
-        result
-    }
-
-    /// Clear the cached searchable paths so the next call recomputes them.
-    pub fn invalidate_searchable_paths_cache(&self) {
-        let mut cache = self.searchable_paths_cache.write().unwrap();
-        *cache = None;
+        let searcher = self.reader.searcher();
+        self.searchable_paths.get(searcher.segment_readers(), field)
     }
 }
 

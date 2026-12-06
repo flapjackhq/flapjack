@@ -46,6 +46,9 @@ impl IndexManager {
             // Its tasks stay readable from the engine-wide retired list; a
             // re-created index of this name starts a new list.
             self.task_retention.retire_index(&self.tasks, tenant_id);
+            // A folder later created or copied in under this name brings its
+            // own client task numbers: read its floor again.
+            self.forget_task_floor(tenant_id);
             // Admission remains fenced until the name hold has been recorded.
             self.deleted_names.record_if(record_name, tenant_id);
             retired

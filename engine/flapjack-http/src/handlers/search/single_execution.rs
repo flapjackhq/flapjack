@@ -303,6 +303,7 @@ fn search_single_sync(
                         query_vector: &query_vector,
                         hybrid_params: &hybrid_params,
                     },
+                    filter: params.filter.as_ref(),
                     hits_per_page: params.hits_per_page,
                     offset: req.pagination_offset(),
                     is_interleaving,

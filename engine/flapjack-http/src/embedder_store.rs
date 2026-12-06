@@ -93,7 +93,8 @@ impl Default for EmbedderStore {
 /// LRU cache for query embedding vectors.
 ///
 /// Prevents re-embedding identical queries (typeahead, pagination, repeated searches).
-/// Keyed by (embedder_name, query_text).
+/// Keyed by (embedder configuration JSON, query_text): two indexes may give
+/// different embedders the same name.
 pub struct QueryEmbeddingCache {
     inner: Mutex<lru::LruCache<(String, String), Vec<f32>>>,
 }
@@ -108,14 +109,14 @@ impl QueryEmbeddingCache {
     }
 
     /// Look up a cached query vector.
-    pub fn get(&self, embedder: &str, query: &str) -> Option<Vec<f32>> {
-        let key = (embedder.to_string(), query.to_string());
+    pub fn get(&self, embedder_identity: &str, query: &str) -> Option<Vec<f32>> {
+        let key = (embedder_identity.to_string(), query.to_string());
         self.inner.lock().ok()?.get(&key).cloned()
     }
 
     /// Insert a query vector into the cache.
-    pub fn insert(&self, embedder: &str, query: &str, vector: Vec<f32>) {
-        let key = (embedder.to_string(), query.to_string());
+    pub fn insert(&self, embedder_identity: &str, query: &str, vector: Vec<f32>) {
+        let key = (embedder_identity.to_string(), query.to_string());
         if let Ok(mut cache) = self.inner.lock() {
             cache.put(key, vector);
         }

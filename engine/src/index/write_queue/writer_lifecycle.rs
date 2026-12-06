@@ -452,6 +452,17 @@ pub(super) async fn writer_for_queue<'a>(
     writer: &'a mut Option<crate::index::ManagedIndexWriter>,
     cancellation: &WriteQueueCancellation,
 ) -> crate::error::Result<&'a mut crate::index::ManagedIndexWriter> {
+    writer_for_queue_within(ctx, writer, cancellation, super::writer_acquire_timeout()).await
+}
+
+/// `writer_for_queue` waiting at most `slot_wait` for a slot of an ordinary
+/// index; an HA pipeline keeps its own wait.
+pub(super) async fn writer_for_queue_within<'a>(
+    ctx: &WriteQueueContext,
+    writer: &'a mut Option<crate::index::ManagedIndexWriter>,
+    cancellation: &WriteQueueCancellation,
+    slot_wait: Duration,
+) -> crate::error::Result<&'a mut crate::index::ManagedIndexWriter> {
     #[cfg(not(feature = "s3-snapshots"))]
     let _ = cancellation;
     if writer.is_none() {
@@ -466,10 +477,22 @@ pub(super) async fn writer_for_queue<'a>(
             if let Some(context) = pipeline {
                 super::ha_pipeline::acquire_writer(ctx, &context, cancellation).await?
             } else {
-                acquire_writer_for_queue(&ctx.index, &ctx.tenant_id, ctx.writer_buffer_size).await?
+                acquire_writer_for_queue(
+                    &ctx.index,
+                    &ctx.tenant_id,
+                    ctx.writer_buffer_size,
+                    slot_wait,
+                )
+                .await?
             }
             #[cfg(not(feature = "s3-snapshots"))]
-            acquire_writer_for_queue(&ctx.index, &ctx.tenant_id, ctx.writer_buffer_size).await?
+            acquire_writer_for_queue(
+                &ctx.index,
+                &ctx.tenant_id,
+                ctx.writer_buffer_size,
+                slot_wait,
+            )
+            .await?
         };
         // Merge policy is installed once when the tenant worker opens its
         // writer; keeping the writer alive keeps that merge owner alive too.
@@ -723,7 +746,8 @@ pub(super) async fn drain_writer_on_channel_close(
             ctx.tenant_id,
             pending.len()
         );
-        super::flush_pending_batch(ctx, writer, pending, cancellation).await
+        let full_bound = super::writer_acquire_timeout();
+        super::flush_pending_batch_within(ctx, writer, pending, cancellation, full_bound).await
     };
     #[cfg(feature = "s3-snapshots")]
     let had_writer = writer.is_some();

@@ -296,7 +296,6 @@ pub(crate) fn apply_rows(
         }) {
             context.manager.clear_ha_record_vectors(context.tenant)?;
         }
-        context.index.invalidate_searchable_paths_cache();
         context.manager.invalidate_facet_cache(context.tenant);
         Ok(unbuilt)
     })?

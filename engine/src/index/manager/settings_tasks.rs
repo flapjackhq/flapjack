@@ -171,7 +171,7 @@ impl IndexManager {
         std::fs::create_dir_all(&self.base_path)?;
         let task = TaskInfo::new(
             format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
-            self.next_numeric_task_id(),
+            self.next_numeric_task_id(tenant),
             0,
         );
         let record = SettingsTaskRecord {
@@ -190,7 +190,8 @@ impl IndexManager {
     }
 
     /// Durably accept replayable work that runs outside the settings queue
-    /// (a pending move). The record is the same one startup replays.
+    /// (a pending move). The record is the same one startup replays. The
+    /// caller raises the index's id floor first, outside its own locks.
     pub fn accept_recoverable_task(
         &self,
         tenant: &str,
@@ -202,7 +203,7 @@ impl IndexManager {
             version: 1,
             task: TaskInfo::new(
                 format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
-                self.next_numeric_task_id(),
+                self.next_numeric_task_id_after_floor(),
                 0,
             ),
             tenant: tenant.into(),
@@ -372,7 +373,7 @@ impl IndexManager {
         validate_index_name(tenant)?;
         let task = TaskInfo::new(
             format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
-            self.next_numeric_task_id(),
+            self.next_numeric_task_id(tenant),
             0,
         );
         self.task_queue

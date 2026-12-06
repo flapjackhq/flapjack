@@ -20,6 +20,17 @@ use tantivy::{Executor, Searcher};
 /// full IndexSettings struct on every search (it can be 1+ KB).
 type SettingsRef = Option<Arc<IndexSettings>>;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static STORED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Stored records this thread has read to build results, for cost tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn stored_records_read_on_this_thread() -> u64 {
+    STORED_READS.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod bounded_tests;
 pub(crate) mod distinct;
@@ -397,6 +408,8 @@ impl QueryExecutor {
         doc_addresses: Vec<(f32, tantivy::DocAddress)>,
     ) -> Result<Vec<ScoredDocument>> {
         let document_count = doc_addresses.len();
+        #[cfg(any(test, feature = "test-support"))]
+        STORED_READS.with(|reads| reads.set(reads.get() + document_count as u64));
         let mut documents_by_result_position = std::iter::repeat_with(|| None)
             .take(document_count)
             .collect::<Vec<_>>();

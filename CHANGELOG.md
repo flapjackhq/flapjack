@@ -11,6 +11,9 @@ and this project follows [Semantic Versioning](https://semver.org/).
 ## [1.0.32] - 2026-12-06
 
 ### Fixed
+- Keep completed task reads published after a restart or after their in-memory entries are trimmed.
+- Keep an ordinary write worker running after a writer-slot timeout or unreadable settings; a refused, unapplied batch is removed before later writes proceed.
+- Apply request and secured-key filters to hybrid vector hits, and separate cached query vectors by embedder configuration.
 - Keep idle settled indexes writable, retain failed-import write ownership, and preserve index contents across publication and source-retirement boundaries.
 - Keep object IDs out of searchable text after partial updates, accept dotted and dashed filter values, and preserve multi-byte facet values and facet modifiers.
 - Admit read-only POST operations during elevated memory pressure while preserving write refusals.
@@ -20,6 +23,10 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - Remove persisted vector state before committing a clear so restart cannot recover vectors for cleared records.
 
 ### Changed
+- Cache searchable paths per segment so commits do not make the next search scan every term again.
+- Click re-ranking is off unless the index sets `dynamicReRanking: true`; existing indexes with events must opt in.
+- Add a manual same-hardware search-engine comparison workflow and isolate later benchmark rows after an HTTP deadline response.
+- Wait up to 30 seconds for a moved index to use posting-list tags in release checks, preserving exact search results and failing if that route never becomes ready.
 - Use posting-list tags for eligible one-word text searches, read static ranks from fast columns, and bound rank-build waiting.
 - Bound task retention per index instead of walking other indexes on each write.
 - HA logging and the optional pipeline remain off by default. This release preparation activates neither.

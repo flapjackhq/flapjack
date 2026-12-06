@@ -55,12 +55,20 @@ fn settings_with_embedder() -> IndexSettings {
     }
 }
 
-/// Pre-populate the query cache so the embedder is never actually called.
-fn cache_query_vector(state: &Arc<AppState>, embedder_name: &str, query: &str, vector: Vec<f32>) {
+/// Pre-populate the query cache for `index`'s embedder so it is never called.
+pub(super) fn cache_query_vector(
+    state: &Arc<AppState>,
+    index: &str,
+    embedder_name: &str,
+    query: &str,
+    vector: Vec<f32>,
+) {
+    let settings = state.manager.get_settings(index).expect("index settings");
+    let identity = settings.embedders.as_ref().unwrap()[embedder_name].to_string();
     state
         .embedder_store
         .query_cache
-        .insert(embedder_name, query, vector);
+        .insert(&identity, query, vector);
 }
 /// TODO: Document test_hybrid_search_pure_bm25.
 #[tokio::test]
@@ -81,7 +89,7 @@ async fn test_hybrid_search_pure_bm25() {
     save_settings(&state, idx, &settings);
 
     let query_vec = setup_vector_index(&state, idx);
-    cache_query_vector(&state, "default", "learning", query_vec);
+    cache_query_vector(&state, idx, "default", "learning", query_vec);
 
     // Search with hybrid semanticRatio=0.0 → pure BM25
     let req = SearchRequest {
@@ -128,7 +136,7 @@ async fn test_hybrid_search_pure_vector() {
     save_settings(&state, idx, &settings);
 
     let query_vec = setup_vector_index(&state, idx);
-    cache_query_vector(&state, "default", "learning", query_vec);
+    cache_query_vector(&state, idx, "default", "learning", query_vec);
 
     // Search with hybrid semanticRatio=1.0 → pure vector
     let req = SearchRequest {
@@ -183,7 +191,7 @@ async fn test_hybrid_search_blended() {
     save_settings(&state, idx, &settings);
 
     let query_vec = setup_vector_index(&state, idx);
-    cache_query_vector(&state, "default", "learning", query_vec);
+    cache_query_vector(&state, idx, "default", "learning", query_vec);
 
     // Pure BM25 search (no hybrid)
     let bm25_req = SearchRequest {
@@ -301,7 +309,7 @@ async fn test_hybrid_search_neural_mode_default_params() {
 
     let query_vec = setup_vector_index(&state, idx);
     // Cache with embedder "default" and query "learning"
-    cache_query_vector(&state, "default", "learning", query_vec);
+    cache_query_vector(&state, idx, "default", "learning", query_vec);
 
     // mode=neuralSearch with NO explicit hybrid param →
     // should synthesize hybrid with ratio=0.5, embedder="default"
@@ -347,7 +355,7 @@ async fn test_hybrid_search_empty_vector_index_fallback() {
     let vi = flapjack::vector::index::VectorIndex::new(3, MetricKind::Cos).unwrap();
     state.manager.set_vector_index(idx, vi);
 
-    cache_query_vector(&state, "default", "learning", vec![1.0, 0.0, 0.0]);
+    cache_query_vector(&state, idx, "default", "learning", vec![1.0, 0.0, 0.0]);
 
     let req = SearchRequest {
         query: "learning".to_string(),
@@ -392,7 +400,7 @@ async fn test_hybrid_search_vector_only_docs_fetched() {
     save_settings(&state, idx, &settings);
 
     let query_vec = setup_vector_index(&state, idx);
-    cache_query_vector(&state, "default", "learning", query_vec);
+    cache_query_vector(&state, idx, "default", "learning", query_vec);
 
     // ratio=0.7 weights vector heavily → doc4 should surface
     let req = SearchRequest {
@@ -470,7 +478,7 @@ async fn test_hybrid_ranking_quality_semantic_beats_keyword() {
     state.manager.set_vector_index(idx, vi);
 
     let query_vec = vec![1.0, 0.0, 0.0];
-    cache_query_vector(&state, "default", "office chair", query_vec);
+    cache_query_vector(&state, idx, "default", "office chair", query_vec);
 
     // --- BM25 only (no hybrid) ---
     let bm25_req = SearchRequest {
@@ -635,7 +643,7 @@ async fn test_mode_b_hybrid_uses_variant_embedder_settings() {
     state.manager.set_vector_index(variant_index, vi);
 
     let query = "needle-query";
-    cache_query_vector(&state, "default", query, vec![1.0, 0.0, 0.0]);
+    cache_query_vector(&state, variant_index, "default", query, vec![1.0, 0.0, 0.0]);
 
     let experiment = mode_b_experiment("exp-mode-b-hybrid", original_index, variant_index);
     experiment_store.create(experiment).unwrap();
@@ -718,7 +726,7 @@ async fn test_mode_b_hybrid_control_stays_keyword_only() {
     state.manager.set_vector_index(variant_index, vi);
 
     let query = "needle-query";
-    cache_query_vector(&state, "default", query, vec![1.0, 0.0, 0.0]);
+    cache_query_vector(&state, variant_index, "default", query, vec![1.0, 0.0, 0.0]);
 
     let experiment = mode_b_experiment("exp-mode-b-hybrid-control", original_index, variant_index);
     experiment_store.create(experiment).unwrap();
@@ -817,7 +825,7 @@ async fn changed_embedder_settings_copy_refuses_old_vectors(route: SettingsCopyR
     .unwrap();
     state.manager.set_vector_index(index, vectors);
     async fn ids(state: &Arc<AppState>, index: &str) -> Vec<String> {
-        cache_query_vector(state, "default", "learning", vec![1.0, 0.0, 0.0]);
+        cache_query_vector(state, index, "default", "learning", vec![1.0, 0.0, 0.0]);
         let request = SearchRequest {
             query: "learning".into(),
             hybrid: Some(HybridSearchParams {
@@ -932,4 +940,150 @@ async fn scoped_settings_copy_refuses_old_vectors_before_and_after_restart() {
 #[tokio::test]
 async fn replayed_scoped_settings_copy_refuses_old_vectors_before_and_after_restart() {
     changed_embedder_settings_copy_refuses_old_vectors(SettingsCopyRoute::Replay).await;
+}
+
+/// Two groups of records in one index. The query's nearest vector neighbours
+/// (`b1`, `b2`) are in group `b`; group `a` holds one keyword match (`a1`) and
+/// one vector-only neighbour (`a2`).
+async fn two_group_hybrid_index(state: &Arc<AppState>, idx: &str) {
+    state.manager.create_tenant(idx).unwrap();
+    let record = |id: &str, title: &str, group: &str, number: i64| {
+        let mut document = make_doc(id, title);
+        let fields = &mut document.fields;
+        fields.insert("tenant".into(), FieldValue::Text(group.into()));
+        fields.insert("group".into(), FieldValue::Integer(number));
+        let tags = vec![FieldValue::Text(group.into())];
+        fields.insert("_tags".into(), FieldValue::Array(tags));
+        document
+    };
+    let docs = vec![
+        record("a1", "red running shoes", "a", 1),
+        record("a2", "leather wallet", "a", 1),
+        record("b1", "blue trail sneakers", "b", 2),
+        record("b2", "canvas sneakers", "b", 2),
+    ];
+    state.manager.add_documents_sync(idx, docs).await.unwrap();
+
+    let mut settings = settings_with_embedder();
+    settings.attributes_for_faceting = vec!["tenant".to_string()];
+    save_settings(state, idx, &settings);
+
+    let mut vi = flapjack::vector::index::VectorIndex::new(3, MetricKind::Cos).unwrap();
+    vi.add("b1", &[0.99, 0.1, 0.0]).unwrap();
+    vi.add("b2", &[0.95, 0.15, 0.0]).unwrap();
+    vi.add("a2", &[0.5, 0.5, 0.0]).unwrap();
+    vi.add("a1", &[0.0, 0.1, 0.99]).unwrap();
+    state.manager.set_vector_index(idx, vi);
+    cache_query_vector(state, idx, "default", "shoes", vec![1.0, 0.0, 0.0]);
+}
+
+fn hit_ids(response: &serde_json::Value) -> Vec<String> {
+    response["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["objectID"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Every filter form restricts vector-only hits exactly as it restricts keyword
+/// hits, while allowed vector-only records still surface.
+#[tokio::test]
+async fn hybrid_vector_hits_respect_every_request_filter_form() {
+    let tmp = TempDir::new().unwrap();
+    let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
+    let idx = "hybrid_filter_forms";
+    two_group_hybrid_index(&state, idx).await;
+
+    let filter_forms: Vec<(&str, SearchRequest)> = vec![
+        (
+            "filters",
+            SearchRequest {
+                filters: Some("tenant:a".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "facetFilters",
+            SearchRequest {
+                facet_filters: Some(serde_json::json!(["tenant:a"])),
+                ..Default::default()
+            },
+        ),
+        (
+            "numericFilters",
+            SearchRequest {
+                numeric_filters: Some(serde_json::json!(["group=1"])),
+                ..Default::default()
+            },
+        ),
+        (
+            "tagFilters",
+            SearchRequest {
+                tag_filters: Some(serde_json::json!(["a"])),
+                ..Default::default()
+            },
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (form, filtered) in filter_forms {
+        let req = SearchRequest {
+            query: "shoes".to_string(),
+            hybrid: Some(HybridSearchParams {
+                semantic_ratio: 0.5,
+                embedder: "default".to_string(),
+            }),
+            ..filtered
+        };
+        let result = search_single(State(state.clone()), idx.to_string(), req)
+            .await
+            .unwrap();
+        let ids = hit_ids(&result.0);
+        // Exactly group a: keyword hit a1 and vector-only hit a2, counted as two.
+        if ids != ["a1", "a2"] || result.0["nbHits"] != 2 {
+            wrong.push(format!("{form}: {ids:?} nbHits={}", result.0["nbHits"]));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "hybrid hits escaped the filter: {wrong:?}"
+    );
+}
+
+/// A secured API key's embedded filter is a restriction the key holder cannot
+/// lift; vector neighbours outside it must never be returned.
+#[tokio::test]
+async fn hybrid_vector_hits_respect_secured_api_key_filters() {
+    let tmp = TempDir::new().unwrap();
+    let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
+    let idx = "hybrid_secured_key_filter";
+    two_group_hybrid_index(&state, idx).await;
+
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/1/indexes/{idx}/query"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "query": "shoes",
+                "hybrid": { "semanticRatio": 0.5, "embedder": "default" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(crate::auth::SecuredKeyRestrictions {
+            filters: Some("tenant:a".to_string()),
+            ..Default::default()
+        });
+
+    let response = search_router(state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(
+        hit_ids(&body),
+        vec!["a1".to_string(), "a2".to_string()],
+        "a secured key filtered to tenant:a returned another group's records"
+    );
 }

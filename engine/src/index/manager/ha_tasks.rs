@@ -84,7 +84,7 @@ mod tests {
             manager.raise_ha_task_floor(unlogged - 2_000).unwrap();
             let admitted_at = current_epoch_millis();
             manager.raise_ha_task_floor(0).unwrap();
-            let number = manager.next_numeric_task_id();
+            let number = manager.next_numeric_task_id("docs");
             assert!(number > unlogged);
             assert!(number >= admitted_at);
             let mut written = TaskInfo::new(format!("task_docs_{number}"), number, 1);

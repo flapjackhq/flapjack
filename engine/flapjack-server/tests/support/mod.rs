@@ -774,6 +774,41 @@ impl RunningServer {
     fn kill_child(&mut self) {
         kill_and_wait_child(&mut self.child);
     }
+
+    /// SIGKILL now; `between` runs while no server owns the folder (to read
+    /// the crash image); then a fresh server starts on it.
+    pub(crate) fn kill_inspect_and_restart_no_auth_auto_port(
+        &mut self,
+        data_dir: &str,
+        between: impl FnOnce(),
+    ) {
+        self.kill_child();
+        between();
+        let (child, bind_addr) = Self::start_auto_port_process(data_dir, true);
+        self.child = child;
+        self.bind_addr = bind_addr;
+    }
+
+    /// Another flapjack build (an earlier release) serving this folder.
+    pub(crate) fn spawn_no_auth_auto_port_with_executable(
+        executable: &Path,
+        data_dir: &str,
+    ) -> Self {
+        let mut command = std::process::Command::new(executable);
+        strip_flapjack_ambient_env_from_process_command(&mut command);
+        let mut child = command
+            .args(["--no-auth", "--auto-port", "--data-dir", data_dir])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn the other flapjack build");
+        let bind_addr = wait_for_auto_port_ready_or_reap_child(
+            &mut child,
+            AUTO_PORT_STARTUP_TIMEOUT,
+            AUTO_PORT_HEALTH_TIMEOUT,
+        );
+        Self { child, bind_addr }
+    }
 }
 
 impl Drop for RunningServer {

@@ -399,15 +399,7 @@ async fn flush_pending_batch_operations(
         .await?;
         // Deletes committed synchronously — replicate immediately.
         trigger_replication(state, index_name, pre_seq, false);
-        if state.manager.ha_log().is_some() {
-            delete_task.numeric_id
-        } else {
-            state
-                .manager
-                .make_noop_task(index_name)
-                .map_err(AddDocumentsError::from)?
-                .numeric_id
-        }
+        delete_task.numeric_id
     } else if !deletes.is_empty() {
         // Commit final deletes and upsert the final document for each saved ID.
         let delete_task =

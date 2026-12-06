@@ -103,10 +103,13 @@ async fn test_add_documents_and_hybrid_search() {
     );
 
     // Cache query vector for search (close to doc1's [0.9, 0.1, 0.0])
-    state
-        .embedder_store
-        .query_cache
-        .insert("default", "machine", vec![1.0, 0.0, 0.0]);
+    super::hybrid_search_tests::cache_query_vector(
+        &state,
+        idx,
+        "default",
+        "machine",
+        vec![1.0, 0.0, 0.0],
+    );
 
     let req = SearchRequest {
         query: "machine".to_string(),
@@ -207,10 +210,13 @@ async fn test_add_documents_with_vectors_field_and_search() {
     assert!(state.manager.get_vector_index(idx).is_some());
 
     // Cache query vector close to doc1
-    state
-        .embedder_store
-        .query_cache
-        .insert("default", "machine", vec![1.0, 0.0, 0.0]);
+    super::hybrid_search_tests::cache_query_vector(
+        &state,
+        idx,
+        "default",
+        "machine",
+        vec![1.0, 0.0, 0.0],
+    );
 
     let req = SearchRequest {
         query: "machine".to_string(),
@@ -288,10 +294,13 @@ async fn test_delete_document_removes_from_hybrid_search() {
     }
 
     // Hybrid search should return nothing
-    state
-        .embedder_store
-        .query_cache
-        .insert("default", "machine", vec![1.0, 0.0, 0.0]);
+    super::hybrid_search_tests::cache_query_vector(
+        &state,
+        idx,
+        "default",
+        "machine",
+        vec![1.0, 0.0, 0.0],
+    );
 
     let req = SearchRequest {
         query: "machine".to_string(),
@@ -388,10 +397,13 @@ async fn test_upsert_document_updates_vector() {
     }
 
     // Hybrid search with query vector close to new embedding should find it
-    state
-        .embedder_store
-        .query_cache
-        .insert("default", "updated", vec![0.0, 0.0, 1.0]);
+    super::hybrid_search_tests::cache_query_vector(
+        &state,
+        idx,
+        "default",
+        "updated",
+        vec![0.0, 0.0, 1.0],
+    );
 
     let req = SearchRequest {
         query: "updated".to_string(),
@@ -408,4 +420,80 @@ async fn test_upsert_document_updates_vector() {
 
     assert!(!hits.is_empty(), "upserted doc should be found");
     assert_eq!(hits[0]["objectID"].as_str().unwrap(), "doc1");
+}
+
+/// Two indexes may both call their embedder "default" yet use different
+/// models. One index's cached query vector must never answer the other's query.
+#[tokio::test]
+#[serial(flapjack_outbound_url_policy)]
+async fn query_vector_cache_is_not_shared_between_differently_configured_embedders() {
+    let _allow_local = AllowLocalUrlsGuard::enable();
+    let model_a = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"embedding": [1.0, 0.0, 0.0]})),
+        )
+        .mount(&model_a)
+        .await;
+    let model_b = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"embedding": [0.0, 0.0, 1.0]})),
+        )
+        .expect(1)
+        .mount(&model_b)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
+    state.manager.create_tenant("uses_model_a").unwrap();
+    save_settings(
+        &state,
+        "uses_model_a",
+        &rest_embedder_settings(&model_a.uri()),
+    );
+    // Records first, settings after, so writing them calls no embedder.
+    state.manager.create_tenant("uses_model_b").unwrap();
+    state
+        .manager
+        .add_documents_sync(
+            "uses_model_b",
+            vec![make_doc("near_a", "alpha"), make_doc("near_b", "beta")],
+        )
+        .await
+        .unwrap();
+    save_settings(
+        &state,
+        "uses_model_b",
+        &rest_embedder_settings(&model_b.uri()),
+    );
+    state.manager.invalidate_settings_cache("uses_model_b");
+    let mut vectors =
+        flapjack::vector::index::VectorIndex::new(3, flapjack::vector::MetricKind::Cos).unwrap();
+    vectors.add("near_a", &[1.0, 0.0, 0.0]).unwrap();
+    vectors.add("near_b", &[0.0, 0.0, 1.0]).unwrap();
+    state.manager.set_vector_index("uses_model_b", vectors);
+
+    let search = |index: &str| {
+        let request = SearchRequest {
+            query: "same words".to_string(),
+            hybrid: Some(HybridSearchParams {
+                semantic_ratio: 1.0,
+                embedder: "default".to_string(),
+            }),
+            ..Default::default()
+        };
+        search_single(State(state.clone()), index.to_string(), request)
+    };
+    // Index a embeds and caches the query first.
+    let _ = search("uses_model_a").await.unwrap();
+    let result = search("uses_model_b").await.unwrap();
+    assert_eq!(
+        result.0["hits"][0]["objectID"], "near_b",
+        "index b ranked by index a's model: {}",
+        result.0["hits"]
+    );
+    // MockServer's drop verifies model b embedded the query exactly once.
 }

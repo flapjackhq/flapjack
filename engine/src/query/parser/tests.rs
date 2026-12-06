@@ -743,6 +743,5 @@ async fn recall_default_paths_stay_sorted_after_writes_and_invalidation() {
             )
             .await
             .unwrap();
-        index.invalidate_searchable_paths_cache();
     }
 }

@@ -2256,7 +2256,7 @@ async fn numeric_task_id_allocator_skips_existing_alias_keys() {
     manager
         .next_task_numeric_id
         .store(seed, AtomicOrdering::Relaxed);
-    let reserved = manager.next_numeric_task_id();
+    let reserved = manager.next_numeric_task_id("alias");
     assert_eq!(reserved, seed + 2);
 }
 
@@ -7359,6 +7359,9 @@ mod clear_admission_tests;
 #[path = "clear_vector_crash_tests.rs"]
 mod clear_vector_crash_tests;
 
+#[path = "writer_slot_timeout_tests.rs"]
+mod writer_slot_timeout_tests;
+
 // ── validate_index_name ──
 
 #[test]
@@ -9726,3 +9729,12 @@ mod distinct_group_tests;
 
 #[path = "distinct_bench.rs"]
 mod distinct_bench;
+
+#[path = "browse_bench.rs"]
+mod browse_bench;
+
+#[path = "client_task_measure_tests.rs"]
+mod client_task_measure_tests;
+
+#[path = "client_task_floor_tests.rs"]
+mod client_task_floor_tests;

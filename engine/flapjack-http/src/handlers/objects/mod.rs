@@ -22,7 +22,6 @@ use crate::dto::{
 use crate::filter_parser::parse_filter;
 use crate::pause_registry::check_not_paused;
 use flapjack::error::FlapjackError;
-use flapjack::index::SearchOptions;
 #[cfg(test)]
 use flapjack::types::FieldValue;
 use flapjack::types::{Document, TaskInfo};
@@ -632,11 +631,9 @@ pub async fn delete_object(
         .documents_deleted_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let task = if state.manager.ha_log().is_some() {
-        delete_task
-    } else {
-        state.manager.make_noop_task(&index_name)?
-    };
+    // The write's own id: it has a client task row, so it reads `published`
+    // after a restart. A fresh no-op id would not.
+    let task = delete_task;
     Ok(Json(DeleteObjectResponse {
         task_id: task.numeric_id,
         deleted_at: chrono::Utc::now().to_rfc3339(),
@@ -696,7 +693,7 @@ pub async fn put_object(
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
-    let ha_task =
+    let task =
         if state.manager.ha_log().is_some() {
             // Upsert replaces the document itself. An explicit delete would expose
             // an absent value if a log-object cut separated it from this upsert.
@@ -710,7 +707,7 @@ pub async fn put_object(
                         .into_response(),
                 );
             }
-            Some(task)
+            task
         } else {
             let delete_ids = vec![object_id.clone()];
             let delete_task =
@@ -730,12 +727,12 @@ pub async fn put_object(
             {
                 return Ok(err.into_response());
             }
-            state
+            let task = state
                 .manager
                 .add_documents_durable(&index_name, vec![document.clone()])
                 .await?;
             sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
-            None
+            task
         };
     batch::trigger_replication(&state, &index_name, pre_seq, false);
 
@@ -747,10 +744,6 @@ pub async fn put_object(
         .documents_indexed_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let task = match ha_task {
-        Some(task) => task,
-        None => state.manager.make_noop_task(&index_name)?,
-    };
     Ok(Json(PutObjectResponse {
         task_id: task.numeric_id,
         object_id,
@@ -877,58 +870,26 @@ pub async fn delete_by_query(
     check_not_paused(&state.paused_indexes, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
-    let filter = if let Some(filter_str) = &req.filters {
-        Some(
-            parse_filter(filter_str)
-                .map_err(|e| FlapjackError::InvalidQuery(format!("Filter parse error: {}", e)))?,
-        )
-    } else {
+    let Some(filter_str) = &req.filters else {
         return Err(FlapjackError::InvalidQuery(
             "filters parameter required".to_string(),
         ));
     };
+    let filter = parse_filter(filter_str)
+        .map_err(|e| FlapjackError::InvalidQuery(format!("Filter parse error: {}", e)))?;
 
     let max_matches = state
         .manager
         .ha_log()
         .map(|log| log.delete_by_query_max_matches());
-    const BATCH_SIZE: usize = 1000;
-    let mut all_ids = Vec::new();
-    let mut offset = 0;
-
-    loop {
-        let result = state.manager.search_with_options(
-            &index_name,
-            "",
-            &SearchOptions {
-                filter: filter.as_ref(),
-                limit: BATCH_SIZE,
-                offset,
-                ..Default::default()
-            },
-        )?;
-
-        if result.documents.is_empty() {
-            break;
-        }
-
-        for doc in &result.documents {
-            if max_matches.is_some_and(|limit| all_ids.len() >= limit) {
-                return Ok(crate::ha_log::fixed_refusal().into_response());
-            }
-            all_ids.push(doc.document.id.clone());
-        }
-
-        offset += result.documents.len();
-
-        if result.documents.len() < BATCH_SIZE {
-            break;
-        }
-
-        if offset >= result.total {
-            break;
-        }
-    }
+    // Every match of one reader snapshot, never a search total. The deletes
+    // are logged by objectID, so an HA follower replays the same set.
+    let Some(all_ids) = state
+        .manager
+        .matching_object_ids(&index_name, &filter, max_matches)?
+    else {
+        return Ok(crate::ha_log::fixed_refusal().into_response());
+    };
 
     if all_ids.is_empty() {
         let task = state.manager.make_noop_task_durable(&index_name).await?;
@@ -966,11 +927,7 @@ pub async fn delete_by_query(
         .documents_deleted_total
         .fetch_add(deleted_count, std::sync::atomic::Ordering::Relaxed);
 
-    let task = if state.manager.ha_log().is_some() {
-        delete_task
-    } else {
-        state.manager.make_noop_task(&index_name)?
-    };
+    let task = delete_task;
     Ok(Json(serde_json::json!({
         "taskID": task.numeric_id,
         "updatedAt": chrono::Utc::now().to_rfc3339()
@@ -1176,17 +1133,22 @@ pub async fn partial_update_object(
     }
     // The upsert alone replaces the record: no delete step, so a request that
     // ends between steps never leaves a copy without the record.
-    if let Some(doc) = document {
-        state
-            .manager
-            .add_documents_durable(&index_name, vec![doc.clone()])
-            .await?;
-        sync_add_documents_to_standard_replicas(&state, &index_name, &[doc]).await?;
-    }
+    // A write answers with its own id; only a request that wrote nothing
+    // gets a no-op id.
+    let task = match document {
+        Some(doc) => {
+            let task = state
+                .manager
+                .add_documents_durable(&index_name, vec![doc.clone()])
+                .await?;
+            sync_add_documents_to_standard_replicas(&state, &index_name, &[doc]).await?;
+            task
+        }
+        None => state.manager.make_noop_task(&index_name)?,
+    };
 
     batch::trigger_replication(&state, &index_name, pre_seq, false);
 
-    let task = state.manager.make_noop_task(&index_name)?;
     Ok(Json(PartialUpdateObjectResponse {
         task_id: task.numeric_id,
         object_id,
