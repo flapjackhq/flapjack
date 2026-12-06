@@ -6,10 +6,27 @@ mod fast;
 mod fast_filters;
 mod fast_text;
 mod prepared;
+mod route;
 pub(crate) use fast::FastRankingComputer;
 pub(crate) use prepared::RankingColumnsCache;
+pub use prepared::UnbuiltRanks;
+pub(crate) use route::{ranking_route, Route, RouteRequest};
+#[cfg(test)]
+mod background_build_tests;
+#[cfg(test)]
+mod object_id_tests;
 #[cfg(test)]
 mod performance_tests;
+#[cfg(test)]
+mod route_matrix_tests;
+#[cfg(test)]
+mod static_ranks_tests;
+#[cfg(test)]
+mod tagged_parity_tests;
+pub(crate) mod tagged_route;
+#[cfg(test)]
+mod tagged_route_tests;
+pub(crate) mod tagged_word;
 #[cfg(test)]
 mod text_rank_bench;
 pub(crate) use collector::{GlobalRankingCollector, RankingCollectionMode};

@@ -294,7 +294,7 @@ async fn test_distinct_deduplicates_variants() -> Result<(), Box<dyn std::error:
 
     let index = manager.get_or_load("test")?;
     let reader = index.reader();
-    reader.reload()?;
+    index.reload()?.build();
     let searcher = reader.searcher();
     let schema = index.inner().schema();
     let json_search = schema.get_field("_json_search").unwrap();
@@ -430,9 +430,10 @@ async fn test_distinct_disabled_returns_all() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Verify that documents lacking the `attribute_for_distinct` field are excluded from distinct-grouped results rather than forming their own group.
+/// A document lacking the `attribute_for_distinct` field is its own group:
+/// returned and counted.
 #[tokio::test]
-async fn test_distinct_missing_field_skips_doc() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_distinct_missing_field_is_its_own_group() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = TempDir::new()?;
     let manager = IndexManager::new(temp_dir.path());
 
@@ -455,23 +456,16 @@ async fn test_distinct_missing_field_skips_doc() -> Result<(), Box<dyn std::erro
         .add_documents_sync("test", vec![doc1, doc2, doc3])
         .await?;
 
-    let result = manager.search_with_facets_and_distinct(
-        "test",
-        "laptop",
-        None,
-        None,
-        10,
-        0,
-        None,
-        Some(1),
-    )?;
+    let result =
+        manager.search_with_facets_and_distinct("test", "", None, None, 10, 0, None, Some(1))?;
 
-    assert_eq!(
-        result.documents.len(),
-        1,
-        "Doc without product_id should be skipped"
-    );
-    assert_eq!(result.documents[0].document.id, "1");
+    let ids: Vec<_> = result
+        .documents
+        .iter()
+        .map(|doc| doc.document.id.as_str())
+        .collect();
+    assert_eq!(ids, ["1", "3"], "the laptop group, then the keyless mouse");
+    assert_eq!(result.total, 2);
 
     Ok(())
 }
@@ -1034,6 +1028,10 @@ async fn test_typo_tier_one_typo_beats_two_typos() {
 
 /// Complete formula ranking keeps raw response scores. BM25 length tuning
 /// belongs to the legacy stage-2 scorer and cannot break ties in the formula.
+/// A one-word search is ranked from tags by default and its hits carry no
+/// score, so the scores are read on today's path, the one every score reader
+/// asks for (`requires_todays_ranking`); the default search must return the
+/// same order.
 #[tokio::test]
 async fn builtin_relevance_keeps_raw_scores_and_uses_formula_order() {
     let temp = TempDir::new().unwrap();
@@ -1061,10 +1059,41 @@ async fn builtin_relevance_keeps_raw_scores_and_uses_formula_order() {
         .collect();
     manager.add_documents_sync("test", docs).await.unwrap();
 
-    let relevance_results = manager.search("test", "wallet", None, None, 10).unwrap();
+    let default_results = manager.search("test", "wallet", None, None, 10).unwrap();
+    let relevance_results = manager
+        .search_with_options(
+            "test",
+            "wallet",
+            &crate::index::SearchOptions {
+                limit: 10,
+                requires_todays_ranking: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let raw_results = manager
         .search("test", "wallet", None, Some(&sort_asc("title")), 10)
         .unwrap();
+    let routed = |result: &crate::types::SearchResult| {
+        result
+            .tag_report
+            .as_ref()
+            .is_some_and(|report| report.executions.iter().any(|e| e.routed))
+    };
+    assert!(
+        routed(&default_results),
+        "the default search is ranked from tags"
+    );
+    assert!(
+        !routed(&relevance_results),
+        "the score reader keeps today's path"
+    );
+    let default_ids: Vec<&str> = default_results
+        .documents
+        .iter()
+        .map(|d| d.document.id.as_str())
+        .collect();
+    assert_eq!(default_ids, vec!["simple", "featured"]);
 
     let ids: Vec<&str> = relevance_results
         .documents

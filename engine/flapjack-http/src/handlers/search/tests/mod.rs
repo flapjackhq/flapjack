@@ -26,6 +26,9 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 mod algolia_ranking;
+mod distinct_groups;
+mod facet_modifiers;
+mod filter_names_and_values;
 mod filter_nesting;
 mod ha_parity_view_gate;
 mod key_header_restrictions;
@@ -33,6 +36,7 @@ mod multiword_recall;
 mod numeric_sort_paths;
 mod rule_counts;
 mod secondary_sort;
+mod tagged_route;
 
 #[tokio::test]
 async fn release_fence_keeps_search_available_without_analytics_persistence() {

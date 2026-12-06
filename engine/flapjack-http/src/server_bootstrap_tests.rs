@@ -28,7 +28,7 @@ fn bootstrap_node_config(bootstrap_peer: String) -> NodeConfig {
     }
 }
 
-fn server_config_for_data_dir(
+pub(crate) fn server_config_for_data_dir(
     data_dir: &tempfile::TempDir,
     replication_api_key_env: Option<String>,
 ) -> ServerConfig {

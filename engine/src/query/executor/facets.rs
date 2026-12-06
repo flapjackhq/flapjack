@@ -1,4 +1,5 @@
 //! Facet collection and distinct deduplication for search results. Executes queries with tantivy collectors, extracts and trims facet counts, and deduplicates documents by attribute value with configurable group limits.
+use super::distinct::{group_count, DistinctGroups};
 use super::facet_collector::{PreparedFacetCollector, PreparedFacetCounts};
 use super::metrics::{QueryExecutionPath, QueryPhase};
 use super::QueryExecutor;
@@ -6,6 +7,7 @@ use crate::error::Result;
 use crate::types::{FacetCount, FacetRequest, FacetStats, SearchResult, Sort};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::Query as TantivyQuery;
 use tantivy::Searcher;
@@ -86,6 +88,8 @@ impl QueryExecutor {
         let _phase_guard = self.begin_phase_report(searcher, execution_path);
         let mut matching_rule_ids = std::collections::HashSet::new();
         let mut geo_info = None;
+        let groups = self.distinct_groups(params.distinct_count);
+        let groups = groups.as_ref();
         let mut result = (|| {
             let expanded_query = self.expand_short_query_with_searcher(query, searcher)?;
             let prepare_started_at = std::time::Instant::now();
@@ -97,17 +101,32 @@ impl QueryExecutor {
             matching_rule_ids = self.matching_rule_ids(searcher, final_query.as_ref(), rule_ids)?;
 
             if let Some(facets) = facet_requests {
-                return self.execute_with_facets_internal(searcher, final_query, facets, params);
+                return self.execute_with_facets_internal(
+                    searcher,
+                    final_query,
+                    facets,
+                    params,
+                    groups,
+                );
             }
             if count_only {
                 let collect_started_at = std::time::Instant::now();
-                let count = self.search_bounded(searcher, final_query.as_ref(), &Count)?;
+                let (count, grouped) = self.search_bounded(
+                    searcher,
+                    final_query.as_ref(),
+                    &(Count, group_count(groups, searcher)),
+                )?;
                 self.observe_phase(QueryPhase::Collect, collect_started_at);
                 self.set_matched_docs(count);
                 self.set_candidates_collected(0);
-                let (documents, total) =
-                    self.apply_distinct_if_requested(Vec::new(), count, params.distinct_count)?;
+                let (documents, total) = self.apply_distinct_if_requested(
+                    Vec::new(),
+                    grouped.unwrap_or(count),
+                    params.distinct_count,
+                    groups.is_some(),
+                )?;
                 return Ok(SearchResult {
+                    tag_report: None,
                     documents,
                     total,
                     facets: HashMap::new(),
@@ -122,30 +141,34 @@ impl QueryExecutor {
                     geo: None,
                     effective_around_lat_lng: None,
                     effective_around_radius: None,
+                    exhaustive_nb_hits: true,
                 });
             }
 
             let (documents, total) = match params.sort {
-                None | Some(Sort::ByRelevance) => {
-                    self.execute_relevance_sort(searcher, final_query, params.limit, params.offset)?
-                }
-                Some(Sort::ByField { field, order }) if params.has_text_query => self
-                    .execute_relevance_first_sort(
-                        searcher,
-                        final_query,
-                        field,
-                        order,
-                        params.limit,
-                        params.offset,
-                    )?,
-                Some(Sort::ByField { field, order }) => self.execute_pure_sort(
+                None | Some(Sort::ByRelevance) => self.execute_relevance_sort(
                     searcher,
                     final_query,
-                    field,
-                    order,
                     params.limit,
                     params.offset,
+                    groups,
                 )?,
+                // With or without a text query, explicit field order is global.
+                Some(Sort::ByField { field, order }) => {
+                    let (documents, total, _) = self.execute_pure_sort_internal(
+                        searcher,
+                        final_query,
+                        &super::sorting::SortExecutionParams {
+                            field,
+                            order,
+                            limit: params.limit,
+                            offset: params.offset,
+                        },
+                        None,
+                        groups,
+                    )?;
+                    (documents, total)
+                }
                 Some(Sort::ByFields { fields }) => {
                     let (documents, total, _) = self.execute_exact_field_sort(
                         searcher,
@@ -153,15 +176,21 @@ impl QueryExecutor {
                         fields.clone(),
                         (params.limit, params.offset),
                         None,
+                        groups,
                     )?;
                     (documents, total)
                 }
             };
 
-            let (documents, total) =
-                self.apply_distinct_if_requested(documents, total, params.distinct_count)?;
+            let (documents, total) = self.apply_distinct_if_requested(
+                documents,
+                total,
+                params.distinct_count,
+                groups.is_some(),
+            )?;
 
             Ok(SearchResult {
+                tag_report: None,
                 documents,
                 total,
                 facets: HashMap::new(),
@@ -176,9 +205,11 @@ impl QueryExecutor {
                 geo: None,
                 effective_around_lat_lng: None,
                 effective_around_radius: None,
+                exhaustive_nb_hits: true,
             })
         })()?;
         result.geo = geo_info;
+        result.exhaustive_nb_hits = groups.is_none_or(|groups| groups.exhaustive());
         Ok((result, matching_rule_ids))
     }
 
@@ -198,6 +229,7 @@ impl QueryExecutor {
         query: Box<dyn TantivyQuery>,
         facet_requests: &[FacetRequest],
         params: &FacetSearchParams<'_>,
+        groups: Option<&Arc<DistinctGroups>>,
     ) -> Result<SearchResult> {
         let sort = params.sort;
         let limit = params.limit;
@@ -220,18 +252,26 @@ impl QueryExecutor {
 
         if limit == 0 && offset == 0 {
             let collect_started_at = std::time::Instant::now();
-            let (count, facets) =
-                self.search_bounded(searcher, query.as_ref(), &(Count, facet_collector))?;
+            let (count, facets, grouped) = self.search_bounded(
+                searcher,
+                query.as_ref(),
+                &(Count, facet_collector, group_count(groups, searcher)),
+            )?;
             self.observe_phase(QueryPhase::Collect, collect_started_at);
             self.set_matched_docs(count);
             self.set_candidates_collected(0);
-            let (documents, total) =
-                self.apply_distinct_if_requested(Vec::new(), count, distinct_count)?;
+            let (documents, total) = self.apply_distinct_if_requested(
+                Vec::new(),
+                grouped.unwrap_or(count),
+                distinct_count,
+                groups.is_some(),
+            )?;
             let facet_started_at = std::time::Instant::now();
             let (facets, facets_stats, exhaustive_facet_values) =
                 self.extract_facet_counts_and_stats(&facets, facet_requests);
             self.observe_phase(QueryPhase::FacetExtract, facet_started_at);
             return Ok(SearchResult {
+                tag_report: None,
                 documents,
                 total,
                 facets,
@@ -246,6 +286,7 @@ impl QueryExecutor {
                 geo: None,
                 effective_around_lat_lng: None,
                 effective_around_radius: None,
+                exhaustive_nb_hits: true,
             });
         }
 
@@ -257,6 +298,7 @@ impl QueryExecutor {
                 ranking.unwrap(),
                 (limit, offset),
                 Some(facet_collector),
+                groups,
             )?,
             None | Some(Sort::ByRelevance) => {
                 let prelim_limit = if self
@@ -300,7 +342,13 @@ impl QueryExecutor {
                     prelim_limit,
                     count
                 );
-                (docs, count, facets)
+                if groups.is_some() {
+                    // No column ranker here: group the page as before, by stored value.
+                    let (docs, count) = self.apply_distinct(docs, count, 1)?;
+                    (docs, count, facets)
+                } else {
+                    (docs, count, facets)
+                }
             }
             Some(Sort::ByField { field, order }) => self.execute_pure_sort_internal(
                 searcher,
@@ -312,6 +360,7 @@ impl QueryExecutor {
                     offset,
                 },
                 Some(facet_collector),
+                groups,
             )?,
             Some(Sort::ByFields { fields }) => self.execute_exact_field_sort(
                 searcher,
@@ -319,17 +368,19 @@ impl QueryExecutor {
                 fields.clone(),
                 (limit, offset),
                 Some(facet_collector),
+                groups,
             )?,
         };
 
         let (documents, total) =
-            self.apply_distinct_if_requested(documents, total, distinct_count)?;
+            self.apply_distinct_if_requested(documents, total, distinct_count, groups.is_some())?;
 
         let facet_started_at = std::time::Instant::now();
         let (facets, facets_stats, exhaustive_facet_values) =
             self.extract_facet_counts_and_stats(&facet_counts, facet_requests);
         self.observe_phase(QueryPhase::FacetExtract, facet_started_at);
         Ok(SearchResult {
+            tag_report: None,
             documents,
             total,
             facets,
@@ -344,24 +395,29 @@ impl QueryExecutor {
             geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
+            exhaustive_nb_hits: true,
         })
     }
 
     /// Deduplicate documents by attribute value when a positive distinct count
     /// is requested; otherwise pass the documents and total through unchanged.
+    /// `grouped`: distinct 1 was counted and ranked by group over every
+    /// match, so the documents are already one per group.
     fn apply_distinct_if_requested(
         &self,
         documents: Vec<crate::types::ScoredDocument>,
         total: usize,
         distinct_count: Option<u32>,
+        grouped: bool,
     ) -> Result<(Vec<crate::types::ScoredDocument>, usize)> {
         match distinct_count {
+            Some(1) if grouped => Ok((documents, total)),
             Some(distinct) if distinct > 0 => self.apply_distinct(documents, total, distinct),
             _ => Ok((documents, total)),
         }
     }
 
-    /// Deduplicate documents by attribute value, keeping at most distinct_count documents per group. Skips documents missing the distinct attribute. Returns group count as total.
+    /// Deduplicate documents by attribute value, keeping at most distinct_count documents per group. A document without one string, number or boolean value is its own group. Returns group count as total.
     ///
     /// # Arguments
     /// - `documents`: Search result documents to deduplicate
@@ -385,6 +441,7 @@ impl QueryExecutor {
         };
 
         let mut seen: HashMap<String, u32> = HashMap::new();
+        let mut own_groups = 0;
         let mut deduplicated = Vec::new();
 
         for doc in documents {
@@ -392,7 +449,12 @@ impl QueryExecutor {
                 Some(crate::types::FieldValue::Text(s)) => s.clone(),
                 Some(crate::types::FieldValue::Integer(i)) => i.to_string(),
                 Some(crate::types::FieldValue::Float(f)) => f.round().to_string(),
-                _ => continue,
+                Some(crate::types::FieldValue::Bool(b)) => b.to_string(),
+                _ => {
+                    own_groups += 1;
+                    deduplicated.push(doc);
+                    continue;
+                }
             };
 
             let count = seen.entry(key.clone()).or_insert(0);
@@ -405,7 +467,7 @@ impl QueryExecutor {
         let group_count = if deduplicated.is_empty() {
             0
         } else {
-            seen.len()
+            seen.len() + own_groups
         };
         Ok((deduplicated, group_count))
     }
@@ -750,9 +812,9 @@ mod tests {
         assert_eq!(total, 2); // 2 groups
     }
 
-    /// Verify that documents without the configured distinct attribute are skipped entirely during deduplication.
+    /// A document without the distinct attribute is its own group.
     #[test]
-    fn distinct_missing_field_skipped() {
+    fn distinct_missing_field_is_its_own_group() {
         let settings = IndexSettings {
             attribute_for_distinct: Some("cat".to_string()),
             ..IndexSettings::default()
@@ -763,11 +825,10 @@ mod tests {
             scored_doc("2", vec![("other", FieldValue::Text("x".into()))]),
             scored_doc("3", vec![("cat", FieldValue::Text("b".into()))]),
         ];
-        let (result, _total) = executor.apply_distinct(docs, 100, 1).unwrap();
-        // doc "2" has no "cat" field → skipped entirely
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].document.id, "1");
-        assert_eq!(result[1].document.id, "3");
+        let (result, total) = executor.apply_distinct(docs, 100, 1).unwrap();
+        let ids: Vec<_> = result.iter().map(|doc| doc.document.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        assert_eq!(total, 3);
     }
 
     #[test]

@@ -114,6 +114,10 @@ pub enum FlapjackError {
     #[error("Index paused for migration: {0}")]
     IndexPaused(String),
 
+    /// A one-word search found no room in the tag memory budget in time.
+    #[error("Search memory budget exhausted")]
+    SearchBudgetExhausted,
+
     #[error("Snapshot already running")]
     SnapshotAlreadyRunning,
 
@@ -237,6 +241,7 @@ impl FlapjackError {
             FlapjackError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::MemoryPressure { .. } => StatusCode::SERVICE_UNAVAILABLE,
             FlapjackError::IndexPaused(_) => StatusCode::SERVICE_UNAVAILABLE,
+            FlapjackError::SearchBudgetExhausted => StatusCode::SERVICE_UNAVAILABLE,
             FlapjackError::SnapshotAlreadyRunning => StatusCode::CONFLICT,
             FlapjackError::Forbidden(_) => StatusCode::FORBIDDEN,
         }
@@ -251,6 +256,7 @@ impl FlapjackError {
             FlapjackError::WriteNotAdmitted(error) => error.retry_after(),
             FlapjackError::MemoryPressure { .. } => Some(Duration::from_secs(5)),
             FlapjackError::IndexPaused(_)
+            | FlapjackError::SearchBudgetExhausted
             | FlapjackError::ApplicationConfigurationUnavailable(_)
             | FlapjackError::QueueFull
             | FlapjackError::TooManyConcurrentWrites { .. }
@@ -884,6 +890,7 @@ impl FlapjackError {
                 "Server under memory pressure, retry later".to_string()
             }
             FlapjackError::IndexPaused(_) => "Index is temporarily unavailable".to_string(),
+            FlapjackError::SearchBudgetExhausted => "Server busy, retry later".to_string(),
             FlapjackError::SnapshotAlreadyRunning => "Snapshot already running".into(),
             FlapjackError::ApplicationConfigurationUnavailable(_) => {
                 "Application configuration is temporarily unavailable".into()

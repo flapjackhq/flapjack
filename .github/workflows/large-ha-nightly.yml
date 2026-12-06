@@ -26,7 +26,7 @@ on:
       scenario:
         description: Case to run with its no-snapshot baseline
         type: choice
-        options: [replace, vectors, search, all]
+        options: [replace, vectors, search, write, natural, all]
         default: replace
 
 permissions:
@@ -45,6 +45,8 @@ jobs:
     if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main'
     runs-on: flapjack-archive-8
     timeout-minutes: 60
+    outputs:
+      engine-commit: ${{ steps.source.outputs.commit }}
     env:
       CARGO_BUILD_JOBS: 8
       CARGO_INCREMENTAL: 0
@@ -78,7 +80,8 @@ jobs:
       - name: Normalize pinned Rust cache toolchains
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust.outputs.toolchain }}'
+          PINNED_TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: python3 .github/scripts/pinned_rust_cache.py "$PINNED_TOOLCHAIN"
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -108,7 +111,7 @@ jobs:
   gate:
     name: Large HA (${{ matrix.scenario }}, ${{ inputs.fixture_profile || 'T' }}, 3400 MiB)
     needs: build
-    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.scenario != 'search'
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.scenario != 'search' && inputs.scenario != 'write' && inputs.scenario != 'natural'
     runs-on: flapjack-archive-8
     timeout-minutes: 240
     permissions:
@@ -248,5 +251,183 @@ jobs:
         with:
           name: search-speed-nightly
           path: ${{ runner.temp }}/search-speed-nightly
+          if-no-files-found: warn
+          retention-days: 7
+
+  write:
+    name: Write and operation speed
+    needs: build
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.operation != 'prepare-seed' && (github.event_name == 'schedule' || inputs.scenario == 'write' || inputs.scenario == 'all')
+    runs-on: flapjack-archive-8
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: large-ha-nightly-engine
+          path: ${{ runner.temp }}/nightly-write-engine
+      - name: Verify nightly executable
+        env:
+          SELECTED_COMMIT: ${{ needs.build.outputs.engine-commit }}
+        run: |
+          cd "$RUNNER_TEMP/nightly-write-engine"
+          sha256sum --check SHA256SUMS
+          test "$(cat ENGINE_COMMIT)" = "$SELECTED_COMMIT"
+          chmod +x release/flapjack
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install existing locked stock SDK
+        run: npm ci --prefix engine/tests/large_ha_nightly/sdk --ignore-scripts --no-audit --no-fund
+      - name: Write verdict controls
+        run: |
+          node engine/tests/write_speed/test_gate.mjs
+          node engine/tests/write_speed/test_wire.mjs
+          node engine/tests/write_speed/test_deadline.mjs
+          node engine/tests/write_speed/test_collect.mjs
+          node engine/tests/write_speed/test_copy_plan.mjs
+          node engine/tests/write_speed/test_probe_schedule.mjs
+          node engine/tests/write_speed/test_steady.mjs
+          python3 engine/tests/write_speed/test_nightly.py
+      - name: Measure write and operation rows
+        env:
+          SELECTED_COMMIT: ${{ needs.build.outputs.engine-commit }}
+        run: python3 engine/tests/write_speed/run.py "$RUNNER_TEMP/nightly-write-engine/release/flapjack" --expected-revision "$SELECTED_COMMIT" --known-red engine/tests/nightly_known_red.json --sdk-package engine/tests/large_ha_nightly/sdk/package.json --output "$RUNNER_TEMP/write-speed"
+      - name: Retain small write measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: write-speed
+          path: ${{ runner.temp }}/write-speed
+          if-no-files-found: warn
+          retention-days: 7
+
+  scorecard:
+    name: Nightly product gates scorecard
+    needs: [build, search, write]
+    if: ${{ !cancelled() && github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.operation != 'prepare-seed' && (github.event_name == 'schedule' || inputs.scenario == 'all') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Collect small search result
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: search-speed-nightly
+          path: ${{ runner.temp }}/product-search
+      - name: Collect small write result
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: write-speed
+          path: ${{ runner.temp }}/product-write
+      - name: Publish measured gate counts
+        env:
+          ENGINE_COMMIT: ${{ needs.build.result == 'success' && needs.build.outputs.engine-commit || '' }}
+        run: |
+          python3 engine/tests/test_product_scorecard.py
+          python3 engine/tests/product_scorecard.py --engine-commit "$ENGINE_COMMIT" --search "$RUNNER_TEMP/product-search/result.json" --write "$RUNNER_TEMP/product-write/result.json" --output "$RUNNER_TEMP/product-scorecard.json"
+      - name: Retain one machine-readable line
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: product-gates-scorecard
+          path: ${{ runner.temp }}/product-scorecard.json
+          if-no-files-found: error
+          retention-days: 30
+
+  client-retention:
+    name: Stock-client import task retention
+    needs: build
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.operation != 'prepare-seed' && (github.event_name == 'schedule' || inputs.scenario == 'all')
+    runs-on: flapjack-archive-8
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: large-ha-nightly-engine
+          path: ${{ runner.temp }}/retention-engine
+      - name: Verify selected plain release
+        env:
+          SELECTED_COMMIT: ${{ needs.build.outputs.engine-commit }}
+        run: |
+          cd "$RUNNER_TEMP/retention-engine"
+          sha256sum --check SHA256SUMS
+          test "$(cat ENGINE_COMMIT)" = "$SELECTED_COMMIT"
+          chmod +x release/flapjack
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install the locked official client and check classification
+        run: |
+          npm ci --prefix engine/tests/large_ha_nightly/sdk --ignore-scripts --no-audit --no-fund
+          python3 engine/tests/client_retention/test_retention.py
+      - name: Observe both task-retention boundaries
+        env:
+          SELECTED_COMMIT: ${{ needs.build.outputs.engine-commit }}
+        run: python3 engine/tests/client_retention/run.py "$RUNNER_TEMP/retention-engine/release/flapjack" --revision "$SELECTED_COMMIT" --sdk engine/tests/large_ha_nightly/sdk/package.json --output "$RUNNER_TEMP/client-retention"
+      - name: Retain small import observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-retention
+          path: ${{ runner.temp }}/client-retention
+          if-no-files-found: error
+          retention-days: 7
+
+  natural:
+    name: Natural product search (report only)
+    needs: build
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.operation != 'prepare-seed' && (github.event_name == 'schedule' || inputs.scenario == 'natural' || inputs.scenario == 'all')
+    runs-on: flapjack-archive-8
+    timeout-minutes: 180
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: large-ha-nightly-engine
+          path: ${{ runner.temp }}/natural-engine
+      - name: Verify selected plain release
+        env:
+          SELECTED_COMMIT: ${{ needs.build.outputs.engine-commit }}
+        run: |
+          cd "$RUNNER_TEMP/natural-engine"
+          sha256sum --check SHA256SUMS
+          test "$(cat ENGINE_COMMIT)" = "$SELECTED_COMMIT"
+          chmod +x release/flapjack
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install corpus reader and existing locked SDK
+        run: |
+          npm ci --prefix engine/tests/large_ha_nightly/sdk --ignore-scripts --no-audit --no-fund
+          python3 -m venv "$RUNNER_TEMP/natural-python"
+          "$RUNNER_TEMP/natural-python/bin/pip" install --only-binary=:all: rapidfuzz==3.12.2
+          python3 engine/tests/search_speed/test_natural.py
+          node engine/tests/search_speed/test_diagnostic_client.mjs
+      - name: Report natural product search
+        env:
+          SELECTED_COMMIT: ${{ needs.build.outputs.engine-commit }}
+        run: '"$RUNNER_TEMP/natural-python/bin/python" engine/tests/search_speed/natural.py "$RUNNER_TEMP/natural-engine/release/flapjack" --revision "$SELECTED_COMMIT" --sdk engine/tests/large_ha_nightly/sdk/package.json --output "$RUNNER_TEMP/natural-search"'
+      - name: Retain small natural measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: natural-search
+          path: ${{ runner.temp }}/natural-search
           if-no-files-found: warn
           retention-days: 7

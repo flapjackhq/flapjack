@@ -47,6 +47,10 @@ mod executor;
 mod fault;
 mod fsops;
 mod inventory;
+mod load_lock;
+#[cfg(test)]
+pub(crate) use load_lock::live_name_holds_for_test;
+pub(crate) use load_lock::{index_load_lock, live_folder_after_renames, read_between_renames};
 mod policy;
 #[cfg(test)]
 mod pre_staged_epoch_tests;
@@ -58,7 +62,7 @@ mod snapshot_adoption;
 pub(crate) use snapshot_adoption::{adopt_fenced_publication, adopt_snapshot_publication};
 #[cfg(test)]
 mod scanner_tests;
-pub use digest::canonical_tenant_tree_digest;
+pub use digest::{canonical_tenant_tree_digest, tenant_tree_digest, TreeDigestVersion};
 #[cfg(test)]
 pub(crate) use epoch::run_if_publication_admission_unfenced;
 #[cfg(test)]
@@ -76,8 +80,6 @@ pub use epoch::{
     PublicationEpochAdmissionError, PublicationEpochAdmissionGuard, PublicationEpochError,
     PublicationEpochFence, PublicationEpochPaths,
 };
-#[cfg(feature = "test-support")]
-pub use executor::activate_publication_with_checkpoint_panic_for_test_support;
 pub(crate) use executor::retire_committed_publication_journals;
 pub use executor::{
     abort_unjournaled_publication, activate_publication, activate_publication_with_fence,
@@ -90,11 +92,17 @@ pub(crate) use executor::{
     activate_publication_for_test, activate_publication_with_faults_for_test,
     activate_publication_with_fence_and_faults_for_test,
 };
+#[cfg(feature = "test-support")]
+pub use executor::{
+    activate_publication_with_checkpoint_action_for_test_support,
+    activate_publication_with_checkpoint_panic_for_test_support,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use fault::PublicationFaultPoint;
 #[cfg(test)]
 pub(crate) use fault::{
-    PublicationCheckpoint, PublicationFaultHook, PublicationFaultScript, PublicationOperation,
+    publication_hook_for_test, set_publication_hook_for_test, PublicationCheckpoint,
+    PublicationFaultHook, PublicationFaultScript, PublicationOperation,
 };
 pub use fsops::{
     fsync_dir, fsync_file, reject_symlinked_managed_path, rename_with_transient_retry,
@@ -767,6 +775,9 @@ pub struct PublicationJournal {
     pub generation: PublicationGenerationEvidence,
     pub digest: ContentDigest,
     pub prior_digest: Option<ContentDigest>,
+    /// Raw `digest_version` field: absent means V1 (see `TreeDigestVersion`).
+    /// Kept exactly as read so every rewrite carries it through unchanged.
+    pub digest_version: Option<u32>,
     pub fence_evidence: Option<PublicationFenceEvidence>,
     pub artifact_manifest: PublicationArtifactManifest,
     pub paths: PublicationPaths,
@@ -797,6 +808,8 @@ impl PublicationJournal {
             generation,
             digest,
             prior_digest: None,
+            // The activation owner records the version it digested with.
+            digest_version: None,
             // Fence evidence is attached by the activation owner after `prepare`,
             // mirroring how `prior_digest` and `artifact_manifest` are populated.
             fence_evidence: None,
@@ -839,6 +852,7 @@ impl PublicationJournal {
         let generation = PublicationGenerationEvidence::new(raw.generation)?;
         let digest = ContentDigest::new(raw.digest)?;
         let prior_digest = raw.prior_digest.map(ContentDigest::new).transpose()?;
+        let digest_version = raw.digest_version;
         let fence_evidence = raw
             .fence_evidence
             .map(RawFenceEvidence::into_evidence)
@@ -889,6 +903,7 @@ impl PublicationJournal {
             generation,
             digest,
             prior_digest,
+            digest_version,
             fence_evidence,
             artifact_manifest: raw.artifact_manifest.into_manifest()?,
             paths,
@@ -904,6 +919,21 @@ impl PublicationJournal {
 
     /// NODE-LOCAL JSON serializer.
     pub fn to_json_value(&self) -> serde_json::Value {
+        let mut value = self.to_json_value_without_digest_version();
+        // Absent, not `null`, for V1: a V1 journal serializes exactly as before.
+        if let (Some(version), Some(object)) = (self.digest_version, value.as_object_mut()) {
+            object.insert("digest_version".to_string(), version.into());
+        }
+        value
+    }
+
+    /// Digest version of `digest` and `prior_digest`; `None` when the journal
+    /// names a version this binary does not know.
+    pub fn tree_digest_version(&self) -> Option<TreeDigestVersion> {
+        TreeDigestVersion::from_journal_value(self.digest_version)
+    }
+
+    fn to_json_value_without_digest_version(&self) -> serde_json::Value {
         serde_json::json!({
             "schema_version": self.schema_version,
             "transaction_id": self.transaction_id.as_str(),
@@ -2600,6 +2630,8 @@ struct RawJournal {
     digest: String,
     #[serde(default)]
     prior_digest: Option<String>,
+    #[serde(default)]
+    digest_version: Option<u32>,
     #[serde(default)]
     fence_evidence: Option<RawFenceEvidence>,
     #[serde(default)]

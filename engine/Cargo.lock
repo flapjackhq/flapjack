@@ -3002,7 +3002,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flapjack"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "aes-gcm-siv",
  "arrow",
@@ -3028,6 +3028,7 @@ dependencies = [
  "http-body-util",
  "if-addrs",
  "indexmap 2.14.0",
+ "levenshtein_automata",
  "nom",
  "once_cell",
  "parquet",
@@ -3048,6 +3049,8 @@ dependencies = [
  "strsim",
  "sysinfo 0.30.13",
  "tantivy",
+ "tantivy-common",
+ "tantivy-fst",
  "tantivy-sstable",
  "tar",
  "tempfile",
@@ -3068,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-http"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "aes-gcm-siv",
  "aws-config",
@@ -3110,6 +3113,7 @@ dependencies = [
  "serial_test",
  "sha2 0.10.9",
  "subtle",
+ "tantivy",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3131,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-replication"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "dashmap",
  "flapjack",
@@ -3148,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-server"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3170,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-ssl"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "chrono",
  "dashmap",
@@ -6527,8 +6531,6 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "861facfabd71044968f364837f9a083b56464ba5a59079f88706ee5c451ca069"
 dependencies = [
  "aho-corasick",
  "arc-swap",

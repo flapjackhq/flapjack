@@ -57,6 +57,26 @@ class PinnedRustCache(unittest.TestCase):
                         'rust-cache ignores key when shared-key is set; put the recipe in shared-key',
                     )
 
+    def test_private_core_builder_keeps_the_public_candidate_cache_environment(self):
+        from private_candidate_parity_test import parser, ROOT
+
+        def cache_environment(workflow, job):
+            block = parser._jobs_from_workflow((ROOT / workflow).read_text())[job]
+            job_env = re.search(r'(?m)^    env:\n((?:      [^\n]+\n)+)', block).group(1)
+            step = next(step for step in re.split(r'(?m)^      - ', block)[1:]
+                        if 'Swatinem/rust-cache@' in step)
+            step_env = re.search(r'(?m)^        env:\n((?:          [^\n]+\n)+)', step)
+            recipe = dict(re.findall(r'^\s+(\w+): (.+)$', job_env, re.MULTILINE))
+            if step_env:
+                recipe.update(re.findall(r'^\s+(\w+): (.+)$', step_env.group(1), re.MULTILINE))
+            return recipe
+
+        self.assertEqual(
+            cache_environment('.github/workflows/private-ci.yml', 'candidate'),
+            cache_environment('.github/workflows/ci.yml', 'rust-tests-fast'),
+            'compiler parallelism must not fork the shared candidate dependency cache',
+        )
+
     def test_ha_builder_normalizes_actual_hosted_toolchains_before_cache_restore(self):
         from private_candidate_parity_test import parser, ROOT
         block = parser._jobs_from_workflow((ROOT / '.github/workflows/private-ci.yml').read_text())['ha-build']

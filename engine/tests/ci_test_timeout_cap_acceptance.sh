@@ -615,9 +615,9 @@ assert_wrong_job_same_name_fixture
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Build candidate core test binary" 'exec python3 tests/extract_candidate_binary.py --build candidate_build.json "$GITHUB_OUTPUT"' "30"
 assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Build candidate core test binary" 'exec python3 tests/extract_candidate_binary.py --build candidate_build.json "$GITHUB_OUTPUT"' "30"
 assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate test-tier inventory" "python3 tests/test_ci_test_tiers.py --verify" "10"
-assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"' "6"
-assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Candidate core tests" 'timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"' "6"
-assert_job_contains_pattern "$PRIVATE_WORKFLOW" "private-ci.yml" "candidate" '^    timeout-minutes:[[:space:]]*40$' "private candidate job allows setup and cleanup outside compilation and execution caps"
+assert_step_contract "$CI_WORKFLOW" "ci.yml" "Candidate core tests" 'timeout --kill-after=60s 600s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"' "11"
+assert_step_contract "$PRIVATE_WORKFLOW" "private-ci.yml" "Candidate core tests" 'timeout --kill-after=60s 600s python3 tests/run_candidate_tests.py "$RUNNER_TEMP/candidate-core/core-tests" --shard "$CORE_SHARD"' "11"
+assert_job_contains_pattern "$PRIVATE_WORKFLOW" "private-ci.yml" "candidate" '^    timeout-minutes:[[:space:]]*45$' "private candidate job allows setup and cleanup outside compilation and execution caps"
 assert_step_contract "$RUST_TESTS_WORKFLOW" "rust-tests.yml" "Run the complete shard from the archive" 'cargo nextest run --config-file "$RUNNER_TEMP/nextest.toml" -P ci --no-fail-fast --archive-file tests.tar.zst --workspace-remap "$PWD" --extract-to "$PWD" --partition "hash:${SHARD}/${SHARD_COUNT}"' '${{ !inputs.workspace && inputs.lane == '\''remaining'\'' && 10 || inputs.workspace && 45 || 20 }}'
 for caller in "$CI_WORKFLOW:rust-tests-all" "$NIGHTLY_WORKFLOW:rust-all-tests" "$PRIVATE_WORKFLOW:rust-all"; do
   workflow="${caller%:*}"

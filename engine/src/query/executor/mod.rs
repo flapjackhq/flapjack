@@ -22,9 +22,12 @@ type SettingsRef = Option<Arc<IndexSettings>>;
 
 #[cfg(test)]
 mod bounded_tests;
+pub(crate) mod distinct;
 mod facet_collector;
 mod facets;
 mod field_sort_collector;
+#[cfg(test)]
+mod field_sort_collector_tests;
 mod geo;
 mod metrics;
 #[cfg(test)]
@@ -113,6 +116,8 @@ pub struct QueryExecutor {
     pub(crate) unordered_paths: HashSet<String>,
     pub(crate) query_text: String,
     pub(crate) max_values_per_facet: Option<usize>,
+    /// Set when this execution ranks one word from tags.
+    pub(crate) tagged: Option<Arc<crate::index::manager::tagged_route::Routed>>,
     phase_cell: QueryPhaseCell,
 }
 
@@ -129,6 +134,7 @@ impl QueryExecutor {
             tantivy_schema: schema,
             settings: None,
             global_ranking: None,
+            tagged: None,
             geo: None,
             json_search_field,
             searchable_paths: vec![],
@@ -214,6 +220,13 @@ impl QueryExecutor {
     pub(in crate::query::executor) fn set_candidates_collected(&self, candidates_collected: usize) {
         self.phase_cell
             .set_candidates_collected(candidates_collected);
+    }
+
+    pub(in crate::query::executor) fn set_ranking_route(
+        &self,
+        route: crate::index::manager::Route,
+    ) {
+        self.phase_cell.set_ranking_route(route);
     }
 
     pub(in crate::query::executor) fn add_facet_cardinality(&self, facet_cardinality: usize) {
@@ -338,8 +351,15 @@ impl QueryExecutor {
         Ok(query)
     }
 
-    /// Expand a single placeholder by iterating the term dictionary for each searchable
-    /// field, collecting prefix-matching terms up to a configurable limit.
+    /// Expand a short word that is still being typed into the index terms
+    /// that match it, in every segment and every searchable path.
+    ///
+    /// The `_json_search` tokenizer indexes each word of two or more letters
+    /// as its edge n-grams from two letters up, and passes one-letter words
+    /// through unchanged (`EdgeNgramTokenFilter`). So a record holds a word
+    /// starting with a two-letter `token` exactly when it holds the term
+    /// `token`, and one starting with a one-letter `token` exactly when it
+    /// holds `token` itself or one of the two-letter terms under it.
     fn expand_placeholder(
         &self,
         placeholder: &ShortQueryPlaceholder,
@@ -347,49 +367,20 @@ impl QueryExecutor {
     ) -> Result<Box<dyn TantivyQuery>> {
         let marker = &placeholder.marker;
         let mut term_queries: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::new();
-
-        if let Some(segment) = searcher.segment_readers().first() {
-            let inv_index = segment.inverted_index(marker.field)?;
-
-            // Limit searchable paths and terms-per-path for short queries to
-            // keep the resulting BooleanQuery manageable. EdgeNgramTokenFilter
-            // passes tokens shorter than min_gram through unchanged, so short
-            // query tokens are not guaranteed to have universal 1-char edge
-            // n-gram coverage across all indexed words. These tighter caps
-            // bound Boolean clause growth for 1-char queries (3 paths × 20
-            // terms = 60 clauses) vs 2-char queries (5 paths × 50 terms =
-            // 250 clauses).
-            let is_single_char = marker.token.chars().count() == 1;
-            let max_paths = if is_single_char { 3 } else { 5 }.min(marker.paths.len());
-            let max_terms_per_path: usize = if is_single_char { 20 } else { 50 };
-            for (path_idx, path) in marker.paths.iter().take(max_paths).enumerate() {
-                let weight = marker.weights.get(path_idx).copied().unwrap_or(1.0);
-                let prefix_bytes = format!("{}\0s{}", path, marker.token).into_bytes();
-                let mut upper_bound = prefix_bytes.clone();
-                upper_bound.push(0xFF);
-                let mut terms = inv_index
-                    .terms()
-                    .range()
-                    .ge(&prefix_bytes)
-                    .lt(&upper_bound)
-                    .into_stream()?;
-                let mut count = 0;
-
-                while terms.advance() && count < max_terms_per_path {
-                    let term_bytes = terms.key();
-                    let term = tantivy::Term::from_field_bytes(marker.field, term_bytes);
-                    let term_query: Box<dyn TantivyQuery> = Box::new(TermQuery::new(
-                        term,
-                        IndexRecordOption::WithFreqsAndPositions,
-                    ));
-                    let boosted: Box<dyn TantivyQuery> = if weight != 1.0 {
-                        Box::new(tantivy::query::BoostQuery::new(term_query, weight))
-                    } else {
-                        term_query
-                    };
-                    term_queries.push((Occur::Should, boosted));
-                    count += 1;
-                }
+        for (path_idx, path) in marker.paths.iter().enumerate() {
+            let weight = marker.weights.get(path_idx).copied().unwrap_or(1.0);
+            for term_bytes in short_word_terms(searcher, marker.field, path, &marker.token)? {
+                let term = tantivy::Term::from_field_bytes(marker.field, &term_bytes);
+                let term_query: Box<dyn TantivyQuery> = Box::new(TermQuery::new(
+                    term,
+                    IndexRecordOption::WithFreqsAndPositions,
+                ));
+                let boosted: Box<dyn TantivyQuery> = if weight != 1.0 {
+                    Box::new(tantivy::query::BoostQuery::new(term_query, weight))
+                } else {
+                    term_query
+                };
+                term_queries.push((Occur::Should, boosted));
             }
         }
 
@@ -463,6 +454,7 @@ impl QueryExecutor {
         total: usize,
     ) -> SearchResult {
         SearchResult {
+            tag_report: None,
             documents,
             total,
             facets: std::collections::HashMap::new(),
@@ -477,6 +469,7 @@ impl QueryExecutor {
             geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
+            exhaustive_nb_hits: true,
         }
     }
 }
@@ -732,4 +725,49 @@ impl BoundedSearchPool {
         self.multithread_executions
             .store(0, AtomicOrdering::Release);
     }
+}
+
+/// Index terms of `path` that match the short word `token` as a prefix (see
+/// `QueryExecutor::expand_placeholder`): the term itself, plus, for a
+/// one-letter word, every two-letter term under it in any segment.
+fn short_word_terms(
+    searcher: &Searcher,
+    field: tantivy::schema::Field,
+    path: &str,
+    token: &str,
+) -> Result<std::collections::BTreeSet<Vec<u8>>> {
+    let prefix = format!("{path}\0s{token}").into_bytes();
+    let mut terms = std::collections::BTreeSet::from([prefix.clone()]);
+    if token.chars().count() != 1 {
+        return Ok(terms);
+    }
+    // 0xFF never occurs in UTF-8, so `x + 0xFF` sorts after every term that
+    // starts with `x`: each range read below jumps to the next second letter.
+    let mut upper = prefix.clone();
+    upper.push(0xFF);
+    for segment in searcher.segment_readers() {
+        let dictionary = segment.inverted_index(field)?;
+        let mut after = prefix.clone();
+        loop {
+            let mut stream = dictionary
+                .terms()
+                .range()
+                .gt(&after)
+                .lt(&upper)
+                .into_stream()?;
+            if !stream.advance() {
+                break;
+            }
+            let key = stream.key();
+            let second_len = std::str::from_utf8(&key[prefix.len()..])
+                .ok()
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
+            let two_letters = key[..prefix.len() + second_len].to_vec();
+            after = two_letters.clone();
+            after.push(0xFF);
+            terms.insert(two_letters);
+        }
+    }
+    Ok(terms)
 }

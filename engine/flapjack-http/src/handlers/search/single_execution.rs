@@ -65,11 +65,12 @@ pub(super) async fn search_single_with_secured_hits_per_page_cap(
         ));
     }
     let index_settings = if req.hide_unretrievable {
-        crate::handlers::restrictions::settings_for_search_read(
+        crate::handlers::restrictions::settings_for_search_read_async(
             &state,
             &index_name,
             &effective_index,
-        )?
+        )
+        .await?
     } else {
         state.manager.get_settings(&effective_index)
     };
@@ -158,6 +159,12 @@ fn prepare_search_params(
         .is_some_and(|settings| req.pagination_offset() >= settings.pagination_limited_to as usize);
     let all_query_words_optional = apply_similar_query_override(req);
     normalize_query_languages(req);
+    // Runs on the blocking search thread, never the runtime thread.
+    let ctr_events = super::transforms::ctr_reranking_enabled(req, loaded_settings.as_deref())
+        && state
+            .analytics_engine
+            .as_ref()
+            .is_some_and(|engine| engine.has_event_files(effective_index));
 
     Ok(PreparedSearchParams {
         filter,
@@ -180,6 +187,8 @@ fn prepare_search_params(
         all_query_words_optional,
         should_window_for_personalization: search_window.should_window_for_personalization,
         is_hybrid_active: false, // set by execute_core_search
+        ctr_events,
+        requires_todays_ranking: has_personalization || ctr_events,
     })
 }
 
@@ -232,7 +241,7 @@ fn search_single_sync(
         // Cold recovery may apply a replacement. Finish it before taking a
         // read guard; later runtime reloads share the same tenant boundary.
         state.manager.get_or_load(&effective_index)?;
-        #[cfg(feature = "fault-injection")]
+        #[cfg(all(feature = "fault-injection", feature = "vector-search"))]
         if std::env::var("FLAPJACK_HA_TEST_VECTOR_LOOKUP_PHASE")
             .is_ok_and(|phase| phase == "before-record-snapshot")
         {

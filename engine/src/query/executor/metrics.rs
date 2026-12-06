@@ -1,6 +1,9 @@
 use crate::index::document::DocumentConverter;
+use crate::index::manager::Route;
 use once_cell::sync::Lazy;
-use prometheus::{core::Collector, proto::MetricFamily, HistogramOpts, HistogramVec};
+use prometheus::{
+    core::Collector, proto::MetricFamily, HistogramOpts, HistogramVec, IntCounterVec, Opts,
+};
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,6 +30,22 @@ const EXECUTION_PATH_NAMES: [&str; 5] = [
     "sort_fallback",
     "count_only",
 ];
+
+/// Ranked executions per route; collector routes are labelled by reason.
+static RANKING_ROUTES: Lazy<IntCounterVec> = Lazy::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "flapjack_ranking_route_total",
+            "Ranked query executions per ranking route (collector routes by reason)",
+        ),
+        &["route"],
+    )
+    .expect("ranking route counter should be constructible");
+    for route in Route::ALL {
+        counter.with_label_values(&[route.as_str()]);
+    }
+    counter
+});
 
 static QUERY_PHASE_CLOCK: Lazy<Instant> = Lazy::new(Instant::now);
 static SEARCHER_GENERATIONS: Lazy<SearcherGenerationTracker<DocumentConverter>> =
@@ -155,6 +174,19 @@ pub struct QueryPhaseReport {
     pub facet_cardinality: usize,
     pub cold: bool,
     pub execution_path: &'static str,
+    /// One bit per `QueryPhase` that was observed, even for 0 ns: a phase
+    /// with nothing left to do can be shorter than the clock's resolution.
+    pub observed_phases: u8,
+    /// `Route::as_str` of the ranked route, or "none" when nothing was ranked
+    /// through `execute_global_ranking`.
+    pub ranking_route: &'static str,
+}
+
+#[cfg(test)]
+impl QueryPhaseReport {
+    pub(super) fn observed(&self, phase: QueryPhase) -> bool {
+        self.observed_phases & (1 << phase as u8) != 0
+    }
 }
 
 #[derive(Default)]
@@ -173,6 +205,8 @@ pub(super) struct QueryPhaseCell {
     facet_cardinality: AtomicU64,
     cold: AtomicBool,
     execution_path: AtomicU8,
+    observed_phases: AtomicU8,
+    ranking_route: AtomicU8,
 }
 
 /// Serializes phase attribution for one execute call so overlapping executions
@@ -232,10 +266,17 @@ impl QueryPhaseCell {
             .store(execution_path as u8, Ordering::Relaxed);
     }
 
+    pub(super) fn set_ranking_route(&self, route: Route) {
+        self.ranking_route.store(route.code(), Ordering::Relaxed);
+        RANKING_ROUTES.with_label_values(&[route.as_str()]).inc();
+    }
+
     pub(super) fn observe(&self, phase: QueryPhase, duration: Duration) {
         let elapsed_ns = duration.as_nanos().min(u64::MAX as u128) as u64;
         self.phase_counter(phase)
             .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.observed_phases
+            .fetch_or(1 << phase as u8, Ordering::Relaxed);
     }
 
     pub(super) fn set_matched_docs(&self, matched_docs: usize) {
@@ -302,6 +343,9 @@ impl QueryPhaseCell {
                 self.execution_path.load(Ordering::Relaxed),
             )
             .as_str(),
+            observed_phases: self.observed_phases.load(Ordering::Relaxed),
+            ranking_route: Route::from_code(self.ranking_route.load(Ordering::Relaxed))
+                .map_or("none", Route::as_str),
         }
     }
 
@@ -331,7 +375,9 @@ impl QueryPhaseCell {
         ] {
             counter.store(0, Ordering::Relaxed);
         }
+        self.observed_phases.store(0, Ordering::Relaxed);
         self.cold.store(false, Ordering::Relaxed);
+        self.ranking_route.store(0, Ordering::Relaxed);
     }
 }
 
@@ -339,6 +385,7 @@ pub fn gather_query_phase_metric_families() -> Vec<MetricFamily> {
     QUERY_PHASE_SECONDS
         .collect()
         .into_iter()
+        .chain(RANKING_ROUTES.collect())
         .filter(|family| !family.get_metric().is_empty())
         .collect()
 }

@@ -114,6 +114,15 @@ fn load_write_queue_checkpoint_hook() -> &'static Mutex<Option<LoadWriteQueueChe
     LOAD_WRITE_QUEUE_CHECKPOINT_HOOK.get_or_init(|| Mutex::new(None))
 }
 
+/// A tenant's write-queue sender and the one `Index` its worker commits
+/// through. Each commit reloads only this index's reader, so reads are served
+/// from this same index: a second open copy would never see later commits.
+#[derive(Clone)]
+pub(crate) struct TenantWriteQueue {
+    pub(crate) sender: WriteQueue,
+    pub(crate) index: Arc<Index>,
+}
+
 impl super::IndexManager {
     #[cfg(test)]
     pub(crate) fn set_write_admission_checkpoint_hook_for_test(
@@ -232,10 +241,43 @@ impl super::IndexManager {
         }
         #[cfg(test)]
         Self::run_load_write_queue_checkpoint_for_test(tenant_id);
-        self.get_or_create_write_queue(tenant_id, &index)?;
+        let queue = self.get_or_create_write_queue(tenant_id, &index)?;
         #[cfg(feature = "vector-search")]
         self.load_vector_index(tenant_id, &self.base_path.join(tenant_id));
+        // A live queue that already exists keeps the index it commits through.
+        // Serve reads from that index and drop this caller's copy, whose reader
+        // no commit reloads. An exited worker refuses writes; serve this copy.
+        let index = if queue.sender.is_closed() {
+            index
+        } else {
+            queue.index
+        };
         Ok(self.cache_loaded_index(tenant_id, index))
+    }
+
+    /// The tenant's write queue while its worker runs. A worker that exited
+    /// (a failed commit) stays registered so writes are refused until restart
+    /// recovery, but its index is never adopted: loads open a fresh copy.
+    pub(super) fn live_write_queue(&self, tenant_id: &str) -> Option<TenantWriteQueue> {
+        self.write_queues
+            .get(tenant_id)
+            .filter(|queue| !queue.sender.is_closed())
+            .map(|queue| queue.clone())
+    }
+
+    /// Under the load lock, before a cold load opens anything: a live write
+    /// queue already holds the index every commit reloads, so serve that one
+    /// (cached unless the load is fenced) instead of a copy to discard.
+    pub(super) fn adopt_live_write_queue_index(
+        &self,
+        tenant_id: &str,
+        participation: Option<&publication::PublicationUnfencedOperation>,
+    ) -> Option<Arc<Index>> {
+        let index = self.live_write_queue(tenant_id)?.index;
+        Some(match participation {
+            Some(_) => self.cache_loaded_index(tenant_id, index),
+            None => index,
+        })
     }
 
     /// Get or create a write queue for the given tenant.
@@ -246,7 +288,7 @@ impl super::IndexManager {
         &self,
         tenant_id: &str,
         index: &Arc<Index>,
-    ) -> Result<WriteQueue> {
+    ) -> Result<TenantWriteQueue> {
         if let Some(queue) = self.write_queues.get(tenant_id) {
             return Ok(queue.clone());
         }
@@ -256,7 +298,7 @@ impl super::IndexManager {
         let entry = self
             .write_queues
             .entry(tenant_id.to_string())
-            .or_try_insert_with(|| -> Result<WriteQueue> {
+            .or_try_insert_with(|| -> Result<TenantWriteQueue> {
                 #[cfg(feature = "vector-search")]
                 let vector_ctx = VectorWriteContext::new(Arc::clone(&self.vector_indices));
                 #[cfg(not(feature = "vector-search"))]
@@ -267,6 +309,7 @@ impl super::IndexManager {
                         tenant_id: tenant_id.to_string(),
                         index: Arc::clone(index),
                         tasks: Arc::clone(&self.tasks),
+                        task_retention: Arc::clone(&self.task_retention),
                         base_path: self.base_path.clone(),
                         oplog: Some(Arc::clone(&oplog)),
                         admission_store: Arc::clone(&admission_store),
@@ -281,7 +324,10 @@ impl super::IndexManager {
                     tenant_id.to_string(),
                     WriteTaskHandle::new_with_cancellation(handle, cancellation, worker_completion),
                 );
-                Ok(queue)
+                Ok(TenantWriteQueue {
+                    sender: queue,
+                    index: Arc::clone(index),
+                })
             })?;
         Ok(entry.clone())
     }
@@ -484,7 +530,6 @@ impl super::IndexManager {
         entries: &[crate::index::oplog::OpLogEntry],
         pending: &mut Option<HaReplayTask>,
     ) -> Result<()> {
-        self.task_retention.mark_ha_tenant(tenant);
         self.raise_ha_task_floor(crate::index::ha_log::task_numbers::max_number(entries)?)?;
         let index = self.get_or_load(tenant)?;
         // A cancelled waiter may have admitted work which still owns the queue.
@@ -867,6 +912,7 @@ impl super::IndexManager {
         actions: Vec<WriteAction>,
         admission_mode: WriteAdmissionMode,
     ) -> Result<TaskInfo> {
+        crate::index::write_queue::timing::admission_started();
         #[cfg(feature = "s3-snapshots")]
         let ha_generation = if !matches!(admission_mode, WriteAdmissionMode::HaReplay) {
             self.ha_log
@@ -878,6 +924,8 @@ impl super::IndexManager {
         };
         #[cfg(not(feature = "s3-snapshots"))]
         let ha_generation: Option<uuid::Uuid> = None;
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "write-resolved");
         let target = publication::PublicationTarget::new(tenant_id)?;
         let observed_epoch = publication::capture_publication_epoch(&self.base_path, &target)
             .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
@@ -891,10 +939,13 @@ impl super::IndexManager {
             tenant_id,
             index,
         )?;
-        if let Some(tx) = self.write_queues.get(tenant_id).map(|queue| queue.clone()) {
+        if let Some(queue) = self.write_queues.get(tenant_id).map(|queue| queue.clone()) {
             // Preserve the pre-admission API contract from `try_send`: callers can retry
             // both capacity pressure and a queue consumer that is being restarted.
-            let permit = tx.try_reserve().map_err(|_| FlapjackError::QueueFull)?;
+            let permit = queue
+                .sender
+                .try_reserve()
+                .map_err(|_| FlapjackError::QueueFull)?;
             let admission_guard = publication::try_validate_publication_epoch_admission(
                 &self.base_path,
                 &target,
@@ -928,7 +979,19 @@ impl super::IndexManager {
             WriteAdmissionCheckpoint::Validated,
         );
         self.validate_ha_admission(tenant_id, index, ha_generation)?;
-        let tx = self.get_or_create_write_queue(tenant_id, index)?;
+        // A queue is made only from the index reads are served from. The
+        // caller's copy may predate a quiesce, delete or replacement.
+        let current = self.get_or_load(tenant_id)?;
+        if !self
+            .loaded
+            .get(tenant_id)
+            .is_some_and(|cached| Arc::ptr_eq(cached.value(), &current))
+        {
+            // Only a load under a pending quiesce fence returns an uncached
+            // copy; the fence is about to drain and clear this tenant.
+            return Err(FlapjackError::IndexPaused(tenant_id.to_string()));
+        }
+        let tx = self.get_or_create_write_queue(tenant_id, &current)?.sender;
         // Preserve the pre-admission API contract from `try_send`: callers can retry
         // both capacity pressure and a queue consumer that is being restarted.
         let permit = tx.try_reserve().map_err(|_| FlapjackError::QueueFull)?;
@@ -966,6 +1029,18 @@ impl super::IndexManager {
         };
         let task_id = format!("task_{tenant_id}_{suffix}");
         let received_documents = actions.len();
+        let document_write = actions.iter().any(|action| {
+            matches!(
+                action,
+                WriteAction::Add(_)
+                    | WriteAction::Upsert(_)
+                    | WriteAction::UpsertNoLwwUpdate(_)
+                    | WriteAction::UpsertWithOrigin { .. }
+                    | WriteAction::Delete(_)
+                    | WriteAction::DeleteNoLwwUpdate(_)
+                    | WriteAction::DeleteWithOrigin { .. }
+            )
+        });
         let ticket = WriteAdmissionTicket::new(tenant_id.to_string(), admission_guard.observed());
         let record = WriteAdmissionRecord::new(
             ticket,
@@ -993,6 +1068,14 @@ impl super::IndexManager {
                 .append_record(record)?,
         };
         let mut task = record.task_info();
+        if document_write {
+            task.write_timing = crate::index::write_queue::timing::admitted(
+                tenant_id,
+                &task.id,
+                task.numeric_id,
+                received_documents,
+            );
+        }
         task.ha_registration_generation = ha_generation;
         self.task_retention
             .insert(&self.tasks, tenant_id, task.clone(), MAX_TASKS_PER_TENANT);
@@ -1122,7 +1205,7 @@ impl super::IndexManager {
                     // Sweep terminal overflow as soon as a write reaches completion so
                     // idle tenants do not stay above retention cap until another write.
                     if let Some(tenant_id) = Self::tenant_id_from_task_key(task_id) {
-                        self.task_retention.insert(
+                        self.task_retention.refresh(
                             &self.tasks,
                             tenant_id,
                             status.clone(),
@@ -1136,7 +1219,7 @@ impl super::IndexManager {
                 }
                 TaskStatus::Failed(e) => {
                     if let Some(tenant_id) = Self::tenant_id_from_task_key(task_id) {
-                        self.task_retention.insert(
+                        self.task_retention.refresh(
                             &self.tasks,
                             tenant_id,
                             status.clone(),
@@ -1176,7 +1259,7 @@ impl super::IndexManager {
         } else if self
             .write_queues
             .get(tenant_id)
-            .is_some_and(|queue| !queue.is_closed())
+            .is_some_and(|queue| !queue.sender.is_closed())
         {
             return Err(FlapjackError::WriteAckTimeout);
         }
@@ -1326,8 +1409,12 @@ impl super::IndexManager {
 
     #[cfg(test)]
     pub(crate) fn insert_task_for_test(&self, task: TaskInfo) {
-        self.tasks.insert(task.id.clone(), task.clone());
-        self.tasks.insert(task.numeric_id.to_string(), task);
+        // Publish as production does, so retention lists it; never evict here.
+        let index = Self::tenant_id_from_task_key(&task.id)
+            .unwrap_or_default()
+            .to_owned();
+        self.task_retention
+            .insert(&self.tasks, &index, task, usize::MAX);
     }
 
     /// Persist the write-admission record and enqueue the documents without
@@ -1482,6 +1569,10 @@ fn parse_writer_contention_failure(message: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 #[path = "write_mutation_fence_tests.rs"]
 mod mutation_fence;
+
+#[cfg(test)]
+#[path = "one_index_copy_tests.rs"]
+mod one_index_copy_tests;
 
 #[cfg(test)]
 mod completion_tests {

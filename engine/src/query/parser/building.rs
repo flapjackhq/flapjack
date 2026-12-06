@@ -61,7 +61,8 @@ impl QueryParser {
             has_trailing_space
         );
 
-        if has_trailing_space {
+        // A finished word, or any word under prefixNone, matches only itself.
+        if has_trailing_space || !self.is_prefix_token(0, 0, false) {
             return Some(self.build_exact_short_query(&tokens[0]));
         }
 
@@ -282,7 +283,7 @@ impl QueryParser {
                 // dictionary, on every segment, without changing stored n-grams.
                 (
                     tantivy::query::Occur::Should,
-                    Box::new(tantivy::query::FuzzyTermQuery::new_prefix(
+                    Box::new(crate::query::typo_terms::CachedFuzzyTermQuery::new_prefix(
                         raw_term, 0, true,
                     )),
                 ),
@@ -351,7 +352,7 @@ impl QueryParser {
             self.stem_token(context.token)
         };
         let fuzzy_term = Self::json_path_term(fuzzy_field, context.path, &fuzzy_token);
-        let fuzzy = Box::new(tantivy::query::FuzzyTermQuery::new(
+        let fuzzy = Box::new(crate::query::typo_terms::CachedFuzzyTermQuery::new(
             fuzzy_term, distance, true,
         ));
         let mut clauses: Vec<QueryClause> = vec![
@@ -684,5 +685,101 @@ impl QueryParser {
             advanced_syntax_features: self.advanced_syntax_features.clone(),
             stemmer_language: self.stemmer_language,
         }
+    }
+}
+
+/// The parser's view of one execution for the one-word route.
+pub(crate) struct ParserRouteFacts {
+    pub tokens: Vec<String>,
+    pub has_trailing_space: bool,
+    pub prefix: bool,
+    pub query_type: String,
+    pub plural_forms: bool,
+    pub stemmer: bool,
+    pub all_optional: bool,
+    pub typo_tolerance: bool,
+    pub typo_disabled: bool,
+    pub tokenization_changed: bool,
+    pub advanced_syntax: bool,
+}
+
+impl QueryParser {
+    /// The parser's view of `text` for the one-word route: tokens, trailing
+    /// space and prefix flag exactly as `parse` computes them, and the
+    /// parser settings the route reads.
+    pub(crate) fn route_facts(&self, text: &str) -> ParserRouteFacts {
+        let normalized = normalize_for_search(
+            text,
+            &self.keep_diacritics_on_characters,
+            &self.custom_normalization,
+        );
+        let has_trailing_space = normalized.ends_with(' ');
+        let trimmed = normalized.trim_end_matches('*').to_string();
+        let tokens = split_cjk_aware_with_indexed_separators(&trimmed, &self.indexed_separators);
+        let prefix = self.is_prefix_token(0, 0, has_trailing_space);
+        let plural_forms = tokens
+            .first()
+            .is_some_and(|token| !self.plural_forms_for_token(token).is_empty());
+        ParserRouteFacts {
+            tokens,
+            has_trailing_space,
+            prefix,
+            query_type: self.query_type.clone(),
+            plural_forms,
+            stemmer: self.stemmer_language.is_some(),
+            all_optional: self.all_optional,
+            typo_tolerance: self.typo_tolerance,
+            typo_disabled: !self.disabled_typo_words.is_empty()
+                || !self.disabled_typo_attrs.is_empty(),
+            tokenization_changed: !self.indexed_separators.is_empty()
+                || !self.keep_diacritics_on_characters.is_empty()
+                || !self.custom_normalization.is_empty(),
+            advanced_syntax: self.advanced_syntax,
+        }
+    }
+
+    /// The clauses `build_word_query` would build for one plain word, as data:
+    /// per path the typo distance `typo_distance_for_path` gives it.
+    pub(crate) fn tag_spec(
+        &self,
+        token: &str,
+        prefix: bool,
+    ) -> Option<crate::index::manager::tagged_word::WordSpec> {
+        let exact_field = self.json_exact_field?;
+        let search_field = self.fields[0];
+        let token_lc = token.to_lowercase();
+        let short = token.chars().count() <= 2;
+        let paths = self
+            .searchable_paths
+            .iter()
+            .enumerate()
+            .map(|(path_idx, path)| {
+                let distance = if short {
+                    0
+                } else {
+                    self.typo_distance_for_path(&FieldQueryContext {
+                        token,
+                        token_lc: &token_lc,
+                        path,
+                        path_idx,
+                        is_prefix: prefix,
+                        target_field: search_field,
+                        json_search_field: search_field,
+                        plural_forms: &[],
+                    })
+                };
+                (path.clone(), distance)
+            })
+            .collect();
+        Some(crate::index::manager::tagged_word::WordSpec {
+            word: token.to_string(),
+            prefix,
+            short: short && prefix,
+            search_field,
+            exact_field,
+            paths,
+            min1: self.min_word_size_for_1_typo,
+            min2: self.min_word_size_for_2_typos,
+        })
     }
 }

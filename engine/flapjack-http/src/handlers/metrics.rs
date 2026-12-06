@@ -80,6 +80,45 @@ fn register_system_runtime_gauges(registry: &Registry, state: &AppState) {
         "Number of loaded tenant indexes",
         state.manager.loaded_count() as f64,
     );
+    register_tagged_word_gauges(registry, state);
+}
+
+/// The one-word route: routed executions, executions kept on today's path
+/// by reason (an index stuck on `Unstamped` shows here), budget use and 503s.
+fn register_tagged_word_gauges(registry: &Registry, state: &AppState) {
+    let budget = &state.manager.tag_budget;
+    register_gauge(
+        registry,
+        "flapjack_tagged_word_searches",
+        "Search executions ranked from posting-list tags since start",
+        budget.routed_searches() as f64,
+    );
+    let todays_path = GaugeVec::new(
+        Opts::new(
+            "flapjack_tagged_word_todays_path_searches",
+            "Search executions kept on today's path since start, by reason",
+        ),
+        &["reason"],
+    )
+    .unwrap();
+    registry.register(Box::new(todays_path.clone())).unwrap();
+    for (reason, count) in budget.todays_path_counts() {
+        todays_path
+            .with_label_values(&[reason.as_str()])
+            .set(count as f64);
+    }
+    register_gauge(
+        registry,
+        "flapjack_tagged_search_budget_bytes_used",
+        "Bytes held by one-word tag searches",
+        budget.used() as f64,
+    );
+    register_gauge(
+        registry,
+        "flapjack_tagged_search_budget_503s",
+        "One-word searches answered 503 since start: no tag budget in time",
+        budget.exhausted_searches() as f64,
+    );
 }
 
 /// Registers Prometheus gauges for replication state (enabled, peer count, circuit breaker).
@@ -269,7 +308,7 @@ fn register_public_documents_count_gauge(registry: &Registry, state: &AppState) 
 }
 
 fn durable_oplog_sequences(state: &AppState) -> Vec<(String, u64)> {
-    let tenants = match crate::tenant_dirs::visible_tenant_dir_names(&state.manager.base_path) {
+    let tenants = match crate::tenant_dirs::durable_tenant_dir_names(&state.manager) {
         Ok(tenants) => tenants,
         Err(error) => {
             tracing::warn!(%error, "cannot discover durable oplog metrics");
@@ -701,6 +740,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The one-word route's gauges: today's-path executions by reason, every
+    /// reason listed, and the budget's 503 count.
+    #[tokio::test]
+    async fn metrics_counts_todays_path_searches_by_reason() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
+        state.manager.create_tenant("words").unwrap();
+        let docs = vec![flapjack::types::Document::from_json(
+            &serde_json::json!({"objectID": "1", "title": "lamp"}),
+        )
+        .unwrap()];
+        state
+            .manager
+            .add_documents_sync("words", docs)
+            .await
+            .unwrap();
+        let today = flapjack::index::SearchOptions {
+            limit: 5,
+            requires_todays_ranking: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            state
+                .manager
+                .search_with_options("words", "lamp", &today)
+                .unwrap();
+        }
+        let text = fetch_metrics_text(state).await;
+        let reason = |name: &str| -> f64 {
+            let sample = format!("flapjack_tagged_word_todays_path_searches{{reason=\"{name}\"}}");
+            text.lines()
+                .find(|line| line.split_whitespace().next() == Some(sample.as_str()))
+                .unwrap_or_else(|| panic!("{sample} missing in:\n{text}"))
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(reason("Requested"), 2.0);
+        assert_eq!(reason("Unstamped"), 0.0);
+        assert_eq!(
+            extract_unlabeled_metric_value(&text, "flapjack_tagged_search_budget_503s"),
+            0.0
+        );
     }
 
     /// TODO: Document metrics_reflects_actual_tenant_count.

@@ -667,19 +667,111 @@ impl IndexSettings {
         Ok(())
     }
 
-    pub fn facet_set(&self) -> HashSet<String> {
+    /// Each `attributesForFaceting` entry read by the one modifier parser.
+    pub fn facet_attributes(&self) -> impl Iterator<Item = FacetAttribute> + '_ {
         self.attributes_for_faceting
             .iter()
-            .map(|s| parse_facet_modifier(s))
+            .map(|entry| FacetAttribute::parse(entry))
+    }
+
+    /// Every declared facet name, modifiers stripped, filter-only ones included.
+    pub fn facet_set(&self) -> HashSet<String> {
+        self.facet_attributes().map(|attr| attr.name).collect()
+    }
+
+    /// Declared names `facets: ["*"]` returns: every entry but `filterOnly` ones.
+    pub fn countable_facet_set(&self) -> HashSet<String> {
+        self.facet_attributes()
+            .filter(|attr| !attr.filter_only)
+            .map(|attr| attr.name)
             .collect()
     }
 
-    pub fn searchable_facet_set(&self) -> HashSet<String> {
-        self.attributes_for_faceting
-            .iter()
-            .filter(|s| s.starts_with("searchable("))
-            .map(|s| parse_facet_modifier(s))
-            .collect()
+    /// Whether `name` may be counted as a facet: a declared entry that is not
+    /// `filterOnly` covers it.
+    pub fn facet_countable(&self, name: &str) -> bool {
+        self.facet_attributes()
+            .any(|attr| !attr.filter_only && covers(&attr.name, name))
+    }
+
+    /// Whether facet-value search may run on `name`: a `searchable` entry that
+    /// is not `filterOnly` covers it.
+    pub fn facet_search_allowed(&self, name: &str) -> bool {
+        self.facet_attributes()
+            .any(|attr| attr.facet_searchable() && covers(&attr.name, name))
+    }
+
+    /// Top-level record attributes whose values are stored as facet paths: each
+    /// configured facet name (modifiers stripped) and each of its dot-prefixes,
+    /// because a record field `F` is faceted when a facet is `F` or starts with
+    /// `F.`. `to_tantivy` decides what to store with this set, and the settings
+    /// handler compares it to decide whether existing records need a rewrite.
+    /// Modifiers and order do not change it.
+    pub fn stored_facet_attributes(&self) -> HashSet<String> {
+        let mut stored = HashSet::new();
+        for facet in self.facet_set() {
+            for (dot, _) in facet.match_indices('.') {
+                stored.insert(facet[..dot].to_string());
+            }
+            stored.insert(facet);
+        }
+        stored
+    }
+
+    /// Whether changing from `previous` to these settings changes what existing
+    /// records must have stored, so every live record has to be rewritten:
+    /// a newly stored facet attribute, or any change to `indexLanguages` (the
+    /// analyser depends on that list's order, because its first recognised
+    /// language picks the stemmer). A facet modifier, a reorder or a removal
+    /// rewrites nothing: paths left by a removed facet are never read.
+    /// Camel-case splitting and decompounding are applied to the text a
+    /// record stores (and to its one-word tags), and indexed separators,
+    /// kept diacritics and custom normalization configure the tokenizer that
+    /// indexes it, so adding, removing or changing any of them rewrites and
+    /// restamps every record.
+    pub fn requires_record_rewrite_from(&self, previous: &IndexSettings) -> bool {
+        let camel_case = |settings: &IndexSettings| -> HashSet<String> {
+            settings.camel_case_attributes.iter().cloned().collect()
+        };
+        let decompounded = |settings: &IndexSettings| {
+            settings
+                .decompounded_attributes
+                .clone()
+                .filter(|attributes| !attributes.is_empty())
+        };
+        // The tokenizer reads both lists as character sets; it lowercases
+        // the kept diacritics (`normalize_for_search`), and separators are
+        // never letters, so order, repeats and case change nothing.
+        let separators = |settings: &IndexSettings| -> std::collections::BTreeSet<char> {
+            settings.separators_to_index.chars().collect()
+        };
+        let kept_diacritics = |settings: &IndexSettings| -> std::collections::BTreeSet<char> {
+            settings
+                .keep_diacritics_on_characters
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        self.index_languages != previous.index_languages
+            || camel_case(self) != camel_case(previous)
+            || decompounded(self) != decompounded(previous)
+            || separators(self) != separators(previous)
+            || kept_diacritics(self) != kept_diacritics(previous)
+            || Self::flatten_custom_normalization(self)
+                != Self::flatten_custom_normalization(previous)
+            || !self
+                .stored_facet_attributes()
+                .is_subset(&previous.stored_facet_attributes())
+    }
+
+    /// Whether `name` may be used as a facet filter: it is declared in
+    /// `attributesForFaceting` (modifiers stripped), or a declared name plus `.` is
+    /// a prefix of it (Algolia: declaring a parent object covers every nested
+    /// attribute below it), or it is `objectID` or `_tags`, which Algolia keeps
+    /// "always available" for filtering.
+    pub fn facet_covers(&self, name: &str) -> bool {
+        ALWAYS_FILTERABLE.contains(&name)
+            || self.facet_attributes().any(|attr| covers(&attr.name, name))
     }
 
     pub fn default_with_facets(facets: Vec<String>) -> Self {
@@ -804,16 +896,64 @@ impl IndexSettings {
     }
 }
 
-fn parse_facet_modifier(attr: &str) -> String {
-    if let Some(stripped) = attr.strip_prefix("filterOnly(") {
-        stripped.trim_end_matches(')').to_string()
-    } else if let Some(stripped) = attr.strip_prefix("searchable(") {
-        stripped.trim_end_matches(')').to_string()
-    } else if let Some(stripped) = attr.strip_prefix("afterDistinct(") {
-        stripped.trim_end_matches(')').to_string()
-    } else {
-        attr.to_string()
+/// Attributes Algolia lets every index filter on without declaring them.
+const ALWAYS_FILTERABLE: [&str; 2] = ["objectID", "_tags"];
+
+/// One `attributesForFaceting` entry: its attribute name and its modifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FacetAttribute {
+    pub name: String,
+    /// `filterOnly(x)`: filterable, never returned or counted as a facet.
+    pub filter_only: bool,
+    /// `searchable(x)`: facet-value search may use it, unless it is filter-only.
+    pub searchable: bool,
+    /// `afterDistinct(x)`: parsed and exposed only; nothing reads it yet.
+    pub after_distinct: bool,
+}
+
+impl FacetAttribute {
+    /// The one reader of facet modifiers. Strips `filterOnly(`, `searchable(`
+    /// and `afterDistinct(` in any order and nesting, one `name(` and one `)`
+    /// per wrapper, so `afterDistinct(searchable(brand))` is `brand`. A wrapper
+    /// without its closing `)` keeps today's reading (`searchable(brand` is the
+    /// searchable `brand`); any other text, unknown wrappers included, is the name.
+    pub fn parse(entry: &str) -> Self {
+        let mut attr = FacetAttribute {
+            name: String::new(),
+            filter_only: false,
+            searchable: false,
+            after_distinct: false,
+        };
+        let mut rest = entry;
+        loop {
+            let inner = if let Some(inner) = rest.strip_prefix("filterOnly(") {
+                attr.filter_only = true;
+                inner
+            } else if let Some(inner) = rest.strip_prefix("searchable(") {
+                attr.searchable = true;
+                inner
+            } else if let Some(inner) = rest.strip_prefix("afterDistinct(") {
+                attr.after_distinct = true;
+                inner
+            } else {
+                break;
+            };
+            rest = inner.strip_suffix(')').unwrap_or(inner);
+        }
+        attr.name = rest.to_string();
+        attr
     }
+
+    /// Facet-value search may use it: `searchable`, and filter-only wins.
+    pub fn facet_searchable(&self) -> bool {
+        self.searchable && !self.filter_only
+    }
+}
+
+/// A declared facet name covers itself and every nested attribute below it.
+fn covers(declared: &str, name: &str) -> bool {
+    name.strip_prefix(declared)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 #[cfg(test)]

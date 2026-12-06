@@ -497,12 +497,7 @@ async fn initialize_s3(
             let _mutation_permit = mutation_fence.admit_mutation().await.map_err(|_| {
                 std::io::Error::other("release mutation fence became active before S3 restore")
             })?;
-            crate::background_tasks::auto_restore_from_s3(
-                &data_dir.to_string_lossy(),
-                &config,
-                manager,
-            )
-            .await;
+            crate::background_tasks::auto_restore_from_s3(&config, manager).await;
         } else {
             tracing::info!("release mutation fence is active; skipping startup S3 restore");
         }
@@ -908,4 +903,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "server_bootstrap_tests.rs"]
-mod server_bootstrap_tests;
+pub(crate) mod server_bootstrap_tests;

@@ -59,7 +59,9 @@ impl IndexManager {
                 }
             }
             writer.commit()?;
-            index.reader().reload()?;
+            // A settings rewrite of every record, during catch-up: build on
+            // another thread.
+            index.reload()?.spawn();
             // A kill before this save repeats the rebuild; after it the native
             // commit is already durable. The caller advances committed_seq last.
             // Startup catch-up runs before the manager's HA owner is installed.

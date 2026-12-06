@@ -95,20 +95,7 @@ fn stage_commit_with(
     };
     let metas = index.inner().load_metas()?;
     let meta_json = serde_json::to_vec(&metas)?;
-    let files: BTreeSet<_> = metas
-        .segments
-        .iter()
-        .flat_map(|segment| {
-            segment
-                .list_files()
-                .into_iter()
-                .filter(|file| {
-                    file.extension().is_none_or(|extension| extension != "del")
-                        || segment.delete_opstamp().is_some()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let files = crate::index::utils::committed_segment_files(&metas);
     let mut meta_pin = Some(metas);
     drop(meta_guard);
     // Only metadata from the live Index pins its writer's inventory. Tests

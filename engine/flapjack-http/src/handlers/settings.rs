@@ -297,7 +297,26 @@ fn load_request_settings(
             })
             .map_err(HandlerError::from);
     }
-    load_settings_or_default(&settings_file_path(&state.manager.base_path, index_name))
+    // Read as one tree: between a publication's two renames the file is
+    // absent, which must not answer default settings.
+    let path = settings_file_path(&state.manager.base_path, index_name);
+    state
+        .manager
+        .read_index_files(index_name, || load_settings_or_default(&path))
+}
+
+/// `load_request_settings` on the blocking pool: a read that overlaps a
+/// publication's renames waits on the load lock, which must not park an async
+/// worker.
+async fn load_request_settings_async(
+    state: &Arc<AppState>,
+    index_name: &str,
+) -> Result<IndexSettings, HandlerError> {
+    let state = Arc::clone(state);
+    let index_name = index_name.to_owned();
+    tokio::task::spawn_blocking(move || load_request_settings(&state, &index_name))
+        .await
+        .map_err(HandlerError::internal)?
 }
 
 fn unsupported_settings_params(payload: &SetSettingsRequest) -> Vec<String> {
@@ -378,14 +397,6 @@ fn settings_changed_fields(payload: &SetSettingsRequest) -> SettingsChangedField
     SettingsChangedFields::from_static_names(names)
 }
 
-fn document_indexing_settings_changed(
-    previous_settings: &IndexSettings,
-    next_settings: &IndexSettings,
-) -> bool {
-    previous_settings.attributes_for_faceting != next_settings.attributes_for_faceting
-        || previous_settings.index_languages != next_settings.index_languages
-}
-
 pub(in crate::handlers) fn validate_exact_index_settings(
     index_name: &str,
     settings: &IndexSettings,
@@ -431,7 +442,7 @@ pub(in crate::handlers) async fn apply_exact_index_settings_no_oplog(
     let settings_existed = settings_path.exists();
     let previous_settings = load_settings_or_default(&settings_path)?;
     let previous_replicas = previous_settings.replicas.clone();
-    let indexing_changed = document_indexing_settings_changed(&previous_settings, settings);
+    let indexing_changed = settings.requires_record_rewrite_from(&previous_settings);
     let indexing_rebuild_required =
         indexing_changed || (ensure_faceting_on_exact_reapply && settings_existed);
     let is_virtual_settings_only =
@@ -661,7 +672,17 @@ pub async fn set_settings(
     state.manager.refuse_write_to_deleted_index(&index_name)?;
     let changed_fields = settings_changed_fields(&payload);
     let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
-    let plan = settings_mutation_plan(&state, &index_name, payload.clone(), forward)?;
+    // On the blocking pool: its settings read may wait out a publication's
+    // renames on the load lock.
+    let plan = {
+        let (state, index_name, payload) =
+            (Arc::clone(&state), index_name.clone(), payload.clone());
+        tokio::task::spawn_blocking(move || {
+            settings_mutation_plan(&state, &index_name, payload, forward)
+        })
+        .await
+        .map_err(HandlerError::internal)??
+    };
     // Link creation and removal also affect replicas when forwarding is off.
     let targets = settings_mutation_targets(&state, &index_name, &plan.settings)?;
     let epochs = targets
@@ -811,7 +832,7 @@ pub async fn get_settings(
     State(state): State<Arc<AppState>>,
     ValidatedIndexName(index_name): ValidatedIndexName,
 ) -> Result<impl IntoResponse, HandlerError> {
-    let settings = load_request_settings(&state, &index_name)?;
+    let settings = load_request_settings_async(&state, &index_name).await?;
     Ok(Json(settings.redacted_for_response()))
 }
 

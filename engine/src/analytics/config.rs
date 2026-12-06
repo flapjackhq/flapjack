@@ -158,6 +158,14 @@ impl AnalyticsConfig {
             .join(Self::path_component(index_name))
     }
 
+    /// One folder per committed deletion, erased in the background. `_fj_`
+    /// followed by non-hex never names an index's quarantine.
+    pub(crate) fn retired_index_deletions_dir(&self) -> PathBuf {
+        self.data_dir
+            .join(INDEX_DELETION_QUARANTINE_COMPONENT)
+            .join("_fj_retired")
+    }
+
     pub(crate) fn target_artifact_paths_in(
         data_dir: &Path,
         index_name: &str,

@@ -188,6 +188,11 @@ pub struct SearchRequest {
     #[schema(ignore)]
     pub dictionary_snapshot:
         Option<std::sync::Arc<flapjack::dictionaries::manager::DictionarySnapshot>>,
+    /// The multi-query request this search belongs to (one-word route fan-out
+    /// bound); never deserialized from customer input.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub tag_fan_out: Option<std::sync::Arc<flapjack::index::tag_budget::TagFanOut>>,
     #[serde(default)]
     pub index_name: Option<String>,
     #[serde(default)]

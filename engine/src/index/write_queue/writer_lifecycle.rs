@@ -455,6 +455,7 @@ pub(super) async fn writer_for_queue<'a>(
     #[cfg(not(feature = "s3-snapshots"))]
     let _ = cancellation;
     if writer.is_none() {
+        let _timing = super::timing::ReopenTimer(Instant::now());
         #[cfg(feature = "s3-snapshots")]
         let pipeline = ctx
             .oplog
@@ -692,6 +693,18 @@ pub(super) fn close_idle_writer_after_timeout(
         return Ok(());
     }
 
+    // Keep this worker available for writes while its writer owns a merge.
+    // Retain idle_since so the first idle tick after completion can close it.
+    if writer.as_ref().is_some_and(|writer| writer.is_merging()) {
+        tracing::trace!(tenant = %ctx.tenant_id, "deferring idle writer close during merge");
+        record_writer_lifecycle_test_event(
+            &ctx.tenant_id,
+            WRITER_CLOSE_REASON_IDLE_TIMEOUT,
+            "deferred",
+        );
+        return Ok(());
+    }
+
     close_writer_after_merge_quiescence(ctx, writer, WRITER_CLOSE_REASON_IDLE_TIMEOUT)
 }
 
@@ -759,6 +772,7 @@ fn close_writer_after_merge_quiescence(
 ) -> crate::error::Result<()> {
     if let Some(writer) = writer.take() {
         run_writer_close_hook_for_test(&ctx.tenant_id);
+        record_writer_lifecycle_test_event(&ctx.tenant_id, reason, "close_started");
         let merge_wait_started_at = Instant::now();
         let close_result = writer.wait_merging_threads();
         let merge_wait = merge_wait_started_at.elapsed();

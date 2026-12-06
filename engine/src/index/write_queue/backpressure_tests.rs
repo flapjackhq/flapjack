@@ -3,6 +3,9 @@ fn record_stage_6_observation(
     tenant_id: &str,
     result: crate::error::Result<segment_observation::SegmentObservation>,
 ) {
+    let resample = result.as_ref().cloned().map_err(|error| FlapjackError::Io(error.to_string()));
+    backpressure::force_admission_resample_for_test(tmp.path(), tenant_id, resample);
+    backpressure::age_observations_for_test(tmp.path(), tenant_id);
     backpressure::record_observation_result_for_test(tmp.path(), tenant_id, result).unwrap();
 }
 
@@ -379,12 +382,12 @@ async fn bulk_admission_pauses_when_segment_ceiling_persists_without_improvement
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
 
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 3,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 3 + added,
                 bytes,
                 1,
             )),
@@ -522,12 +525,12 @@ async fn reads_stay_live_while_bulk_admission_is_paused() {
     let quiesce = manager.quiesce_tenant(&tenant_id).await.unwrap();
     drop(quiesce);
     backpressure::clear_for_test(tmp.path(), &tenant_id);
-    for bytes in [20_000, 20_000, 20_000] {
+    for (added, bytes) in [20_000, 21_000, 22_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             &tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2 + added,
                 bytes,
                 0,
             )),
@@ -588,12 +591,12 @@ async fn backpressure_clears_when_segment_count_recovers_below_selected_band() {
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
 
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2 + added,
                 bytes,
                 0,
             )),
@@ -640,12 +643,12 @@ async fn backpressure_clears_when_segment_growth_stops_above_selected_ceiling() 
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
 
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 3,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 3 + added,
                 bytes,
                 1,
             )),
@@ -665,7 +668,7 @@ async fn backpressure_clears_when_segment_growth_stops_above_selected_ceiling() 
         &tmp,
         tenant_id,
         Ok(backpressure::segment_observation_for_test(
-            SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 3,
+            SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 5,
             12_000,
             1,
         )),
@@ -736,12 +739,12 @@ async fn paused_bulk_admission_resamples_loaded_index_and_recovers() {
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
 
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2 + added,
                 bytes,
                 0,
             )),
@@ -783,12 +786,12 @@ async fn paused_bulk_admission_propagates_resample_artifact_write_failures() {
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
 
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2 + added,
                 bytes,
                 0,
             )),
@@ -850,12 +853,12 @@ async fn deleting_tenant_removes_stale_backpressure_state() {
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
 
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             &tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2 + added,
                 bytes,
                 0,
             )),
@@ -1017,4 +1020,146 @@ async fn segment_retirement_without_preserved_documents_is_not_merge_progress() 
     assert_stage_6_backpressure_error(manager.add_documents(
         tenant_id, vec![text_document("blocked", "title", "retirement is not a complete merge")],
     ));
+}
+
+#[test]
+fn unchanged_inventory_requires_two_complete_sampler_intervals() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tenant = "short_unchanged_window";
+    std::fs::create_dir(tmp.path().join(tenant)).unwrap();
+    for tick in 0..3 {
+        // Three identical observations over only one interval cannot establish
+        // a full (60 second) idle window.
+        if tick == 2 {
+            backpressure::age_observations_for_test(tmp.path(), tenant);
+        }
+        backpressure::record_observation_result_for_test(
+            tmp.path(), tenant,
+            Ok(backpressure::segment_observation_for_test(13, 20_000, 0)),
+        ).unwrap();
+    }
+    assert!(backpressure::tenant_is_paused_for_test(tmp.path(), tenant));
+}
+
+// Real policy-settled inventories may grow above the total segment ceiling.
+fn seed_steady_policy_segments(path: &Path, counts: &[usize]) -> Arc<crate::index::Index> {
+    let index = crate::index::Index::create_in_dir(path).unwrap();
+    let mut writer = index.inner().writer_with_num_threads(1, 128_000_000).unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    let mut id = 0;
+    for count in counts {
+        for _ in 0..*count {
+            let doc = Document { id: format!("policy-seed-{id:07}"), fields: HashMap::new() };
+            writer.add_document(index.converter().to_tantivy(&doc, None).unwrap()).unwrap();
+            id += 1;
+        }
+        writer.commit().unwrap();
+    }
+    writer.wait_merging_threads().unwrap();
+    index.reload().unwrap().build();
+    assert_eq!(index.inner().searchable_segment_metas().unwrap().len(), counts.len());
+    Arc::new(index)
+}
+
+fn selected_steady_policy_has_candidate(index: &crate::index::Index) -> bool {
+    use tantivy::merge_policy::MergePolicy;
+    let mut policy = tantivy::merge_policy::LogMergePolicy::default();
+    policy.set_min_num_segments(SELECTED_MERGE_POLICY_MIN_NUM_SEGMENTS);
+    policy.set_max_docs_before_merge(SELECTED_MERGE_POLICY_MAX_DOCS_BEFORE_MERGE);
+    policy.set_del_docs_ratio_before_merge(0.3);
+    !policy.compute_merge_candidates(&index.inner().searchable_segment_metas().unwrap()).is_empty()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steady_policy_no_candidate_five_windows_and_natural_merge() {
+    let _env_lock = WRITE_QUEUE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _env = apply_write_queue_env_overrides(&[
+        (WRITE_QUEUE_BATCH_SIZE_ENV_VAR, None),
+        (WRITE_QUEUE_MIN_MERGE_SEGMENTS_ENV_VAR, None),
+        (WRITE_QUEUE_MAX_DOCS_BEFORE_MERGE_ENV_VAR, None),
+    ]);
+    let root = tempfile::TempDir::new().unwrap();
+    // The captured 3.2 GB fixture's exact 13-segment document inventory.
+    // ID-only records keep this real-index control bounded; runtime controls
+    // exercise the original 3.2 GB records and actual wall-clock intervals.
+    let counts = [102176, 102176, 102176, 102176, 102176, 18848,
+        11904, 11904, 11904, 11904, 11904, 11904, 3968];
+    drop(seed_steady_policy_segments(&root.path().join("source"), &counts));
+    let manager = crate::index::manager::IndexManager::new(root.path());
+    let index = manager.get_or_load("source").unwrap();
+    assert!(!selected_steady_policy_has_candidate(&index));
+    let mut natural_merges = 0;
+    let mut worker_samples = 0;
+    for n in 0..45 {
+        assert!(!selected_steady_policy_has_candidate(&index));
+        let before = index.inner().searchable_segment_metas().unwrap();
+        let eighth_small_segment = before.iter().filter(|m| m.num_docs() < 10_000).count() == 7;
+        backpressure::elapse_worker_sampler_for_test(root.path(), "source", Duration::from_secs(10));
+        manager.add_documents_sync("source", vec![text_document(&format!("steady-{n}"), "title", "valid steady write")])
+            .await.expect("a policy-settled index must admit every sample-interval write");
+        // Production samples inside flush_pending_batch, immediately after its
+        // commit, including one that has just scheduled a merge. Observe that
+        // sample BEFORE waiting for the merge; do not record one by hand.
+        let expected_sample_docs = 605121 + (n / 3) * 3;
+        let deadline = Instant::now() + WRITE_QUEUE_PROGRESS_TIMEOUT;
+        loop {
+            if backpressure::latest_worker_sample_for_test(root.path(), "source")
+                .is_some_and(|(_, docs)| docs == expected_sample_docs) { break; }
+            assert!(Instant::now() < deadline, "worker must sample its committed inventory every third 10s write");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if n % 3 == 0 { worker_samples += 1; }
+        if eighth_small_segment {
+            let deadline = Instant::now() + WRITE_QUEUE_PROGRESS_TIMEOUT;
+            while index.inner().searchable_segment_metas().unwrap().len() >= before.len() {
+                assert!(Instant::now() < deadline, "the eighth small segment must trigger its natural merge");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            natural_merges += 1;
+        }
+        assert!(!selected_steady_policy_has_candidate(&index));
+    }
+    assert_eq!(worker_samples, 15, "five windows must use production post-commit samples");
+    assert!(natural_merges >= 6, "all six eighth-small-segment arrivals must reduce the real count");
+    assert_eq!(manager.search("source", "", None, None, 0).unwrap().total, 605165);
+    for n in 0..45 { assert!(manager.get_document("source", &format!("steady-{n}")).unwrap().is_some()); }
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steady_policy_writer_overrides_are_observed() {
+    let _env_lock = WRITE_QUEUE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _env = apply_write_queue_env_overrides(&[
+        (WRITE_QUEUE_BATCH_SIZE_ENV_VAR, None),
+        (WRITE_QUEUE_MIN_MERGE_SEGMENTS_ENV_VAR, None),
+        (WRITE_QUEUE_MAX_DOCS_BEFORE_MERGE_ENV_VAR, None),
+    ]);
+    for overrides in [
+        WriteQueueTestOverrides { min_merge_segments: Some(64), ..Default::default() },
+        WriteQueueTestOverrides { max_docs_before_merge: Some(1), ..Default::default() },
+    ] {
+        let root = tempfile::TempDir::new().unwrap();
+        let index = seed_steady_policy_segments(&root.path().join("source"), &[2; 13]);
+        let (tx, handle, tasks) = setup_write_queue_with_index_and_overrides(&root, "source", index.clone(), overrides);
+        let warm = register_task(tasks.as_ref(), "warm-policy", 1, 2);
+        enqueue_write(&tx, warm.clone(), (0..2).map(|i| WriteAction::Upsert(text_document(&format!("warm-{i}"), "title", "warm"))).collect()).await;
+        wait_for_task_success(tasks.as_ref(), &warm).await;
+        backpressure::clear_for_test(root.path(), "source");
+        backpressure::record_observation_result_for_test(root.path(), "source", segment_observation::observe_segments(&index)).unwrap();
+        for n in 0..15 {
+            backpressure::age_observations_for_test(root.path(), "source");
+            backpressure::ensure_bulk_admission_allowed(root.path(), "source", &index)
+                .expect("the writer's no-candidate override must keep admission open");
+            let task = register_task(tasks.as_ref(), &format!("override-{n}"), n + 2, 2);
+            enqueue_write(&tx, task.clone(), (0..2).map(|i| WriteAction::Upsert(text_document(&format!("override-{n}-{i}"), "title", "valid"))).collect()).await;
+            wait_for_task_success(tasks.as_ref(), &task).await;
+            backpressure::record_observation_result_for_test(root.path(), "source", segment_observation::observe_segments(&index)).unwrap();
+        }
+        let metas = index.inner().searchable_segment_metas().unwrap();
+        assert_eq!(metas.len(), 29, "neither override should permit a merge");
+        assert!(metas.iter().all(|meta| meta.num_docs() == 2), "every segment must be above the inclusive max-docs=1 cap");
+        assert_eq!(metas.iter().map(|meta| meta.num_docs()).sum::<u32>(), 58);
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
 }

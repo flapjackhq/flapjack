@@ -1,6 +1,6 @@
 //! Stub summary for readiness.rs.
 use crate::error_response::HandlerError;
-use crate::tenant_dirs::visible_tenant_dir_names;
+use crate::tenant_dirs::durable_tenant_dir_names;
 use axum::{extract::State, http::StatusCode, Json};
 use std::sync::Arc;
 
@@ -23,15 +23,14 @@ pub async fn ready(
         return Err(readiness_service_unavailable());
     }
 
-    let mut visible_tenants =
-        visible_tenant_dir_names(&state.manager.base_path).map_err(|error| {
-            tracing::warn!(
-                "readiness probe failed to inspect tenant dirs at {:?}: {}",
-                state.manager.base_path,
-                error
-            );
-            readiness_service_unavailable()
-        })?;
+    let mut visible_tenants = durable_tenant_dir_names(&state.manager).map_err(|error| {
+        tracing::warn!(
+            "readiness probe failed to inspect tenant dirs at {:?}: {}",
+            state.manager.base_path,
+            error
+        );
+        readiness_service_unavailable()
+    })?;
 
     if state.manager.ha_log().is_some() {
         let mut serving = Vec::new();
@@ -162,19 +161,20 @@ mod tests {
 
     #[tokio::test]
     async fn storage_ownership_ready_rejects_damaged_index_beside_healthy_index() {
-        for (index_id, corrupt_meta) in [
-            ("zeta", false),
-            ("zeta", true),
-            ("personalization_strategy.json", false),
+        // A `meta.json` that does not parse, or real files with no
+        // `meta.json`, is damage, not an abandoned create: the skip for
+        // abandoned folders must not hide it.
+        for (index_id, file) in [
+            ("zeta", "meta.json"),
+            ("personalization_strategy.json", "meta.json"),
+            ("yotta", "records.bin"),
         ] {
             let tmp = TempDir::new().unwrap();
             let state = TestStateBuilder::new(&tmp).build_shared();
             state.manager.create_tenant("alpha").unwrap();
             let damaged = tmp.path().join(index_id);
             std::fs::create_dir(&damaged).unwrap();
-            if corrupt_meta {
-                std::fs::write(damaged.join("meta.json"), b"invalid").unwrap();
-            }
+            std::fs::write(damaged.join(file), b"invalid").unwrap();
             let app = Router::new()
                 .route("/health/ready", get(ready))
                 .with_state(state);
@@ -182,9 +182,77 @@ mod tests {
             assert_eq!(
                 status,
                 StatusCode::SERVICE_UNAVAILABLE,
-                "damaged index must not disappear behind healthy alpha: {body}"
+                "damaged index {index_id} must not disappear behind healthy alpha: {body}"
             );
         }
+    }
+
+    /// Readiness beside a healthy index and a folder holding only `residue`.
+    async fn readiness_beside_abandoned_folder(
+        residue: &[&str],
+    ) -> (StatusCode, serde_json::Value) {
+        let tmp = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        state.manager.create_tenant("alpha").unwrap();
+        let abandoned = tmp.path().join("zeta");
+        std::fs::create_dir(&abandoned).unwrap();
+        for name in residue {
+            std::fs::write(abandoned.join(name), b"").unwrap();
+        }
+        let app = Router::new()
+            .route("/health/ready", get(ready))
+            .with_state(state);
+        let answer = readiness_response_json(app).await;
+        assert!(
+            !abandoned.join("meta.json").exists(),
+            "readiness builds nothing"
+        );
+        answer
+    }
+
+    /// An empty folder left by a creator that died before its index existed
+    /// does not make readiness fail: with no create of its name, nothing
+    /// would ever clear it.
+    #[tokio::test]
+    async fn ready_skips_an_empty_abandoned_folder() {
+        let (status, body) = readiness_beside_abandoned_folder(&[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// The same for a folder holding only Tantivy's dot residue.
+    #[tokio::test]
+    async fn ready_skips_a_folder_holding_only_tantivy_residue() {
+        let (status, body) =
+            readiness_beside_abandoned_folder(&[".tmpA1b2C3", ".tantivy-meta.lock"]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// A process killed while a migration import held a replica name leaves
+    /// that name's empty folder and no claim. The next process answers ready
+    /// before anything creates that name, and a create builds the index there
+    /// at once.
+    #[tokio::test]
+    async fn folder_left_by_a_killed_import_claim_is_created_into_and_ready() {
+        let tmp = TempDir::new().unwrap();
+        let killed = TestStateBuilder::new(&tmp).build_shared();
+        assert!(killed
+            .manager
+            .claim_index_folder("claimed_replica")
+            .unwrap());
+        // The claim is never released: its process is gone.
+        drop(killed);
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        let app = Router::new()
+            .route("/health/ready", get(ready))
+            .with_state(Arc::clone(&state));
+        let (status, body) = readiness_response_json(app.clone()).await;
+        assert_eq!(status, StatusCode::OK, "before any create: {body}");
+        state
+            .manager
+            .create_tenant("claimed_replica")
+            .expect("the next process must create the index at once");
+        let (status, body) = readiness_response_json(app).await;
+        assert_eq!(status, StatusCode::OK, "after the create: {body}");
     }
 
     #[tokio::test]

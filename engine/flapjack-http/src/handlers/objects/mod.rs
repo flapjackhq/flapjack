@@ -547,7 +547,7 @@ pub async fn get_object(
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let privacy_settings = if restrictions.hide {
-        super::restrictions::settings_for_read(&state, &index_name)?
+        super::restrictions::settings_for_read_async(&state, &index_name).await?
     } else {
         None
     };
@@ -785,7 +785,7 @@ pub async fn get_objects(
 
     for request in req.requests {
         let privacy_settings = if restrictions.hide {
-            super::restrictions::settings_for_read(&state, &request.index_name)?
+            super::restrictions::settings_for_read_async(&state, &request.index_name).await?
         } else {
             None
         };

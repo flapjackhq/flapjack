@@ -33,3 +33,33 @@ impl Drop for HookGuard {
         HOOKS.get().unwrap().lock().unwrap().remove(&self.0);
     }
 }
+
+/// Observe exactly the lifetime inside a per-index load-lock guard.
+/// This is only built for tests/measurement, never the normal server.
+pub(super) struct LoadLockProbe<'a> {
+    manager: &'a IndexManager,
+    tenant: &'a str,
+    operation: &'static str,
+}
+impl Drop for LoadLockProbe<'_> {
+    fn drop(&mut self) {
+        self.manager.cache_load_checkpoint(
+            self.tenant,
+            &format!("{}-load-lock-releasing", self.operation),
+        );
+    }
+}
+impl IndexManager {
+    pub(super) fn probe_load_lock_for_test<'a>(
+        &'a self,
+        tenant: &'a str,
+        operation: &'static str,
+    ) -> LoadLockProbe<'a> {
+        self.cache_load_checkpoint(tenant, &format!("{}-load-lock-held", operation));
+        LoadLockProbe {
+            manager: self,
+            tenant,
+            operation,
+        }
+    }
+}

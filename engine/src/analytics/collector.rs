@@ -547,12 +547,36 @@ impl AnalyticsCollector {
         index_name: &str,
         quarantine: &std::path::Path,
     ) -> Result<(), String> {
-        {
-            let _search_mutation = self.search_mutation.lock().unwrap();
-            let _insight_mutation = self.insight_mutation.lock().unwrap();
-            self.deleted_indexes.insert(index_name.to_string(), ());
-            self.purge_index_memory_locked(index_name)?;
-        }
+        self.retire_index_memory(index_name)?;
+        mutation::with_index_mutation(&self.config, index_name, || {
+            self.erase_retired_index_deletion(quarantine)
+        })?;
+        self.deleted_indexes.remove(index_name);
+        Ok(())
+    }
+
+    /// Free the per-name quarantine of a committed deletion and return the
+    /// folder its analytics now wait in for erasure.
+    pub(crate) fn retire_staged_index_deletion(
+        &self,
+        index_name: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        mutation::retire_staged_index_root(&self.config, index_name)
+    }
+
+    /// Commit old buffered data before the lifecycle owner releases the name.
+    pub(crate) fn retire_index_memory(&self, index_name: &str) -> Result<(), String> {
+        let _search_mutation = self.search_mutation.lock().unwrap();
+        let _insight_mutation = self.insight_mutation.lock().unwrap();
+        self.deleted_indexes.insert(index_name.to_string(), ());
+        self.purge_index_memory_locked(index_name)
+    }
+
+    /// Erase only the staged tree; safe after a new live generation is created.
+    pub(crate) fn erase_retired_index_deletion(
+        &self,
+        quarantine: &std::path::Path,
+    ) -> Result<(), String> {
         #[cfg(test)]
         if self
             .fail_next_quarantine_remove
@@ -560,9 +584,7 @@ impl AnalyticsCollector {
         {
             return Err("injected analytics quarantine erase failure".to_string());
         }
-        let result = mutation::remove_staged_index_root(&self.config, index_name, quarantine);
-        self.deleted_indexes.remove(index_name);
-        result
+        mutation::remove_quarantine(&self.config, quarantine)
     }
 
     fn purge_index_memory_locked(&self, index_name: &str) -> Result<(), String> {
@@ -582,6 +604,16 @@ impl AnalyticsCollector {
             .retain(|_, entry| entry.index_name != index_name);
         self.aggregator.purge_index(index_name);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place_on_separate_filesystem_for_test(&self) {
+        mutation::place_on_separate_filesystem_for_test(&self.config);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_erase_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        mutation::set_erase_hook_for_test(&self.config, hook);
     }
 
     #[cfg(test)]

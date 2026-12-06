@@ -198,3 +198,63 @@ async fn pipeline_idle_holder_yields_on_a_real_writer_waiter_event() {
         "idle holder needed another task or timer before surrendering capacity"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn pipeline_document_task_logs_and_releases_write_phase_times() {
+    use super::super::timing;
+    use tracing::instrument::WithSubscriber;
+    let _credentials = Credentials::local();
+    let _pipeline = PipelineSelection::on();
+    let root = tempfile::tempdir().unwrap();
+    let (_server, manager, _log) = capture_writer_fixture(root.path()).await;
+    let (capture, dispatch) = timing::tests::Capture::new("docs");
+    let task = timing::scope_request(Instant::now(), None, Duration::ZERO, async {
+        let task = manager
+            .add_documents(
+                "docs",
+                vec![Document::from_json(
+                    &serde_json::json!({"objectID":"phase-owner","title":"timed"}),
+                )
+                .unwrap()],
+            )
+            .unwrap();
+        manager.wait_for_write_durable(&task.id).await.unwrap();
+        task
+    })
+    .with_subscriber(dispatch)
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let completed = manager.get_task(&task.id).unwrap();
+            assert!(!matches!(completed.status, TaskStatus::Failed(_)));
+            if matches!(completed.status, TaskStatus::Succeeded) && !capture.events().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("task must publish and emit its completed phase line");
+    for id in [&task.id, &task.numeric_id.to_string()] {
+        assert!(manager.get_task(id).unwrap().write_timing.is_none());
+    }
+    assert!(manager
+        .get_document("docs", "phase-owner")
+        .unwrap()
+        .is_some());
+    let events = capture.events();
+    assert_eq!(events.len(), 1);
+    for name in [
+        "oplog_sync_ms",
+        "commit_ms",
+        "publication_ms",
+        "ha_reader_refresh_ms",
+    ] {
+        assert!(events[0][name].parse::<f64>().unwrap() > 0.0, "{events:?}");
+    }
+    assert!(!events[0].contains_key("reader_reload_ms"));
+    assert_eq!(events[0]["client_gone"], "false");
+    timing::tests::assert_accounted(&events[0]);
+    manager.graceful_shutdown().await;
+}

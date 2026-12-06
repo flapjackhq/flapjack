@@ -2465,3 +2465,35 @@ mod custom_normalization {
         assert!(ids.is_empty());
     }
 }
+
+// ============================================================
+// ONE-LETTER PREFIX
+// ============================================================
+
+/// A one-letter query keeps only the first 20 dictionary terms under the
+/// letter, from the first segment only (`query/executor/mod.rs`
+/// `expand_placeholder`), so words past the 20th "m…" term never match.
+#[tokio::test]
+#[ignore = "known defect: one-letter queries expand to the first 20 terms of the first segment; fixed with one-letter grams"]
+async fn one_letter_query_matches_words_past_the_first_twenty_terms() {
+    let mut docs: Vec<Document> = (b'a'..=b'y')
+        .map(|letter| {
+            let word = format!("ma{}ble", letter as char);
+            doc(&word, vec![("title", text(&word))])
+        })
+        .collect();
+    docs.push(doc("mustang", vec![("title", text("mustang"))]));
+    let (_tmp, manager) = setup_tenant_fixture(IndexSettings::default(), docs, false).await;
+    let ids: Vec<String> = manager
+        .search("test", "m", None, None, 100)
+        .unwrap()
+        .documents
+        .into_iter()
+        .map(|d| d.document.id)
+        .collect();
+    assert!(
+        ids.iter().any(|id| id == "mustang"),
+        "\"m\" must match \"mustang\"; got {} ids: {ids:?}",
+        ids.len()
+    );
+}

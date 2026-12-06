@@ -47,6 +47,7 @@ fn metadata_uncertainty_logs_cause_callsite_task_and_sequence_once_immediately()
         tenant_id: tenant.into(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: root.path().into(),
         oplog: Some(oplog),
         admission_store: Arc::new(WriteAdmissionStore::open(root.path(), tenant).unwrap()),

@@ -43,16 +43,17 @@ fn highlight_facet_match(value: &str, query: &str) -> String {
     if query.is_empty() {
         return value.to_string();
     }
-    let value_lower = value.to_lowercase();
+    let lowered = flapjack::query::highlighter::LowercasedText::new(value);
     let query_lower = query.to_lowercase();
-    if let Some(pos) = value_lower.find(&query_lower) {
-        let match_end = pos + query.len();
-        let safe_end = match_end.min(value.len());
+    if let Some(pos) = lowered.lower.find(&query_lower) {
+        // The match is found in the lowercase value; map it back onto `value`
+        // so both ends sit on its character boundaries.
+        let (start, end) = lowered.original_range(pos, pos + query_lower.len());
         format!(
             "{}<em>{}</em>{}",
-            &value[..pos],
-            &value[pos..safe_end],
-            &value[safe_end..]
+            &value[..start],
+            &value[start..end],
+            &value[end..]
         )
     } else {
         value.to_string()
@@ -121,7 +122,8 @@ pub async fn search_facet_values_inline(
     flapjack::index::manager::validate_index_name(index_name)?;
 
     let settings = if request.hide_unretrievable {
-        super::restrictions::settings_for_read(&state, index_name)?
+        super::restrictions::settings_for_read_async(&state, index_name)
+            .await?
             .map(|settings| (*settings).clone())
     } else {
         facet_settings(&state, index_name)?
@@ -133,8 +135,7 @@ pub async fn search_facet_values_inline(
         }));
     };
 
-    let searchable_facets = settings.searchable_facet_set();
-    if !searchable_facets.contains(facet_name) {
+    if !settings.facet_search_allowed(facet_name) {
         return Ok(serde_json::json!({
             "facetHits": [],
             "exhaustiveFacetsCount": true,
@@ -302,8 +303,7 @@ pub async fn search_facet_values(
         )
     })?;
 
-    let searchable_facets = settings.searchable_facet_set();
-    if !searchable_facets.contains(&facet_name) {
+    if !settings.facet_search_allowed(&facet_name) {
         return Err(FlapjackError::InvalidQuery(
             format!("Cannot search in `{}` attribute, you need to add `searchable({})` to attributesForFaceting.", facet_name, facet_name)
         ));
@@ -456,6 +456,25 @@ mod tests {
         assert_eq!(
             highlight_facet_match("Air Nike Max", "Nike"),
             "Air <em>Nike</em> Max"
+        );
+    }
+
+    /// Offsets found in the lowercase value must map back to the original
+    /// value's characters: '\u{130}' lowercases from 2 bytes to 3, the Kelvin
+    /// sign from 3 bytes to 1.
+    #[test]
+    fn highlight_maps_lowercase_offsets_back_to_original_characters() {
+        assert_eq!(
+            highlight_facet_match("\u{130}\u{e9}", "\u{e9}"),
+            "\u{130}<em>\u{e9}</em>"
+        );
+        assert_eq!(
+            highlight_facet_match("kx\u{e9}", "\u{212A}"),
+            "<em>k</em>x\u{e9}"
+        );
+        assert_eq!(
+            highlight_facet_match("\u{212A}elvin", "kel"),
+            "<em>\u{212A}el</em>vin"
         );
     }
 

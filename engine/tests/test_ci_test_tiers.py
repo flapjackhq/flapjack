@@ -405,6 +405,10 @@ def ignored_tests(root=ROOT):
         child_dirs[:] = [
             name for name in child_dirs if name not in {".git", "node_modules", "target"}
         ]
+        # Pinned dependency crates are excluded from the engine workspace;
+        # their upstream ignored tests are not owned by our execution tiers.
+        if Path(directory) == engine_root:
+            child_dirs[:] = [name for name in child_dirs if name != "vendor"]
         for filename in filenames:
             if not filename.endswith(".rs"):
                 continue
@@ -649,11 +653,11 @@ def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=Non
     if len(public_clippy) != 2 or clippy_commands(jobs[".github/workflows/private-ci.yml#clippy"]) != public_clippy:
         raise ContractError("private Clippy must match both public commands and all flags")
     private_gate = jobs[".github/workflows/private-ci.yml#check"]
-    if (_job_needs(private_gate) != {"paths", "candidate", "clippy", "ha-build", "ha", "rust-all"}
+    if (_job_needs(private_gate) != {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all"}
             or "name: Private candidate gate" not in private_gate
             or "if: always()" not in private_gate
             or "python3 .github/scripts/private_gate.py" not in private_gate):
-        raise ContractError("the protected private gate must require routing, candidate, Clippy, shared HA build, HA shards, broad Rust tests")
+        raise ContractError("the protected private gate must require routing, candidate build, both core shards, Clippy, shared HA build, HA shards, broad Rust tests")
     for fragment in ("id: partitions", "python3 .github/scripts/rust_partitions.py", "RUST_TEST_PARTITIONS: ${{ inputs.partitions }}", "partitions: ${{ steps.partitions.outputs.partitions }}", "partition-count: ${{ steps.partitions.outputs.count }}"):
         if fragment not in archive:
             raise ContractError(f"Rust partition plan is not validated and bound: {fragment}")
@@ -1013,6 +1017,18 @@ class TestTierContract(unittest.TestCase):
         mutated.add(("engine/src/new_tests.rs", "silently_skipped"))
         with self.assertRaisesRegex(ContractError, "silently_skipped"):
             verify(actual_ignored=mutated)
+
+    def test_ignored_discovery_excludes_dependencies_but_keeps_owned_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for relative in ("engine/src/owned.rs", "engine/vendor/tantivy/src/upstream.rs"):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#[test]\n#[ignore]\nfn ignored_fixture() {}\n")
+            self.assertEqual(
+                ignored_tests(root),
+                {("engine/src/owned.rs", "ignored_fixture")},
+            )
 
     def test_public_complete_owners_cannot_regress_to_fail_fast(self):
         owner = ".github/workflows/rust-tests.yml#test"

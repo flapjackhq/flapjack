@@ -8,6 +8,60 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 static INDEX_OPERATION_STATES: Lazy<Mutex<HashMap<PathBuf, Weak<IndexOperationState>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// Analytics directories a test has placed on their own filesystem.
+#[cfg(test)]
+static SEPARATE_FILESYSTEMS: Lazy<Mutex<Vec<PathBuf>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Test checkpoints run just before an old analytics tree is erased.
+#[cfg(test)]
+type EraseHook = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+static ERASE_HOOKS: Lazy<Mutex<HashMap<PathBuf, EraseHook>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn place_on_separate_filesystem_for_test(config: &AnalyticsConfig) {
+    SEPARATE_FILESYSTEMS
+        .lock()
+        .unwrap()
+        .push(config.data_dir.clone());
+}
+
+#[cfg(test)]
+pub(super) fn set_erase_hook_for_test(config: &AnalyticsConfig, hook: EraseHook) {
+    ERASE_HOOKS
+        .lock()
+        .unwrap()
+        .insert(config.data_dir.clone(), hook);
+}
+
+#[cfg_attr(not(test), allow(unused_variables))]
+fn run_erase_hook(config: &AnalyticsConfig) {
+    #[cfg(test)]
+    if let Some(hook) = ERASE_HOOKS.lock().unwrap().get(&config.data_dir).cloned() {
+        hook();
+    }
+}
+
+/// A rename out of a separately mounted analytics directory fails as the
+/// kernel would (EXDEV); tests use this to model `FLAPJACK_ANALYTICS_DIR`.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn rename(config: &AnalyticsConfig, from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if from.starts_with(&config.data_dir) != to.starts_with(&config.data_dir)
+        && SEPARATE_FILESYSTEMS
+            .lock()
+            .unwrap()
+            .contains(&config.data_dir)
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::CrossesDevices,
+            "injected cross-device rename",
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
 #[derive(Default)]
 struct IndexOperationCounts {
     active_readers: usize,
@@ -138,7 +192,7 @@ pub(super) fn stage_index_root(
         reject_symlink_or_non_directory(parent, true)?;
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-        std::fs::rename(&index_root, quarantine).map_err(|error| {
+        rename(config, &index_root, quarantine).map_err(|error| {
             format!(
                 "failed to stage analytics deletion {}: {error}",
                 index_root.display()
@@ -172,7 +226,7 @@ pub(super) fn rollback_staged_index_root(
                 index_root.display()
             ));
         }
-        std::fs::rename(quarantine, &index_root).map_err(|error| {
+        rename(config, quarantine, &index_root).map_err(|error| {
             format!(
                 "failed to restore staged analytics {}: {error}",
                 index_root.display()
@@ -187,35 +241,61 @@ pub(super) fn rollback_staged_index_root(
     })
 }
 
-pub(super) fn remove_staged_index_root(
+/// Move a committed deletion's analytics out of the per-name quarantine into
+/// a folder of its own, so a re-created index can be staged for deletion
+/// again while this one is erased. Both stay inside the analytics directory.
+pub(super) fn retire_staged_index_root(
     config: &AnalyticsConfig,
     index_name: &str,
-    quarantine: &Path,
-) -> Result<(), String> {
-    with_index_mutation(config, index_name, || {
-        let quarantine_parent = quarantine
+) -> Result<Option<PathBuf>, String> {
+    let quarantine = config.index_deletion_quarantine_path(index_name);
+    reject_symlink_or_non_directory(&quarantine, true)?;
+    if !quarantine.exists() {
+        return Ok(None);
+    }
+    let root = config.retired_index_deletions_dir();
+    reject_symlink_or_non_directory(&root, true)?;
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("failed to create {}: {error}", root.display()))?;
+    let retired = root.join(uuid::Uuid::new_v4().to_string());
+    rename(config, &quarantine, &retired).map_err(|error| {
+        format!(
+            "failed to retire analytics quarantine {}: {error}",
+            quarantine.display()
+        )
+    })?;
+    // The per-name quarantine and the per-deletion root share one parent.
+    sync_directory(
+        quarantine
             .parent()
-            .ok_or_else(|| "analytics deletion quarantine has no parent".to_string())?;
-        match std::fs::symlink_metadata(&config.data_dir) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            _ => {}
-        }
-        reject_symlink_or_non_directory(&config.data_dir, false)?;
-        reject_symlink_or_non_directory(quarantine_parent, true)?;
-        reject_symlink_or_non_directory(quarantine, true)?;
-        match std::fs::remove_dir_all(quarantine) {
-            Ok(()) => sync_directory(
-                quarantine
-                    .parent()
-                    .ok_or_else(|| "analytics deletion quarantine has no parent".to_string())?,
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!(
-                "failed to remove analytics deletion quarantine {}: {error}",
-                quarantine.display()
-            )),
-        }
-    })
+            .ok_or_else(|| "analytics deletion quarantine has no parent".to_string())?,
+    )?;
+    sync_directory(&root)?;
+    Ok(Some(retired))
+}
+
+/// Erase a quarantine folder. A per-name quarantine is erased under that
+/// name's mutation lock by its caller; a per-deletion folder needs no lock.
+pub(super) fn remove_quarantine(config: &AnalyticsConfig, quarantine: &Path) -> Result<(), String> {
+    let quarantine_parent = quarantine
+        .parent()
+        .ok_or_else(|| "analytics deletion quarantine has no parent".to_string())?;
+    match std::fs::symlink_metadata(&config.data_dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        _ => {}
+    }
+    reject_symlink_or_non_directory(&config.data_dir, false)?;
+    reject_symlink_or_non_directory(quarantine_parent, true)?;
+    reject_symlink_or_non_directory(quarantine, true)?;
+    run_erase_hook(config);
+    match std::fs::remove_dir_all(quarantine) {
+        Ok(()) => sync_directory(quarantine_parent),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "failed to remove analytics deletion quarantine {}: {error}",
+            quarantine.display()
+        )),
+    }
 }
 
 fn reject_symlink_or_non_directory(path: &Path, absent_ok: bool) -> Result<(), String> {

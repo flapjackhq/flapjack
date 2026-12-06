@@ -14,6 +14,83 @@ from test_startup_replay_fixtures import StartupReplayFixtureTest
 
 
 class BatchBoundaryTests(unittest.TestCase):
+    def ack_timeout_fixture(self, publication_failure=False, recovery_status=503, recovery_publication_failure=False):
+        from admission_cases import AdmissionCases
+        from types import SimpleNamespace
+        import tempfile
+        class Fixture(AdmissionCases, unittest.TestCase):
+            def runTest(self): pass
+        fixture=Fixture();temp=tempfile.TemporaryDirectory(prefix='ack-sentinel-control-');self.addCleanup(temp.cleanup)
+        fixture.root=Path(temp.name);engines=[];events=[]
+        def engine(**kwargs):
+            current=SimpleNamespace(base='http://owned-'+str(len(engines)),env=kwargs.get('extra_env',{}))
+            current.close=Mock(side_effect=lambda:events.append(('close',current.base)))
+            engines.append(current);return current
+        fixture.engine=engine
+        def batch(current,documents):
+            name=documents[0]['objectID'];events.append(('write',name,current.base))
+            if name=='timed-out':
+                self.assertEqual(current.env['FLAPJACK_HA_ACK_TIMEOUT_MS'],'500')
+                self.assertTrue((fixture.root/'header-hold-uploader').exists())
+                return 503,b'held',{'X-Flapjack-Write-Ambiguous':'true'}
+            if name=='recovery':
+                self.assertEqual(len(engines),2)
+                self.assertEqual(current.env.get('FLAPJACK_HA_ACK_TIMEOUT_MS'),'500')
+                return recovery_status,json.dumps({'taskID':3}).encode(),{'X-Flapjack-Write-Ambiguous':'true'}
+            if current.env.get('FLAPJACK_HA_ACK_TIMEOUT_MS')=='500':
+                return 503,b'healthy native commit exceeds the artificial fault budget',{}
+            return 200,json.dumps({'taskID':1 if name=='seed' else 4}).encode(),{}
+        fixture.batch=batch
+        reads=[]
+        def committed_rows():
+            reads.append(True)
+            if len(reads)==1:return []
+            rows=[{'payload':{'objectID':'timed-out','_flapjack_ha_task':{'number':2}}}]
+            if any(event[:2]==('write','recovery') for event in events):rows.append({'payload':{'objectID':'recovery','_flapjack_ha_task':{'number':3}}})
+            return rows
+        fixture.committed_rows=committed_rows
+        def published(current,task):
+            events.append(('published',task,current.base))
+            if task in (2,3):
+                self.assertFalse((fixture.root/'header-hold-uploader').exists())
+                self.assertEqual(len(engines),2,'must observe original-process recovery before restarting')
+                if task==2 and publication_failure:raise AssertionError('held task never published')
+                if task==3 and recovery_publication_failure:raise AssertionError('new recovery write never published')
+        fixture.wait_settings_published=published
+        fixture.restore_matches_acks=Mock()
+        return fixture,engines,events
+
+    def test_ack_timeout_recovery_checkpoint_precedes_normal_sentinel(self):
+        for status in (200,503):
+            with self.subTest(recovery_status=status):
+                fixture,engines,events=self.ack_timeout_fixture(recovery_status=status)
+                fixture.test_ha_acknowledgement_timeout_keeps_ambiguous_true()
+                self.assertEqual(len(engines),3)
+                self.assertNotIn('FLAPJACK_HA_ACK_TIMEOUT_MS',engines[2].env)
+                self.assertLess(events.index(('published',1,engines[0].base)),events.index(('close',engines[0].base)))
+                for task in (2,3):self.assertLess(events.index(('published',task,engines[1].base)),events.index(('close',engines[1].base)))
+                self.assertIn(('write','recovery',engines[1].base),events)
+                self.assertIn(('published',4,engines[2].base),events)
+                fixture.restore_matches_acks.assert_called_once_with(engines[2],{'seed':{'marker':'accepted'},'timed-out':{'marker':'whole'},'recovery':{'marker':'accepted'},'sentinel':{'marker':'accepted'}})
+
+    def test_new_write_on_original_process_must_publish_before_restart(self):
+        fixture,engines,events=self.ack_timeout_fixture(recovery_publication_failure=True)
+        with self.assertRaisesRegex(AssertionError,'new recovery write never published'):
+            fixture.test_ha_acknowledgement_timeout_keeps_ambiguous_true()
+        self.assertEqual(len(engines),2)
+        engines[1].close.assert_not_called()
+        self.assertFalse(any(event[:2]==('write','sentinel') for event in events))
+        fixture.restore_matches_acks.assert_not_called()
+
+    def test_unpublished_ambiguous_task_cannot_be_hidden_by_a_restart(self):
+        fixture,engines,events=self.ack_timeout_fixture(publication_failure=True)
+        with self.assertRaisesRegex(AssertionError,'held task never published'):
+            fixture.test_ha_acknowledgement_timeout_keeps_ambiguous_true()
+        self.assertEqual(len(engines),2)
+        engines[1].close.assert_not_called()
+        self.assertFalse(any(event[:2]==('write','sentinel') for event in events))
+        fixture.restore_matches_acks.assert_not_called()
+
     def test_parked_publication_refusal_checks_commit_before_releasing_cleanup(self):
         import concurrent.futures
         import tempfile

@@ -12,17 +12,37 @@ struct Observation {
     finished: AtomicBool,
 }
 
-async fn until(mut condition: impl FnMut() -> bool) -> bool {
+async fn until(condition: impl FnMut() -> bool) -> bool {
+    until_since(std::time::Instant::now(), condition).await
+}
+
+async fn until_since(started: std::time::Instant, mut condition: impl FnMut() -> bool) -> bool {
     // Keep this runtime runnable: a paused Tokio clock must not auto-advance
     // to the very upload tick whose absence the event test is proving.
-    let limit = std::time::Instant::now() + Duration::from_secs(2);
-    while !condition() {
+    let limit = started + Duration::from_secs(2);
+    loop {
+        let ready = condition();
+        // A captured start can precede this task's next poll. Readiness must
+        // not bypass an already elapsed committed-work budget.
         if std::time::Instant::now() >= limit {
             return false;
         }
+        if ready {
+            return true;
+        }
         tokio::task::yield_now().await;
     }
-    true
+}
+
+#[tokio::test]
+async fn elapsed_committed_work_budget_refuses_an_already_ready_condition() {
+    assert!(until_since(std::time::Instant::now(), || true).await);
+    let committed = std::time::Instant::now() - Duration::from_secs(3);
+    assert!(!until_since(committed, || false).await);
+    assert!(
+        !until_since(committed, || true).await,
+        "a ready predicate must not bypass its captured 2s deadline"
+    );
 }
 
 async fn fixture(
@@ -349,6 +369,68 @@ async fn promotion_control_wake_dispatches_before_retry_deadline() {
     }
 }
 
+// Native preparation has its own 30s wall limit. Keep the paused runtime
+// runnable until the real post-commit notification records when work exists;
+// the separate 2s uploader assertion starts at that captured notification.
+async fn committed_at(
+    notice: &std::sync::Mutex<Option<std::time::Instant>>,
+    step: &str,
+    pipeline: bool,
+) -> std::time::Instant {
+    committed_before(
+        notice,
+        std::time::Instant::now() + Duration::from_secs(30),
+        step,
+        pipeline,
+    )
+    .await
+}
+
+async fn committed_before(
+    notice: &std::sync::Mutex<Option<std::time::Instant>>,
+    deadline: std::time::Instant,
+    step: &str,
+    pipeline: bool,
+) -> std::time::Instant {
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native {step} did not become visible within 30s: pipeline={pipeline}"
+        );
+        if let Some(started) = *notice.lock().unwrap() {
+            return started;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn native_commit_preparation_deadline_names_step_and_pipeline() {
+    for (step, pipeline) in [("first commit", false), ("second commit", true)] {
+        let task = tokio::spawn(async move {
+            committed_before(
+                &std::sync::Mutex::new(None),
+                std::time::Instant::now() - Duration::from_secs(1),
+                step,
+                pipeline,
+            )
+            .await
+        });
+        let outcome = tokio::time::timeout(Duration::from_millis(50), task).await;
+        let error = outcome
+            .expect("native preparation ignored its wall-clock limit")
+            .expect_err("a missing committed notification must fail preparation");
+        assert!(error.is_panic());
+        let message = error.to_string();
+        assert!(message.contains(step), "missing step: {message}");
+        assert!(
+            message.contains(&format!("pipeline={pipeline}")),
+            "missing pipeline: {message}"
+        );
+        assert!(message.contains("30s"), "missing limit: {message}");
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn committed_row_wake_is_observed_during_pending_retry_without_moving_deadline() {
@@ -356,23 +438,35 @@ async fn committed_row_wake_is_observed_during_pending_retry_without_moving_dead
     for pipeline in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (server, manager, log, upload) = fixture(root.path(), pipeline).await;
-        let RetryCalls { puts, gets } = retry_store(&server, &upload).await;
         let (seen, worker) = observe(&manager, &log, &upload);
+        write(&manager, "retry-second-seed").await;
+        let RetryCalls { puts, gets } = retry_store(&server, &upload).await;
+        // Keep the real durable-delete fixture. Deletes alone still failed
+        // 2/500; starting the uploader clock after native commit fixed the
+        // observed initial-check timing coupling. Save wake tests remain above.
+        let notice = Arc::new(std::sync::Mutex::new(None));
+        let committed = Arc::clone(&notice);
+        *upload.on_committed_notification.lock().unwrap() = Some(Arc::new(move || {
+            *committed.lock().unwrap() = Some(std::time::Instant::now());
+        }));
         tokio::time::pause();
         let setup_wall = std::time::Instant::now();
         let setup_clock = tokio::time::Instant::now();
         let first = manager
-            .admit_documents_durable(
-                "docs",
-                vec![
-                    Document::from_json(&serde_json::json!({"objectID":"pending-first"})).unwrap(),
-                ],
-            )
+            .admit_deletions_durable_for_test("docs", vec!["seed".into()])
             .unwrap();
+        let first_committed = committed_at(&notice, "first commit", pipeline).await;
+        eprintln!(
+            "retry timeline pipeline={pipeline}: first committed after {:?}, clock={:?}",
+            first_committed.duration_since(setup_wall),
+            setup_clock.elapsed()
+        );
         // One-thread runtime: an unlocked journal after the failed GET means
         // upload_once returned and the observed worker parked on its retry.
+        // Its 2s budget starts at the actual committed notification, even if
+        // this task is not polled immediately after that notification.
         assert!(
-            until(|| gets.lock().unwrap().len() == 1
+            until_since(first_committed, || gets.lock().unwrap().len() == 1
                 && upload.journal.try_lock().is_ok()
                 && seen.parked.load(Ordering::Acquire))
             .await,
@@ -395,25 +489,33 @@ async fn committed_row_wake_is_observed_during_pending_retry_without_moving_dead
         assert!(futures::poll!(baseline_retry.as_mut()).is_pending());
         tokio::time::advance(Duration::from_millis(50)).await;
         let polls = seen.polls.load(Ordering::Acquire);
+        *notice.lock().unwrap() = None;
+        let second_admitted = std::time::Instant::now();
         let second = manager
-            .admit_documents_durable(
-                "docs",
-                vec![Document::from_json(
-                    &serde_json::json!({"objectID":"committed-during-retry"}),
-                )
-                .unwrap()],
-            )
+            .admit_deletions_durable_for_test("docs", vec!["retry-second-seed".into()])
             .unwrap();
+        let second_committed = committed_at(&notice, "second commit", pipeline).await;
+        eprintln!(
+            "retry timeline pipeline={pipeline}: second committed after {:?}, clock={:?}",
+            second_committed.duration_since(second_admitted),
+            setup_clock.elapsed()
+        );
         // Positive evidence: this row really committed and its notification
         // really polled the pending uploader, with virtual time still frozen.
         assert!(
-            until(|| manager
+            until_since(second_committed, || manager
                 .get_task(&second.id)
                 .is_ok_and(|task| task.status == crate::types::TaskStatus::Succeeded)
                 && seen.polls.load(Ordering::Acquire) > polls
                 && upload.journal.try_lock().is_ok()
                 && seen.parked.load(Ordering::Acquire))
-            .await
+            .await,
+            "second committed wake failed: pipeline={pipeline} since_commit={:?} clock={:?} task={:?} puts={} gets={} parked={} polls={}/{} finished={} held={:?}",
+            second_committed.elapsed(), setup_clock.elapsed(),
+            manager.get_task(&second.id).map(|task| { let sequence = task.ha_source_seq(); (task.status, sequence) }),
+            puts.lock().unwrap().len(), gets.lock().unwrap().len(),
+            seen.parked.load(Ordering::Acquire), seen.polls.load(Ordering::Acquire), polls,
+            seen.finished.load(Ordering::Acquire), upload.held.lock().unwrap().as_ref(),
         );
         assert_eq!(
             gets.lock().unwrap().len(),
@@ -447,6 +549,25 @@ async fn committed_row_wake_is_observed_during_pending_retry_without_moving_dead
         let attempts = puts.lock().unwrap().clone();
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0], attempts[1]);
+        let pending: LogObject = serde_json::from_slice(&attempts[0]).unwrap();
+        let next = upload
+            .config
+            .get(&log_key("unique-docs", pending.slot + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        let following: LogObject = serde_json::from_slice(&next).unwrap();
+        for (object, id, seq) in [
+            (&pending, "seed", through - 1),
+            (&following, "retry-second-seed", through),
+        ] {
+            assert_eq!(object.entries.len(), 1);
+            assert_eq!(object.entries[0].op_type, "delete");
+            assert_eq!(object.entries[0].payload["objectID"], id);
+            assert_eq!(object.entries[0].seq, seq);
+            assert!(manager.get_document("docs", id).unwrap().is_none());
+        }
+        *upload.on_committed_notification.lock().unwrap() = None;
         finish(&manager, worker).await;
     }
 }

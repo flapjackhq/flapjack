@@ -560,6 +560,7 @@ authoritative reads on the returning node.
 | `FLAPJACK_MEMORY_HIGH_WATERMARK` | Integer percent | `80` | Elevated pressure threshold. |
 | `FLAPJACK_MEMORY_CRITICAL` | Integer percent | `90` | Critical pressure threshold. |
 | `FLAPJACK_MEMORY_LIMIT_MB` | Integer MB | auto-detected | Explicit memory-limit override for pressure calculations. |
+| `FLAPJACK_TAGGED_SEARCH_BUDGET_MB` | Integer MB | quarter of the detected memory limit, at most `1536` (`1536` when none is detected) | Memory shared by one-word searches ranked from posting-list tags, read at start. A search charges 4 bytes per record plus a fixed list-map allowance before reading the dictionary, waits at most 100 ms for room, then answers HTTP 503 with `Retry-After: 1`. A search whose own charge exceeds the whole budget takes the stored-text path. |
 | `FLAPJACK_IDEMPOTENCY_PERSISTENT` | Boolean (`1`/`true`/`yes`/`on`) | disabled | Enables node-local SQLite persistence for idempotency replay state at `${FLAPJACK_DATA_DIR}/_idempotency/cache.db`. Canonical flag. |
 | `FLAPJACK_IDEMPOTENCY_TTL_SECS` | Integer seconds | `300` | TTL for the per-node `X-Flapjack-Idempotency-Key` response cache. See [`OPERATIONS.md` — Idempotency contract](./OPERATIONS.md#idempotency-contract). Minimum effective value is `1`. |
 

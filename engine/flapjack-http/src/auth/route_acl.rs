@@ -134,6 +134,10 @@ fn fixed_path_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
             },
         ));
     }
+    // This derives a response from a parent key without saving a new key.
+    if *method == Method::POST && path == "/1/keys/generateSecuredApiKey" {
+        return Some(required("admin", RouteEffect::Read));
+    }
     if path.starts_with("/1/keys") || path.starts_with("/1/security/sources") {
         return Some(required(
             "admin",
@@ -326,6 +330,10 @@ fn index_nested_policy(method: &Method, parts: &[&str]) -> Option<RoutePolicy> {
         };
     }
 
+    let metadata_search = *method == Method::POST
+        && parts.len() == 5
+        && matches!(parts[3], "synonyms" | "rules")
+        && parts[4] == "search";
     match parts[3] {
         "query" | "queries" | "objects" | "facets" | "task" => {
             Some(required("search", RouteEffect::Read))
@@ -344,7 +352,7 @@ fn index_nested_policy(method: &Method, parts: &[&str]) -> Option<RoutePolicy> {
             .map(|acl| {
                 required(
                     acl,
-                    if is_read_method(method) {
+                    if is_read_method(method) || metadata_search {
                         RouteEffect::Read
                     } else {
                         RouteEffect::Mutation

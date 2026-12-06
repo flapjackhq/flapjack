@@ -2,10 +2,10 @@
 use super::epoch::PublicationEpochObservation;
 use super::fsops::reject_symlinked_managed_path_components;
 use super::{
-    atomic_write_json, canonical_tenant_tree_digest, invalid_publication,
-    publication_admission_is_fenced, read_publication_epoch, relative_path_evidence,
-    PublicationDisposition, PublicationJobHandoff, PublicationJournal, PublicationPaths,
-    PublicationPhase, PublicationTombstone, Result, TantivyManagedInventory,
+    atomic_write_json, invalid_publication, publication_admission_is_fenced,
+    read_publication_epoch, relative_path_evidence, tenant_tree_digest, PublicationDisposition,
+    PublicationJobHandoff, PublicationJournal, PublicationPaths, PublicationPhase,
+    PublicationTombstone, Result, TantivyManagedInventory, TreeDigestVersion,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,7 +52,12 @@ fn adopt_runtime_publication(
             "runtime adoption journal changed after activation",
         ));
     }
-    if serving_tree_digest(&paths.target)? != journal.digest {
+    let Some(version) = journal.tree_digest_version() else {
+        return Err(invalid_publication(
+            "runtime adoption journal names an unknown digest version",
+        ));
+    };
+    if serving_tree_digest(&paths.target, version)? != journal.digest {
         return Err(invalid_publication(
             "runtime adoption target changed before handoff",
         ));
@@ -114,11 +119,15 @@ pub(super) fn publication_runtime_is_adopted(
     // Runtime writes legitimately change the committed tree digest. Still walk
     // the entire managed tree so adoption cannot authorize unknown or symlinked
     // artifacts. The immutable journal remains the publication's native proof.
-    serving_tree_digest(&paths.target)?;
+    // The value is unused, so a version this binary does not know still walks.
+    let version = journal
+        .tree_digest_version()
+        .unwrap_or(TreeDigestVersion::V1);
+    serving_tree_digest(&paths.target, version)?;
     Ok(true)
 }
 
-fn serving_tree_digest(target: &Path) -> Result<super::ContentDigest> {
+fn serving_tree_digest(target: &Path, version: TreeDigestVersion) -> Result<super::ContentDigest> {
     // Reject symlinked files before Tantivy reads its own managed-file manifest.
     // Files merely found on disk are not proof of Tantivy ownership.
     TantivyManagedInventory::from_existing_trees([target])?;
@@ -131,7 +140,7 @@ fn serving_tree_digest(target: &Path) -> Result<super::ContentDigest> {
         tantivy::directory::INDEX_WRITER_LOCK.filepath.clone(),
     ]);
     let inventory = TantivyManagedInventory::new(managed_files)?;
-    canonical_tenant_tree_digest(target, &inventory)
+    tenant_tree_digest(target, &inventory, version)
 }
 
 fn validate_snapshot_journal(journal: &PublicationJournal) -> Result<()> {

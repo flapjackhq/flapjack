@@ -223,6 +223,7 @@ class AdmissionCases:
         writer = self.engine()
         code, raw, _ = self.batch(writer, [{'objectID': 'seed', 'marker': 'accepted'}])
         self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
         writer.close()
         hold = self.root / 'header-hold-uploader'
         hold.touch()
@@ -235,7 +236,42 @@ class AdmissionCases:
             self.assertEqual({key.lower(): value for key, value in headers.items()}.get('x-flapjack-write-ambiguous'), 'true')
         finally:
             hold.unlink()
+        # Observe recovery on this process before reopening: a restart must not
+        # conceal an uploader that never resumed after the artificial hold.
+        def published_local_write(object_id):
+            began = time.monotonic()
+            while True:
+                rows = [row for row in self.committed_rows()
+                        if row['payload'].get('objectID') == object_id]
+                if rows:
+                    self.assertEqual(len(rows), 1)
+                    task = rows[0]['payload']['_flapjack_ha_task']['number']
+                    break
+                self.assertLess(time.monotonic() - began, 30,
+                                f'{object_id} did not reach the local HA log after hold release')
+                time.sleep(.02)
+            self.wait_settings_published(writer, task)
+            print(f'HA recovery {object_id} published after release: {time.monotonic() - began:.3f}s', flush=True)
+            return task
+
+        published_local_write('timed-out')
+        # A drained backlog is insufficient: this same process must admit and
+        # publish a subsequent write before any restart can clear its memory.
+        code, raw, headers = self.batch(writer, [{'objectID': 'recovery', 'marker': 'accepted'}])
+        if code == 503:
+            self.assertEqual({key.lower(): value for key, value in headers.items()}.get('x-flapjack-write-ambiguous'), 'true')
+        else:
+            self.assertEqual(code, 200, raw)
+        recovery_task = published_local_write('recovery')
+        if code == 200:
+            self.assertEqual(recovery_task, json.loads(raw)['taskID'])
+        writer.close()
+        # The 500 ms ACK budget belongs only to the held-write experiment.
+        # A healthy sentinel uses normal configuration on the same owned data.
+        writer = self.engine()
         code, raw, _ = self.batch(writer, [{'objectID': 'sentinel', 'marker': 'accepted'}])
         self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
         self.restore_matches_acks(writer, {'seed': {'marker': 'accepted'},
-            'timed-out': {'marker': 'whole'}, 'sentinel': {'marker': 'accepted'}})
+            'timed-out': {'marker': 'whole'}, 'recovery': {'marker': 'accepted'},
+            'sentinel': {'marker': 'accepted'}})

@@ -5,7 +5,7 @@
 use super::*;
 
 /// The production router (same routes and middleware as a server), no keys.
-fn served(tmp: &FsPath, state: Arc<AppState>) -> Router {
+pub(super) fn served(tmp: &FsPath, state: Arc<AppState>) -> Router {
     crate::router::build_router(
         state,
         None,
@@ -50,7 +50,7 @@ fn assert_known((status, body): (StatusCode, Value), task: &Value, status_text: 
 }
 
 /// The served router needs the analytics engine a server starts with.
-fn state_at(tmp: &TempDir) -> Arc<AppState> {
+pub(super) fn state_at(tmp: &TempDir) -> Arc<AppState> {
     TestStateBuilder::new(tmp).with_analytics().build_shared()
 }
 

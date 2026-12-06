@@ -22,6 +22,8 @@ use tempfile::TempDir;
 mod publication_repair_cli;
 #[path = "tests/repair_cli_manifest.rs"]
 mod repair_cli_manifest;
+#[path = "tests/digest_v2.rs"]
+mod digest_v2;
 
 fn digest() -> ContentDigest {
     ContentDigest::new(format!("sha256:{}", "a".repeat(64))).unwrap()

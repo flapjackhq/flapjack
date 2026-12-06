@@ -79,30 +79,37 @@ pub(super) fn compare_ordered_ranking_value(
     }
 }
 
-/// Extract a `FieldValue` from a document's JSON by dotted field path. Traverses
-/// nested objects and returns `None` if any path segment is missing.
+/// The ranking value at a dotted path. Arrays are flattened along the path,
+/// as the fast columns store them, and nulls hold no value: exactly one scalar
+/// is the value, none or several rank as missing. So a one-element array
+/// ranks as its element (a column cannot tell `[7]` from `7`).
 pub(in crate::index::manager) fn extract_custom_ranking_value(
     document: &Document,
     field_path: &str,
 ) -> RankingSortValue {
-    let parts: Vec<&str> = field_path.split('.').collect();
-    if parts.is_empty() {
-        return RankingSortValue::Missing;
+    fn leaves<'a>(value: &'a FieldValue, rest: &[&str], found: &mut Vec<&'a FieldValue>) {
+        match value {
+            FieldValue::Array(items) => items.iter().for_each(|item| leaves(item, rest, found)),
+            FieldValue::Object(map) => {
+                if let Some((head, tail)) = rest.split_first() {
+                    if let Some(next) = map.get(*head) {
+                        leaves(next, tail, found);
+                    }
+                }
+            }
+            FieldValue::Null => {}
+            leaf if rest.is_empty() => found.push(leaf),
+            _ => {}
+        }
     }
-    let Some(mut current) = document.fields.get(parts[0]) else {
+    let parts: Vec<&str> = field_path.split('.').collect();
+    let mut found = Vec::new();
+    if let Some(root) = document.fields.get(parts[0]) {
+        leaves(root, &parts[1..], &mut found);
+    }
+    let [current] = found.as_slice() else {
         return RankingSortValue::Missing;
     };
-    for part in &parts[1..] {
-        current = match current {
-            FieldValue::Object(map) => {
-                let Some(next) = map.get(*part) else {
-                    return RankingSortValue::Missing;
-                };
-                next
-            }
-            _ => return RankingSortValue::Missing,
-        };
-    }
     match current {
         FieldValue::Bool(b) => RankingSortValue::Integer(i64::from(*b)),
         FieldValue::Integer(i) => RankingSortValue::Integer(*i),

@@ -51,9 +51,8 @@ Foreign repositories run neither gate.
 
 ### private-ci.yml / rust-tests.yml / ci-red.yml
 
-The private PR gate requires the contract/Rustfmt/core job, Clippy, both Rust feature lanes and all eight HA shards to succeed. Missing, failed or cancelled families fail the aggregate.
-Clippy uses the public workflow's exact commands. The core job's 40-minute budget separates the 30-minute cold-compilation cap from the existing
-300-second core execution cap; each fast job retains its own dependency cache.
+The private PR gate requires the contract/Rustfmt/core builder, both candidate core shards, Clippy, both Rust feature lanes and all eight HA shards to succeed. Missing, failed or cancelled families fail the aggregate.
+Clippy uses the public workflow's exact commands. The builder's 45-minute budget retains its 30-minute cold-compilation cap. It publishes one default-feature core executable; two standard runners verify its checksum and source before running disjoint stable hash partitions of the ordinary inventory. Shard 1 also runs the journal, bounded-executor and phase-budget families in their existing separate processes. Each shard retains the 600-second execution cap (an 11-minute step); an assertion failure does not cancel another group or shard. The public candidate graph is unchanged.
 The core build uses `exec python3 tests/extract_candidate_binary.py --build` to own
 and stop its compiler process group before returning or publishing the JSON handoff.
 Known docs/SDK-only diffs skip Rust tests. New mirror candidates compare against

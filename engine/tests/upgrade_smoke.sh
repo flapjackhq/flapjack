@@ -462,6 +462,14 @@ main() {
   INDEX_NAME=upgrade_smoke_moved
   verify_search_hits "$new_base" "$NEW_QUERY_TOKEN" "1" '["moved-doc-1"]'
   INDEX_NAME=upgrade_smoke
+  # The moved index holds only records this binary wrote, so its one-word
+  # search ranks from posting-list tags; the predecessor must still read it.
+  local tagged_searches
+  tagged_searches="$(http_json GET "$new_base/metrics" \
+    | awk '$1 == "flapjack_tagged_word_searches" { print $2 }')"
+  awk -v n="${tagged_searches:-0}" 'BEGIN { exit !(n > 0) }' \
+    || fail "new binary ranked no search from posting-list tags (got '${tagged_searches}')"
+  pass "new binary ranked a one-word search from posting-list tags"
   # The predecessor must start on a FINISHED move record: require one on disk.
   grep -l '"operation":"move"' "$DATA_DIR"/.settings_tasks/*.json 2>/dev/null \
     | xargs grep -l '"finishedAtMs"' 2>/dev/null | grep -q . \

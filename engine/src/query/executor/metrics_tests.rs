@@ -54,8 +54,13 @@ pub(crate) fn assert_phase_reconciliation(
         "{family}: reconciliation"
     );
     assert!(report.collect_ns > 0, "{family}: collect phase");
+    // A family whose collector already decoded every returned record has
+    // nothing left to fetch, so its fetch phase may round to 0 ns.
     if requires_fetch {
-        assert!(report.fetch_ns > 0, "{family}: fetch phase");
+        assert!(
+            report.observed(super::metrics::QueryPhase::Fetch),
+            "{family}: fetch phase"
+        );
     }
     if requires_facets {
         assert!(report.facet_extract_ns > 0, "{family}: facet phase");
@@ -89,6 +94,7 @@ fn scheduler_delayed_report() -> QueryPhaseReport {
         unattributed_ns: 4_000_000,
         total_ns: 5_000_000,
         execution_path: "count_only",
+        ranking_route: "none",
         ..QueryPhaseReport::default()
     }
 }
@@ -139,6 +145,7 @@ fn field_sort_metadata_preparation_is_attributed_before_collection() {
             Box::new(AllQuery),
             vec![("objectID".to_string(), SortOrder::Asc)],
             (SEARCH_LIMIT, 0),
+            None,
             None,
         )
         .unwrap();
@@ -538,10 +545,34 @@ fn zero_limit_count_only_applies_distinct_contract() {
     assert_eq!(plain.total, FACET_QUERY.expected_total);
     assert!(plain.documents.is_empty());
 
-    // Zero-limit searches carry no documents, so apply_distinct deduplicates an
-    // empty document set and reports zero groups. The faceted zero-limit branch
-    // has applied this contract since before this stage; the no-facet
-    // count-only shortcut must agree with it exactly.
+    // The brands of the same matches, read from every matching record.
+    let matching = plain_executor
+        .execute_with_facets(
+            fixture.searcher(),
+            Box::new(AllQuery),
+            Some(&wireless_filter),
+            &FacetSearchParams {
+                sort: None,
+                limit: FACET_QUERY.expected_total,
+                offset: 0,
+                has_text_query: false,
+                facet_requests: None,
+                distinct_count: None,
+            },
+        )
+        .unwrap();
+    let brands: std::collections::BTreeSet<_> = matching
+        .documents
+        .iter()
+        .filter_map(|doc| match doc.document.fields.get("brand") {
+            Some(crate::types::FieldValue::Text(brand)) => Some(brand.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(brands.len() > 1 && brands.len() < FACET_QUERY.expected_total);
+
+    // Distinct 1 counts the groups of every match without ranking any, in
+    // the faceted and the unfaceted count-only branch alike.
     let requests = facet_requests();
     for (shape, facet_requests) in [
         ("no_facets", None),
@@ -563,7 +594,11 @@ fn zero_limit_count_only_applies_distinct_contract() {
                 },
             )
             .unwrap();
-        assert_eq!(result.total, 0, "{shape}: distinct zero-limit total");
+        assert_eq!(
+            result.total,
+            brands.len(),
+            "{shape}: distinct zero-limit total"
+        );
         assert!(result.documents.is_empty(), "{shape}: documents");
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use flapjack::query::highlighter::{
     HighlightResult, HighlightValue, MatchLevel, SnippetResult, SnippetValue,
@@ -92,25 +92,26 @@ pub(super) fn restrict_snippet_array(value: SnippetValue) -> SnippetValue {
     }
 }
 
-/// Collect facet values from a FieldValue into a counts map.
+/// Collect one record's facet values from a FieldValue into a set, so the
+/// caller counts the record once per value, as the facet list does.
 /// Handles Text, Integer, Float, and Array variants for facetingAfterDistinct recomputation.
-pub(super) fn collect_facet_values(
-    fv: &flapjack::types::FieldValue,
-    counts: &mut HashMap<String, u64>,
-) {
+pub(super) fn collect_facet_values(fv: &flapjack::types::FieldValue, values: &mut HashSet<String>) {
     match fv {
         flapjack::types::FieldValue::Text(s) => {
-            *counts.entry(s.clone()).or_insert(0) += 1;
+            // The cut value, as the facet list without facetingAfterDistinct
+            // shows it.
+            let value = flapjack::index::facet_translation::cut_facet_value(s);
+            values.insert(value.to_string());
         }
         flapjack::types::FieldValue::Integer(i) => {
-            *counts.entry(i.to_string()).or_insert(0) += 1;
+            values.insert(i.to_string());
         }
         flapjack::types::FieldValue::Float(f) => {
-            *counts.entry(f.to_string()).or_insert(0) += 1;
+            values.insert(f.to_string());
         }
         flapjack::types::FieldValue::Array(arr) => {
             for item in arr {
-                collect_facet_values(item, counts);
+                collect_facet_values(item, values);
             }
         }
         _ => {}

@@ -441,11 +441,11 @@ pub(super) fn format_search_response(
         "query": req.query,
         "params": build_response_params_string(req, hits_per_page),
         "exhaustive": {
-            "nbHits": true, "typo": true,
+            "nbHits": result.exhaustive_nb_hits, "typo": true,
             "facetValues": if req.facets.is_some() { result.exhaustive_facet_values } else { true },
             "rulesMatch": result.exhaustive_rules_match
         },
-        "exhaustiveNbHits": true,
+        "exhaustiveNbHits": result.exhaustive_nb_hits,
         "exhaustiveTypo": true,
         "index": index_name,
         "renderingContent": rendering_content,

@@ -39,10 +39,10 @@ jobs:
     name: Private candidate tests
     needs: paths
     if: github.repository == 'gridl-dev/flapjack_dev'
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    runs-on: flapjack-archive-8
+    timeout-minutes: 45
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 8
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_TEST_LTO: "off"
       RUSTFLAGS: -C debuginfo=0
@@ -101,6 +101,10 @@ jobs:
         run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         if: needs.paths.outputs.rust-needed == 'true'
+        # Match the existing dependency-cache fingerprint; compiler concurrency
+        # changes capacity, not the artifacts restored by this action.
+        env:
+          CARGO_BUILD_JOBS: 2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine
@@ -117,11 +121,57 @@ jobs:
         working-directory: engine
         run: >-
           exec python3 tests/extract_candidate_binary.py --build candidate_build.json "$GITHUB_OUTPUT"
-      - name: Candidate core tests
+      - name: Stage the exact candidate core executable
         if: needs.paths.outputs.rust-needed == 'true'
-        timeout-minutes: 6
+        env:
+          CORE_EXECUTABLE: ${{ steps.candidate-build.outputs.executable }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/candidate-core"
+          cp "$CORE_EXECUTABLE" "$RUNNER_TEMP/candidate-core/core-tests"
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/candidate-core/SOURCE_SHA"
+          cd "$RUNNER_TEMP/candidate-core"
+          sha256sum core-tests SOURCE_SHA > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.paths.outputs.rust-needed == 'true'
+        with:
+          name: candidate-core-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate-core
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  core:
+    name: Candidate core tests (${{ matrix.shard }}/2)
+    needs: [paths, candidate]
+    if: github.repository == 'gridl-dev/flapjack_dev' && needs.paths.outputs.rust-needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: candidate-core-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate-core
+      - name: Verify candidate core artifact
+        run: |
+          cd "$RUNNER_TEMP/candidate-core"
+          sha256sum --check SHA256SUMS
+          test "$(cat SOURCE_SHA)" = "$GITHUB_SHA"
+          chmod +x core-tests
+      - name: Restore dashboard runtime fixture
+        run: mkdir -p engine/dashboard/dist/assets && echo '<html></html>' > engine/dashboard/dist/index.html
+      - name: Candidate core tests
+        timeout-minutes: 11
         working-directory: engine
-        run: timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"
+        env:
+          CORE_SHARD: ${{ matrix.shard }}
+        run: timeout --kill-after=60s 600s python3 tests/run_candidate_tests.py "$RUNNER_TEMP/candidate-core/core-tests" --shard "$CORE_SHARD"
 
   clippy:
     name: Clippy
@@ -313,7 +363,7 @@ jobs:
   check:
     name: Private candidate gate
     if: always() && github.repository == 'gridl-dev/flapjack_dev'
-    needs: [paths, candidate, clippy, ha-build, ha, rust-all]
+    needs: [paths, candidate, core, clippy, ha-build, ha, rust-all]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
