@@ -1,11 +1,14 @@
 //! Stub summary for engine/src/index/manager/publication/executor.rs.
-use super::digest::canonical_tenant_tree_digest;
-#[cfg(feature = "test-support")]
-use super::fault::PanicAtCheckpoint;
+use super::digest::{tenant_tree_digest, TreeDigestVersion};
 #[cfg(test)]
-use super::fault::{CheckpointFaultHook, PublicationFaultHook};
+use super::fault::CheckpointFaultHook;
+#[cfg(any(test, feature = "test-support"))]
+use super::fault::PublicationFaultHook;
+#[cfg(feature = "test-support")]
+use super::fault::{ActionAtCheckpoint, PanicAtCheckpoint};
 use super::fault::{PublicationFaultPoint, PublicationIo};
 use super::fsops::reject_symlinked_managed_path_components;
+use super::load_lock::with_live_name_held;
 use super::{
     artifact_policy_table, classify_external_relative_path, invalid_publication,
     read_strict_committed_seq, relative_path_evidence, validate_relative_path, ArtifactDisposition,
@@ -685,8 +688,36 @@ pub fn activate_publication_with_checkpoint_panic_for_test_support(
     fence_evidence: Option<PublicationFenceEvidence>,
     fault: PublicationFaultPoint,
 ) -> Result<PublicationJournal> {
-    let faults = PanicAtCheckpoint::new(fault);
-    let io = PublicationIo::with_faults(&faults);
+    activate_publication_with_hook_for_test_support(
+        inputs,
+        fence_evidence,
+        &PanicAtCheckpoint::new(fault),
+    )
+}
+
+/// Run a test's action when a lifecycle activation reaches `point` (for
+/// example, hold it between its two renames), then go on unchanged.
+#[cfg(feature = "test-support")]
+pub fn activate_publication_with_checkpoint_action_for_test_support(
+    inputs: PublicationActivationInputs<'_>,
+    fence_evidence: Option<PublicationFenceEvidence>,
+    point: PublicationFaultPoint,
+    action: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Result<PublicationJournal> {
+    activate_publication_with_hook_for_test_support(
+        inputs,
+        fence_evidence,
+        &ActionAtCheckpoint::new(point, action),
+    )
+}
+
+#[cfg(feature = "test-support")]
+fn activate_publication_with_hook_for_test_support(
+    inputs: PublicationActivationInputs<'_>,
+    fence_evidence: Option<PublicationFenceEvidence>,
+    hook: &dyn PublicationFaultHook,
+) -> Result<PublicationJournal> {
+    let io = PublicationIo::with_faults(hook);
     let stage = std::cell::Cell::new(PreStagedActivationStage::Prepare);
     activate_publication_inner(
         inputs,
@@ -767,7 +798,15 @@ fn activate_publication_inner(
         // has no prior tree to digest, back up, or restore.
         ActivationMode::CreateOnly => false,
     };
-    let evidence = prepare_digest_evidence(paths, &mut manifest, inventory, target_existed, io);
+    let digest_version = journal_digest_version();
+    let evidence = prepare_digest_evidence(
+        paths,
+        &mut manifest,
+        inventory,
+        target_existed,
+        digest_version,
+        io,
+    );
     let (prior_digest, digest) = match evidence {
         Ok(evidence) => evidence,
         Err(error) => {
@@ -792,6 +831,7 @@ fn activate_publication_inner(
     let mut journal =
         PublicationJournal::prepare(transaction_id, target, generation, digest, paths.clone());
     journal.prior_digest = prior_digest;
+    journal.digest_version = digest_version.journal_value();
     // Attach the caller-supplied fence evidence before the prepared journal is
     // persisted; `apply` preserves it through commit, rollback, and quarantine.
     journal.fence_evidence = context.fence_evidence.clone();
@@ -913,6 +953,7 @@ fn prepare_digest_evidence(
     manifest: &mut PublicationArtifactManifest,
     inventory: &TantivyManagedInventory,
     target_existed: bool,
+    version: TreeDigestVersion,
     io: &PublicationIo<'_>,
 ) -> Result<(Option<ContentDigest>, ContentDigest)> {
     validate_manifest_entries(&manifest.entries)?;
@@ -923,13 +964,41 @@ fn prepare_digest_evidence(
     // stale answer to the same question.
     let prior_digest = if target_existed {
         io.before_digest(&paths.target)?;
-        Some(canonical_tenant_tree_digest(&paths.target, inventory)?)
+        Some(tenant_tree_digest(&paths.target, inventory, version)?)
     } else {
         None
     };
     io.before_digest(&paths.staging)?;
-    let digest = canonical_tenant_tree_digest(&paths.staging, inventory)?;
+    let digest = tenant_tree_digest(&paths.staging, inventory, version)?;
     Ok((prior_digest, digest))
+}
+
+#[cfg(test)]
+thread_local! {
+    static JOURNAL_DIGEST_VERSION_FOR_TEST: std::cell::Cell<Option<TreeDigestVersion>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: journals written on this thread while the guard lives use
+/// `version` instead of [`TreeDigestVersion::WRITTEN`].
+#[cfg(test)]
+pub(super) fn write_journals_with_digest_version_for_test(version: TreeDigestVersion) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JOURNAL_DIGEST_VERSION_FOR_TEST.with(|cell| cell.set(None));
+        }
+    }
+    JOURNAL_DIGEST_VERSION_FOR_TEST.with(|cell| cell.set(Some(version)));
+    Restore
+}
+
+fn journal_digest_version() -> TreeDigestVersion {
+    #[cfg(test)]
+    if let Some(version) = JOURNAL_DIGEST_VERSION_FOR_TEST.with(std::cell::Cell::get) {
+        return version;
+    }
+    TreeDigestVersion::WRITTEN
 }
 
 fn validate_caller_fence_evidence(evidence: Option<&PublicationFenceEvidence>) -> Result<()> {
@@ -1032,8 +1101,19 @@ fn cleanup_journaled_retry_drift(
     io: &PublicationIo<'_>,
 ) -> Result<()> {
     let journal = PublicationJournal::from_recovery_json(&fs::read_to_string(&paths.journal)?)?;
-    let mut remove_staging = journaled_staging_is_retry_drift(paths, &journal, inventory);
-    if journaled_tree_is_retry_drift(&paths.backup, journal.prior_digest.as_ref(), inventory) {
+    // A digest version this binary does not know (written by a newer binary)
+    // proves nothing either way: keep backup, staging and sidecars, and leave
+    // the decision to repair, which quarantines without removing anything.
+    let Some(version) = journal.tree_digest_version() else {
+        return Ok(());
+    };
+    let mut remove_staging = journaled_staging_is_retry_drift(paths, &journal, version, inventory);
+    if journaled_tree_is_retry_drift(
+        &paths.backup,
+        journal.prior_digest.as_ref(),
+        version,
+        inventory,
+    ) {
         io.remove_if_exists(&paths.backup)?;
     }
     if cleanup_journaled_sidecar_retry_drift(&journal.artifact_manifest, manifest, io)? {
@@ -1048,17 +1128,19 @@ fn cleanup_journaled_retry_drift(
 fn journaled_staging_is_retry_drift(
     paths: &PublicationPaths,
     journal: &PublicationJournal,
+    version: TreeDigestVersion,
     inventory: &TantivyManagedInventory,
 ) -> bool {
     if !paths.staging.exists() {
         return false;
     }
-    journaled_tree_is_retry_drift(&paths.staging, Some(&journal.digest), inventory)
+    journaled_tree_is_retry_drift(&paths.staging, Some(&journal.digest), version, inventory)
 }
 
 fn journaled_tree_is_retry_drift(
     path: &Path,
     expected_digest: Option<&ContentDigest>,
+    version: TreeDigestVersion,
     inventory: &TantivyManagedInventory,
 ) -> bool {
     if !path.exists() {
@@ -1067,7 +1149,7 @@ fn journaled_tree_is_retry_drift(
     let Some(expected_digest) = expected_digest else {
         return true;
     };
-    canonical_tenant_tree_digest(path, inventory)
+    tenant_tree_digest(path, inventory, version)
         .map(|observed_digest| &observed_digest != expected_digest)
         .unwrap_or(true)
 }
@@ -1149,13 +1231,15 @@ fn promote_staging(
     activation_stage: &std::cell::Cell<PreStagedActivationStage>,
 ) -> Result<()> {
     capture_journaled_sidecars(paths, manifest, io)?;
-    if target_existed {
-        activation_stage.set(PreStagedActivationStage::BackupTarget);
-        io.rename(&paths.target, &paths.backup)?;
-        io.checkpoint(PublicationFaultPoint::AfterTargetBackup)?;
-    }
-    activation_stage.set(PreStagedActivationStage::PromoteStaging);
-    io.rename(&paths.staging, &paths.target)?;
+    with_live_name_held(&paths.target, || {
+        if target_existed {
+            activation_stage.set(PreStagedActivationStage::BackupTarget);
+            io.rename(&paths.target, &paths.backup)?;
+            io.checkpoint(PublicationFaultPoint::AfterTargetBackup)?;
+        }
+        activation_stage.set(PreStagedActivationStage::PromoteStaging);
+        io.rename(&paths.staging, &paths.target)
+    })?;
     promote_journaled_sidecars(manifest, io)?;
     io.checkpoint(PublicationFaultPoint::AfterStagingPromote)?;
     Ok(())
@@ -1171,8 +1255,11 @@ fn rollback_activation(
     let staging_was_promoted = !paths.staging.exists();
     io.remove_if_exists(&paths.staging)?;
     if target_existed && paths.backup.exists() {
-        io.remove_if_exists(&paths.target)?;
-        io.rename(&paths.backup, &paths.target)?;
+        // The promoted tree goes and the backup returns with no reader between.
+        with_live_name_held(&paths.target, || {
+            io.remove_if_exists(&paths.target)?;
+            io.rename(&paths.backup, &paths.target)
+        })?;
     } else if !target_existed {
         // A missing staging tree proves this activation completed the atomic
         // staging-to-target rename. If staging is still present, a separately

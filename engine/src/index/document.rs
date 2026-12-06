@@ -3,6 +3,7 @@ use crate::error::{FlapjackError, Result};
 use crate::index::facet_translation::{extract_facet_paths, is_hierarchical_facet};
 use crate::index::schema::Schema;
 use crate::index::settings::IndexSettings;
+use crate::index::tag_terms;
 #[cfg(feature = "decompound")]
 use crate::query::decompound::decompound_for_lang;
 use crate::text_normalization::{is_camel_case_attr_path, split_camel_case_words};
@@ -11,6 +12,40 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use tantivy::schema::{Field, OwnedValue};
 use tantivy::TantivyDocument;
+
+/// Object IDs whose conversion panics, armed by tests.
+#[cfg(any(test, feature = "fault-injection"))]
+static PANIC_ON_CONVERSION: once_cell::sync::Lazy<dashmap::DashSet<String>> =
+    once_cell::sync::Lazy::new(dashmap::DashSet::new);
+
+/// Disarms a conversion panic when dropped.
+#[cfg(any(test, feature = "fault-injection"))]
+pub struct ConversionPanicGuard {
+    object_id: String,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl Drop for ConversionPanicGuard {
+    fn drop(&mut self) {
+        PANIC_ON_CONVERSION.remove(&self.object_id);
+    }
+}
+
+/// Make every conversion of the record `object_id` panic until the guard drops.
+///
+/// The arming is process-wide (every index, every node in the process), so a
+/// test must use an objectID no other test uses. It stands in for a record
+/// that cannot be converted, so tests do not depend on one specific bug.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn panic_on_conversion_for_test(object_id: &str) -> ConversionPanicGuard {
+    assert!(
+        PANIC_ON_CONVERSION.insert(object_id.to_string()),
+        "a conversion panic is already armed for record {object_id}"
+    );
+    ConversionPanicGuard {
+        object_id: object_id.to_string(),
+    }
+}
 
 /// Convert raw JSON into a `TantivyDocument` using explicit field handles.
 ///
@@ -64,6 +99,7 @@ pub fn json_to_tantivy_doc(
     tantivy_doc.add_object(json_search_field, json_to_btree(&search_json)?);
     tantivy_doc.add_object(json_filter_field, json_to_btree(&filter_json)?);
     tantivy_doc.add_object(json_exact_field, json_to_btree(&search_json)?);
+    add_tag_object(&mut tantivy_doc, json_exact_field, &search_json, true);
 
     for (field_name, value) in &json_fields {
         let paths = if is_hierarchical_facet(value) {
@@ -216,12 +252,59 @@ impl DocumentConverter {
     ///
     /// # Errors
     ///
-    /// Returns an error if JSON-to-BTreeMap conversion fails.
+    /// Returns an error if JSON-to-BTreeMap conversion fails, and
+    /// `FlapjackError::InvalidDocument` naming the record if conversion panics.
     pub fn to_tantivy(
         &self,
         doc: &Document,
         settings: Option<&IndexSettings>,
     ) -> Result<TantivyDocument> {
+        // Every caller runs on an index's single write thread: live writes,
+        // replay at load, HA numbering and apply, facet rebuild. A panic on one
+        // customer record must reject that record, not end the thread. The
+        // conversion only reads its inputs and builds a fresh document, so
+        // nothing is left half-changed after the unwind.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.convert_to_tantivy(doc, settings, true)
+        }))
+        .unwrap_or_else(|payload| {
+            let reason = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("non-text panic payload");
+            tracing::error!(
+                object_id = %doc.id,
+                reason,
+                "record rejected: its conversion for indexing panicked"
+            );
+            Err(FlapjackError::InvalidDocument(format!(
+                "Record {} could not be indexed",
+                doc.id
+            )))
+        })
+    }
+
+    /// The document as an engine without the stamp and markers wrote it.
+    #[cfg(test)]
+    pub(crate) fn to_tantivy_unstamped(
+        &self,
+        doc: &Document,
+        settings: Option<&IndexSettings>,
+    ) -> Result<TantivyDocument> {
+        self.convert_to_tantivy(doc, settings, false)
+    }
+
+    fn convert_to_tantivy(
+        &self,
+        doc: &Document,
+        settings: Option<&IndexSettings>,
+        tags: bool,
+    ) -> Result<TantivyDocument> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if PANIC_ON_CONVERSION.contains(&doc.id) {
+            panic!("injected conversion panic for record {}", doc.id);
+        }
         let mut tantivy_doc = TantivyDocument::new();
 
         tantivy_doc.add_text(self.id_field, &doc.id);
@@ -229,6 +312,13 @@ impl DocumentConverter {
         let mut json_fields = fields_to_json(&doc.fields);
 
         if let Value::Object(ref mut map) = json_fields {
+            // A write never has a top-level `objectID` field (`Document::from_json`
+            // strips it), but a stored record read back by `from_tantivy` carries
+            // the injected copy. Rewrites (facet rebuild, HA recovery, partial
+            // updates, replica population) index such records again, so drop it
+            // here: the id must never become searchable text or a facet. The
+            // filter copy is re-injected from `doc.id` below.
+            map.remove("objectID");
             if let Some(geoloc) = map.remove("_geoloc") {
                 if let Some((lat, lng)) = extract_geoloc(&geoloc) {
                     if let Some(f) = self.geo_lat_field {
@@ -265,28 +355,26 @@ impl DocumentConverter {
         tantivy_doc.add_object(self.json_search_field, json_to_btree(&search_json)?);
         tantivy_doc.add_object(self.json_filter_field, json_to_btree(&filter_json)?);
         tantivy_doc.add_object(self.json_exact_field, json_to_btree(&search_json)?);
+        if tags {
+            let scan = settings.is_none_or(|settings| !changes_word_splitting(settings));
+            add_tag_object(&mut tantivy_doc, self.json_exact_field, &search_json, scan);
+        }
 
-        let facet_fields: std::collections::HashSet<String> =
-            settings.map(|s| s.facet_set()).unwrap_or_default();
+        let facet_fields: std::collections::HashSet<String> = settings
+            .map(|s| s.stored_facet_attributes())
+            .unwrap_or_default();
 
         for (field_name, value) in json_fields.as_object().unwrap() {
-            let dominated = facet_fields.contains(field_name)
-                || facet_fields
-                    .iter()
-                    .any(|f| f.starts_with(&format!("{}.", field_name)));
-            if !dominated {
+            if !facet_fields.contains(field_name) {
                 continue;
             }
 
             let paths = if is_hierarchical_facet(value) {
                 extract_facet_paths(field_name, value)?
             } else if let Value::String(s) = value {
-                let truncated = if s.len() > 1000 {
-                    &s[..1000]
-                } else {
-                    s.as_str()
-                };
-                vec![format!("/{}/{}", field_name, truncated)]
+                vec![crate::index::facet_translation::facet_value_path(
+                    field_name, s,
+                )]
             } else if let Value::Number(n) = value {
                 vec![format!("/{}/{}", field_name, n)]
             } else if let Value::Bool(b) = value {
@@ -294,14 +382,9 @@ impl DocumentConverter {
             } else if let Value::Array(arr) = value {
                 arr.iter()
                     .filter_map(|item| match item {
-                        Value::String(s) => {
-                            let truncated = if s.len() > 1000 {
-                                &s[..1000]
-                            } else {
-                                s.as_str()
-                            };
-                            Some(format!("/{}/{}", field_name, truncated))
-                        }
+                        Value::String(s) => Some(
+                            crate::index::facet_translation::facet_value_path(field_name, s),
+                        ),
                         Value::Number(n) => Some(format!("/{}/{}", field_name, n)),
                         Value::Bool(b) => Some(format!("/{}/{}", field_name, b)),
                         _ => None,
@@ -321,7 +404,7 @@ impl DocumentConverter {
 
     /// Reconstruct an internal `Document` from a `TantivyDocument`.
     ///
-    /// Reads the document ID from the `_id` field and rebuilds the field map from the `_json_filter` object. The `_ignored_doc_id` parameter is unused.
+    /// Reads the document ID from the `_id` field and rebuilds the field map from the `_json_filter` object, including the `objectID` that `to_tantivy` injects there (ranking, optional filters and distinct read it by name). The `_ignored_doc_id` parameter is unused.
     ///
     /// # Errors
     ///
@@ -354,6 +437,169 @@ impl DocumentConverter {
         let fields = owned_value_to_fields(&owned)?;
 
         Ok(Document { id: doc_id, fields })
+    }
+}
+
+/// Adds the stamp and the one-word markers to `_json_exact` as one object of
+/// their own (see `tag_terms`). `search_json` is the text exactly as the
+/// search fields index it, after camelCase and decompound changes.
+/// `scan`: rule out leaves of two or more words with
+/// `CjkAwareTokenizer::has_two_tokens` before tokenizing them.
+fn add_tag_object(
+    doc: &mut TantivyDocument,
+    json_exact_field: Field,
+    search_json: &Value,
+    scan: bool,
+) {
+    let mut leaves = BTreeMap::new();
+    collect_one_word_leaves(search_json, &mut Vec::new(), &mut leaves, scan);
+    let mut alone = OwnedLeafTree::default();
+    for (path, count) in leaves {
+        if let LeafWords::One(token) = count {
+            alone.insert(path, OwnedValue::I64(tag_terms::marker_hash(&token)));
+        }
+    }
+    let mut tags = BTreeMap::new();
+    tags.insert(
+        tag_terms::STAMP_KEY.to_string(),
+        OwnedValue::I64(tag_terms::TAG_FORMAT),
+    );
+    if !alone.is_empty() {
+        tags.insert(tag_terms::ALONE_KEY.to_string(), alone.into_owned());
+    }
+    doc.add_object(json_exact_field, tags);
+}
+
+/// Words of one leaf path, counted across every value at that path (array
+/// elements share their path, as in the index); counting stops at two.
+#[derive(Debug)]
+enum LeafWords {
+    None,
+    One(String),
+    Many,
+}
+
+thread_local! {
+    /// The index's default `simple` chain (`Index::register_tokenizers`). Any
+    /// other tokenisation keeps today's path (R6, R18), so it is never read.
+    static SIMPLE: std::cell::RefCell<tantivy::tokenizer::TextAnalyzer> = std::cell::RefCell::new(
+        tantivy::tokenizer::TextAnalyzer::builder(crate::tokenizer::CjkAwareTokenizer::new())
+            .filter(tantivy::tokenizer::LowerCaser)
+            .build(),
+    );
+}
+
+/// Settings that change how the index splits or normalizes text. With any of
+/// them the marker leaves are found by the tokenizer alone, as before the scan.
+fn changes_word_splitting(settings: &IndexSettings) -> bool {
+    !settings.separators_to_index.is_empty()
+        || !settings.keep_diacritics_on_characters.is_empty()
+        || settings
+            .custom_normalization
+            .as_ref()
+            .is_some_and(|rules| !rules.is_empty())
+        || !settings.camel_case_attributes.is_empty()
+        || settings
+            .decompounded_attributes
+            .as_ref()
+            .is_some_and(|attributes| !attributes.is_empty())
+        || !crate::index::Index::needs_cjk_tokenizer(&settings.index_languages)
+}
+
+fn collect_one_word_leaves(
+    value: &Value,
+    path: &mut Vec<String>,
+    leaves: &mut BTreeMap<Vec<String>, LeafWords>,
+    scan: bool,
+) {
+    match value {
+        Value::String(text) if !path.is_empty() => {
+            // The path is cloned once, when its leaf is first seen.
+            if !leaves.contains_key(path.as_slice()) {
+                leaves.insert(path.clone(), LeafWords::None);
+            }
+            let words = leaves
+                .get_mut(path.as_slice())
+                .expect("the leaf was just inserted");
+            if matches!(words, LeafWords::Many) {
+                return;
+            }
+            // `token_stream` builds every token of the text up front, so a
+            // long text costs its whole tokenization even though one word
+            // decides; the scan stops at the second word.
+            if scan && crate::tokenizer::CjkAwareTokenizer::new().has_two_tokens(text) {
+                *words = LeafWords::Many;
+                return;
+            }
+            SIMPLE.with(|simple| {
+                let mut simple = simple.borrow_mut();
+                let mut stream = simple.token_stream(text);
+                while stream.advance() {
+                    let token = stream.token().text.clone();
+                    *words = match std::mem::replace(words, LeafWords::Many) {
+                        LeafWords::None => LeafWords::One(token),
+                        _ => LeafWords::Many,
+                    };
+                    if matches!(words, LeafWords::Many) {
+                        break;
+                    }
+                }
+            });
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_one_word_leaves(item, path, leaves, scan);
+            }
+        }
+        Value::Object(map) => {
+            for (key, child) in map {
+                path.push(key.clone());
+                collect_one_word_leaves(child, path, leaves, scan);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Nested objects mirroring leaf paths. A path that is both a leaf and a
+/// parent (a mixed array) keeps both: an array of the value and the object,
+/// which the JSON field flattens onto the same paths.
+#[derive(Default)]
+struct OwnedLeafTree {
+    value: Option<OwnedValue>,
+    children: BTreeMap<String, OwnedLeafTree>,
+}
+
+impl OwnedLeafTree {
+    fn is_empty(&self) -> bool {
+        self.value.is_none() && self.children.is_empty()
+    }
+
+    /// Takes the path's names: they move into the tree, uncopied.
+    fn insert(&mut self, path: Vec<String>, value: OwnedValue) {
+        let mut node = self;
+        for name in path {
+            node = node.children.entry(name).or_default();
+        }
+        node.value = Some(value);
+    }
+
+    fn into_owned(self) -> OwnedValue {
+        let object = (!self.children.is_empty()).then(|| {
+            OwnedValue::Object(
+                self.children
+                    .into_iter()
+                    .map(|(key, child)| (key, child.into_owned()))
+                    .collect(),
+            )
+        });
+        match (self.value, object) {
+            (Some(value), Some(object)) => OwnedValue::Array(vec![value, object]),
+            (Some(value), None) => value,
+            (None, Some(object)) => object,
+            (None, None) => OwnedValue::Null,
+        }
     }
 }
 
@@ -664,6 +910,10 @@ fn split_by_type(value: &Value) -> (Value, Value) {
 }
 
 #[cfg(test)]
+#[path = "document_tag_tests.rs"]
+mod tag_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -697,6 +947,70 @@ mod tests {
             decoded.to_json(),
             value,
             "stored decoding must preserve nulls"
+        );
+    }
+
+    /// Every indexed field value of a Tantivy document, as sorted (field, value) pairs.
+    fn indexed_values(
+        doc: &TantivyDocument,
+        schema: &tantivy::schema::Schema,
+    ) -> Vec<(String, String)> {
+        let mut values: Vec<(String, String)> = doc
+            .field_values()
+            .map(|(field, value)| {
+                let owned: OwnedValue = value.into();
+                (
+                    schema.get_field_name(field).to_string(),
+                    format!("{owned:?}"),
+                )
+            })
+            .collect();
+        values.sort();
+        values
+    }
+
+    /// Rewrites (facet rebuild, HA recovery, partial-update merges) read a
+    /// stored record back and index it again. The second indexing must equal
+    /// the first: in particular `objectID`, which a normal write keeps out of
+    /// the text and facet fields, must not come back as searchable text or a
+    /// facet even though the read-back record carries it.
+    #[test]
+    fn stored_record_read_back_indexes_exactly_like_the_original_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let index = crate::index::Index::create_in_dir(dir.path()).unwrap();
+        let tantivy_schema = index.inner().schema();
+        let converter = index.converter();
+        let settings = IndexSettings {
+            attributes_for_faceting: vec!["brand".into(), "objectID".into()],
+            ..Default::default()
+        };
+        let original = Document::from_json(
+            &json!({"objectID":"zebra123","name":"plain","brand":"acme","n":3}),
+        )
+        .unwrap();
+        let written = converter.to_tantivy(&original, Some(&settings)).unwrap();
+
+        let mut writer = index.writer().unwrap();
+        writer.add_document(written.clone()).unwrap();
+        writer.commit().unwrap();
+        index.reload().unwrap().build();
+        let searcher = index.reader().searcher();
+        let stored: TantivyDocument = searcher.doc(tantivy::DocAddress::new(0, 0)).unwrap();
+
+        let read_back = converter
+            .from_tantivy(stored, &tantivy_schema, String::new())
+            .unwrap();
+        // Readers that address the id by name (optional filters, custom
+        // ranking, distinct) see the injected copy.
+        assert_eq!(
+            read_back.fields.get("objectID"),
+            Some(&FieldValue::Text("zebra123".into()))
+        );
+        let rewritten = converter.to_tantivy(&read_back, Some(&settings)).unwrap();
+        assert_eq!(
+            indexed_values(&rewritten, &tantivy_schema),
+            indexed_values(&written, &tantivy_schema),
+            "a record indexed again from storage must index the same text and facet paths"
         );
     }
 

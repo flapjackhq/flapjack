@@ -135,6 +135,68 @@ async fn release_inventory_does_not_hide_physical_artifacts_under_virtual_name()
         .contains("virtual"));
 }
 
+/// A folder abandoned before its index existed (empty, or Tantivy dot files
+/// only) is not counted and does not make `/internal/storage` fail.
+#[tokio::test]
+async fn storage_all_skips_a_folder_abandoned_before_its_index_existed() {
+    for residue in [&[][..], &[".tmpA1b2C3", ".tantivy-meta.lock"][..]] {
+        let tmp = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        state.manager.create_tenant("alpha").unwrap();
+        let abandoned = tmp.path().join("zeta");
+        std::fs::create_dir(&abandoned).unwrap();
+        for name in residue {
+            std::fs::write(abandoned.join(name), b"").unwrap();
+        }
+        let response = match storage_all(State(Arc::clone(&state))).await {
+            Ok(body) => body.into_response(),
+            Err(error) => error.into_response(),
+        };
+        assert_eq!(response.status(), StatusCode::OK, "residue {residue:?}");
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = body["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tenant| tenant["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["alpha"], "residue {residue:?}");
+        assert!(!abandoned.join("meta.json").exists());
+    }
+}
+
+/// The release inventory skips an abandoned folder but still refuses damage:
+/// a `meta.json` that does not parse, or real files with no `meta.json`.
+#[tokio::test]
+async fn release_inventory_skips_abandoned_folders_and_refuses_damage() {
+    let temp = TempDir::new().unwrap();
+    let manager = IndexManager::new(temp.path());
+    manager.create_tenant("alpha").unwrap();
+    std::fs::create_dir(temp.path().join("abandoned")).unwrap();
+    prepare_release_inventory(&manager).expect("an abandoned folder is skipped");
+    assert_eq!(
+        serde_json::to_value(canonical_release_inventory(&manager).unwrap()).unwrap(),
+        serde_json::json!([{"indexId": "alpha", "documentCount": 0}])
+    );
+    for (name, file) in [("corrupt", "meta.json"), ("partial", "records.bin")] {
+        let damaged = temp.path().join(name);
+        std::fs::create_dir(&damaged).unwrap();
+        std::fs::write(damaged.join(file), b"invalid").unwrap();
+        assert!(
+            prepare_release_inventory(&manager)
+                .unwrap_err()
+                .contains(name),
+            "{name} must be refused"
+        );
+        std::fs::remove_dir_all(&damaged).unwrap();
+    }
+}
+
 fn release_inventory_replica_fixture(root: &Path) -> Arc<IndexManager> {
     let manager = IndexManager::new(root);
     manager.create_tenant("primary").unwrap();
@@ -2491,7 +2553,7 @@ async fn replication_ack_settings_faceting_rebuild_preserves_legacy_large_docume
     let mut writer = index.writer().unwrap();
     writer.add_document(tantivy_document).unwrap();
     writer.commit().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     drop(writer);
     let settings = IndexSettings {
         attributes_for_faceting: vec!["category".to_string()],

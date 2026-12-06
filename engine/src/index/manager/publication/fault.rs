@@ -198,6 +198,33 @@ impl PublicationFaultHook for PanicAtCheckpoint {
     }
 }
 
+/// Run a test's action when a publication reaches one checkpoint.
+#[cfg(feature = "test-support")]
+pub(crate) struct ActionAtCheckpoint {
+    point: PublicationFaultPoint,
+    action: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(feature = "test-support")]
+impl ActionAtCheckpoint {
+    pub(crate) fn new(
+        point: PublicationFaultPoint,
+        action: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self { point, action }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl PublicationFaultHook for ActionAtCheckpoint {
+    fn before_operation(&self, operation: &PublicationOperation) -> Result<()> {
+        if matches!(operation, PublicationOperation::Checkpoint(actual) if *actual == self.point) {
+            (self.action)();
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(super) struct CheckpointFaultHook {
     fault: PublicationFaultPoint,
@@ -235,6 +262,46 @@ impl PublicationFaultHook for CheckpointFaultHook {
             Ok(())
         }
     }
+}
+
+/// A hook that a test registers for one data root, so the manager's own
+/// lifecycle activations and runtime repairs run under it unchanged.
+#[cfg(test)]
+pub(crate) type SharedPublicationFaultHook = std::sync::Arc<dyn PublicationFaultHook + Send + Sync>;
+
+#[cfg(test)]
+static BASE_HOOKS: std::sync::Mutex<Vec<(PathBuf, SharedPublicationFaultHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct BaseHookGuard(PathBuf);
+
+#[cfg(test)]
+impl Drop for BaseHookGuard {
+    fn drop(&mut self) {
+        let mut hooks = BASE_HOOKS.lock().unwrap_or_else(|error| error.into_inner());
+        hooks.retain(|(base, _)| base != &self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_publication_hook_for_test(
+    base: &Path,
+    hook: SharedPublicationFaultHook,
+) -> BaseHookGuard {
+    let mut hooks = BASE_HOOKS.lock().unwrap();
+    hooks.retain(|(registered, _)| registered != base);
+    hooks.push((base.to_path_buf(), hook));
+    BaseHookGuard(base.to_path_buf())
+}
+
+#[cfg(test)]
+pub(crate) fn publication_hook_for_test(base: &Path) -> Option<SharedPublicationFaultHook> {
+    let hooks = BASE_HOOKS.lock().unwrap_or_else(|error| error.into_inner());
+    hooks
+        .iter()
+        .find(|(registered, _)| registered == base)
+        .map(|(_, hook)| std::sync::Arc::clone(hook))
 }
 
 #[cfg(test)]

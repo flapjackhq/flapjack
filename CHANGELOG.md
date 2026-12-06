@@ -8,6 +8,25 @@ and this project follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 
+## [1.0.32] - 2026-12-06
+
+### Fixed
+- Keep idle settled indexes writable, retain failed-import write ownership, and preserve index contents across publication and source-retirement boundaries.
+- Keep object IDs out of searchable text after partial updates, accept dotted and dashed filter values, and preserve multi-byte facet values and facet modifiers.
+- Admit read-only POST operations during elevated memory pressure while preserving write refusals.
+- Serialize clear operations with writer admission and keep compaction from racing active merges.
+- Preserve committed vectors when restart recovery replays unsaved vector writes.
+- Count and page distinct groups across the full match set rather than a ranked record window.
+- Remove persisted vector state before committing a clear so restart cannot recover vectors for cleared records.
+
+### Changed
+- Use posting-list tags for eligible one-word text searches, read static ranks from fast columns, and bound rank-build waiting.
+- Bound task retention per index instead of walking other indexes on each write.
+- HA logging and the optional pipeline remain off by default. This release preparation activates neither.
+
+### Known limitations
+- A failed or interrupted clear can leave surviving records without vectors until the clear is retried or the records are saved again.
+
 ## [1.0.31] - 2026-12-05
 
 ### Fixed

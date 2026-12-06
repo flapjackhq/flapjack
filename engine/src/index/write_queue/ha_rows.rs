@@ -250,6 +250,8 @@ pub(crate) fn apply_rows(
             }
         }
     }
+    let _timing = super::timing::NativePublicationTimer(Instant::now());
+    let mut reload_timing = super::timing::ReloadTimer(None);
     ha_publication::publish(context.manager, context.tenant, context.ha_context, || {
         finalization::commit_writer_with_panic_guard(
             context.writer,
@@ -276,7 +278,8 @@ pub(crate) fn apply_rows(
             )?;
         }
         publish_watermark()?;
-        context.index.reader().reload()?;
+        reload_timing.0 = Some(Instant::now());
+        let unbuilt = context.index.reload()?;
         #[cfg(feature = "vector-search")]
         if !unchanged_vectors {
             match vectors {
@@ -295,8 +298,13 @@ pub(crate) fn apply_rows(
         }
         context.index.invalidate_searchable_paths_cache();
         context.manager.invalidate_facet_cache(context.tenant);
-        Ok(())
-    })
+        Ok(unbuilt)
+    })?
+    // Searches take the HA record snapshot lock `publish` holds: build the
+    // applied rows' own segment after it, as an ordinary commit does; larger
+    // unbuilt segments go to a background build.
+    .build_own(u32::try_from(rows.len()).unwrap_or(u32::MAX));
+    Ok(())
 }
 
 #[cfg(test)]

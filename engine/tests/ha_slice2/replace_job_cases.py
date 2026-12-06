@@ -550,3 +550,86 @@ class ReplaceJobCases:
             missing = sorted(r['objectID'] for r in records if r['objectID'] not in contents)
             self.assertEqual(missing, [], f'round {round}')
             self.assertEqual(contents, expected, f'round {round}')
+
+    def test_ha_replace_then_retire_repeats_same_identity_after_restart(self):
+        """The engine half of move: replace, then replay the source retirement."""
+        gate = self.root / 'replace-then-retire'
+        writer, _, expected = self.job_writer(source_records=300, extra_env={
+            'FLAPJACK_HA_TEST_RETIRE_GATE': str(gate),
+            'FLAPJACK_HA_TEST_RETIRE_TENANT': 'second',
+            'FLAPJACK_HA_TEST_RETIRE_PHASE': 'after_mark',
+        })
+        identity = job_id('replace-then-retire-restart')
+        code, body = self.job_start(writer, identity)
+        self.assertEqual(code, 200, body)
+        final = self.wait_job(writer, identity)
+        self.assertEqual(final['phase'], 'committed', final)
+        self.assertEqual(self.index_contents(writer, 'docs'), expected)
+        retirement = {'tenant_id': 'second', 'identity': self.identities['second'],
+                      'retire': True}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            retiring = pool.submit(request, writer.base + '/internal/ha/indexes',
+                                   'DELETE', retirement)
+            try:
+                reached = gate.with_suffix('.reached')
+                deadline = time.monotonic() + 60
+                while not reached.exists() or reached.read_text() != 'after_mark':
+                    self.assertLess(time.monotonic(), deadline,
+                                    'retirement did not finish writing its after_mark checkpoint')
+                    time.sleep(.01)
+                self.assertEqual(reached.read_text(), 'after_mark')
+                registry = json.loads((self.root / 'data/.ha-indexes.json').read_text())
+                self.assertIn(['second', self.identities['second']],
+                              registry['retired_identities'])
+                self.assertTrue((self.root / 'data/second').is_dir(),
+                                'kill must precede the local source removal')
+                writer.process.kill()
+                writer.process.wait()
+            finally:
+                gate.with_suffix('.release').write_text('continue')
+            try:
+                response = retiring.result(timeout=5)
+                self.assertEqual(response[0], 503, response[1])
+            except OSError:
+                pass
+        restarted = self.engine(promote=False)
+        # The caller repeats the SAME retirement identity after an uncertain
+        # answer. Startup holds the marked identity; it never reopens its writer.
+        code, raw, _ = request(restarted.base + '/1/indexes/second/stale', 'PUT',
+                               {'objectID': 'stale', 'gen': 'must-refuse'})
+        if code == 200:
+            self.stop_for_safety('200 from a stale writer', {'phase': 'retirement restart',
+                                                          'response': raw.decode()})
+        self.assertEqual(code, 503, raw)
+        code, raw, _ = request(restarted.base + '/internal/ha/indexes', 'DELETE', retirement)
+        self.assertIn(code, (200, 503), raw)
+        if code == 200:
+            self.assertFalse((self.root / 'data/second').exists(),
+                             '200 must mean local retirement is complete')
+        deadline = time.monotonic() + 20
+        while ((self.root / 'data/second').exists() or
+               request(restarted.base + '/internal/ha/status?tenant_id=second')[0] != 404):
+            self.assertLess(time.monotonic(), deadline, 'replayed source retirement did not finish')
+            time.sleep(.01)
+        self.assertEqual(request(restarted.base + '/internal/ha/status?tenant_id=second')[0], 404)
+        self.assertEqual(request(restarted.base + '/1/indexes/second/new-0')[0], 404)
+        retired = self.root / 'data/.retired_indexes'
+        deadline = time.monotonic() + 20
+        while retired.exists() and any(retired.iterdir()):
+            self.assertLess(time.monotonic(), deadline, 'retired source files were not erased')
+            time.sleep(.01)
+        actual = self.index_contents(restarted, 'docs')
+        missing = [key for key, record in expected.items() if actual.get(key) != record]
+        if missing:
+            self.stop_for_safety('acknowledged write lost', {'phase': 'replace-then-retire replay',
+                                'missing_or_changed': sorted(missing)})
+        self.assertEqual(actual, expected)
+        self.assertEqual(len(self.job_commit_rows(identity)), 1)
+        code, raw, _ = request(restarted.base + '/1/indexes/docs/operation', 'POST',
+                               {'operation': 'move', 'destination': 'second'})
+        self.assertEqual(code, 409, raw)
+        self.measurements['replace_then_retire_replay'] = {
+            'destination_records': len(expected), 'same_retirement_identity': True,
+            'source_absent': True, 'retired_folders_drained': True,
+            'go_move_intent_replayed_by_engine': False,
+        }

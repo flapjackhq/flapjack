@@ -2,15 +2,46 @@
 use flapjack::validate_index_name;
 use std::path::Path;
 
-pub(crate) fn visible_tenant_dir_name(entry: &std::fs::DirEntry) -> Option<String> {
-    try_visible_tenant_dir_name(entry).ok().flatten()
+/// Visible tenant folders that hold, or should hold, an index: those
+/// [`visible_tenant_dir_names`] lists, less any folder a creator abandoned
+/// before its index existed (`IndexManager::index_folder_is_abandoned`, the
+/// rule a create heals by). Walkers that require every folder to load or be
+/// counted (readiness, release inventory, storage) use this; nothing would
+/// otherwise ever clear such a folder for them. The first skip of each
+/// folder in a process logs one warning naming it.
+pub(crate) fn durable_tenant_dir_names(
+    manager: &flapjack::IndexManager,
+) -> Result<Vec<String>, std::io::Error> {
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    let mut names = visible_tenant_dir_names(&manager.base_path)?;
+    names.retain(|name| {
+        // A folder that cannot be read is not shown to be abandoned: keep it,
+        // so its load failure is reported.
+        if !manager.index_folder_is_abandoned(name).unwrap_or(false) {
+            return true;
+        }
+        let path = manager.base_path.join(name);
+        let mut warned = WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if warned.insert(path.clone()) {
+            tracing::warn!(
+                folder = %path.display(),
+                "skipping an index folder abandoned before its index existed (empty, or Tantivy dot files only); the next create of this name builds the index there"
+            );
+        }
+        false
+    });
+    Ok(names)
 }
 
-/// Fallible form used when the directory list is authoritative.
+/// Name of one directory entry if it is a visible index folder.
 ///
-/// A file-type lookup failure must invalidate that inventory rather than make
-/// one tenant look deleted. The permissive single-entry helper above remains
-/// available to callers that intentionally treat an unreadable entry as hidden.
+/// A file-type lookup failure must invalidate the whole inventory rather than
+/// make one tenant look deleted, so this is fallible.
 fn try_visible_tenant_dir_name(
     entry: &std::fs::DirEntry,
 ) -> Result<Option<String>, std::io::Error> {
@@ -102,18 +133,11 @@ pub(crate) fn valid_index_tenant_dir_names(
         .collect())
 }
 
-pub(crate) fn has_visible_tenant_dirs(data_path: &Path) -> Result<bool, std::io::Error> {
-    Ok(data_path
-        .read_dir()?
-        .filter_map(|entry| entry.ok())
-        .any(|entry| visible_tenant_dir_name(&entry).is_some()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_visible_tenant_dir_names, has_visible_tenant_dirs, valid_index_tenant_dir_names,
-        visible_tenant_dir_name, visible_tenant_dir_names,
+        collect_visible_tenant_dir_names, try_visible_tenant_dir_name,
+        valid_index_tenant_dir_names, visible_tenant_dir_names,
         visible_tenant_name_if_visible_directory,
     };
     use std::fs;
@@ -133,7 +157,7 @@ mod tests {
 
         let mut names: Vec<Option<String>> = fs::read_dir(temp_dir.path())
             .unwrap()
-            .map(|entry| visible_tenant_dir_name(&entry.unwrap()))
+            .map(|entry| try_visible_tenant_dir_name(&entry.unwrap()).unwrap())
             .collect();
         names.sort();
 
@@ -194,23 +218,6 @@ mod tests {
         let tenant_dirs = visible_tenant_dir_names(temp_dir.path()).unwrap();
 
         assert_eq!(tenant_dirs, vec!["products".to_string()]);
-    }
-
-    #[test]
-    fn has_visible_tenant_dirs_ignores_hidden_dirs() {
-        let temp_dir = TempDir::new().unwrap();
-        fs::create_dir(temp_dir.path().join(".internal")).unwrap();
-        fs::create_dir(temp_dir.path().join(".publication")).unwrap();
-        fs::create_dir(temp_dir.path().join(".publication_quarantine")).unwrap();
-
-        assert!(
-            !has_visible_tenant_dirs(temp_dir.path()).unwrap(),
-            "hidden directories should not suppress startup restore"
-        );
-
-        fs::create_dir(temp_dir.path().join("products")).unwrap();
-
-        assert!(has_visible_tenant_dirs(temp_dir.path()).unwrap());
     }
 
     #[cfg(unix)]

@@ -1,5 +1,8 @@
 //! Stub summary for engine/src/index/manager/lifecycle.rs.
 use super::recovery::{RecoveryDocumentContext, RecoverySeqWindow};
+#[cfg(feature = "test-support")]
+#[path = "idle_close_test_support.rs"]
+mod idle_close_test_support;
 mod pending_move;
 mod replica_population;
 mod scoped_configuration;
@@ -126,7 +129,45 @@ impl PublicationArtifactMode {
     }
 }
 
+/// Test faults after a delete's rename, by data directory. Steps 1 (fsync)
+/// and 2 (analytics memory purge) fail after running; steps 3 (marker clear)
+/// and 4 (analytics quarantine retirement) fail instead of running.
+#[cfg(test)]
+static POST_RETIREMENT_FAULTS: StdMutex<Vec<(PathBuf, u8)>> = StdMutex::new(Vec::new());
+
 impl super::IndexManager {
+    #[cfg(test)]
+    pub(crate) fn fail_next_tenant_removal_for_test(&self) {
+        self.fail_next_tenant_removal
+            .store(true, AtomicOrdering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_after_post_retirement_step_for_test(&self, step: u8) {
+        POST_RETIREMENT_FAULTS
+            .lock()
+            .unwrap()
+            .push((self.base_path.clone(), step));
+    }
+
+    /// Report an injected failure for a post-retirement step.
+    fn post_retirement_fault(&self, _step: u8) -> Result<()> {
+        #[cfg(test)]
+        {
+            let mut faults = POST_RETIREMENT_FAULTS.lock().unwrap();
+            if let Some(at) = faults
+                .iter()
+                .position(|(base, step)| *base == self.base_path && *step == _step)
+            {
+                faults.remove(at);
+                return Err(FlapjackError::Io(format!(
+                    "injected failure after post-retirement step {_step}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn is_task_terminal(status: &TaskStatus) -> bool {
         !matches!(status, TaskStatus::Enqueued | TaskStatus::Processing)
     }
@@ -149,6 +190,8 @@ impl super::IndexManager {
                 "pending analytics deletion requires the configured collector".to_string(),
             )
         })?;
+        // An absent tenant has no live directory to carry analytics retirement.
+        // Keep the existing analytics-only quarantine; never recreate the index.
         let quarantine = collector
             .config()
             .index_deletion_quarantine_path(target.as_str());
@@ -289,45 +332,28 @@ impl super::IndexManager {
 
         let path = self.base_path.join(tenant_id);
         if path.exists() {
-            #[cfg(feature = "s3-snapshots")]
-            if self.ha_log.get().is_some() {
-                // Snapshot quiesce clears the runtime. Concurrent HA writes
-                // must reopen through the same load owner as reads; publishing
-                // independent readers can detach the cached reader from the
-                // queue's writer and leave acknowledged writes invisible.
-                self.get_or_load(tenant_id)?;
-                if let Some(collector) = self.analytics_collector.get() {
-                    collector.activate_index(tenant_id);
+            // A quiesce (copy, move, delete, snapshot) clears the runtime. A
+            // write must reopen through the same load owner as reads: opening
+            // its own copy here lets a concurrent read publish a second one,
+            // and the queue then commits through one copy while reads are
+            // served from the other, which never reloads.
+            match self.get_or_load(tenant_id) {
+                Ok(_) => {
+                    if let Some(collector) = self.analytics_collector.get() {
+                        collector.activate_index(tenant_id);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                Err(error @ FlapjackError::TenantNotFound(_)) => return Err(error),
+                // No openable index yet: a creator may still be building it,
+                // or one failed and left the folder. Decide under the load
+                // lock below, where neither can be in progress.
+                Err(_) => {}
             }
-
-            let participation = self.reserve_runtime_load(tenant_id);
-            let index_languages = Self::read_index_languages(&path);
-            let indexed_separators = Self::read_indexed_separators(&path);
-            let keep_diacritics_on_characters = Self::read_keep_diacritics_on_characters(&path);
-            let custom_normalization = Self::read_custom_normalization(&path);
-            let index = Arc::new(
-                Index::open_with_languages_indexed_separators_and_keep_diacritics(
-                    &path,
-                    crate::index::get_global_budget(),
-                    &index_languages,
-                    &indexed_separators,
-                    &keep_diacritics_on_characters,
-                    &custom_normalization,
-                )?,
-            );
-            self.publish_loaded_runtime_state_if_unfenced(
-                tenant_id,
-                index,
-                participation.as_ref(),
-            )?;
-            if let Some(collector) = self.analytics_collector.get() {
-                collector.activate_index(tenant_id);
-            }
-            return Ok(());
         }
 
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "path-checked");
         // Initial creation is a target effect just like publication. Register it
         // with the existing admission owner so a create-only publication either
         // waits for a creator that started first or excludes one that arrives
@@ -346,16 +372,113 @@ impl super::IndexManager {
         if cause == CreateCause::WriteTarget && self.deleted_names.is_held(tenant_id) {
             return Err(FlapjackError::TenantNotFound(tenant_id.to_string()));
         }
-        let index = initialize_new_tenant_tree(&path)?;
-        // Publish runtime state only after every required on-disk artifact is
-        // durable. Otherwise a failed create can make a retry return success
-        // from the cache while the tenant tree is still incomplete.
-        self.loaded.insert(tenant_id.to_string(), index);
+        // Build under the load lock, as a cold load opens: a second creator
+        // or a read waits for the index instead of finding a half-built
+        // folder. One process owns the data folder, so while this lock is
+        // held no other creator of this name is alive. The lock is per name:
+        // creates of other indexes do not wait.
+        let load_lock = self.tenant_load_lock(tenant_id);
+        let loading = load_lock.lock().map_err(|_| {
+            FlapjackError::Tantivy(format!("tenant load lock poisoned for '{tenant_id}'"))
+        })?;
+        if self.loaded.contains_key(tenant_id) {
+            // A read or another creator published it first.
+        } else if path.join("meta.json").exists() {
+            // Another creator finished it; load it as any reader would.
+            drop(loading);
+            self.get_or_load(tenant_id)?;
+        } else if self.claimed_names.contains(tenant_id) || !new_index_folder_is_abandoned(&path)? {
+            // Claimed for a later writer, or someone's state without an index
+            // (a virtual replica's settings.json, an oplog to replay): not
+            // ours to build over.
+            return Err(FlapjackError::IndexPaused(tenant_id.to_string()));
+        } else {
+            std::fs::create_dir_all(&path)?;
+            #[cfg(test)]
+            self.cache_load_checkpoint(tenant_id, "new-folder");
+            // Publish runtime state only after every required on-disk
+            // artifact is durable: a failed create must not let a retry
+            // return success from the cache over an incomplete tree.
+            let index = initialize_new_tenant_tree(&path, Arc::clone(&self.writer_budget))?;
+            #[cfg(test)]
+            self.cache_load_checkpoint(tenant_id, "new-tree");
+            self.loaded.insert(tenant_id.to_string(), index);
+        }
         if let Some(collector) = self.analytics_collector.get() {
             collector.activate_index(tenant_id);
         }
 
         Ok(())
+    }
+
+    /// Reserve a new index name for a caller that fills its folder later
+    /// without the load lock (a migration import's replica sidecar). Under
+    /// the name's load lock: `Ok(false)` if the folder exists (the name is
+    /// taken); otherwise the name is held and its empty folder made. A create
+    /// refuses a held name under the same lock. The hold lives in memory, so
+    /// no claim outlives this process: after a crash the empty folder is an
+    /// abandoned one and the next create heals it.
+    pub fn claim_index_folder(&self, name: &str) -> Result<bool> {
+        validate_index_name(name)?;
+        let path = self.base_path.join(name);
+        let load_lock = self.tenant_load_lock(name);
+        let _loading = load_lock.lock().map_err(|_| {
+            FlapjackError::Tantivy(format!("tenant load lock poisoned for '{name}'"))
+        })?;
+        if self.claimed_names.contains(name) || std::fs::symlink_metadata(&path).is_ok() {
+            return Ok(false);
+        }
+        self.claimed_names.insert(name.to_string());
+        match std::fs::create_dir(&path) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.claimed_names.remove(name);
+                match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => Ok(false),
+                    _ => Err(error.into()),
+                }
+            }
+        }
+    }
+
+    /// Whether `name`'s folder holds no index and nothing but what a creator
+    /// that died before its index existed leaves (the rule a create heals by),
+    /// so there is nothing in it to load or count. Read without the load
+    /// lock: a folder a create is building right now reads as abandoned for a
+    /// moment, which to a walker is the same as a name not created yet.
+    pub fn index_folder_is_abandoned(&self, name: &str) -> Result<bool> {
+        validate_index_name(name)?;
+        let path = self.base_path.join(name);
+        if self.loaded.contains_key(name) || path.join("meta.json").exists() {
+            return Ok(false);
+        }
+        if !path.exists() {
+            // A publication renames a live folder aside and another into place;
+            // absent only between those renames is a live index. This waits
+            // only while renames run (never for a caller holding this name's
+            // load lock: renames run under it) and creates no lock.
+            return Ok(!publication::live_folder_after_renames(&path));
+        }
+        new_index_folder_is_abandoned(&path)
+    }
+
+    /// End a claim: the name is no longer held, and its folder is removed if
+    /// the claimer left it empty (a written sidecar keeps it).
+    pub fn release_index_folder_claim(&self, name: &str) {
+        if validate_index_name(name).is_err() {
+            return;
+        }
+        let load_lock = self.tenant_load_lock(name);
+        let loading = load_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.claimed_names.remove(name);
+        let _ = std::fs::remove_dir(self.base_path.join(name));
+        drop(loading);
+        drop(load_lock);
+        // A released name usually stays absent: do not keep its lock.
+        self.tenant_load_locks
+            .remove_if(name, |_, lock| Arc::strong_count(lock) == 1);
     }
 
     /// Durably clear record data without replacing the index's resource tree.
@@ -374,29 +497,69 @@ impl super::IndexManager {
         cause: CreateCause,
     ) -> Result<()> {
         validate_index_name(tenant_id)?;
-        self.create_tenant_with_cause(tenant_id, cause)?;
         let tenant = tenant_id.to_string();
         let target = PublicationTarget::new(tenant_id)?;
-        let quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
-        self.clear_tenant_runtime_state(&tenant);
         let path = self.base_path.join(tenant_id);
-        let index = Arc::new(Index::open(&path)?);
+        // A cold index whose tree opens is opened by the clear itself below,
+        // which settles its durable tail on the clear's own writer slot.
+        // Loading it here would replay that tail on a second slot, refused at
+        // once when the budget is full. Anything else goes through create,
+        // including a tree that will not open (the load rebuilds it from its
+        // oplog). The shortcut keeps create's analytics activation.
+        let cold_on_disk = !self.loaded.contains_key(tenant_id)
+            && path.join("meta.json").exists()
+            && !publication::analytics_purge_is_pending(&self.base_path, &target)?
+            && Index::open_with_budget(&path, Arc::new(self.writer_budget.one_writer_budget()))
+                .is_ok();
+        if !cold_on_disk {
+            self.create_tenant_with_cause(tenant_id, cause)?;
+        } else if let Some(collector) = self.analytics_collector.get() {
+            collector.activate_index(tenant_id);
+        }
+        let quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
+        // Wait for a writer slot as a queue writer does (idle holders yield,
+        // busy ones are waited for up to the bound) before emptying the runtime
+        // cache, so searches keep the cached reader while the clear waits. The
+        // fence taken above keeps writes to this index refused meanwhile. The
+        // wait blocks, so it runs on the blocking pool.
+        let slot = {
+            let (budget, tenant) = (Arc::clone(&self.writer_budget), tenant.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::index::write_queue::wait_for_writer_slot(&budget, &tenant, || {
+                    budget.acquire_writer()
+                })
+            })
+            .await
+            .map_err(|error| FlapjackError::Tantivy(format!("clear writer wait: {error}")))??
+        };
+        self.clear_tenant_runtime_state(&tenant);
+        // The index opened here writes on the slot just taken: the replay and
+        // the delete draw from a one-writer budget backed by it, so neither
+        // asks the shared budget for a second slot. `slot` lives until the
+        // index and its writers are dropped.
+        let index = Arc::new(Index::open_with_budget(
+            &path,
+            Arc::new(self.writer_budget.one_writer_budget()),
+        )?);
         // Settle a cold tenant's durable tail before deleting its records;
         // otherwise reopening after clear could replay older writes into it.
         self.recover_from_oplog(tenant_id, &index, &path)?;
+        // Vector files are record data, not index configuration. They go
+        // before the commit: a crash between the two leaves records without
+        // vectors for a clear that failed and is retried, never stale vectors
+        // after one that committed. The quiesce guard also retires the
+        // in-memory vector view before reopening writes.
+        Self::remove_persisted_vectors(&path)?;
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "clear-vectors-removed");
         let mut writer = index.writer()?;
         writer.delete_all_documents()?;
         writer.commit()?;
         writer.wait_merging_threads()?;
-        // Vector files are record data, not index configuration. The quiesce
-        // guard also retires the in-memory vector view before reopening writes.
-        let vectors = path.join(crate::index::write_queue::PERSISTED_VECTORS_DIR);
-        match std::fs::remove_dir_all(vectors) {
-            Ok(()) => crate::index::utils::sync_directory(&path)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        #[cfg(test)]
+        self.cache_load_checkpoint(tenant_id, "clear-committed");
         drop(index);
+        drop(slot);
         drop(quiesce);
         // Reopen through the normal load owner so counts, readers and the next
         // write queue share the committed empty snapshot and saved tokenizers.
@@ -423,18 +586,59 @@ impl super::IndexManager {
         )
     }
 
+    /// Publish an open index to the cache, under its load lock.
+    ///
+    /// Every load of a stored index is published here: an opened copy
+    /// (`get_or_load`, which `create_tenant` uses for an existing index) or
+    /// a live write queue's index. Each starts its static rank build on its
+    /// own thread; segments that already have their arrays are skipped. A
+    /// fenced load is used once and dropped, so building for it is waste.
     pub(super) fn cache_loaded_index(&self, tenant_id: &str, index: Arc<Index>) -> Arc<Index> {
         let _ = index.searchable_paths();
         self.loaded
             .insert(tenant_id.to_string(), Arc::clone(&index));
+        index.unbuilt_ranks().spawn();
         index
+    }
+
+    /// The per-index lock under which an open index is published to the cache;
+    /// the same lock a publication holds while it renames trees out of and
+    /// into this index's live name (see `publication::index_load_lock`).
+    pub(super) fn tenant_load_lock(&self, tenant: &str) -> Arc<std::sync::Mutex<()>> {
+        self.tenant_load_locks
+            .entry(tenant.to_owned())
+            .or_insert_with(|| publication::index_load_lock(&self.base_path.join(tenant)))
+            .clone()
+    }
+
+    /// Read files of `tenant`'s folder by path as one tree. The answer comes
+    /// from a read during which no publication renamed a tree out of or into
+    /// the live name, so the brief absence between its two renames never reads
+    /// as no settings, no rules, no synonyms or no vectors. It holds no lock
+    /// while reading (see `publication::read_between_renames`); `read` must only
+    /// read, and may run more than once.
+    pub fn read_index_files<T>(&self, tenant: &str, read: impl FnMut() -> T) -> T {
+        publication::read_between_renames(&self.base_path.join(tenant), read)
+    }
+
+    /// The load lock of an index whose folder exists; `None`, allocating
+    /// nothing, for a name without one. A publication holds the lock while the
+    /// folder is briefly absent between its two renames: wait them out (also a
+    /// rollback that follows a promotion), so that gap reads as the index
+    /// rather than as no index.
+    pub(super) fn load_lock_if_present(&self, tenant: &str) -> Option<Arc<std::sync::Mutex<()>>> {
+        let path = self.base_path.join(tenant);
+        if !path.exists() && !publication::live_folder_after_renames(&path) {
+            return None;
+        }
+        Some(self.tenant_load_lock(tenant))
     }
 
     /// Unload a tenant's index from memory.
     ///
     /// Removes the index from the cache, closing all file handles.
     /// Required before export/migration to ensure clean state.
-    fn clear_tenant_runtime_state(&self, tenant_id: &TenantId) {
+    pub(super) fn clear_tenant_runtime_state(&self, tenant_id: &TenantId) {
         // The tenant's load lock goes only when nobody holds it: a holder clones
         // it under the same shard lock, and a replacement while a configuration
         // setter still holds the old one would let the next publisher interleave
@@ -461,10 +665,9 @@ impl super::IndexManager {
 
     /// Delete a tenant's index and all on-disk files, removing it from all runtime caches.
     ///
-    /// Quiesces the tenant (draining and merge-quiescing the persistent writer,
-    /// then clearing runtime caches) and removes the directory. The removal retry
-    /// loop is only defense in depth against transient filesystem errors now that
-    /// quiesce guarantees no merge thread is still writing segment files.
+    /// Drains the persistent writer and merges, then durably retires the live
+    /// directory. Erasure runs after releasing admission; a cleanup failure
+    /// leaves only the unique retired generation for startup to remove.
     ///
     /// # Arguments
     ///
@@ -472,7 +675,7 @@ impl super::IndexManager {
     ///
     /// # Returns
     ///
-    /// Ok(()) on successful deletion, or an error if the tenant doesn't exist or removal fails after retries.
+    /// Ok(()) once the live name is durably absent; absence is idempotent.
     pub async fn delete_tenant(&self, tenant_id: &TenantId) -> Result<()> {
         self.delete_tenant_inner(tenant_id, false).await
     }
@@ -489,6 +692,9 @@ impl super::IndexManager {
         validate_index_name(tenant_id)?;
         let path = self.base_path.join(tenant_id);
         if !path.exists() {
+            // The DELETE's own task was listed under this name: retire it so a
+            // name that never existed keeps no list.
+            self.task_retention.retire_index(&self.tasks, tenant_id);
             #[cfg(feature = "s3-snapshots")]
             self.remove_ha_replica_views(tenant_id)?;
             return self.reconcile_absent_tenant_deletion(tenant_id, &path);
@@ -497,8 +703,18 @@ impl super::IndexManager {
         // Advance the durable epoch while quiescing so repair can distinguish an
         // intentional deletion from ambiguous lock-only residue. A failed drain
         // must abort deletion because no safe removal guarantee exists.
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "delete-before-quiesce");
         let target = PublicationTarget::new(tenant_id.as_str())?;
-        let _quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
+        let quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "delete-holds-admission");
+        // A pending MOVE or preceding DELETE may remove this name while waiting.
+        if !path.exists() {
+            self.task_retention.retire_index(&self.tasks, tenant_id);
+            self.reconcile_pending_analytics_deletion_while_fenced(&target)?;
+            return Ok(());
+        }
         #[cfg(feature = "s3-snapshots")]
         self.remove_ha_replica_views(tenant_id)?;
         if let Some(collector) = self.analytics_collector.get() {
@@ -512,12 +728,34 @@ impl super::IndexManager {
                 return Err(FlapjackError::Io(error));
             }
         }
-        self.clear_tenant_runtime_state(tenant_id);
-        self.admission_stores.remove(tenant_id);
-        // Recorded before the folder goes and while the quiesce still fences
-        // creation. Any later, a write admitted while the index existed could
-        // reach its create step between the removal and the record.
-        self.deleted_names.record_if(record_name, tenant_id);
+        let retired = match self.retire_live_index(tenant_id, record_name, "delete") {
+            Ok(retired) => retired,
+            Err(error) => {
+                if let Some(collector) = self.analytics_collector.get() {
+                    let quarantine = collector
+                        .config()
+                        .index_deletion_quarantine_path(target.as_str());
+                    collector
+                        .rollback_index_deletion(tenant_id, &quarantine)
+                        .map_err(FlapjackError::Io)?;
+                    publication::clear_analytics_purge_pending(&self.base_path, &target)?;
+                }
+                return Err(error);
+            }
+        };
+        // The name is retired. Nothing below may fail the request or hold the
+        // name: each failure is logged and the eraser is still started.
+        let continue_past = |step: &str, result: Result<()>| {
+            if let Err(error) = result {
+                tracing::error!(target = %tenant_id, %error, "{step} failed after index retirement");
+            }
+        };
+        continue_past(
+            "retirement fsync",
+            super::retired_indexes::sync_rename(&self.base_path)
+                .map_err(FlapjackError::from)
+                .and_then(|()| self.post_retirement_fault(1)),
+        );
 
         #[cfg(any(debug_assertions, feature = "test-support"))]
         crate::index::write_queue::record_writer_lifecycle_publication_checkpoint(
@@ -525,57 +763,40 @@ impl super::IndexManager {
             "manager_delete_publication",
         );
 
-        // The replacement quiesce above guarantees that the persistent writer
-        // and its merge threads have finished. This retry loop remains
-        // only as defense in depth against transient filesystem errors (a slow
-        // antivirus scan, a lingering external handle) and no longer relies on
-        // merge threads still draining after the writer was dropped.
-        #[cfg(test)]
-        let mut last_err = self
-            .fail_next_tenant_removal
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-            .then(|| std::io::Error::other("injected tenant removal failure"));
-        #[cfg(not(test))]
-        let mut last_err = None;
-        if last_err.is_none() {
-            for _ in 0..10 {
-                match std::fs::remove_dir_all(&path) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    // The path can disappear after the existence check due to a concurrent delete.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                }
-            }
-        }
-        if let Some(e) = last_err {
-            if let Some(collector) = self.analytics_collector.get() {
-                let quarantine = collector
-                    .config()
-                    .index_deletion_quarantine_path(target.as_str());
+        let collector = self.analytics_collector.get().cloned();
+        let mut retired_analytics = None;
+        if let Some(collector) = &collector {
+            // Free the per-name quarantine, then drop the marker. If the move
+            // fails the marker stays: a DELETE retry or startup erases the
+            // quarantine under the name's lock. Until then creating the name
+            // is refused.
+            match self.post_retirement_fault(4).and_then(|()| {
                 collector
-                    .rollback_index_deletion(tenant_id, &quarantine)
-                    .map_err(FlapjackError::Io)?;
-                publication::clear_analytics_purge_pending(&self.base_path, &target)?;
+                    .retire_staged_index_deletion(tenant_id)
+                    .map_err(FlapjackError::Io)
+            }) {
+                Ok(retired) => {
+                    retired_analytics = retired;
+                    continue_past(
+                        "analytics purge marker clear",
+                        self.post_retirement_fault(3).and_then(|()| {
+                            publication::clear_analytics_purge_pending(&self.base_path, &target)
+                        }),
+                    );
+                }
+                Err(error) => continue_past("analytics quarantine retirement", Err(error)),
             }
-            return Err(e.into());
-        }
-        if self.analytics_collector.get().is_some() {
-            if let Err(error) = self.finish_pending_analytics_deletion(&target) {
-                tracing::error!(
-                    target = %tenant_id,
-                    error = %error,
-                    "analytics deletion cleanup remains durably pending"
-                );
-            }
+            // Old buffers are purged while still fenced.
+            continue_past(
+                "analytics memory purge",
+                collector
+                    .retire_index_memory(tenant_id)
+                    .map_err(FlapjackError::Io)
+                    .and_then(|()| self.post_retirement_fault(2)),
+            );
+            // From here the name's analytics behave as for a name that never
+            // existed: whatever brings it back records events.
+            collector.activate_index(tenant_id);
         }
         if let Err(error) =
             publication::retire_committed_publication_journals(&self.base_path, &target)
@@ -587,6 +808,18 @@ impl super::IndexManager {
             );
         }
         crate::index::write_queue::backpressure::remove_tenant_state(&self.base_path, tenant_id);
+        drop(quiesce);
+
+        self.erase_retired_index(tenant_id, "delete", retired, move || {
+            // A per-deletion folder: the name's analytics lock is not taken,
+            // so a re-created index's analytics proceed during the erase.
+            if let (Some(collector), Some(analytics)) = (collector, retired_analytics) {
+                collector
+                    .erase_retired_index_deletion(&analytics)
+                    .map_err(FlapjackError::Io)?;
+            }
+            Ok(())
+        });
         Ok(())
     }
 
@@ -1032,12 +1265,17 @@ impl super::IndexManager {
                 "injected publication fault before source cleanup".into(),
             ));
         }
-        self.remove_moved_source(source, pending.as_ref(), artifacts.as_ref())
+        let retired_source = self
+            .remove_moved_source(source, pending.as_ref(), artifacts.as_ref())
             .await?;
         // Reads made before removal can also have populated resource caches.
         self.clear_tenant_runtime_state(&source.to_string());
         drop(destination_publication_fence);
-        self.make_noop_task(destination)
+        let task = self.make_noop_task(destination);
+        // The old source tree is erased outside the write refusal.
+        drop(source_quiesce);
+        self.erase_moved_source(source, retired_source);
+        task
     }
 
     fn activate_lifecycle_publication(
@@ -1054,13 +1292,31 @@ impl super::IndexManager {
             debug_assert!(fence_evidence.is_none());
             return activate_publication_for_test(inputs, fault);
         }
-        #[cfg(feature = "test-support")]
-        if let Some(point) = self.take_move_publication_kill_point() {
-            return publication::activate_publication_with_checkpoint_panic_for_test_support(
+        #[cfg(test)]
+        if let Some(hook) = publication::publication_hook_for_test(&self.base_path) {
+            return publication::activate_publication_with_fence_and_faults_for_test(
                 inputs,
                 fence_evidence,
-                point,
+                &*hook,
             );
+        }
+        #[cfg(feature = "test-support")]
+        if let Some((point, action)) = self.take_move_publication_test_hook() {
+            return match action {
+                MoveTestAction::Run(action) => {
+                    publication::activate_publication_with_checkpoint_action_for_test_support(
+                        inputs,
+                        fence_evidence,
+                        point,
+                        action,
+                    )
+                }
+                _ => publication::activate_publication_with_checkpoint_panic_for_test_support(
+                    inputs,
+                    fence_evidence,
+                    point,
+                ),
+            };
         }
         activate_publication_with_fence(inputs, fence_evidence)
     }
@@ -1164,7 +1420,10 @@ impl super::IndexManager {
         if paths.staging.exists() {
             std::fs::remove_dir_all(&paths.staging)?;
         }
-        copy_dir_recursive(&self.base_path.join(source), &paths.staging)?;
+        crate::index::utils::stage_index_tree_linking_segments(
+            &self.base_path.join(source),
+            &paths.staging,
+        )?;
 
         let inventory = TantivyManagedInventory::from_existing_trees([
             paths.staging.as_path(),
@@ -1433,7 +1692,7 @@ impl super::IndexManager {
         let custom_normalization = Self::read_custom_normalization(path);
         Index::open_with_languages_indexed_separators_and_keep_diacritics(
             path,
-            crate::index::get_global_budget(),
+            Arc::clone(&self.writer_budget),
             &index_languages,
             &indexed_separators,
             &keep_diacritics_on_characters,
@@ -1584,15 +1843,24 @@ impl super::IndexManager {
 
         let staging_result = (|| -> Result<()> {
             match scope {
-                None if source_exists => copy_dir_recursive(&src_path, &staging_path)?,
+                None if source_exists => crate::index::utils::stage_index_tree_linking_segments(
+                    &src_path,
+                    &staging_path,
+                )?,
                 None => {
-                    drop(initialize_new_tenant_tree(&staging_path)?);
+                    drop(initialize_new_tenant_tree(
+                        &staging_path,
+                        Arc::clone(&self.writer_budget),
+                    )?);
                 }
                 Some(scopes) => {
                     if dest_path.is_dir() {
                         copy_dir_recursive(&dest_path, &staging_path)?;
                     } else {
-                        drop(initialize_new_tenant_tree(&staging_path)?);
+                        drop(initialize_new_tenant_tree(
+                            &staging_path,
+                            Arc::clone(&self.writer_budget),
+                        )?);
                     }
                     apply_scoped_index_copy(
                         source_exists.then_some(src_path.as_path()),
@@ -1752,7 +2020,20 @@ impl super::IndexManager {
         tenant_id: &str,
         target: &PublicationTarget,
     ) -> Result<ReplacementTenantQuiesce> {
-        let epoch_fence = self.advance_destination_publication_epoch(tenant_id, target)?;
+        // Advancing the epoch waits on its condvar and file lock for as long as
+        // another publication of this index (an earlier clear waiting for a
+        // writer slot) holds it, so it runs on the blocking pool.
+        let epoch_fence = {
+            let manager = self.self_weak.upgrade().ok_or_else(|| {
+                FlapjackError::Tantivy("index manager dropped during quiesce".into())
+            })?;
+            let (destination, target) = (tenant_id.to_string(), target.clone());
+            tokio::task::spawn_blocking(move || {
+                manager.advance_destination_publication_epoch(&destination, &target)
+            })
+            .await
+            .map_err(|error| FlapjackError::Tantivy(format!("epoch advance wait: {error}")))??
+        };
         let tenant_id = tenant_id.to_string();
         let quiesce = self
             .finish_tenant_quiesce_preserving_runtime(
@@ -1856,14 +2137,38 @@ impl super::IndexManager {
 ///
 /// This is shared by ordinary creation and copy publication so neither path can
 /// expose an index that lacks settings, metadata, or its committed watermark.
-fn initialize_new_tenant_tree(path: &Path) -> Result<Arc<Index>> {
+fn initialize_new_tenant_tree(
+    path: &Path,
+    budget: Arc<crate::index::memory::MemoryBudget>,
+) -> Result<Arc<Index>> {
     std::fs::create_dir_all(path)?;
     let schema = crate::index::schema::Schema::builder().build();
-    let index = Arc::new(Index::create(path, schema)?);
+    let index = Arc::new(Index::create_with_budget(path, schema, budget)?);
     IndexSettings::default().save(path.join("settings.json"))?;
     crate::index::index_metadata::IndexMetadata::load_or_create(path)?;
     write_committed_seq(path, 0)?;
     Ok(index)
+}
+
+/// Whether a folder without `meta.json` is one a creator made and then lost
+/// before its index existed. Such a creator leaves nothing but Tantivy's own
+/// dot files (its managed-file list, lock files, atomic-write temporaries).
+/// Anything else is someone's state: a virtual replica's or HA view's
+/// `settings.json`, an `oplog/` awaiting replay, vectors, HA replace staging.
+/// A missing folder counts as abandoned. Call under the index's load lock.
+fn new_index_folder_is_abandoned(path: &Path) -> Result<bool> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('.') || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Overlay selected Algolia configuration scopes in an unpublished tenant tree.

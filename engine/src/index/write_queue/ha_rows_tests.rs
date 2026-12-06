@@ -1,6 +1,75 @@
 use super::*;
 use serde_json::{json, Value};
 
+/// Every live record of every segment holds the one-word stamp.
+fn assert_stamped(index: &Index, writer: &str) {
+    index.reload().unwrap().build();
+    let exact = index.inner().schema().get_field("_json_exact").unwrap();
+    for reader in index.reader().searcher().segment_readers() {
+        assert!(
+            crate::index::tag_terms::segment_is_stamped(reader, exact).unwrap(),
+            "{writer}: a segment of {} records is unstamped",
+            reader.num_docs()
+        );
+    }
+}
+
+/// The HA full-index replacement (`ha_replace::apply`) writes every record
+/// through the stamping converter, over records an older engine wrote.
+#[tokio::test]
+async fn ha_replace_stamps_every_replacement_record() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    let stage = crate::index::ha_log::replace_stage::Stage {
+        id: "stamp".into(),
+        part: 0,
+        records: vec![
+            json!({"objectID":"r1","title":"lamp"}),
+            json!({"objectID":"r2","title":"red lamp"}),
+        ],
+        vectors: vec![None, None],
+    };
+    let rows: Vec<OpLogEntry> = [
+        (
+            "replace_stage_vectors",
+            serde_json::to_value(stage).unwrap(),
+        ),
+        ("replace_commit", json!({"id":"stamp","parts":1})),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (kind, payload))| OpLogEntry {
+        seq: i as u64 + 1,
+        timestamp_ms: 1,
+        node_id: "replace".into(),
+        tenant_id: "docs".into(),
+        op_type: kind.into(),
+        payload,
+    })
+    .collect();
+    let mut writer = index.writer().unwrap();
+    apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "docs",
+            path: &root.path().join("docs"),
+            settings: None,
+            ha_context: None,
+        },
+        &rows,
+        || Ok(()),
+    )
+    .unwrap();
+    drop(writer);
+    assert_stamped(&index, "HA replace");
+    assert_eq!(index.reader().searcher().num_docs(), 2);
+    manager.graceful_shutdown().await;
+}
+
 async fn accepted_rows_apply(bodies: Vec<Value>) -> usize {
     let root = tempfile::tempdir().unwrap();
     let manager = crate::IndexManager::new(root.path());
@@ -57,6 +126,7 @@ async fn accepted_rows_apply(bodies: Vec<Value>) -> usize {
     .unwrap();
     assert!(certified);
     drop(writer);
+    assert_stamped(&index, "HA follower row apply");
     for row in &rows {
         let id = row.payload["objectID"].as_str().unwrap();
         let stored = manager.get_document("docs", id).unwrap().unwrap();
@@ -507,4 +577,54 @@ async fn ha_rows_cold_plain_group_initializes_existing_vector_folder_once() {
         "new"
     );
     manager.graceful_shutdown().await;
+}
+
+/// An applied batch's new segment gets its static rank arrays before the
+/// apply returns, as an ordinary commit's does.
+#[tokio::test]
+async fn applied_rows_build_static_rank_arrays() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    let settings = IndexSettings {
+        custom_ranking: Some(vec!["desc(pop)".into()]),
+        ..Default::default()
+    };
+    settings
+        .save(root.path().join("docs").join("settings.json"))
+        .unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    let rows = (0..3)
+        .map(|i| OpLogEntry {
+            seq: i + 1,
+            timestamp_ms: 1,
+            node_id: "ranks".into(),
+            tenant_id: "docs".into(),
+            op_type: "upsert".into(),
+            payload: json!({"objectID": format!("r{i}"), "body": {"objectID": format!("r{i}"), "pop": i}}),
+        })
+        .collect::<Vec<_>>();
+    let mut writer = index.writer().unwrap();
+    apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "docs",
+            path: &root.path().join("docs"),
+            settings: Some(&settings),
+            ha_context: None,
+        },
+        &rows,
+        || Ok(()),
+    )
+    .unwrap();
+    drop(writer);
+    assert_eq!(index.reader().searcher().num_docs(), 3);
+    assert!(
+        index
+            .ranking_columns
+            .ready_for_test(&["pop"], index.reader()),
+        "the applied rows' segment has no rank arrays"
+    );
 }

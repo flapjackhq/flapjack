@@ -30,6 +30,11 @@ pub(super) struct PreparedSearchParams {
     pub all_query_words_optional: bool,
     pub should_window_for_personalization: bool,
     pub is_hybrid_active: bool,
+    /// R13: the index had click events when this request looked (cached a few
+    /// seconds); CTR re-ranking takes this same answer.
+    pub ctr_events: bool,
+    /// R12, R13: personalization or CTR re-ranking reads today's score.
+    pub requires_todays_ranking: bool,
 }
 
 /// Outputs produced by the reranking/transform phase that the response formatter needs.

@@ -68,6 +68,7 @@ fn setup_write_queue_core(
         tenant_id: tenant_id.to_string(),
         index,
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: tmp.path().to_path_buf(),
         oplog,
         admission_store,
@@ -815,6 +816,7 @@ async fn test_vectors_field_stripped_from_tantivy() {
         tenant_id: tenant_id.to_string(),
         index: Arc::clone(&index),
         tasks: Arc::clone(&tasks),
+        task_retention: Default::default(),
         base_path: tmp.path().to_path_buf(),
         oplog: None,
         admission_store,
@@ -861,7 +863,7 @@ async fn test_vectors_field_stripped_from_tantivy() {
     assert!(vector_indices.contains_key(tenant_id));
 
     // Read back from Tantivy — _vectors should NOT be stored
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let searcher = index.reader().searcher();
     let top_docs = searcher
         .search(

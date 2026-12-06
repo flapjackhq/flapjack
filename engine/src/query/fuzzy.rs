@@ -1,6 +1,7 @@
 //! Fuzzy query building with automatic edit-distance adjustment based on term length.
 use crate::error::Result;
-use tantivy::query::{BooleanQuery, FuzzyTermQuery, Occur, Query};
+use crate::query::typo_terms::CachedFuzzyTermQuery;
+use tantivy::query::{BooleanQuery, Occur, Query};
 use tantivy::schema::Field;
 use tantivy::Term;
 
@@ -39,7 +40,7 @@ impl FuzzyQueryBuilder {
             ));
         }
 
-        Box::new(FuzzyTermQuery::new(
+        Box::new(CachedFuzzyTermQuery::new(
             Term::from_field_text(self.field, &self.term),
             self.distance,
             true,

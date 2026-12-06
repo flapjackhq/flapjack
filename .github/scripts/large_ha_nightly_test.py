@@ -501,7 +501,8 @@ class PrivateNightlyGuardTests(unittest.TestCase):
         for name, block in blocks:
             guard = re.search(r"^    if: (.+)$", block, re.MULTILINE)
             self.assertIsNotNone(guard, name)
-            expression = ast.parse(guard.group(1).replace("&&", " and ").replace("||", " or "), mode="eval")
+            source = guard.group(1).removeprefix("${{").removesuffix("}}").strip()
+            expression = ast.parse(re.sub(r"!(?!=)", "not ", source).replace("&&", " and ").replace("||", " or ").strip(), mode="eval")
             for repository, ref, allowed in [
                 ("gridl-dev/flapjack_dev", "refs/heads/main", True),
                 ("flapjackhq/flapjack", "refs/heads/main", False),
@@ -514,6 +515,10 @@ class PrivateNightlyGuardTests(unittest.TestCase):
                 def value(node):
                     if isinstance(node, ast.Constant):
                         return node.value
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {'always','cancelled'} and not node.args:
+                        return node.func.id == 'always'
+                    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                        return not value(node.operand)
                     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in {"github", "inputs"}:
                         return {"github": github, "inputs": inputs}[node.value.id][node.attr]
                     if isinstance(node, ast.BoolOp):
@@ -530,6 +535,9 @@ class PrivateNightlyGuardTests(unittest.TestCase):
 
                 with self.subTest(job=name, repository=repository, ref=ref):
                     self.assertIs(value(expression.body), allowed)
+                    if repository == "gridl-dev/flapjack_dev" and ref == "refs/heads/main":
+                        inputs["scenario"] = "natural"
+                        self.assertIs(value(expression.body), name in {"build", "natural"}, "natural-only dispatch must not start HA fixtures or gating jobs")
 
 
 

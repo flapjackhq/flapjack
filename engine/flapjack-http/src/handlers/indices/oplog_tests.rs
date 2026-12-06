@@ -292,3 +292,130 @@ async fn metadata_oplog_lifecycle_helper_publishes_without_peer_replication() {
         assert_eq!(row.payload, payload);
     }
 }
+
+/// Followers replay the primary's oplog. A clear whose standard replica fails
+/// after the primary was cleared must still have recorded the primary's clear,
+/// or followers keep records the primary no longer has.
+#[tokio::test]
+async fn a_failed_replica_clear_still_records_the_primary_clear() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let tenant = "clear-replica-fails".to_string();
+    let replica = "clear-replica-fails-replica";
+    state.manager.create_tenant(&tenant).unwrap();
+    let doc = serde_json::json!({"objectID":"old","name":"cobalt"});
+    let docs = vec![flapjack::types::Document::from_json(&doc).unwrap()];
+    state
+        .manager
+        .add_documents_sync(&tenant, docs)
+        .await
+        .unwrap();
+    state.manager.create_tenant(replica).unwrap();
+    let settings = flapjack::index::settings::IndexSettings {
+        replicas: Some(vec![replica.into()]),
+        ..Default::default()
+    };
+    settings
+        .save(tmp.path().join(&tenant).join("settings.json"))
+        .unwrap();
+    // The replica's index can no longer be opened, so its clear fails.
+    state.manager.unload(&replica.to_string()).unwrap();
+    std::fs::remove_file(tmp.path().join(replica).join("meta.json")).unwrap();
+
+    let result = clear_index_impl(&state, &tenant).await;
+
+    assert!(result.is_err(), "the replica's clear must fail: {result:?}");
+    assert_eq!(state.manager.tenant_doc_count(&tenant), Some(0));
+    let oplog = state.manager.get_existing_oplog(&tenant).unwrap().unwrap();
+    let rows = oplog.read_since(0).unwrap();
+    assert!(
+        rows.iter().any(|row| row.op_type == "clear_index"),
+        "the primary was cleared but its oplog has no clear: {:?}",
+        rows.iter().map(|row| &row.op_type).collect::<Vec<_>>()
+    );
+}
+
+/// A client that disconnects drops the request future. The primary's clear,
+/// its oplog row and its standard replicas' clears run as one spawned unit, so
+/// a request dropped while the clear waits still ends with the primary and its
+/// replicas cleared and the row followers replay.
+#[tokio::test]
+async fn a_dropped_clear_request_still_clears_and_records_the_primary() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let tenant = "clear-dropped-request".to_string();
+    let replica = "clear-dropped-request-replica";
+    for name in [tenant.as_str(), replica] {
+        state.manager.create_tenant(name).unwrap();
+        let doc = serde_json::json!({"objectID":"old","name":"cobalt"});
+        let docs = vec![flapjack::types::Document::from_json(&doc).unwrap()];
+        state.manager.add_documents_sync(name, docs).await.unwrap();
+    }
+    let settings = flapjack::index::settings::IndexSettings {
+        replicas: Some(vec![replica.into()]),
+        ..Default::default()
+    };
+    settings
+        .save(tmp.path().join(&tenant).join("settings.json"))
+        .unwrap();
+    // Hold a write at its commit so the clear waits in its drain.
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let _hold = state.manager.set_before_tantivy_commit_hook_for_test(
+        &tenant,
+        Arc::new(move |_| {
+            let _ = entered_tx.try_send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }),
+    );
+    let write = {
+        let (manager, tenant) = (Arc::clone(&state.manager), tenant.clone());
+        let held = serde_json::json!({"objectID":"held"});
+        let docs = vec![flapjack::types::Document::from_json(&held).unwrap()];
+        tokio::spawn(async move { manager.add_documents_sync(&tenant, docs).await })
+    };
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the write must reach its commit");
+
+    let dropped = timeout(
+        Duration::from_millis(300),
+        clear_index_impl(&state, &tenant),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "the clear must still be waiting: {dropped:?}"
+    );
+    release_tx.send(()).unwrap();
+    write.await.unwrap().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let recorded = state
+            .manager
+            .get_existing_oplog(&tenant)
+            .unwrap()
+            .unwrap()
+            .read_since(0)
+            .unwrap()
+            .iter()
+            .any(|row| row.op_type == "clear_index");
+        // The replica is cleared last, after the row.
+        if recorded && state.manager.tenant_doc_count(replica) == Some(0) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped request's clear never finished; row recorded: {recorded}, replica {:?}",
+            state.manager.tenant_doc_count(replica)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.manager.tenant_doc_count(&tenant), Some(0));
+}

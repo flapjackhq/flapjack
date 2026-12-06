@@ -44,6 +44,70 @@ impl Default for Highlighter {
     }
 }
 
+/// `text` lowercased, with a map from byte offsets in the lowercase text back
+/// to byte offsets in `text`. Lowercasing changes the byte length of some
+/// characters ('\u{130}' is 2 bytes and its lowercase 3; the Kelvin sign is 3
+/// bytes and its lowercase 1), so a match found in the lowercase text must be
+/// mapped back before it slices the original, or the slice can land inside a
+/// character (a panic) or on the wrong one.
+pub struct LowercasedText {
+    pub lower: String,
+    /// For each byte of `lower`, the byte range in `text` of the character it
+    /// came from. Empty when every character keeps its byte length, which is
+    /// the common case and makes the map the identity.
+    origin: Vec<(usize, usize)>,
+    text_len: usize,
+}
+
+impl LowercasedText {
+    pub fn new(text: &str) -> Self {
+        // `str::to_lowercase` is kept (not per-char lowercasing) because it
+        // handles the final sigma; that only swaps between two 2-byte forms, so
+        // per-character byte lengths below still describe it.
+        let lower = text.to_lowercase();
+        let same_widths = text.is_ascii()
+            || text
+                .chars()
+                .all(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8());
+        if same_widths {
+            return Self {
+                lower,
+                origin: Vec::new(),
+                text_len: text.len(),
+            };
+        }
+        let mut origin = Vec::with_capacity(lower.len());
+        for (start, c) in text.char_indices() {
+            let span = (start, start + c.len_utf8());
+            let width: usize = c.to_lowercase().map(char::len_utf8).sum();
+            origin.extend(std::iter::repeat_n(span, width));
+        }
+        debug_assert_eq!(origin.len(), lower.len());
+        Self {
+            lower,
+            origin,
+            text_len: text.len(),
+        }
+    }
+
+    /// The byte range of the original text covering `lower[start..end]`,
+    /// widened to whole original characters.
+    pub fn original_range(&self, start: usize, end: usize) -> (usize, usize) {
+        if self.origin.is_empty() {
+            return (start, end);
+        }
+        let original_start = self.origin.get(start).map_or(self.text_len, |span| span.0);
+        let original_end = if end > start {
+            self.origin
+                .get(end - 1)
+                .map_or(self.text_len, |span| span.1)
+        } else {
+            original_start
+        };
+        (original_start, original_end)
+    }
+}
+
 fn lowercased_query_words(query_words: &[String]) -> Vec<String> {
     query_words.iter().map(|word| word.to_lowercase()).collect()
 }
@@ -197,8 +261,10 @@ fn collect_fuzzy_matches(
             let whole_word_distance = strsim::damerau_levenshtein(query_lower, &text_word_lower);
             if whole_word_distance <= max_distance && whole_word_distance > 0 {
                 matched_words.push(query_words[query_index].clone());
-                let highlight_len = query_chars.min(text_word.len());
-                match_positions.push((word_start, word_start + highlight_len));
+                // Counted in characters: a byte count could end inside one.
+                let highlight_end =
+                    highlight_end_for_char_count(text_word, word_start, query_chars);
+                match_positions.push((word_start, highlight_end));
                 continue;
             }
 
@@ -319,34 +385,44 @@ impl Highlighter {
     /// Highlight a text string by collecting exact, split, concat, and fuzzy
     /// matches, then wrapping matched spans in `<em>` tags.
     pub fn highlight_text(&self, text: &str, query_words: &[String]) -> HighlightResult {
-        let text_lower = text.to_lowercase();
+        let lowered = LowercasedText::new(text);
+        let text_lower = lowered.lower.as_str();
         let mut matched_words = Vec::new();
-        let mut match_positions = Vec::new();
+        let mut lower_positions = Vec::new();
 
         let query_words_lower = lowercased_query_words(query_words);
         collect_exact_matches(
-            &text_lower,
+            text_lower,
             query_words,
             &query_words_lower,
             &mut matched_words,
-            &mut match_positions,
+            &mut lower_positions,
         );
 
-        if !all_query_words_found(query_words, &matched_words) {
+        let all_found = all_query_words_found(query_words, &matched_words);
+        if !all_found {
             collect_split_matches(
-                &text_lower,
+                text_lower,
                 query_words,
                 &query_words_lower,
                 &mut matched_words,
-                &mut match_positions,
+                &mut lower_positions,
             );
             collect_concat_matches(
-                &text_lower,
+                text_lower,
                 query_words,
                 &query_words_lower,
                 &mut matched_words,
-                &mut match_positions,
+                &mut lower_positions,
             );
+        }
+        // Positions so far are in the lowercase text; map them onto `text`.
+        let mut match_positions: Vec<(usize, usize)> = lower_positions
+            .into_iter()
+            .map(|(start, end)| lowered.original_range(start, end))
+            .collect();
+
+        if !all_found {
             collect_fuzzy_matches(
                 text,
                 query_words,
@@ -996,5 +1072,35 @@ mod tests {
 
         assert_eq!(highlight.value, "true");
         assert!(matches!(highlight.match_level, MatchLevel::None));
+    }
+
+    // --- byte offsets must stay on character boundaries ---
+
+    /// Lowercasing changes the byte length of some characters ('\u{130}' is 2
+    /// bytes, its lowercase 3; the Kelvin sign is 3 bytes, its lowercase 1), so
+    /// a match found in the lowercase text must be mapped back to the original
+    /// before slicing it.
+    #[test]
+    fn hl_match_after_a_char_whose_lowercase_is_longer() {
+        let r = h().highlight_text(
+            "\u{130}stanbul \u{e9}t\u{e9}",
+            &["\u{e9}t\u{e9}".to_string()],
+        );
+        assert_eq!(r.value, "\u{130}stanbul <em>\u{e9}t\u{e9}</em>");
+        assert!(matches!(r.match_level, MatchLevel::Full));
+    }
+
+    #[test]
+    fn hl_match_on_a_char_whose_lowercase_is_shorter() {
+        let r = h().highlight_text("\u{212A}elvin scale", &["kelvin".to_string()]);
+        assert_eq!(r.value, "<em>\u{212A}elvin</em> scale");
+    }
+
+    /// A fuzzy match highlights by characters, not by bytes: four characters of
+    /// 'a\u{e9}\u{e9}\u{e9}' are seven bytes.
+    #[test]
+    fn hl_fuzzy_match_on_multibyte_word() {
+        let r = h().highlight_text("x a\u{e9}\u{e9}\u{e9} y", &["a\u{e9}\u{e9}e".to_string()]);
+        assert_eq!(r.value, "x <em>a\u{e9}\u{e9}\u{e9}</em> y");
     }
 }

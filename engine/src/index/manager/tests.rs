@@ -522,7 +522,13 @@ fn fill_write_queue_without_admission(manager: &IndexManager, tenant_id: &str) {
         actions: vec![WriteAction::Delete("synthetic_missing_doc".to_string())],
     })
     .expect("single-slot capacity queue should accept the first synthetic write");
-    manager.write_queues.insert(tenant_id.to_string(), tx);
+    manager.write_queues.insert(
+        tenant_id.to_string(),
+        super::write::TenantWriteQueue {
+            sender: tx,
+            index: manager.get_or_load(tenant_id).unwrap(),
+        },
+    );
     manager.write_task_handles.insert(
         tenant_id.to_string(),
         WriteTaskHandle::new(tokio::spawn(async move {
@@ -634,12 +640,12 @@ async fn fill_write_queue_without_admission_keeps_a_live_channel_at_capacity() {
         .get(tenant_id)
         .expect("capacity fixture should install the tenant queue");
     assert_eq!(
-        queue.capacity(),
+        queue.sender.capacity(),
         0,
         "capacity fixture should occupy the channel's only slot"
     );
     assert!(
-        !queue.is_closed(),
+        !queue.sender.is_closed(),
         "capacity fixture must retain a live receiver so it exercises pressure rather than disconnection"
     );
     drop(queue);
@@ -1277,74 +1283,74 @@ async fn analytics_delete_treats_an_absent_analytics_root_as_already_clean() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn analytics_delete_survives_quarantine_erase_failure_and_startup_finishes_it() {
-    let temp_dir = TempDir::new().unwrap();
-    let manager = IndexManager::new(temp_dir.path());
-    let tenant_id = "analytics_orphan_retry";
-    let analytics_config = AnalyticsConfig {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let name = "analytics_orphan_retry";
+    let config = AnalyticsConfig {
         enabled: true,
-        data_dir: temp_dir.path().join("analytics"),
+        data_dir: root.path().join("analytics"),
         flush_interval_secs: 60,
         flush_size: 100,
         retention_days: 90,
     };
-    let collector = AnalyticsCollector::new(analytics_config.clone());
+    let collector = AnalyticsCollector::new(config.clone());
     manager.set_analytics_collector(Arc::clone(&collector));
-    manager.create_tenant(tenant_id).unwrap();
-
-    let analytics_root = analytics_config.target_artifact_paths(tenant_id).index_root;
-    std::fs::create_dir_all(analytics_root.join("searches")).unwrap();
-    std::fs::write(
-        analytics_root.join("searches/customer.parquet"),
-        b"customer",
+    manager.create_tenant(name).unwrap();
+    let analytics = config.target_artifact_paths(name).index_root;
+    std::fs::create_dir_all(analytics.join("searches")).unwrap();
+    std::fs::write(analytics.join("searches/customer.parquet"), b"old").unwrap();
+    let (failed, failure) = mpsc::channel();
+    let _hook = manager.set_configuration_load_hook_for_test(Arc::new(move |tenant, phase| {
+        if tenant == name && phase == "delete-cleanup-failed" {
+            failed.send(()).unwrap();
+        }
+    }));
+    collector.fail_next_quarantine_remove_for_test();
+    manager.delete_tenant(&name.to_owned()).await.unwrap();
+    failure.recv_timeout(Duration::from_secs(10)).unwrap();
+    let retired = std::fs::read_dir(root.path().join(".retired_indexes"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let quarantine = std::fs::read_dir(config.retired_index_deletions_dir())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(
+        quarantine.join("searches/customer.parquet").exists(),
+        "injected failure retains old data only in its per-deletion folder"
+    );
+    assert!(!analytics.exists());
+    assert!(!publication::analytics_purge_is_pending(
+        root.path(),
+        &publication::PublicationTarget::new(name).unwrap()
     )
-    .unwrap();
-    collector.fail_next_quarantine_remove_for_test();
-
+    .unwrap());
+    manager.create_tenant(name).unwrap();
     manager
-        .delete_tenant(&tenant_id.to_string())
+        .add_documents_sync(
+            name,
+            vec![Document::from_json(&serde_json::json!({"objectID":"new"})).unwrap()],
+        )
         .await
-        .expect("physical deletion stays committed when quarantine erase is transient");
-    assert!(!temp_dir.path().join(tenant_id).exists());
-    let target = publication::PublicationTarget::new(tenant_id).unwrap();
-    assert!(publication::analytics_purge_is_pending(temp_dir.path(), &target).unwrap());
-    let quarantine = analytics_config.index_deletion_quarantine_path(tenant_id);
-    assert!(
-        quarantine.exists(),
-        "customer data remains quarantined for retry"
-    );
-    assert!(
-        !analytics_root.exists(),
-        "canonical analytics must stay absent"
-    );
-    let create_error = manager
-        .create_tenant(tenant_id)
-        .expect_err("pending analytics deletion must block ABA recreation");
-    assert!(create_error
-        .to_string()
-        .contains("pending analytics deletion"));
-
-    collector.fail_next_quarantine_remove_for_test();
-    let retry_error = manager
-        .delete_tenant(&tenant_id.to_string())
-        .await
-        .expect_err("transient absent cleanup failure must remain retryable");
-    assert!(
-        !matches!(retry_error, FlapjackError::TenantNotFound(_)),
-        "FJCloud treats TenantNotFound as committed and would discard the cleanup retry"
-    );
-    assert!(publication::analytics_purge_is_pending(temp_dir.path(), &target).unwrap());
-    assert!(quarantine.exists());
-
-    let clean_retry = manager
-        .delete_tenant(&tenant_id.to_string())
-        .await
-        .expect_err("a clean absent target must report ordinary not-found");
-    assert!(matches!(clean_retry, FlapjackError::TenantNotFound(_)));
+        .unwrap();
+    manager.graceful_shutdown().await;
+    drop(_hook);
+    drop(manager);
+    let restored = IndexManager::new(root.path());
+    restored.set_analytics_collector(AnalyticsCollector::new(config));
+    restored.repair_publications_before_serve().unwrap();
+    assert!(!retired.exists());
     assert!(
         !quarantine.exists(),
-        "the identical retry must finish the pending erasure"
+        "startup must erase the per-deletion folder"
     );
-    assert!(!publication::analytics_purge_is_pending(temp_dir.path(), &target).unwrap());
+    assert!(restored.get_document(name, "new").unwrap().is_some());
+    restored.graceful_shutdown().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1430,7 +1436,7 @@ async fn analytics_delete_targeted_repair_restores_staged_data_when_removal_neve
 async fn index_deletion_and_replacement_quiesce_the_persistent_writer() {
     let temp_dir = TempDir::new().unwrap();
     let manager = IndexManager::new(temp_dir.path());
-    let budget = crate::index::get_global_budget();
+    let budget = Arc::clone(&manager.writer_budget);
     let delete_target = "stage4_delete_target_quiesce";
     let replace_target = "stage4_replace_target_quiesce";
     let replace_source = "stage4_replace_source_quiesce";
@@ -2271,6 +2277,8 @@ async fn make_noop_task_applies_the_canonical_per_tenant_retention_cap() {
     let temp_dir = TempDir::new().unwrap();
     let manager = IndexManager::new(temp_dir.path());
     let tenant_id = "bounded_noop_tasks";
+    // A live index: a name with no folder keeps no list of its own.
+    manager.create_tenant(tenant_id).unwrap();
 
     for _ in 0..(MAX_TASKS_PER_TENANT + 2) {
         manager.make_noop_task(tenant_id).unwrap();
@@ -2297,6 +2305,8 @@ async fn concurrent_noop_tasks_cannot_race_past_the_retention_cap() {
     let temp_dir = TempDir::new().unwrap();
     let manager = IndexManager::new(temp_dir.path());
     let tenant_id = "concurrent_bounded_noop_tasks";
+    // A live index: a name with no folder keeps no list of its own.
+    manager.create_tenant(tenant_id).unwrap();
 
     for task_num in 0..MAX_TASKS_PER_TENANT {
         let numeric_id = 20_000 + task_num as i64;
@@ -2307,8 +2317,10 @@ async fn concurrent_noop_tasks_cannot_race_past_the_retention_cap() {
         };
         let mut task = TaskInfo::new(task_id.clone(), numeric_id, 0);
         task.status = TaskStatus::Succeeded;
-        manager.tasks.insert(task_id, task.clone());
-        manager.tasks.insert(numeric_id.to_string(), task);
+        // Seed through retention, as production publishes; no cap while seeding.
+        manager
+            .task_retention
+            .insert(&manager.tasks, tenant_id, task, usize::MAX);
     }
 
     const CONCURRENT_CALLS: usize = 64;
@@ -2354,14 +2366,18 @@ async fn noop_task_retention_reclaims_terminal_export_tasks() {
     let temp_dir = TempDir::new().unwrap();
     let manager = IndexManager::new(temp_dir.path());
     let tenant_id = "bounded_export_tasks";
+    // A live index: a name with no folder keeps no list of its own.
+    manager.create_tenant(tenant_id).unwrap();
 
     for task_num in 0..MAX_TASKS_PER_TENANT {
         let numeric_id = 30_000 + task_num as i64;
         let task_id = format!("export_{tenant_id}_seed_{task_num}");
         let mut task = TaskInfo::new(task_id.clone(), numeric_id, 0);
         task.status = TaskStatus::Succeeded;
-        manager.tasks.insert(task_id, task.clone());
-        manager.tasks.insert(numeric_id.to_string(), task);
+        // Seed through retention, as production publishes; no cap while seeding.
+        manager
+            .task_retention
+            .insert(&manager.tasks, tenant_id, task, usize::MAX);
     }
 
     manager.make_noop_task(tenant_id).unwrap();
@@ -2420,8 +2436,10 @@ async fn evict_old_tasks_keeps_in_flight_tasks_and_reclaims_terminal_aliases_fir
             _ => TaskStatus::Processing,
         };
 
-        manager.tasks.insert(task_id, task.clone());
-        manager.tasks.insert(numeric_id.to_string(), task);
+        // Seed through retention, as production publishes; no cap while seeding.
+        manager
+            .task_retention
+            .insert(&manager.tasks, tenant_id, task, usize::MAX);
     }
 
     manager.evict_old_tasks(tenant_id, MAX_TASKS_PER_TENANT);
@@ -2465,8 +2483,10 @@ async fn wait_for_write_durable_keeps_returned_taskid_resolvable_after_overflow_
             1 => TaskStatus::Succeeded,
             _ => TaskStatus::Processing,
         };
-        manager.tasks.insert(task_id, task.clone());
-        manager.tasks.insert(numeric_id.to_string(), task);
+        // Seed through retention, as production publishes; no cap while seeding.
+        manager
+            .task_retention
+            .insert(&manager.tasks, tenant_id, task, usize::MAX);
     }
 
     manager.evict_old_tasks(tenant_id, MAX_TASKS_PER_TENANT);
@@ -2537,8 +2557,10 @@ async fn wait_for_write_durable_reclaims_terminal_overflow_without_new_write() {
             1 => TaskStatus::Succeeded,
             _ => TaskStatus::Processing,
         };
-        manager.tasks.insert(task_id, task.clone());
-        manager.tasks.insert(numeric_id.to_string(), task);
+        // Seed through retention, as production publishes; no cap while seeding.
+        manager
+            .task_retention
+            .insert(&manager.tasks, tenant_id, task, usize::MAX);
     }
 
     manager.evict_old_tasks(tenant_id, MAX_TASKS_PER_TENANT);
@@ -2957,7 +2979,7 @@ async fn closed_write_queue_preserves_queue_full_admission_contract() {
             .write_queues
             .get(tenant_id)
             .expect("aborted writer queue must remain retained for the closed-channel probe");
-        if queue.is_closed() {
+        if queue.sender.is_closed() {
             break;
         }
         drop(queue);
@@ -5261,7 +5283,8 @@ async fn get_or_load_serializes_concurrent_recovery_for_same_tenant() {
 /// TODO: Document build_effective_search_params_errors_on_invalid_generated_facet_filter.
 #[test]
 fn build_effective_search_params_errors_on_invalid_generated_facet_filter() {
-    let configured_facets = std::collections::HashSet::from([String::from("genre")]);
+    let configured_settings =
+        crate::index::settings::IndexSettings::default_with_facets(vec!["genre".to_string()]);
     let effects = RuleEffects {
         generated_facet_filters: vec![GeneratedFacetFilter {
             expression: "genre:".to_string(),
@@ -5279,7 +5302,7 @@ fn build_effective_search_params_errors_on_invalid_generated_facet_filter() {
         sum_or_filters_scores: false,
         exact_on_single_word_query_override: None,
         disable_exact_on_attributes_override: None,
-        configured_facet_set: Some(&configured_facets),
+        configured_settings: Some(&configured_settings),
         rule_effects: Some(&effects),
         hits_per_page_cap: None,
     });
@@ -5291,7 +5314,8 @@ fn build_effective_search_params_errors_on_invalid_generated_facet_filter() {
 /// TODO: Document build_effective_search_params_ignores_generated_optional_facet_filter_without_faceting.
 #[test]
 fn build_effective_search_params_ignores_generated_optional_facet_filter_without_faceting() {
-    let configured_facets = std::collections::HashSet::from([String::from("brand")]);
+    let configured_settings =
+        crate::index::settings::IndexSettings::default_with_facets(vec!["brand".to_string()]);
     let effects = RuleEffects {
         generated_optional_facet_filters: vec![("genre".to_string(), "comedy".to_string(), 42)],
         ..Default::default()
@@ -5306,7 +5330,7 @@ fn build_effective_search_params_ignores_generated_optional_facet_filter_without
         sum_or_filters_scores: false,
         exact_on_single_word_query_override: None,
         disable_exact_on_attributes_override: None,
-        configured_facet_set: Some(&configured_facets),
+        configured_settings: Some(&configured_settings),
         rule_effects: Some(&effects),
         hits_per_page_cap: None,
     })
@@ -7317,6 +7341,23 @@ async fn all_tenant_oplog_seqs_returns_seqs_after_writes() {
 #[cfg(feature = "vector-search")]
 #[path = "vector_tests.rs"]
 mod vector_tests;
+
+#[cfg(feature = "vector-search")]
+#[path = "vector_tail_recovery_tests.rs"]
+mod vector_tail_recovery_tests;
+
+#[path = "link_staging_tests.rs"]
+mod link_staging_tests;
+
+#[path = "writer_budget_tests.rs"]
+mod writer_budget_tests;
+
+#[path = "clear_admission_tests.rs"]
+mod clear_admission_tests;
+
+#[cfg(feature = "vector-search")]
+#[path = "clear_vector_crash_tests.rs"]
+mod clear_vector_crash_tests;
 
 // ── validate_index_name ──
 
@@ -9337,7 +9378,7 @@ async fn facet_rebuild_commit_failure_keeps_old_snapshot_and_fails_task() {
         .unwrap();
     writer.commit().unwrap();
     writer.wait_merging_threads().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let exact = IndexSettings {
         query_type: "prefixNone".into(),
         ..Default::default()
@@ -9390,3 +9431,298 @@ async fn clear_invalidates_preclear_write_admission() {
     assert!(manager.get_document(tenant, "fresh").unwrap().is_some());
     manager.graceful_shutdown().await;
 }
+
+#[tokio::test]
+async fn delete_retirement_can_discard_a_poisoned_loader_mutex() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let tenant = "poisoned-delete";
+    manager.create_tenant(tenant).unwrap();
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    manager
+        .tenant_load_locks
+        .insert(tenant.to_owned(), Arc::clone(&lock));
+    assert!(std::thread::spawn(move || {
+        let _guard = lock.lock().unwrap();
+        panic!("simulate a panicked loader");
+    })
+    .join()
+    .is_err());
+    manager
+        .delete_tenant(&tenant.to_owned())
+        .await
+        .expect("deletion must discard poisoned runtime state");
+    assert!(!root.path().join(tenant).exists());
+    manager.create_tenant(tenant).unwrap();
+    manager.unload_tenant(tenant);
+    assert_eq!(
+        manager
+            .get_or_load(tenant)
+            .unwrap()
+            .reader()
+            .searcher()
+            .num_docs(),
+        0
+    );
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_retirement_policy_read_cannot_open_half_of_a_retired_name() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let tenant = "policy-delete";
+    manager.create_tenant(tenant).unwrap();
+    IndexSettings::default()
+        .save(root.path().join(tenant).join("settings.json"))
+        .unwrap();
+    let (policy_tx, policy_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let (switch_notice_tx, switch_notice_rx) = mpsc::channel();
+    let (switch_reader_tx, switch_reader_rx) = mpsc::channel();
+    let _hook = manager.set_configuration_load_hook_for_test(Arc::new(move |name, phase| {
+        if name != tenant {
+            return;
+        }
+        if phase == "settings-before-policy-read" {
+            policy_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+        } else if phase == "delete-before-remove" {
+            switch_notice_tx.send(()).unwrap();
+            switch_reader_tx.send(()).unwrap();
+        }
+    }));
+    let reading = Arc::clone(&manager);
+    let reader = std::thread::spawn(move || {
+        let policy = reading.try_get_settings(tenant);
+        switch_reader_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        policy?;
+        reading.get_or_load(tenant)
+    });
+    policy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deleting = Arc::clone(&manager);
+    let delete = tokio::spawn(async move { deleting.delete_tenant(&tenant.to_owned()).await });
+    // A serialized reader delays the switch; an unserialized one observes it
+    // before its file open. Both schedules must end with the standard absence.
+    let _ = switch_notice_rx.recv_timeout(Duration::from_secs(5));
+    release_tx.send(()).unwrap();
+    let result = reader.join().unwrap().map(|_| ());
+    delete.await.unwrap().unwrap();
+    assert!(
+        matches!(result, Err(FlapjackError::TenantNotFound(_))),
+        "policy/read race: {result:?}"
+    );
+    assert!(!root.path().join(tenant).exists());
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_review_concurrent_deleters_share_one_committed_absence() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let name = "concurrent-delete";
+    let config = AnalyticsConfig {
+        enabled: true,
+        data_dir: root.path().join("analytics"),
+        flush_interval_secs: 60,
+        flush_size: 100,
+        retention_days: 90,
+    };
+    manager.set_analytics_collector(AnalyticsCollector::new(config.clone()));
+    manager.create_tenant(name).unwrap();
+    let analytics = config.target_artifact_paths(name).index_root;
+    std::fs::create_dir_all(analytics.join("searches")).unwrap();
+    std::fs::write(analytics.join("searches/old.parquet"), b"old").unwrap();
+    let (first, second) = {
+        let load = manager.tenant_load_lock(name);
+        let loading = load.lock().unwrap();
+        let (held, holds) = mpsc::channel();
+        let (before, befores) = mpsc::channel();
+        let _hook = manager.set_configuration_load_hook_for_test(Arc::new(move |tenant, phase| {
+            if tenant == name {
+                if phase == "delete-holds-admission" {
+                    held.send(()).unwrap();
+                }
+                if phase == "delete-before-quiesce" {
+                    before.send(()).unwrap();
+                }
+            }
+        }));
+        let m = Arc::clone(&manager);
+        let first = tokio::spawn(async move { m.delete_tenant(&name.to_owned()).await });
+        holds.recv_timeout(Duration::from_secs(10)).unwrap();
+        befores.recv_timeout(Duration::from_secs(10)).unwrap();
+        let m = Arc::clone(&manager);
+        let second = tokio::spawn(async move { m.delete_tenant(&name.to_owned()).await });
+        befores.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(_hook);
+        drop(loading);
+        (first, second)
+    };
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert!(!root.path().join(name).exists());
+    assert!(!analytics.exists());
+    let target = publication::PublicationTarget::new(name).unwrap();
+    assert!(!publication::analytics_purge_is_pending(root.path(), &target).unwrap());
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_review_recreation_while_erase_waits_keeps_new_generation() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let name = "recreate-during-erase";
+    manager.create_tenant(name).unwrap();
+    let (held, holds) = mpsc::channel();
+    let (resume, releases) = mpsc::channel();
+    let releases = std::sync::Mutex::new(releases);
+    let _hook = manager.set_configuration_load_hook_for_test(Arc::new(move |tenant, phase| {
+        if tenant == name && phase == "delete-before-remove" {
+            held.send(()).unwrap();
+            releases
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+        }
+    }));
+    let m = Arc::clone(&manager);
+    let deleting = tokio::spawn(async move { m.delete_tenant(&name.to_owned()).await });
+    holds.recv_timeout(Duration::from_secs(10)).unwrap();
+    let recreated = manager.create_tenant(name);
+    deleting.await.unwrap().unwrap();
+    recreated.expect("durable retirement must release the live name before erasure");
+    manager
+        .add_documents_sync(
+            name,
+            vec![Document::from_json(
+                &serde_json::json!({"objectID":"new","title":"new generation"}),
+            )
+            .unwrap()],
+        )
+        .await
+        .unwrap();
+    assert!(manager.get_document(name, "new").unwrap().is_some());
+    manager.delete_tenant(&name.to_owned()).await.unwrap();
+    holds.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        std::fs::read_dir(root.path().join(".retired_indexes"))
+            .unwrap()
+            .count(),
+        2,
+        "both old generations must have independent cleanup paths"
+    );
+    manager.create_tenant(name).unwrap();
+    manager
+        .add_documents_sync(
+            name,
+            vec![Document::from_json(&serde_json::json!({"objectID":"third"})).unwrap()],
+        )
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(root.path().join(".retired_indexes"))
+        .unwrap()
+        .next()
+        .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "old generation cleanup did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(manager.get_document(name, "third").unwrap().is_some());
+    drop(_hook);
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_review_postcommit_analytics_failure_allows_recreate_and_restart() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let name = "postcommit-recreate";
+    let config = AnalyticsConfig {
+        enabled: true,
+        data_dir: root.path().join("analytics"),
+        flush_interval_secs: 60,
+        flush_size: 100,
+        retention_days: 90,
+    };
+    let collector = AnalyticsCollector::new(config.clone());
+    manager.set_analytics_collector(Arc::clone(&collector));
+    manager.create_tenant(name).unwrap();
+    let analytics = config.target_artifact_paths(name).index_root;
+    std::fs::create_dir_all(analytics.join("searches")).unwrap();
+    std::fs::write(analytics.join("searches/old.parquet"), b"old").unwrap();
+    collector.fail_next_quarantine_remove_for_test();
+    manager.delete_tenant(&name.to_owned()).await.unwrap();
+    manager
+        .create_tenant(name)
+        .expect("committed erasure failure must not block recreation");
+    manager
+        .add_documents_sync(
+            name,
+            vec![Document::from_json(&serde_json::json!({"objectID":"new"})).unwrap()],
+        )
+        .await
+        .unwrap();
+    manager.graceful_shutdown().await;
+    drop(manager);
+    let restored = IndexManager::new(root.path());
+    restored.set_analytics_collector(AnalyticsCollector::new(config));
+    restored.repair_publications_before_serve().unwrap();
+    assert!(restored.get_document(name, "new").unwrap().is_some());
+    let retired = root.path().join(".retired_indexes");
+    assert!(!retired.exists() || std::fs::read_dir(retired).unwrap().next().is_none());
+    restored.graceful_shutdown().await;
+}
+
+#[path = "delete_retirement_review_tests.rs"]
+mod delete_retirement_review_tests;
+
+#[path = "backpressure_idle_tests.rs"]
+mod idle_write_tests;
+
+#[path = "move_source_retirement_tests.rs"]
+mod move_source_retirement_tests;
+
+#[path = "poisoned_facet_replay_tests.rs"]
+mod poisoned_facet_replay_tests;
+
+#[path = "lifecycle_move_tests.rs"]
+mod lifecycle_move_tests;
+
+#[path = "publication_startup_tests.rs"]
+mod publication_startup_tests;
+
+#[path = "deleted_index_hold_tests.rs"]
+mod deleted_index_hold_tests;
+
+#[path = "load_tests.rs"]
+mod load_tests;
+
+#[path = "write_to_missing_index_tests.rs"]
+mod write_to_missing_index_tests;
+
+#[path = "publication_gap_tests.rs"]
+mod publication_gap_tests;
+
+#[path = "poison_record_replay_tests.rs"]
+mod poison_record_replay_tests;
+
+#[path = "distinct_group_tests.rs"]
+mod distinct_group_tests;
+
+#[path = "distinct_bench.rs"]
+mod distinct_bench;

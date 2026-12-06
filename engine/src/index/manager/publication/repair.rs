@@ -1,5 +1,5 @@
 //! Stub summary for engine/src/index/manager/publication/repair.rs.
-use super::digest::canonical_tenant_tree_digest;
+use super::digest::tenant_tree_digest;
 use super::epoch::{
     fence_publication_admission, observe_publication_epoch, PublicationEpochObservation,
 };
@@ -13,6 +13,7 @@ use super::executor::{
 use super::fault::{CheckpointFaultHook, PublicationFaultHook};
 use super::fault::{PublicationFaultPoint, PublicationIo};
 use super::fsops::{reject_symlinked_managed_path, reject_symlinked_managed_path_components};
+use super::load_lock::with_live_name_held;
 use super::{
     invalid_publication, relative_path_evidence, ContentDigest, PublicationArtifactManifest,
     PublicationEvent, PublicationJournal, PublicationPaths, PublicationPhase, PublicationTarget,
@@ -206,6 +207,14 @@ pub(super) fn repair_publication_outcome_with_epoch(
             live_target_mutated: false,
         });
     }
+    #[cfg(test)]
+    let hook = super::fault::publication_hook_for_test(base);
+    #[cfg(test)]
+    let io = match hook.as_deref() {
+        Some(hook) => PublicationIo::with_faults(hook),
+        None => PublicationIo::production(),
+    };
+    #[cfg(not(test))]
     let io = PublicationIo::production();
     let outcome = repair_publication_inner(
         base,
@@ -691,9 +700,17 @@ fn classify_tree_evidence(
     if io.before_digest(path).is_err() {
         return RepairArtifactEvidence::Unreadable;
     }
-    match canonical_tenant_tree_digest(path, inventory) {
-        Ok(digest) if digest == journal.digest => classify_digest_matching_new_tree(path, journal),
-        Ok(digest) if journal.prior_digest.as_ref() == Some(&digest) => {
+    // A journal naming an unknown digest version (written by a newer binary)
+    // cannot prove any tree is its old or new content: no digest is observed.
+    let observed = match journal.tree_digest_version() {
+        Some(version) => tenant_tree_digest(path, inventory, version).map(Some),
+        None => Ok(None),
+    };
+    match observed {
+        Ok(Some(digest)) if digest == journal.digest => {
+            classify_digest_matching_new_tree(path, journal)
+        }
+        Ok(Some(digest)) if journal.prior_digest.as_ref() == Some(&digest) => {
             RepairArtifactEvidence::MatchesOld
         }
         // Ordered after both digest matches so a tree that is genuinely the old or
@@ -776,10 +793,14 @@ fn complete_publication_repair(
     let journal = require_valid_journal(journal)?;
     if paths.staging.exists() {
         capture_journaled_sidecars(paths, manifest, io)?;
-        if paths.target.exists() {
-            rename_path(&paths.target, &paths.backup, io)?;
-        }
-        rename_path(&paths.staging, &paths.target, io)?;
+        // Runtime repair runs while the index is served: readers wait on the
+        // load lock instead of seeing the live name empty between renames.
+        with_live_name_held(&paths.target, || {
+            if paths.target.exists() {
+                rename_path(&paths.target, &paths.backup, io)?;
+            }
+            rename_path(&paths.staging, &paths.target, io)
+        })?;
     }
     io.checkpoint(PublicationFaultPoint::AfterRepairTargetRename)?;
     promote_journaled_sidecars(manifest, io)?;
@@ -798,8 +819,10 @@ fn rollback_publication_repair(
     let journal = require_valid_journal(journal)?;
     remove_path_if_exists(&paths.staging, io)?;
     if paths.backup.exists() {
-        remove_path_if_exists(&paths.target, io)?;
-        rename_path(&paths.backup, &paths.target, io)?;
+        with_live_name_held(&paths.target, || {
+            remove_path_if_exists(&paths.target, io)?;
+            rename_path(&paths.backup, &paths.target, io)
+        })?;
     } else if journal.prior_digest.is_none() {
         // No prior tree was ever digested, so anything still at the target belongs to
         // this rolled-back transaction — a create-only reservation. This mirrors the

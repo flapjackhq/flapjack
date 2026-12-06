@@ -1,6 +1,8 @@
 //! Stub summary for query_execution.rs.
 use super::super::*;
+use crate::index::manager::{tagged_route, tagged_word};
 use crate::index::FacetCacheKey;
+use crate::types::TagExecution;
 
 pub(super) type FacetResultCache = (
     usize,
@@ -14,12 +16,15 @@ pub(super) type ExpandedQueryResults = (
     Vec<QueryRuleCount>,
     Option<FacetResultCache>,
     Option<crate::query::geo::GeoSearchInfo>,
+    Option<crate::types::TagReport>,
 );
 
 pub(super) type OptionalFilterGroup = Vec<(String, String, f32)>;
 
 pub(super) struct QueryRuleCount {
     pub total: usize,
+    /// False when `total` is a distinct group count past its cap.
+    pub exhaustive: bool,
     pub matched_rule_ids: HashSet<String>,
 }
 
@@ -59,10 +64,32 @@ pub(super) struct ExpandedQueryExecutionContext<'a> {
     pub max_values_per_facet: Option<usize>,
     pub effective_limit: usize,
     pub facet_cache_key: Option<&'a FacetCacheKey>,
+    /// A routed execution answers facets from this entry instead of counting.
+    pub tagged_facet_result: Option<&'a FacetResultCache>,
     pub allow_split_alternatives: bool,
     pub query_text: &'a str,
     pub json_exact_field: tantivy::schema::Field,
     pub searchable_paths: &'a [String],
+    /// Request facts the one-word route reads besides the parser's.
+    pub tag_route: TagRouteRequest<'a>,
+}
+
+/// What the request, rather than the parser or the plan, says about the route.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TagRouteRequest<'a> {
+    /// R12, R13, R26: the caller reads today's score or browses.
+    pub requires_todays_ranking: bool,
+    /// R21: a rule pinned, hid, rewrote the query or restricted attributes.
+    pub rules_shape_results: bool,
+    /// R18: camelCase or decompounded attributes, or the query decompounds.
+    pub tokenization_changed: bool,
+    pub fan_out: Option<&'a Arc<crate::index::tag_budget::TagFanOut>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Routed executions answered from their own cached facet counts.
+    pub(crate) static ROUTED_FACET_CACHE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Cache facet results for reuse across expanded queries. Evicts the oldest entry
@@ -154,6 +181,7 @@ pub(super) fn execute_expanded_queries(
 
         query_totals.push(QueryRuleCount {
             total: result.total,
+            exhaustive: result.exhaustive_nb_hits,
             matched_rule_ids,
         });
         for doc in result.documents {
@@ -186,7 +214,59 @@ pub(super) fn execute_expanded_queries(
         }
     }
 
-    Ok((all_results, query_totals, facet_result, geo))
+    Ok((all_results, query_totals, facet_result, geo, None))
+}
+
+/// Decides this execution's route; routed, the tag state and its ranker.
+fn route_execution(
+    variants: &[String],
+    context: &ExpandedQueryExecutionContext<'_>,
+) -> Result<Option<Arc<tagged_route::Routed>>> {
+    let Some(plan) = context.global_ranking.as_ref() else {
+        return Ok(None);
+    };
+    let parser = context
+        .parser
+        .route_facts(variants.first().map_or("", String::as_str));
+    let request = context.tag_route;
+    let facts = tagged_route::RouteFacts {
+        variants: variants.len(),
+        tokens: parser.tokens,
+        has_trailing_space: parser.has_trailing_space,
+        prefix: parser.prefix,
+        query_type: parser.query_type,
+        plural_forms: parser.plural_forms,
+        stemmer: parser.stemmer,
+        all_optional: parser.all_optional,
+        requires_todays_ranking: request.requires_todays_ranking,
+        typo_tolerance: parser.typo_tolerance,
+        typo_disabled: parser.typo_disabled,
+        tokenization_changed: parser.tokenization_changed || request.tokenization_changed,
+        advanced_syntax: parser.advanced_syntax,
+        optional_filters: context
+            .optional_filter_specs
+            .is_some_and(|groups| !groups.is_empty()),
+        rules_shape_results: request.rules_shape_results,
+        distinct: context.distinct.is_some_and(|count| count > 0),
+    };
+    let converter = context.index.converter();
+    let routed = tagged_route::route(
+        &facts,
+        tagged_route::RouteContext {
+            plan,
+            searcher: context.searcher,
+            converter: &converter,
+            schema: context.schema,
+            exact_field: context.json_exact_field,
+            budget: &context.manager.tag_budget,
+            fan_out: request.fan_out,
+        },
+        || {
+            let token = facts.tokens.first()?;
+            context.parser.tag_spec(token, facts.prefix)
+        },
+    )?;
+    Ok(routed.ok().map(Arc::new))
 }
 
 fn execute_global_queries(
@@ -194,17 +274,29 @@ fn execute_global_queries(
     mut facets: Option<FacetResultCache>,
     context: &ExpandedQueryExecutionContext<'_>,
 ) -> Result<ExpandedQueryResults> {
-    let execute = |variants: &[String]| -> Result<_> {
-        let queries = variants
-            .iter()
-            .map(|text| {
-                context
-                    .parser
-                    .parse(&crate::types::Query { text: text.clone() })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let query = tantivy::query::BooleanQuery::union(queries);
+    let mut executions = Vec::new();
+    let mut execute = |variants: &[String]| -> Result<_> {
+        // Routed, the tag query stands in for the parsed one: never both.
+        let routed = route_execution(variants, context)?;
+        let query: Box<dyn tantivy::query::Query> = match &routed {
+            Some(routed) => Box::new(tagged_word::TaggedWordQuery {
+                state: Arc::clone(&routed.state),
+            }),
+            None => Box::new(tantivy::query::BooleanQuery::union(
+                variants
+                    .iter()
+                    .map(|text| {
+                        context
+                            .parser
+                            .parse(&crate::types::Query { text: text.clone() })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            )),
+        };
+        // A routed execution with its own cached counts does not count again.
+        let counted_before = routed.is_some() && context.tagged_facet_result.is_some();
         let executor = QueryExecutor::new(context.index.converter(), context.schema.clone())
+            .with_tagged(routed.clone())
             .with_global_ranking(context.global_ranking.clone())
             .with_geo(context.geo.clone())
             .with_settings(context.settings.clone())
@@ -216,21 +308,27 @@ fn execute_global_queries(
             .flatten()
             .flat_map(|g| g.iter().cloned())
             .collect::<Vec<_>>();
-        executor.execute_with_rule_membership(
+        let result = executor.execute_with_rule_membership(
             context.searcher,
-            Box::new(query),
+            query,
             context.effective_filter,
             &crate::query::executor::FacetSearchParams {
                 sort: context.effective_sort,
                 limit: context.effective_limit,
                 offset: 0,
                 has_text_query: !context.query_text.trim().is_empty(),
-                facet_requests: context.facets,
+                facet_requests: if counted_before { None } else { context.facets },
                 distinct_count: context.distinct,
             },
             &boosts,
             context.rule_count_ids,
-        )
+        );
+        #[cfg(test)]
+        if counted_before {
+            ROUTED_FACET_CACHE_READS.with(|reads| reads.set(reads.get() + 1));
+        }
+        executions.push(routed.map_or_else(TagExecution::todays_path, |r| r.state.report()));
+        result
     };
     let (mut result, mut matching) = execute(&variants)?;
     if context.allow_split_alternatives
@@ -248,10 +346,21 @@ fn execute_global_queries(
             (result, matching) = execute(&variants)?;
         }
     }
+    let routed = executions.iter().any(|execution| execution.routed);
+    // Facet counts follow the route (D1): a routed search neither reads nor
+    // writes today's entry; it reads and writes its own key.
+    let tagged_key = context.facet_cache_key.map(|key| key.clone().tagged());
+    if routed {
+        facets = context.tagged_facet_result.cloned();
+    }
     if !result.facets.is_empty() {
         maybe_cache_facets(
             context.manager,
-            context.facet_cache_key,
+            if routed {
+                tagged_key.as_ref()
+            } else {
+                context.facet_cache_key
+            },
             result.total,
             &result.facets,
             &result.facets_stats,
@@ -272,10 +381,12 @@ fn execute_global_queries(
         result.documents,
         vec![QueryRuleCount {
             total: result.total,
+            exhaustive: result.exhaustive_nb_hits,
             matched_rule_ids: matching,
         }],
         facets,
         result.geo,
+        routed.then_some(crate::types::TagReport { executions }),
     ))
 }
 

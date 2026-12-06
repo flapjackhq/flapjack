@@ -280,8 +280,12 @@ pub async fn batch_search(
     let hits_cap = compute_hits_cap(&api_key, &secured_restrictions);
     let can_see_unretrievable = can_see_unretrievable_attributes(&api_key) && !restrictions.hide;
     let mut prepared = Vec::new();
+    // One group per multi-query request: its tagged sub-searches queue behind
+    // each other once their bounds reach half the tag budget.
+    let tag_fan_out = std::sync::Arc::new(flapjack::index::tag_budget::TagFanOut::new());
     for (position, mut request) in batch.requests.into_iter().enumerate() {
         request.apply_params_string();
+        request.tag_fan_out = Some(std::sync::Arc::clone(&tag_fan_out));
         request.forced_filter = restrictions.forced_filter.clone();
         request.hide_unretrievable = restrictions.hide;
         request.dictionary_snapshot = dictionary_snapshot.clone();

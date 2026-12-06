@@ -21,6 +21,8 @@ pub mod settings;
 pub mod snapshot;
 pub mod storage_size;
 pub mod synonyms;
+pub mod tag_budget;
+pub(crate) mod tag_terms;
 pub mod task_queue;
 pub(crate) mod utils;
 pub mod version_store;
@@ -30,6 +32,7 @@ pub mod writer;
 use crate::error::Result;
 use crate::types::Document;
 use document::DocumentConverter;
+pub use manager::UnbuiltRanks;
 use memory::{MemoryBudget, MemoryBudgetConfig};
 pub(crate) use node_id::configured_node_id;
 use schema::Schema;
@@ -117,6 +120,8 @@ pub struct FacetCacheKey {
     facet_fields: Vec<String>,
     max_values_per_facet: Option<usize>,
     reader_generation: Option<tantivy::SearcherGeneration>,
+    /// Counts from a search ranked from tags (D1, D3 can change them).
+    tagged: bool,
 }
 
 impl FacetCacheKey {
@@ -134,7 +139,19 @@ impl FacetCacheKey {
             facet_fields,
             max_values_per_facet: None,
             reader_generation: None,
+            tagged: false,
         }
+    }
+
+    /// The same identity for a search served by the one-word route.
+    pub(crate) fn tagged(mut self) -> Self {
+        self.tagged = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_tagged(&self) -> bool {
+        self.tagged
     }
 
     pub(crate) fn with_max_values_per_facet(mut self, max_values_per_facet: Option<usize>) -> Self {
@@ -228,6 +245,11 @@ pub struct SearchOptions<'a> {
     pub min_proximity: Option<u32>,
     pub ranking_synonym_store: Option<&'a SynonymStore>,
     pub ranking_plural_map: Option<&'a HashMap<String, Vec<String>>>,
+    /// The caller reads today's score or browses (R12, R13, R26): never rank
+    /// one word from tags.
+    pub requires_todays_ranking: bool,
+    /// One multi-query request's tagged sub-searches (see `TagFanOut`).
+    pub tag_fan_out: Option<&'a std::sync::Arc<tag_budget::TagFanOut>>,
 }
 
 impl<'a> SearchOptions<'a> {
@@ -291,6 +313,8 @@ impl<'a> Default for SearchOptions<'a> {
             min_proximity: None,
             ranking_synonym_store: None,
             ranking_plural_map: None,
+            requires_todays_ranking: false,
+            tag_fan_out: None,
         }
     }
 }
@@ -301,6 +325,21 @@ pub fn get_global_budget() -> Arc<MemoryBudget> {
     Arc::clone(
         GLOBAL_BUDGET.get_or_init(|| Arc::new(MemoryBudget::new(MemoryBudgetConfig::from_env()))),
     )
+}
+
+/// The writer budget a new `IndexManager` admits all of its indexes' writers
+/// against. A server runs one process-wide budget, so every manager in the
+/// process shares the one configured cap. The core unit-test binary runs
+/// thousands of unrelated managers in one process; there each manager gets its
+/// own budget with the same configured cap, so one test's writers never refuse
+/// another test's maintenance writer. Tests about contention between indexes
+/// still share one budget explicitly (`Index::create_with_budget`).
+pub(crate) fn manager_writer_budget() -> Arc<MemoryBudget> {
+    if cfg!(test) {
+        Arc::new(MemoryBudget::new(MemoryBudgetConfig::from_env()))
+    } else {
+        get_global_budget()
+    }
 }
 
 pub fn reset_global_budget_for_test() {
@@ -337,6 +376,8 @@ pub struct Index {
     schema: Schema,
     converter: Arc<DocumentConverter>,
     budget: Arc<MemoryBudget>,
+    // Last opened managed writer's actual policy; Tantivy's default until open.
+    merge_policy: writer::SharedMergePolicy,
     searchable_paths_cache: std::sync::RwLock<Option<Vec<String>>>,
     pub(crate) settings_snapshot_lock: std::sync::RwLock<()>,
     ranking_columns: Arc<manager::RankingColumnsCache>,
@@ -677,6 +718,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
@@ -710,6 +752,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
@@ -791,6 +834,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
@@ -822,6 +866,7 @@ impl Index {
             converter,
             budget,
             searchable_paths_cache: std::sync::RwLock::new(None),
+            merge_policy: writer::shared_merge_policy(),
             settings_snapshot_lock: std::sync::RwLock::new(()),
             ranking_columns: Arc::new(manager::RankingColumnsCache::default()),
         })
@@ -840,12 +885,56 @@ impl Index {
         let validated_size = self.budget.validate_buffer_size(buffer_size)?;
         let guard = self.budget.acquire_writer()?;
         let writer = self.inner.writer(validated_size)?;
-        Ok(ManagedIndexWriter::new(writer, guard))
+        Ok(ManagedIndexWriter::new(
+            writer,
+            guard,
+            Arc::clone(&self.merge_policy),
+        ))
+    }
+
+    pub(crate) fn writer_merge_policy(
+        &self,
+    ) -> Result<Arc<dyn tantivy::merge_policy::MergePolicy>> {
+        self.merge_policy
+            .lock()
+            .map(|policy| Arc::clone(&policy))
+            .map_err(|_| crate::FlapjackError::Io("writer merge policy lock poisoned".into()))
     }
 
     /// Get a reference to the index reader (for searching).
     pub fn reader(&self) -> &tantivy::IndexReader {
         &self.reader
+    }
+
+    /// Reload the reader to the latest commit. Every reader reload goes
+    /// through here: the result holds the static rank arrays the reload's new
+    /// segments still need, and the caller decides where they are built.
+    pub fn reload(&self) -> Result<UnbuiltRanks> {
+        self.reader.reload()?;
+        Ok(self.unbuilt_ranks())
+    }
+
+    /// The rank arrays the current reader still needs, without a reload.
+    pub(crate) fn unbuilt_ranks(&self) -> UnbuiltRanks {
+        UnbuiltRanks {
+            cache: Arc::clone(&self.ranking_columns),
+            reader: self.reader.clone(),
+            dir: self.path.clone(),
+        }
+    }
+
+    /// Builds arrays for `fields` on this thread, for tests whose ranking
+    /// settings are not the index's saved ones.
+    #[cfg(test)]
+    pub(crate) fn build_static_ranks_for_test(&self, fields: &[&str]) {
+        let fields: Vec<String> = fields.iter().map(|field| field.to_string()).collect();
+        self.ranking_columns.build_unseen(
+            &self.reader,
+            &fields,
+            "test",
+            crate::MemoryObserver::global(),
+            None,
+        );
     }
 
     /// Get the index schema.
@@ -870,7 +959,7 @@ impl Index {
     /// Add a single [`Document`] using an explicit writer.
     ///
     /// You must call `writer.commit()` afterwards to persist, then
-    /// `index.reader().reload()` to make the documents searchable.
+    /// `index.reload()?.build()` to make the documents searchable.
     pub fn add_document(&self, writer: &mut ManagedIndexWriter, doc: Document) -> Result<()> {
         let tantivy_doc = self.converter.to_tantivy(&doc, None)?;
         writer.add_document(tantivy_doc)?;
@@ -933,8 +1022,9 @@ impl Index {
         }
 
         writer.commit()?;
-        self.reader.reload()?;
+        let unbuilt = self.reload()?;
         self.invalidate_searchable_paths_cache();
+        unbuilt.build();
         Ok(())
     }
 

@@ -120,7 +120,7 @@ async fn text_rank_cost_at_size() {
     let manager = build(&dir, records, segments);
     eprintln!("fixture ready in {:?}", started.elapsed());
     let index = manager.get_or_load("bench").unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     eprintln!(
         "segments={} docs={}",
         index.reader().searcher().segment_readers().len(),

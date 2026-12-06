@@ -58,6 +58,105 @@ impl CjkAwareTokenizer {
     }
 }
 
+/// How `token_stream` treats one character. `class` is the one split rule;
+/// `has_two_tokens` reads it too, so the two cannot disagree on a split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    /// One token per character (when CJK splitting is on).
+    Cjk,
+    /// Part of a word token; a run of these is one word.
+    Word,
+    /// Its own token, and ends the word before it.
+    IndexedSeparator,
+    /// Ends a word; the words on either side may also join (`e-commerce`).
+    IntraWordSeparator,
+    /// Ends a word (whitespace, NUL).
+    Other,
+}
+
+impl CjkAwareTokenizer {
+    fn class(&self, c: char) -> CharClass {
+        if self.cjk_splitting && is_cjk(c) {
+            CharClass::Cjk
+        } else if c.is_alphanumeric() {
+            CharClass::Word
+        } else if self.indexed_separators.contains(&c) {
+            CharClass::IndexedSeparator
+        } else if is_intra_word_separator(c) {
+            CharClass::IntraWordSeparator
+        } else {
+            CharClass::Other
+        }
+    }
+
+    /// Consume one run of `Word` characters; its byte range in the text.
+    fn read_word(
+        &self,
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    ) -> (usize, usize) {
+        let (start, _) = chars.peek().copied().unwrap_or((0, '\0'));
+        let mut end = start;
+        while let Some(&(byte_index, current_char)) = chars.peek() {
+            if self.class(current_char) != CharClass::Word {
+                break;
+            }
+            end = byte_index + current_char.len_utf8();
+            chars.next();
+        }
+        (start, end)
+    }
+
+    /// True only when `token_stream(text)` yields two or more tokens. It
+    /// counts the per-character and per-word tokens `token_stream` pushes,
+    /// split by `class` and kept only when their normalized text is not empty
+    /// (as `push_normalized_token` keeps them), and stops at the second, so a
+    /// long text is not tokenized. False means "ask `token_stream`": joined
+    /// words and indexed separators can still add tokens.
+    /// Only for a tokenizer without custom normalization: the ingest scan's
+    /// default tokenizer, the one caller (`document.rs`).
+    pub(crate) fn has_two_tokens(&self, text: &str) -> bool {
+        debug_assert!(
+            self.custom_normalization.is_empty(),
+            "the scan counts ASCII words without custom normalization"
+        );
+        let mut found = 0;
+        let mut chars = text.char_indices().peekable();
+        while let Some(&(byte_offset, c)) = chars.peek() {
+            let word = match self.class(c) {
+                CharClass::Cjk => {
+                    chars.next();
+                    &text[byte_offset..byte_offset + c.len_utf8()]
+                }
+                CharClass::Word => {
+                    let (start, end) = self.read_word(&mut chars);
+                    &text[start..end]
+                }
+                _ => {
+                    chars.next();
+                    continue;
+                }
+            };
+            // `normalize_for_search` only lowercases ASCII text (there is
+            // no custom normalization, above), so a word run (never empty)
+            // stays a token: no need to build its normalized copy.
+            let kept = word.is_ascii()
+                || !normalize_for_search(
+                    word,
+                    &self.keep_diacritics_on_characters,
+                    &self.custom_normalization,
+                )
+                .is_empty();
+            if kept {
+                found += 1;
+                if found == 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 impl Default for CjkAwareTokenizer {
     fn default() -> Self {
         Self::new()
@@ -153,29 +252,6 @@ fn flush_pending_concat_token(
     );
 }
 
-/// Consume consecutive alphanumeric characters (skipping CJK when splitting is enabled)
-/// and return the byte-offset range and collected word.
-fn read_alphanumeric_word(
-    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
-    cjk_splitting: bool,
-) -> (usize, usize, String) {
-    let (start, _) = chars.peek().copied().unwrap_or((0, '\0'));
-    let mut end = start;
-    let mut word = String::new();
-
-    while let Some(&(byte_index, current_char)) = chars.peek() {
-        if current_char.is_alphanumeric() && (!is_cjk(current_char) || !cjk_splitting) {
-            end = byte_index + current_char.len_utf8();
-            word.push(current_char);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-
-    (start, end, word)
-}
-
 /// Track word parts separated by non-word characters for potential concatenation.
 /// If a separator was seen, append to the existing pending buffer; otherwise start a new one.
 fn update_pending_concat(
@@ -249,7 +325,8 @@ impl Tokenizer for CjkAwareTokenizer {
         let mut saw_separator = false;
 
         while let Some(&(byte_offset, c)) = chars.peek() {
-            if self.cjk_splitting && is_cjk(c) {
+            let class = self.class(c);
+            if class == CharClass::Cjk {
                 flush_pending_concat_token(
                     &mut tokens,
                     &mut position,
@@ -276,12 +353,13 @@ impl Tokenizer for CjkAwareTokenizer {
                 continue;
             }
 
-            if c.is_alphanumeric() {
-                let (start, end, word) = read_alphanumeric_word(&mut chars, self.cjk_splitting);
+            if class == CharClass::Word {
+                let (start, end) = self.read_word(&mut chars);
+                let word = &text[start..end];
                 push_normalized_token(
                     &mut tokens,
                     &mut position,
-                    &word,
+                    word,
                     start,
                     end,
                     keep_diacritics_on_characters,
@@ -292,13 +370,13 @@ impl Tokenizer for CjkAwareTokenizer {
                     &mut pending_parts,
                     saw_separator,
                     start,
-                    &word,
+                    word,
                 );
                 saw_separator = false;
                 continue;
             }
 
-            if self.indexed_separators.contains(&c) {
+            if class == CharClass::IndexedSeparator {
                 flush_pending_concat_token(
                     &mut tokens,
                     &mut position,
@@ -325,7 +403,7 @@ impl Tokenizer for CjkAwareTokenizer {
                 continue;
             }
 
-            if is_intra_word_separator(c) {
+            if class == CharClass::IntraWordSeparator {
                 saw_separator = true;
                 chars.next();
                 continue;
@@ -672,5 +750,109 @@ mod tests {
             tokens.push(stream.token().text.clone());
         }
         assert_eq!(tokens, vec!["中", "国"]);
+    }
+
+    /// The one harmful scan error is "two or more" where `token_stream`
+    /// yields at most one token: the record would lose its one-word marker.
+    /// Generated text mixes every split case the tokenizer has: punctuation,
+    /// apostrophes, digit separators, hyphen joins, CJK and its punctuation
+    /// block, mixed scripts, combining marks (alphabetic ones normalize to
+    /// nothing), emoji, zero-width characters, NUL, empty and whitespace.
+    #[test]
+    fn has_two_tokens_only_when_the_tokenizer_yields_two() {
+        const FRAGMENTS: &[&str] = &[
+            "",
+            "a",
+            "Z",
+            "don't",
+            "o\u{2019}neil",
+            "1,000",
+            "3.14",
+            "1\u{202F}000",
+            "e-commerce",
+            "c++",
+            "#1",
+            "\u{4E2D}",
+            "\u{56FD}\u{4EBA}",
+            "\u{3053}\u{3093}",
+            "\u{D55C}",
+            "\u{3001}",
+            "\u{3000}",
+            "na\u{EF}ve",
+            "cafe\u{301}",
+            "\u{301}",
+            "\u{345}",
+            "\u{93F}",
+            "x\u{345}y",
+            "\u{200B}",
+            "\u{200D}",
+            "\u{FEFF}",
+            "\u{1F600}",
+            "\u{1F44D}\u{1F3FD}",
+            "\u{2167}",
+            "\u{2460}",
+            "\u{B2}",
+            "\u{FB01}",
+            "\u{1C5}",
+            "\u{130}",
+            "\u{DF}",
+            "\u{0}",
+            "\u{2013}",
+            "\u{2026}",
+            ".",
+            "'",
+            "_",
+        ];
+        const JOINS: &[&str] = &[
+            "", " ", "  ", "\t", "\n", "-", "'", ".", ",", "\u{200B}", "\u{3000}", "\u{345}",
+            "\u{301}", "_",
+        ];
+        let mut tokenizer = CjkAwareTokenizer::new();
+        let mut seed: u64 = 0x5EED;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % bound
+        };
+        let (mut two, mut one_or_none) = (0, 0);
+        for case in 0..60_000 {
+            let mut text = String::new();
+            for part in 0..=next(4) {
+                if part > 0 {
+                    text.push_str(JOINS[next(JOINS.len())]);
+                }
+                text.push_str(FRAGMENTS[next(FRAGMENTS.len())]);
+            }
+            let tokens = {
+                let mut stream = tokenizer.token_stream(&text);
+                let mut count = 0;
+                while stream.advance() {
+                    count += 1;
+                }
+                count
+            };
+            if tokenizer.has_two_tokens(&text) {
+                two += 1;
+                assert!(
+                    tokens >= 2,
+                    "case {case}: {text:?} scans as two, tokenizes to {tokens}"
+                );
+            } else if tokens <= 1 {
+                one_or_none += 1;
+            }
+        }
+        for text in [
+            "",
+            " ",
+            "\u{200B}\u{200B}",
+            "\u{345} \u{93F}",
+            "a \u{345}",
+            "a .",
+        ] {
+            assert!(!tokenizer.has_two_tokens(text), "{text:?}");
+        }
+        // Neither side of the check is vacuous.
+        assert!(two > 20_000 && one_or_none > 5_000, "{two} {one_or_none}");
     }
 }

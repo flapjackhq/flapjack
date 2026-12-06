@@ -118,6 +118,28 @@ pub(crate) fn settings_for_search_read(
     Ok(union_hidden_settings(settings, named.as_deref()))
 }
 
+/// Policy reads share the cold-load mutex. Wait on the blocking pool rather
+/// than parking an async worker while another request loads or deletes an index.
+pub(crate) async fn settings_for_search_read_async(
+    state: &Arc<crate::handlers::AppState>,
+    requested: &str,
+    effective: &str,
+) -> Result<Option<Arc<IndexSettings>>, FlapjackError> {
+    let state = Arc::clone(state);
+    let requested = requested.to_owned();
+    let effective = effective.to_owned();
+    tokio::task::spawn_blocking(move || settings_for_search_read(&state, &requested, &effective))
+        .await
+        .map_err(|error| FlapjackError::Io(format!("policy read worker failed: {error}")))?
+}
+
+pub(crate) async fn settings_for_read_async(
+    state: &Arc<crate::handlers::AppState>,
+    requested: &str,
+) -> Result<Option<Arc<IndexSettings>>, FlapjackError> {
+    settings_for_search_read_async(state, requested, requested).await
+}
+
 fn union_hidden_settings(
     base: Option<Arc<IndexSettings>>,
     policy: Option<&IndexSettings>,

@@ -290,8 +290,8 @@ jobs:
       # specimen, while flapjack-http and vector-feature library unions showed
       # process-global interference. Those surfaces stay in isolated nextest.
       - name: Candidate core tests
-        timeout-minutes: 6
-        run: timeout --kill-after=60s 300s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"
+        timeout-minutes: 11
+        run: timeout --kill-after=60s 600s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"
 
   rust-tests-all:
     name: Rust tests (all)

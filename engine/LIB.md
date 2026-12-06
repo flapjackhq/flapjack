@@ -98,7 +98,8 @@ let doc = Document {
 let mut writer = index.writer()?;
 index.add_document(&mut writer, doc)?;
 writer.commit()?;
-// Note: call index.reader().reload()? to see committed data immediately
+// Note: call index.reload()?.build() to see committed data immediately
+// (it also builds the static rank arrays for the new segments)
 ```
 
 ### Search via IndexManager

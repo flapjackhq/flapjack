@@ -2251,3 +2251,62 @@ async fn published_is_shown_only_after_the_replication_row() {
 
 #[path = "move_read_tests.rs"]
 mod move_read_tests;
+
+#[path = "move_gap_read_tests.rs"]
+mod move_gap_read_tests;
+
+/// The stock client's orders after an index leaves the namespace:
+/// replaceAllObjects waits on the MOVE task under the temp name the move just
+/// removed, and deleteIndex waits on its own task under the deleted name. Both
+/// read `published` once done, and a record write that finished just before
+/// still reads `published` (task retention keeps a retired name's tasks).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_of_a_moved_away_or_deleted_index_still_read_published() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = router(state.clone());
+    for (name, leave) in [("source", "move"), ("gone", "delete")] {
+        let (status, written) = send(
+            &app,
+            "POST",
+            &format!("/1/indexes/{name}/batch"),
+            Some(json!({"requests":[{"action":"addObject","body":{"objectID":"one","name":"Item"}}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{leave}: {written}");
+        let write_task = written["taskID"].clone();
+        assert_eq!(
+            wait_task(&app, name, &write_task).await.1["status"],
+            "published"
+        );
+        let (status, left) = if leave == "move" {
+            send(
+                &app,
+                "POST",
+                "/1/indexes/source/operation",
+                Some(json!({"operation":"move","destination":"destination"})),
+            )
+            .await
+        } else {
+            send(&app, "DELETE", "/1/indexes/gone", None).await
+        };
+        assert_eq!(status, StatusCode::OK, "{leave}: {left}");
+        let (status, done) = wait_task(&app, name, &left["taskID"]).await;
+        assert_eq!(
+            (status, done["status"].clone()),
+            (StatusCode::OK, json!("published")),
+            "{leave} task: {done}"
+        );
+        assert!(
+            !tmp.path().join(name).exists(),
+            "{leave} left {name} behind"
+        );
+        let (status, earlier) = read_task(&app, name, &write_task).await;
+        assert_eq!(
+            (status, earlier["status"].clone()),
+            (StatusCode::OK, json!("published")),
+            "record write before the {leave}: {earlier}"
+        );
+    }
+    state.manager.drain_all_write_queues().await.unwrap();
+}

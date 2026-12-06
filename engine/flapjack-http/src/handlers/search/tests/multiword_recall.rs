@@ -49,7 +49,7 @@ async fn typo_tolerant_multiword_keeps_all_exact_matches_across_union_windows() 
     }
     writer.commit().unwrap();
     drop(writer);
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 1);
     let reference: Value =
         serde_json::from_str(include_str!("algolia_multiword_recall_reference.json")).unwrap();

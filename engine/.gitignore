@@ -146,3 +146,7 @@ tests/results/ops_contract_live.txt
 # S3 SSE served-probe runtime evidence (harness-owned, not committed)
 tests/results/s3_sse_http_probe_*/
 tests/results/s3_sse_evidence/
+
+# Keep the pinned Tantivy source in private and public layouts.
+!/vendor/tantivy/
+!/vendor/tantivy/**

@@ -780,3 +780,165 @@ fn two_replica_source_reader() -> ScriptedSourceReader {
     reader.push_quiescent(source_record);
     reader
 }
+
+/// An import holds each derived replica name as a claimed folder from before
+/// activation until it writes the replica's settings. A create, a first write,
+/// a settings save or a rules save on that name in the meantime gets the
+/// answer main gives for an unfinished folder, and builds no index in the
+/// claim: the replica would otherwise serve that empty index for good instead
+/// of the primary's records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_on_a_replica_name_an_import_holds_do_not_build_an_index_in_its_claim() {
+    use flapjack::index::manager::CreateCause;
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let replica = "replica_price_asc";
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let hooks = ImportTestHooks::default().with_before_activation(move || {
+        paused_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    });
+    let task_state = Arc::clone(&state);
+    let import = tokio::spawn(async move {
+        migrate_from_algolia_with_test_source_factory_and_hooks(
+            State(task_state),
+            Json(valid_request()),
+            |_| Ok(replica_source_reader("virtual(replica_price_asc)", replica)),
+            hooks,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || paused_rx.recv_timeout(std::time::Duration::from_secs(60)))
+        .await
+        .unwrap()
+        .expect("the import must pause holding its replica claim");
+    let folder = state.manager.base_path.join(replica);
+    assert!(folder.is_dir(), "precondition: the import holds its claim");
+
+    let create = state.manager.create_tenant(replica);
+    assert!(
+        matches!(create, Err(FlapjackError::IndexPaused(_))),
+        "a create on a claimed name: {create:?}"
+    );
+    // A first write creates its target as the batch handler does.
+    let write = state
+        .manager
+        .create_tenant_with_cause(replica, CreateCause::WriteTarget);
+    assert!(
+        matches!(write, Err(FlapjackError::IndexPaused(_))),
+        "a first write on a claimed name: {write:?}"
+    );
+    // A settings save without `primary` runs this in its task.
+    let settings = crate::handlers::settings::apply_exact_index_settings_no_oplog(
+        &state,
+        replica,
+        &IndexSettings::default(),
+        false,
+        CreateCause::WriteTarget,
+    )
+    .await;
+    assert!(
+        matches!(
+            &settings,
+            Err(crate::error_response::HandlerError::Core(FlapjackError::Io(message)))
+                if message == "Index paused for migration: replica_price_asc"
+        ),
+        "a settings task on a claimed name: {:?}",
+        settings.err().map(|error| error.into_response().status())
+    );
+    let rule = crate::handlers::index_resource_store::save_resource_item_with_cause::<
+        flapjack::index::rules::RuleStore,
+    >(
+        &state.manager,
+        replica,
+        serde_json::from_value(json!({
+            "objectID": "claim-rule",
+            "consequence": {"params": {"query": "x"}},
+        }))
+        .unwrap(),
+        CreateCause::WriteTarget,
+    );
+    assert!(
+        matches!(rule, Err(FlapjackError::IndexPaused(_))),
+        "a rules save on a claimed name: {rule:?}"
+    );
+    assert!(
+        !folder.join("meta.json").exists(),
+        "no index may be built in the import's claim"
+    );
+
+    release_tx.send(()).unwrap();
+    let response = import.await.unwrap().expect("the import must finish").0;
+    assert_eq!(response.status, "complete");
+    assert!(!folder.join("meta.json").exists());
+    assert_eq!(
+        query_hit_count(&state, replica, "").await,
+        EXPECTED_DOCUMENTS.len(),
+        "the virtual replica serves the primary's records"
+    );
+}
+
+/// A failure after the primary is committed and before any sidecar is written
+/// ends the import's claims: the empty replica folder goes and the name is
+/// free, so a create on it builds an index at once.
+#[tokio::test]
+async fn failure_after_the_primary_commit_frees_the_claimed_replica_names() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let replica = "replica_price_asc";
+    let hooks = ImportTestHooks::default().with_after_primary_commit(|| {
+        Err(FlapjackError::Io(
+            "injected failure after the primary commit".to_string(),
+        ))
+    });
+    let result = migrate_from_algolia_with_test_source_factory_and_hooks(
+        State(Arc::clone(&state)),
+        Json(valid_request()),
+        |_| Ok(replica_source_reader("virtual(replica_price_asc)", replica)),
+        hooks,
+    )
+    .await;
+    assert!(result.is_err(), "the injected failure must fail the import");
+    assert!(
+        !state.manager.base_path.join(replica).exists(),
+        "the empty claimed folder must go"
+    );
+    state
+        .manager
+        .create_tenant(replica)
+        .expect("a freed replica name must be creatable at once");
+}
+
+/// A sidecar write that fails leaves neither the claimed folder nor the claim.
+#[tokio::test]
+async fn failed_sidecar_write_leaves_no_folder_and_no_claim() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let hooks = ImportTestHooks::default().with_before_replica_materialization(|derived_name| {
+        if derived_name == "replica_blocked" {
+            return Err(FlapjackError::Io(format!(
+                "test obstruction for {derived_name}"
+            )));
+        }
+        Ok(())
+    });
+    let response = migrate_from_algolia_with_test_source_factory_and_hooks(
+        State(Arc::clone(&state)),
+        Json(valid_request()),
+        |_| Ok(two_replica_source_reader()),
+        hooks,
+    )
+    .await
+    .expect("a failed sidecar must not fail the committed import");
+    assert_eq!(response.0.status, "complete");
+    assert!(
+        !state.manager.base_path.join("replica_blocked").exists(),
+        "the failed sidecar's empty folder must go"
+    );
+    state
+        .manager
+        .create_tenant("replica_blocked")
+        .expect("the failed sidecar's name must not stay claimed");
+}

@@ -104,7 +104,7 @@ async fn numeric_sort_http_keeps_optional_filter_precedence() {
             .unwrap();
     }
     writer.commit().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
     let app = search_router(state);
     for facets in [json!([]), json!(["bucket"])] {
         let response = post_search(

@@ -77,7 +77,7 @@ pub(crate) fn apply(
         #[cfg(feature = "vector-search")]
         persist_vectors(&path, replacement_vectors.as_ref(), &embedders)?;
         writer.commit()?;
-        index.reader().reload()?;
+        let unbuilt = index.reload()?;
         #[cfg(any(test, feature = "fault-injection"))]
         crate::index::ha_log::replace_commit::checkpoint(sequence, "after_reader_before_vectors")?;
         #[cfg(feature = "vector-search")]
@@ -88,8 +88,11 @@ pub(crate) fn apply(
         #[cfg(not(feature = "vector-search"))]
         manager.clear_ha_record_vectors(tenant)?;
         index.invalidate_searchable_paths_cache();
-        Ok(())
-    })?;
+        Ok(unbuilt)
+    })?
+    // A replacement rewrites every record: build on another thread, after
+    // the HA record snapshot lock that searches take.
+    .spawn();
     #[cfg(any(test, feature = "fault-injection"))]
     crate::index::ha_log::replace_commit::checkpoint(sequence, "after_commit")?;
     commit.write_marker(&path, sequence)?;
@@ -217,7 +220,7 @@ mod tests {
             .add_document(index.converter().to_tantivy(&old, Some(&settings)).unwrap())
             .unwrap();
         writer.commit().unwrap();
-        index.reader().reload().unwrap();
+        index.reload().unwrap().build();
         let mut vectors =
             crate::vector::index::VectorIndex::new(3, usearch::ffi::MetricKind::Cos).unwrap();
         vectors.add("old", &[0., 1., 0.]).unwrap();
@@ -340,6 +343,62 @@ mod tests {
                 .get_vector_index("docs")
                 .and_then(|index| index.read().unwrap().get("same").unwrap());
             assert_eq!(actual, expected);
+        }
+    }
+
+    /// A replacement builds the replaced records' static rank arrays on its
+    /// own thread after it publishes.
+    #[tokio::test]
+    async fn replacement_builds_static_rank_arrays() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = crate::IndexManager::new(temp.path());
+        manager.create_tenant("docs").unwrap();
+        let settings = crate::index::settings::IndexSettings {
+            custom_ranking: Some(vec!["desc(pop)".into()]),
+            ..Default::default()
+        };
+        settings
+            .save(temp.path().join("docs").join("settings.json"))
+            .unwrap();
+        let index = manager.get_or_load("docs").unwrap();
+        let stage = crate::index::ha_log::replace_stage::Stage {
+            id: "ranks".into(),
+            part: 0,
+            records: (0..3)
+                .map(|i| json!({"objectID": format!("r{i}"), "pop": i}))
+                .collect(),
+            vectors: vec![None; 3],
+        };
+        stage.apply_at(&temp.path().join("docs"), 1).unwrap();
+        let mut writer = index.writer().unwrap();
+        apply(
+            &manager,
+            &index,
+            &mut writer,
+            Some(&settings),
+            "docs",
+            RecordedCommit {
+                commit: &Commit {
+                    id: "ranks".into(),
+                    parts: 1,
+                },
+                sequence: 2,
+                context: None,
+            },
+        )
+        .unwrap();
+        drop(writer);
+        assert_eq!(index.reader().searcher().num_docs(), 3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !index
+            .ranking_columns
+            .ready_for_test(&["pop"], index.reader())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the replaced records never got rank arrays"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }

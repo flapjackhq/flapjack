@@ -142,7 +142,7 @@ class CandidateParity(unittest.TestCase):
         self.assertIn("private-main: true", called)
         for name in ["ALGOLIA_APP_ID", "ALGOLIA_ADMIN_KEY"]:
             self.assertIn(name + ": ${{ secrets." + name + " }}", called)
-        self.assertEqual(parser._job_needs(private["check"]), {"paths", "candidate", "clippy", "ha-build", "ha", "rust-all"})
+        self.assertEqual(parser._job_needs(private["check"]), {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all"})
         def runs(block, repository, event, ref):
             condition = re.search(r"^    if: (.+)$", block, re.MULTILINE)
             self.assertIsNotNone(condition)

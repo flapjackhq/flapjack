@@ -176,6 +176,34 @@ mod tests {
         }
     }
 
+    /// `/health` reports the process-wide writer budget, so a server's indexes
+    /// must charge their writers to that same budget, also after a clear
+    /// reopens the index. Only the core crate's own unit tests give each
+    /// manager a private budget; widening that switch must fail here.
+    #[tokio::test]
+    async fn health_reports_the_budget_a_managers_indexes_charge() {
+        let tmp = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        state.manager.create_tenant("budgeted").unwrap();
+        let reported = flapjack::get_global_budget();
+        let charged = || {
+            Arc::clone(
+                state
+                    .manager
+                    .get_or_load("budgeted")
+                    .unwrap()
+                    .memory_budget(),
+            )
+        };
+        assert!(Arc::ptr_eq(&charged(), &reported), "after create");
+        state
+            .manager
+            .clear_index_documents("budgeted")
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&charged(), &reported), "after clear");
+    }
+
     /// TODO: Document request_health_json.
     async fn request_health_json(state: Arc<AppState>) -> serde_json::Value {
         let response = test_router(state)

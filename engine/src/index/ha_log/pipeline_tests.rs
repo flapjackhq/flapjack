@@ -3,10 +3,10 @@ use crate::index::oplog::OpLogOperation;
 use crate::index::write_queue::{fail_next_finalization_for_test, FinalizationFaultPoint};
 use crate::types::{Document, TaskStatus};
 
-struct PipelineOn(Option<std::ffi::OsString>);
+pub(super) struct PipelineOn(Option<std::ffi::OsString>);
 
 impl PipelineOn {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let previous = std::env::var_os("FLAPJACK_HA_PIPELINE");
         std::env::set_var("FLAPJACK_HA_PIPELINE", "1");
         Self(previous)
@@ -1006,7 +1006,7 @@ async fn pipeline4_replay_failure_after_retirement_stop_releases_waiter_and_appl
     );
 }
 
-async fn stop_remote_workers(context: &HaIndexContext) {
+pub(super) async fn stop_remote_workers(context: &HaIndexContext) {
     let handles: Vec<_> = context.upload.workers.lock().unwrap().drain(..).collect();
     for handle in &handles {
         handle.abort();
@@ -2101,3 +2101,60 @@ mod concurrent_wake_tests;
 #[cfg(feature = "vector-search")]
 #[path = "pipeline_idle_review_tests.rs"]
 mod idle_review_tests;
+
+/// An HA settings row rewrites by the one record-rewrite rule: a tokenizer
+/// setting (here `separatorsToIndex`) restamps the records written before it,
+/// so they answer like a record written after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
+    let _credentials = super::tests::Credentials::local();
+    let _pipeline = PipelineOn::new();
+    let root = tempfile::tempdir().unwrap();
+    let (_server, manager, _log) = super::tests::capture_writer_fixture(root.path()).await;
+    let doc = |id: &str| {
+        Document::from_json(&serde_json::json!({"objectID": id, "title": "c# guide"})).unwrap()
+    };
+    manager
+        .add_documents_durable("docs", vec![doc("before")])
+        .await
+        .unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    let payload = serde_json::json!({"searchableAttributes": ["title"], "separatorsToIndex": "#"});
+    let task = manager
+        .admit_ha_metadata_action(
+            "docs",
+            &index,
+            metadata::MetadataAction {
+                operation: "settings".into(),
+                payload,
+                replay: None,
+                client: None,
+            },
+        )
+        .unwrap();
+    let applied = tokio::time::timeout(Duration::from_secs(10), async {
+        while !manager
+            .get_task(&task.id)
+            .is_ok_and(|t| t.status == TaskStatus::Succeeded)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    manager
+        .add_documents_durable("docs", vec![doc("after")])
+        .await
+        .unwrap();
+    let found = manager.search("docs", "#", None, None, 10).unwrap();
+    let mut ids: Vec<_> = found
+        .documents
+        .iter()
+        .map(|hit| hit.document.id.clone())
+        .collect();
+    ids.sort();
+    manager.graceful_shutdown().await;
+    assert!(applied, "the settings row was not applied");
+    assert_eq!(ids, ["after", "before"]);
+}

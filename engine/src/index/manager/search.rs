@@ -1,6 +1,14 @@
 use super::*;
 
 impl super::IndexManager {
+    /// Caps the bytes a `distinct: 1` request grouping on `attribute` may
+    /// hold, until the guard drops, so a test can pass the cap without
+    /// millions of keys. Requests on other attributes are unaffected.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cap_distinct_groups_for_test(&self, attribute: &str, bytes: usize) -> impl Drop {
+        crate::query::executor::distinct::cap_for_test(attribute, bytes)
+    }
+
     /// Search within a tenant's index.
     ///
     /// # Arguments
@@ -61,12 +69,10 @@ impl super::IndexManager {
             None
         };
         let facet_requests = opts.facets.map(|requests| {
-            let allowed = resolved
-                .settings
-                .as_ref()
-                .map(|settings| settings.facet_set());
+            let settings = resolved.settings.as_deref();
             if requests.iter().any(|request| request.field == "*") {
-                allowed
+                settings
+                    .map(|settings| settings.countable_facet_set())
                     .into_iter()
                     .flatten()
                     .map(|field| crate::types::FacetRequest {
@@ -79,9 +85,7 @@ impl super::IndexManager {
                 requests
                     .iter()
                     .filter(|request| {
-                        allowed
-                            .as_ref()
-                            .is_none_or(|fields| fields.contains(&request.field))
+                        settings.is_none_or(|settings| settings.facet_countable(&request.field))
                     })
                     .cloned()
                     .collect()

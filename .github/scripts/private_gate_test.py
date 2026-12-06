@@ -10,7 +10,7 @@ class PrivateGate(unittest.TestCase):
 
     def results(self, **changes):
         return {name: {"result": changes.get(name, "success")}
-                for name in ("paths", "candidate", "clippy", "ha-build", "ha", "rust-all")}
+                for name in ("paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all")}
 
     def test_all_required_jobs_must_succeed(self):
         self.assertTrue(gate_succeeds(self.results(), "true"))
@@ -20,7 +20,7 @@ class PrivateGate(unittest.TestCase):
                     self.assertFalse(gate_succeeds(self.results(**{job: state}), "true"))
 
     def test_docs_skip_is_explicit_and_cannot_hide_failure(self):
-        self.assertTrue(gate_succeeds(self.results(clippy="skipped", **{
+        self.assertTrue(gate_succeeds(self.results(clippy="skipped", core="skipped", **{
             "ha-build": "skipped", "ha": "skipped", "rust-all": "skipped"}), "false"))
         for job in self.results():
             for state in ("failure", "cancelled"):

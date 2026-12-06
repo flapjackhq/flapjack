@@ -210,7 +210,14 @@ impl IndexManager {
             publications: Vec::new(),
         };
         record.save(&self.base_path)?;
-        self.restore_settings_task(&record);
+        // A new task is listed under its name even before the index exists:
+        // the operation it queues may be the one that creates it.
+        self.task_retention.insert(
+            &self.tasks,
+            tenant,
+            record.task.clone(),
+            MAX_TASKS_PER_TENANT,
+        );
         Ok(record)
     }
 
@@ -308,8 +315,8 @@ impl IndexManager {
     }
 
     /// The task a saved record holds, for a numeric id that in-memory task
-    /// retention no longer has (it trims by name prefix, so a temp index's
-    /// move task can be evicted by writes to its primary).
+    /// retention no longer has (a moved-away temp index's move task leaves
+    /// memory once the engine-wide retired list passes its bound).
     pub(crate) fn saved_settings_task(&self, task_id: &str) -> Option<TaskInfo> {
         let id = task_id.parse::<i64>().ok().filter(|id| *id >= 0)?;
         let path = self
@@ -330,6 +337,19 @@ impl IndexManager {
             record.task.clone(),
             MAX_TASKS_PER_TENANT,
         );
+        self.retire_tasks_of_absent_index(&record.tenant);
+    }
+
+    /// A name with no index folder (a finished move's temp source, an absent
+    /// move source) keeps no task list: its tasks go to the bounded retired
+    /// list instead of a list only a later DELETE of the name would remove.
+    pub(super) fn retire_tasks_of_absent_index(&self, name: &str) {
+        // Absent only once no rename of it is running: a MOVE's gap between
+        // its two renames is not a deleted index (as `delete_tenant_inner`).
+        let path = self.base_path.join(name);
+        if !path.exists() && !publication::live_folder_after_renames(&path) {
+            self.task_retention.retire_index(&self.tasks, name);
+        }
     }
 
     pub fn finish_recovered_settings_task(
@@ -340,6 +360,7 @@ impl IndexManager {
         let task = SettingsTaskRecord::checkpoint_status(&record.path(&self.base_path), status)?;
         self.task_retention
             .insert(&self.tasks, &record.tenant, task, MAX_TASKS_PER_TENANT);
+        self.retire_tasks_of_absent_index(&record.tenant);
         Ok(())
     }
     /// Use the existing bounded background owner and ordinary task retention.

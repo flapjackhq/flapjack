@@ -730,10 +730,9 @@ mod memory_safety {
         // Auth middleware is intentionally omitted: key_store is None (open mode).
         // This matches production behavior in router.rs where auth_layer is only
         // applied when key_store is Some.
-        let app = Router::new()
-            .merge(health_route)
-            .merge(protected)
-            .layer(memory_middleware);
+        let app =
+            common::apply_test_app_id_layer(Router::new().merge(health_route).merge(protected))
+                .layer(memory_middleware);
 
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
@@ -797,6 +796,14 @@ mod memory_safety {
         observer.set_pressure_override(Some(flapjack::PressureLevel::Normal));
 
         let resp = client
+            .post(format!("http://{}/1/indexes", addr))
+            .json(&serde_json::json!({"uid": "test_idx"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let resp = client
             .post(format!("http://{}/1/indexes/test_idx/batch", addr))
             .json(&serde_json::json!({"requests": [{
                 "action": "addObject",
@@ -805,11 +812,12 @@ mod memory_safety {
             .send()
             .await
             .unwrap();
-        assert_ne!(
+        assert_eq!(
             resp.status(),
-            503,
-            "Writes should NOT be rejected under normal pressure"
+            200,
+            "Normal-pressure fixture write must succeed"
         );
+        common::wait_for_response_task(&client, &addr, resp).await;
 
         // --- Critical: reject everything except /health ---
         observer.set_pressure_override(Some(flapjack::PressureLevel::Critical));
@@ -872,7 +880,7 @@ mod memory_safety {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["status"], "ok");
 
-        // --- Elevated: reject all POSTs, allow GET + health ---
+        // --- Elevated: reject writes, allow POST reads + health ---
         observer.set_pressure_override(Some(flapjack::PressureLevel::Elevated));
 
         let resp = client
@@ -907,18 +915,13 @@ mod memory_safety {
             .unwrap();
         assert_eq!(
             resp.status(),
-            503,
-            "POST search should be rejected under elevated pressure"
+            200,
+            "POST search should succeed under elevated pressure"
         );
-        assert_eq!(
-            resp.headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok()),
-            Some("5"),
-            "Elevated-pressure query rejection should include Retry-After: 5 header"
-        );
+        assert!(resp.headers().get("retry-after").is_none());
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_memory_pressure_body(&body, "elevated");
+        assert_eq!(body["nbHits"], 1);
+        assert_eq!(body["hits"][0]["objectID"], "doc-normal");
 
         let resp = client
             .get(format!("http://{}/health", addr))

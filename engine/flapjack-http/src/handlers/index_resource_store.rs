@@ -129,12 +129,45 @@ pub(crate) fn load_existing_store<S: IndexResourceStore>(
     } else {
         None
     };
-    let path = resource_path::<S>(manager, primary.as_deref().unwrap_or(index_name));
-    if !path.exists() {
-        return Ok(None);
-    }
+    let name = primary.as_deref().unwrap_or(index_name);
+    let path = resource_path::<S>(manager, name);
+    // Read as one tree: between a publication's two renames the file is
+    // absent, which must not answer "not found" or an empty store.
+    manager.read_index_files(name, || {
+        if !path.exists() {
+            return Ok(None);
+        }
+        S::load(&path).map(Some)
+    })
+}
 
-    S::load(&path).map(Some)
+/// `load_existing_store` on the blocking pool. A read that overlaps a
+/// publication's renames waits on the index's load lock, which must not park
+/// an async worker (as `restrictions::settings_for_search_read_async` does).
+pub(crate) async fn load_existing_store_async<S>(
+    state: &Arc<AppState>,
+    index_name: &str,
+) -> Result<Option<S>, FlapjackError>
+where
+    S: IndexResourceStore + Send + 'static,
+{
+    let manager = Arc::clone(&state.manager);
+    let index_name = index_name.to_owned();
+    tokio::task::spawn_blocking(move || load_existing_store::<S>(&manager, &index_name))
+        .await
+        .map_err(|error| FlapjackError::Io(format!("resource read worker failed: {error}")))?
+}
+
+pub(crate) async fn load_store_or_empty_async<S>(
+    state: &Arc<AppState>,
+    index_name: &str,
+) -> Result<S, FlapjackError>
+where
+    S: IndexResourceStore + Send + 'static,
+{
+    Ok(load_existing_store_async::<S>(state, index_name)
+        .await?
+        .unwrap_or_else(S::new_empty))
 }
 
 pub(crate) fn load_store_or_empty<S: IndexResourceStore>(

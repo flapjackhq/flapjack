@@ -459,6 +459,7 @@ async fn numbering_loop(
                 Err(_) => break,
             }
         }
+        let preparation_elapsed = preparation_started.elapsed();
         let task_ids = numbered_task_ids(&tasks);
         observe_task_phase(&task_ids, "prepare_batch", preparation_started);
         if tasks.is_empty() {
@@ -466,13 +467,16 @@ async fn numbering_loop(
         }
         wait_for_space(bytes, shared).await?;
         shared.check()?;
-        let appended = append_numbered_tasks(oplog, operations, &task_ids)?;
+        let (appended, append_elapsed) = append_numbered_tasks(oplog, operations, &task_ids)?;
         for (task, receipts) in tasks.iter_mut().zip(appended.receipts) {
             task.sequences = receipts.iter().map(|r| r.seq).collect();
             for id in [&task.id, &task.numeric] {
                 ctx.tasks.alter(id, |_, mut info| {
                     info.committed_oplog_seqs = Some(Arc::clone(&task.sequences));
                     info.received_documents = task.count;
+                    if let Some(timing) = &info.write_timing {
+                        timing.numbered(preparation_started, preparation_elapsed, append_elapsed);
+                    }
                     info
                 });
             }
@@ -514,11 +518,12 @@ fn append_numbered_tasks(
     oplog: &OpLog,
     operations: Vec<(String, Vec<OpLogOperation>)>,
     tasks: &[String],
-) -> Result<crate::index::oplog::AppendedTaskGroup> {
+) -> Result<(crate::index::oplog::AppendedTaskGroup, Duration)> {
     let started = Instant::now();
     let receipts = oplog.append_task_group_with_rows(operations);
+    let elapsed = started.elapsed();
     observe_task_phase(tasks, PHASE_OPLOG_APPEND, started);
-    receipts
+    receipts.map(|receipts| (receipts, elapsed))
 }
 
 fn observe_numbered_mapping(ctx: &WriteQueueContext, task_ids: &[String]) {
@@ -733,6 +738,24 @@ async fn apply_group(
     shared: &Shared,
     cancellation: &WriteQueueCancellation,
 ) -> Result<()> {
+    timing::BATCH_TIMING
+        .scope(
+            std::cell::Cell::new(timing::WriteTiming {
+                batch_started_at: Some(Instant::now()),
+                ..Default::default()
+            }),
+            apply_group_timed(ctx, writer, group, shared, cancellation),
+        )
+        .await
+}
+
+async fn apply_group_timed(
+    ctx: &WriteQueueContext,
+    writer: &mut Option<crate::index::ManagedIndexWriter>,
+    group: &Group,
+    shared: &Shared,
+    cancellation: &WriteQueueCancellation,
+) -> Result<()> {
     if tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG) {
         let mut tasks: Vec<_> = group.tasks.iter().map(|task| task.id.clone()).collect();
         tasks.sort();
@@ -830,10 +853,16 @@ async fn apply_group_inner(
     }
     // NUMBERING already attached these exact sequences. No version receipt and
     // no overwrite of sequence evidence during publication.
+    let mut logs = Vec::new();
     for task in &group.tasks {
         ctx.admission_store.remove_task(&task.id)?;
+        let mut timing = None;
         for id in [&task.id, &task.numeric] {
             ctx.tasks.alter(id, |_, mut info| {
+                let current = info.write_timing.take();
+                if timing.is_none() {
+                    timing = current;
+                }
                 info.status = TaskStatus::Succeeded;
                 info.indexed_documents = task.count;
                 info.explicit_delete_term_count = task.explicit_deletes;
@@ -841,6 +870,7 @@ async fn apply_group_inner(
                 info
             });
         }
+        logs.extend(timing::finish(timing, "succeeded"));
     }
     publish_applied(ctx, shared)?;
     shared.bytes.fetch_sub(group.bytes, Ordering::AcqRel);
@@ -848,6 +878,7 @@ async fn apply_group_inner(
     shared
         .pending_tasks
         .fetch_sub(group.tasks.len(), Ordering::AcqRel);
+    drop(logs);
     Ok(())
 }
 

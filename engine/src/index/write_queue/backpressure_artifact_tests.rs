@@ -59,12 +59,12 @@ fn setup_paused_artifact_tenant(
     let manager = crate::index::manager::IndexManager::new(tmp.path());
     manager.create_tenant(tenant_id).unwrap();
     backpressure::clear_for_test(tmp.path(), tenant_id);
-    for bytes in [10_000, 10_500, 11_000] {
+    for (added, bytes) in [10_000, 10_500, 11_000].into_iter().enumerate() {
         record_stage_6_observation(
             tmp,
             tenant_id,
             Ok(backpressure::segment_observation_for_test(
-                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2,
+                SELECTED_MERGE_POLICY_SETTLED_SEGMENT_BAND.1 + 2 + added,
                 bytes,
                 0,
             )),

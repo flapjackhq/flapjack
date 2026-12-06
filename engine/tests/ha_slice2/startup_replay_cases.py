@@ -162,6 +162,8 @@ class StartupReplayCases:
                     raise TimeoutError('startup error fixture was not released')
                 proxy.read_error = False
             elif f"/log/{self.identities['replay-01']}/" in path:
+                if not first.wait(5):
+                    raise TimeoutError('first index did not reach its held fetch before refusal')
                 proxy.read_error = True
                 failed.set()
         proxy.before_log_get = hold_or_fail

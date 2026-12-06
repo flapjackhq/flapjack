@@ -90,7 +90,7 @@ mod library_usage {
         writer.commit().unwrap();
 
         let reader = index.reader();
-        reader.reload().unwrap();
+        index.reload().unwrap().build();
         let searcher = reader.searcher();
         let num_docs: usize = searcher
             .segment_readers()
@@ -160,7 +160,7 @@ mod library_usage {
         {
             let index = Index::open(&path).unwrap();
             let reader = index.reader();
-            reader.reload().unwrap();
+            index.reload().unwrap().build();
             let searcher = reader.searcher();
             let num_docs: usize = searcher
                 .segment_readers()

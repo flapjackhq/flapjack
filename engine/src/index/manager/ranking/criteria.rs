@@ -336,7 +336,10 @@ pub(in crate::index::manager) fn contains_contiguous_subsequence(
 
 /// Check whether an attribute path is disabled for exact-tier consideration.
 /// Uses the nested-path rule: `d == path || path.starts_with("d.")`.
-fn is_path_disabled_for_exact(path: &str, disable_exact_on_attributes: &[String]) -> bool {
+pub(super) fn is_path_disabled_for_exact(
+    path: &str,
+    disable_exact_on_attributes: &[String],
+) -> bool {
     disable_exact_on_attributes
         .iter()
         .any(|d| d == path || path.starts_with(&format!("{}.", d)))

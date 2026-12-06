@@ -638,6 +638,107 @@ async fn test_set_settings_reindexes_existing_documents_for_facets() {
     assert_eq!(search["facets"]["tags"]["breakfast"], 3);
 }
 
+/// A record's objectID is not searchable text on an index without
+/// `searchableAttributes`: not after the write, not after a partial update
+/// (which re-indexes the stored record), and not after a facet settings change
+/// rewrites every stored record.
+#[tokio::test]
+async fn object_id_stays_unsearchable_after_partial_update_and_facet_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    let index_name = "objectid_text_idx";
+    for (id, name) in [("zebra123", "plain"), ("yak456", "simple")] {
+        let resp = put_object_for(&app, index_name, id, &format!(r#"{{"name":"{name}"}}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        wait_for_object_status(&app, index_name, id, StatusCode::OK).await;
+    }
+    assert_eq!(
+        search_hit_ids_for(&app, index_name, "plain").await,
+        ["zebra123"]
+    );
+    assert!(search_hit_ids_for(&app, index_name, "zebra123")
+        .await
+        .is_empty());
+    assert!(search_hit_ids_for(&app, index_name, "yak456")
+        .await
+        .is_empty());
+
+    let resp = partial_update_for(&app, index_name, "zebra123", r#"{"name":"plainer"}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        search_hit_ids_for(&app, index_name, "plainer").await,
+        ["zebra123"]
+    );
+    assert!(
+        search_hit_ids_for(&app, index_name, "zebra123")
+            .await
+            .is_empty(),
+        "a partial update must not make the objectID searchable"
+    );
+
+    let resp = post_settings_for(&app, index_name, r#"{"attributesForFaceting":["name"]}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let facets = post_search_json(
+        &app,
+        index_name,
+        serde_json::json!({"query": "", "facets": ["name"]}),
+    )
+    .await;
+    assert_eq!(
+        facets["facets"]["name"]["simple"], 1,
+        "the settings change must have rewritten the stored records"
+    );
+    assert!(
+        search_hit_ids_for(&app, index_name, "yak456")
+            .await
+            .is_empty(),
+        "a facet rewrite must not make the objectID searchable"
+    );
+    assert!(search_hit_ids_for(&app, index_name, "zebra123")
+        .await
+        .is_empty());
+}
+
+/// A batch `partialUpdateObject` merges into the stored record and indexes it
+/// again; the objectID must stay out of the searchable text.
+#[tokio::test]
+async fn object_id_stays_unsearchable_after_batch_partial_update() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = replica_sync_router(Arc::clone(&state));
+    let index_name = "objectid_batch_idx";
+    let resp = put_object_for(&app, index_name, "zebra123", r#"{"name":"plain"}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    wait_for_object_status(&app, index_name, "zebra123", StatusCode::OK).await;
+    assert!(search_hit_ids_for(&app, index_name, "zebra123")
+        .await
+        .is_empty());
+
+    let resp = batch_add_docs(
+        &app,
+        index_name,
+        r#"{"requests":[{"action":"partialUpdateObject","body":{"objectID":"zebra123","name":"plainer"}}]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut applied = false;
+    for _ in 0..100 {
+        if search_hit_ids_for(&app, index_name, "plainer").await == ["zebra123"] {
+            applied = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(applied, "the batch partial update was never applied");
+    assert!(
+        search_hit_ids_for(&app, index_name, "zebra123")
+            .await
+            .is_empty(),
+        "a batch partial update must not make the objectID searchable"
+    );
+}
+
 /// Verify that the faceting rebuild path works across multiple scan pages and
 /// bounded write batches without buffering every full document at once.
 #[tokio::test]
@@ -2860,6 +2961,9 @@ async fn post_rules_batch(
 
 #[path = "settings_tests/metadata_oplog.rs"]
 mod metadata_oplog;
+
+#[path = "settings_tests/record_rewrite_rule.rs"]
+mod record_rewrite_rule;
 
 /// Verify that a rules batch with `forwardToReplicas=true` propagates rules to replicas.
 #[tokio::test]

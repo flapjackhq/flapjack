@@ -135,6 +135,23 @@ impl MemoryObserver {
         }
     }
 
+    /// Whether `extra` more heap bytes stay below the high-water mark, the
+    /// level at which writes are refused. Caches that can be rebuilt or
+    /// skipped ask before allocating.
+    pub fn admits(&self, extra: usize) -> bool {
+        match self.pressure_override.load(Ordering::Relaxed) {
+            1 => return true,
+            2 | 3 => return false,
+            _ => {}
+        }
+        let (limit, _) = self.effective_limit();
+        if limit == 0 {
+            return true;
+        }
+        let projected = self.heap_allocated_bytes().saturating_add(extra);
+        projected.saturating_mul(100) / limit < self.high_watermark_pct
+    }
+
     /// Override the pressure level (for testing). Pass `None` to clear.
     pub fn set_pressure_override(&self, level: Option<PressureLevel>) {
         let val = match level {
@@ -212,7 +229,11 @@ impl MemoryObserver {
     }
 
     #[cfg(test)]
-    fn new_with_config(high_watermark_pct: usize, critical_pct: usize, limit_bytes: usize) -> Self {
+    pub(crate) fn new_with_config(
+        high_watermark_pct: usize,
+        critical_pct: usize,
+        limit_bytes: usize,
+    ) -> Self {
         MemoryObserver {
             high_watermark_pct,
             critical_pct,
@@ -263,6 +284,19 @@ impl MemoryObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admits_refuses_allocations_past_the_high_watermark() {
+        const LIMIT: usize = 1 << 50;
+        let observer = MemoryObserver::new_with_config(80, 90, LIMIT);
+        assert!(observer.admits(0));
+        assert!(observer.admits(LIMIT / 10 * 7));
+        assert!(!observer.admits(LIMIT / 10 * 9));
+        observer.set_pressure_override(Some(PressureLevel::Elevated));
+        assert!(!observer.admits(0));
+        observer.set_pressure_override(Some(PressureLevel::Normal));
+        assert!(observer.admits(LIMIT));
+    }
 
     #[test]
     fn pressure_level_display() {

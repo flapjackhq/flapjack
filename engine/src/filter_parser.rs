@@ -3,11 +3,11 @@
 use crate::types::{FieldValue, Filter};
 use nom::{
     branch::alt,
-    bytes::complete::{tag, tag_no_case, take_while1},
-    character::complete::{char, multispace0, multispace1},
-    combinator::cut,
+    bytes::complete::{tag, tag_no_case, take_while, take_while1},
+    character::complete::{char, multispace0, multispace1, satisfy},
+    combinator::{cut, recognize},
     error::context,
-    sequence::{delimited, preceded, tuple},
+    sequence::{delimited, pair, preceded, tuple},
     IResult,
 };
 
@@ -74,17 +74,13 @@ fn and_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
 
 /// Return a nom parser that matches `kw` case-insensitively with word-boundary enforcement.
 ///
-/// The parser fails if the next character after the keyword is alphanumeric or `_`,
-/// preventing partial matches like `NOTcategory` from consuming the keyword.
+/// The parser fails if the next character after the keyword can continue an attribute
+/// name, so `NOTcategory`, `not.x` and `not-x` are names, not the keyword.
 fn keyword<'a>(kw: &'static str) -> impl Fn(&'a str) -> IResult<&'a str, &'a str> {
     move |input: &'a str| {
         let (remaining, matched) = tag_no_case(kw)(input)?;
 
-        if remaining
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        {
+        if remaining.chars().next().is_some_and(is_attribute_char) {
             return Err(nom::Err::Error(nom::error::Error::new(
                 input,
                 nom::error::ErrorKind::Tag,
@@ -141,11 +137,11 @@ fn not_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
 /// Handles two forms:
 /// - Range: `field:min TO max` → `Filter::Range`
 /// - Equality: `field:value` or `field:"quoted value"` → `Filter::Equals`
+///
+/// `field` is an `attribute`; an unquoted value follows `unquoted_value`.
 fn comparison(input: &str) -> IResult<&str, Filter> {
-    let (input, field) = context(
-        "field name",
-        delimited(multispace0, identifier, multispace0),
-    )(input)?;
+    let (input, field) =
+        context("field name", delimited(multispace0, attribute, multispace0))(input)?;
 
     let (input, _) = context(
         "colon or comparison operator",
@@ -191,10 +187,8 @@ fn comparison(input: &str) -> IResult<&str, Filter> {
 /// Supports `=`, `!=`, `>`, `>=`, `<`, and `<=` operators. The value is parsed as
 /// `FieldValue::Integer` when it has no decimal point or exponent, otherwise `FieldValue::Float`.
 fn numeric_comparison(input: &str) -> IResult<&str, Filter> {
-    let (input, field) = context(
-        "field name",
-        delimited(multispace0, identifier, multispace0),
-    )(input)?;
+    let (input, field) =
+        context("field name", delimited(multispace0, attribute, multispace0))(input)?;
     let (input, op) = context(
         "comparison operator",
         delimited(multispace0, operator, multispace0),
@@ -229,12 +223,44 @@ fn operator(input: &str) -> IResult<&str, &str> {
     ))(input)
 }
 
-fn identifier(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_alphanumeric() || c == '_')(input)
+fn is_attribute_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+/// An attribute name: a letter, digit or `_`, then letters, digits, `_`, `.` or `-`.
+/// Nested names (`author.name`) and names such as `north-west` parse; a leading `-`
+/// is still refused. Quoted names are not accepted.
+fn attribute(input: &str) -> IResult<&str, &str> {
+    recognize(pair(
+        satisfy(|c| c.is_alphanumeric() || c == '_'),
+        take_while(is_attribute_char),
+    ))(input)
+}
+
+/// Characters an unquoted value may not hold.
+const UNQUOTED_VALUE_STOP: &[char] = &['(', ')', '"', '\'', '<', '>', '=', '!', ':'];
+
+/// An unquoted value is the run up to whitespace or `)` holding none of
+/// `UNQUOTED_VALUE_STOP`. Algolia asks for quotes only around spaces, the keywords
+/// and quote characters, and its own example is `_tags:non-fiction`; so
+/// `sku:AB-123` and `rating:4.5` parse. A run that meets a stop character is
+/// refused, so `a:b:c` and `brand:Apple<score=2>` stay errors. A value valid before
+/// this rule was already followed by whitespace, `)` or the end, so it is unchanged.
+fn unquoted_value(input: &str) -> IResult<&str, &str> {
+    let (remaining, value) =
+        take_while1(|c: char| !c.is_whitespace() && !UNQUOTED_VALUE_STOP.contains(&c))(input)?;
+    match remaining.chars().next() {
+        None | Some(')') => Ok((remaining, value)),
+        Some(c) if c.is_whitespace() => Ok((remaining, value)),
+        Some(_) => Err(nom::Err::Error(nom::error::Error::new(
+            remaining,
+            nom::error::ErrorKind::Verify,
+        ))),
+    }
 }
 
 fn facet_value(input: &str) -> IResult<&str, &str> {
-    alt((quoted_string, identifier))(input)
+    alt((quoted_string, unquoted_value))(input)
 }
 
 fn number_literal(input: &str) -> IResult<&str, f64> {
@@ -597,3 +623,7 @@ mod nesting_tests {
         assert!(parse_filter(&flat).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "filter_parser_grammar_tests.rs"]
+mod grammar_tests;

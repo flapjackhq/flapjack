@@ -72,15 +72,13 @@ pub(super) fn build_facet_requests(
 }
 
 /// Resolves the distinct deduplication count from the request or index settings.
+/// A request's `true` means 1 whatever the index sets (Algolia: "true | 1").
 pub(super) fn resolve_distinct_count(
     req: &SearchRequest,
     loaded_settings: Option<&IndexSettings>,
 ) -> Option<u32> {
     match &req.distinct {
-        Some(serde_json::Value::Bool(true)) => loaded_settings
-            .and_then(|settings| settings.distinct.as_ref())
-            .map(|distinct| distinct.as_count())
-            .or(Some(1)),
+        Some(serde_json::Value::Bool(true)) => Some(1),
         Some(serde_json::Value::Bool(false)) => Some(0),
         Some(serde_json::Value::Number(number)) => number.as_u64().map(|value| value as u32),
         _ => loaded_settings

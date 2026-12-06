@@ -94,6 +94,8 @@ impl SearchInvocation<'_> {
                     advanced_syntax_features: self.req.advanced_syntax_features.as_deref(),
                     ranking_synonym_store: None,
                     ranking_plural_map: None,
+                    requires_todays_ranking: self.params.requires_todays_ranking,
+                    tag_fan_out: self.req.tag_fan_out.as_ref(),
                 },
             )
     }
@@ -268,6 +270,7 @@ fn build_interleaved_result(
     }
 
     SearchResult {
+        tag_report: None,
         documents: page_slice.iter().map(|(doc, _)| doc.clone()).collect(),
         total: total_interleaved,
         facets: control_result.facets,
@@ -282,6 +285,7 @@ fn build_interleaved_result(
         geo: control_result.geo,
         effective_around_lat_lng: control_result.effective_around_lat_lng,
         effective_around_radius: control_result.effective_around_radius,
+        exhaustive_nb_hits: control_result.exhaustive_nb_hits,
     }
 }
 

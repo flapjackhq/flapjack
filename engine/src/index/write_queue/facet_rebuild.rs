@@ -2,6 +2,20 @@
 use super::*;
 use crate::index::settings::IndexSettings;
 
+/// Records rewritten by committed facet rebuilds, per tenant, so tests can
+/// prove whether a settings change rewrote stored records.
+#[cfg(any(test, feature = "test-support"))]
+static REWRITTEN_RECORDS_BY_TENANT: Lazy<dashmap::DashMap<String, usize>> =
+    Lazy::new(dashmap::DashMap::new);
+
+/// Total records rewritten by committed facet rebuilds of `tenant_id`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn facet_rebuild_rewritten_records_for_test(tenant_id: &str) -> usize {
+    REWRITTEN_RECORDS_BY_TENANT
+        .get(tenant_id)
+        .map_or(0, |count| *count)
+}
+
 pub(super) fn rebuild_facets(
     ctx: &WriteQueueContext,
     writer: &mut crate::index::ManagedIndexWriter,
@@ -13,10 +27,19 @@ pub(super) fn rebuild_facets(
     mark_task_processing(&ctx.tasks, task_id);
     let previous = load_write_settings(&ctx.base_path, &ctx.tenant_id)?.unwrap_or_default();
     // Pending writes were committed by the caller. Recreate the writer's
-    // segment analyzers before rewriting with a new language configuration.
+    // segment analyzers before rewriting with a new tokenizer configuration
+    // (languages, indexed separators, kept diacritics, custom normalization),
+    // or the records are rewritten with the old one.
     // HA metadata retains its separate settings-publication owner.
-    let languages_changed =
-        publish_settings && previous.index_languages != requested.index_languages;
+    let tokenizer = |settings: &IndexSettings| {
+        (
+            settings.index_languages.clone(),
+            settings.separators_to_index.clone(),
+            settings.keep_diacritics_on_characters.clone(),
+            IndexSettings::flatten_custom_normalization(settings),
+        )
+    };
+    let tokenizer_changed = publish_settings && tokenizer(&previous) != tokenizer(requested);
     let configure = |settings: &IndexSettings| {
         ctx.index.reconfigure_tokenizers(
             &settings.index_languages,
@@ -25,7 +48,7 @@ pub(super) fn rebuild_facets(
             &IndexSettings::flatten_custom_normalization(settings),
         );
     };
-    if languages_changed {
+    if tokenizer_changed {
         configure(requested);
         if let Err(error) = writer.rollback() {
             configure(&previous);
@@ -41,7 +64,7 @@ pub(super) fn rebuild_facets(
         publish_settings,
         &previous,
     );
-    if languages_changed && result.is_err() {
+    if tokenizer_changed && result.is_err() {
         configure(&previous);
     }
     result
@@ -96,19 +119,28 @@ fn rebuild_documents(
         std::thread::sleep(delay);
     }
     finalization::commit_writer_with_panic_guard(writer, &ctx.tenant_id, count, count, 0)?;
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        *REWRITTEN_RECORDS_BY_TENANT
+            .entry(ctx.tenant_id.to_string())
+            .or_default() += count;
+    }
     // Do not expose new settings until their entire facet snapshot is durable.
-    let _snapshot = ctx
+    let snapshot = ctx
         .index
         .settings_snapshot_lock
         .write()
         .map_err(|_| crate::FlapjackError::Io("settings snapshot lock poisoned".into()))?;
-    ctx.index.reader().reload()?;
+    let unbuilt = ctx.index.reload()?;
     if publish_settings {
         requested.save(ctx.base_path.join(&ctx.tenant_id).join("settings.json"))?;
         manager.invalidate_settings_cache(&ctx.tenant_id);
         manager.invalidate_facet_cache(&ctx.tenant_id);
         ctx.index.invalidate_searchable_paths_cache();
     }
+    // Every search takes this lock: build the rewritten segments after it.
+    drop(snapshot);
+    unbuilt.build();
     let numeric = ctx
         .tasks
         .get(task_id)

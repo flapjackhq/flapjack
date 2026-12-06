@@ -6,6 +6,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use flapjack::index::write_queue::timing::{scope_request, SLOW_WRITE_THRESHOLD};
 use once_cell::sync::Lazy;
 use prometheus::{core::Collector, proto::MetricFamily, HistogramOpts, HistogramVec};
 
@@ -86,9 +87,23 @@ pub(crate) fn write_admitted(task: &flapjack::types::TaskInfo) {
 }
 
 pub async fn observe_request_latency(request: Request, next: Next) -> Response {
+    observe_request_latency_inner(request, next, SLOW_WRITE_THRESHOLD).await
+}
+
+async fn observe_request_latency_inner(
+    request: Request,
+    next: Next,
+    threshold: std::time::Duration,
+) -> Response {
+    let start = std::time::Instant::now();
+    let request_bytes = request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
     let method = normalize_method_label(&request).to_string();
     let route = normalize_route_label(&request);
-    let start = std::time::Instant::now();
+    let run = scope_request(start, request_bytes, threshold, next.run(request));
     let response = if route == "/1/indexes/:indexName/batch"
         && method == "POST"
         && tracing::enabled!(target: "flapjack_write_timing", tracing::Level::DEBUG)
@@ -98,7 +113,7 @@ pub async fn observe_request_latency(request: Request, next: Next) -> Response {
             validation: std::sync::Mutex::new(None),
             tasks: std::sync::Mutex::new(Vec::new()),
         });
-        let response = WRITE_TIMING.scope(timing.clone(), next.run(request)).await;
+        let response = WRITE_TIMING.scope(timing.clone(), run).await;
         flapjack::index::write_queue::trace_write_phase(
             "http_total",
             start.elapsed(),
@@ -106,7 +121,7 @@ pub async fn observe_request_latency(request: Request, next: Next) -> Response {
         );
         response
     } else {
-        next.run(request).await
+        run.await
     };
     let status_class = status_class_label(response.status());
     REQUEST_DURATION_SECONDS
@@ -219,3 +234,6 @@ mod tests {
         assert_eq!(normalize_method_label(&request), "DELETE");
     }
 }
+
+#[cfg(test)]
+mod slow_save_tests;

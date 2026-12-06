@@ -62,7 +62,7 @@ fn seed(
             .unwrap();
     }
     writer.commit().unwrap();
-    index.reader().reload().unwrap();
+    index.reload().unwrap().build();
 }
 
 async fn assert_phase(label: &str, virtual_replica: bool) {

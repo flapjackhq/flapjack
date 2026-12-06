@@ -72,8 +72,10 @@ pub(super) async fn apply(
         }
         let rebuild_settings = if let Plan::Settings(settings) = &plan {
             let previous = load_write_settings(&ctx.base_path, &ctx.tenant_id)?.unwrap_or_default();
-            previous.attributes_for_faceting != settings.attributes_for_faceting
-                || previous.index_languages != settings.index_languages
+            // The one record-rewrite rule, plus any facet-list change, which
+            // HA has always rewritten.
+            settings.requires_record_rewrite_from(&previous)
+                || previous.attributes_for_faceting != settings.attributes_for_faceting
         } else {
             false
         };
@@ -202,7 +204,8 @@ pub(super) async fn apply(
                 .ok_or_else(|| crate::FlapjackError::Io("clear writer missing".into()))?;
             active.delete_all_documents()?;
             active.commit()?;
-            ctx.index.reader().reload()?;
+            // A clear leaves no segment to build.
+            ctx.index.reload()?.build();
             ctx.index.invalidate_searchable_paths_cache();
             manager.invalidate_facet_cache(&ctx.tenant_id);
             manager.clear_ha_record_vectors(&ctx.tenant_id)?;
