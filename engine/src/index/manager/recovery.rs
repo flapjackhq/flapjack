@@ -448,7 +448,6 @@ impl IndexManager {
         // Replay runs under its caller's load lock; the caller builds after
         // releasing it (`get_or_load` on a separate thread).
         drop(context.index.reload()?);
-        context.index.invalidate_searchable_paths_cache();
 
         #[cfg(feature = "vector-search")]
         self.rebuild_vector_index(context.tenant_id, context.tenant_path, &selected_vector_ops);

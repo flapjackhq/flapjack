@@ -136,7 +136,6 @@ fn rebuild_documents(
         requested.save(ctx.base_path.join(&ctx.tenant_id).join("settings.json"))?;
         manager.invalidate_settings_cache(&ctx.tenant_id);
         manager.invalidate_facet_cache(&ctx.tenant_id);
-        ctx.index.invalidate_searchable_paths_cache();
     }
     // Every search takes this lock: build the rewritten segments after it.
     drop(snapshot);

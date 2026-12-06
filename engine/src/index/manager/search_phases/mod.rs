@@ -3,11 +3,13 @@ use super::*;
 use crate::index::settings::{configured_searchable_attributes, resolve_searchable_attribute};
 use crate::index::FacetCacheKey;
 
+mod browse;
 mod plural_expansion;
 mod query_execution;
 mod rule_counts;
 mod search_helpers;
 
+pub use browse::BrowsePage;
 #[cfg(feature = "decompound")]
 use plural_expansion::apply_decompound;
 use plural_expansion::build_plural_map;

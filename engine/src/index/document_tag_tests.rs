@@ -102,7 +102,6 @@ fn build(manager: &IndexManager, tenant: &str, with_integers: bool) -> Arc<Index
     writer.commit().unwrap();
     drop(writer);
     index.reload().unwrap().build();
-    index.invalidate_searchable_paths_cache();
     index
 }
 

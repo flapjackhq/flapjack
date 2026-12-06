@@ -1557,7 +1557,8 @@ fn record_click_events(
     }
 }
 
-/// Create a TempDir, router, analytics collector, and index configured for re-ranking tests with optional settings.
+/// Create a router, analytics collector, and index that turned re-ranking on
+/// (`dynamicReRanking`), with optional further settings.
 async fn setup_rerank_search_fixture(
     tmp: &TempDir,
     index_name: &str,
@@ -1570,9 +1571,11 @@ async fn setup_rerank_search_fixture(
     let state = make_basic_search_state_with_analytics(tmp, Some(analytics_engine));
 
     state.manager.create_tenant(index_name).unwrap();
-    if let Some(settings) = settings {
-        save_index_settings(&state, index_name, &settings);
-    }
+    let settings = flapjack::index::settings::IndexSettings {
+        dynamic_re_ranking: Some(true),
+        ..settings.unwrap_or_default()
+    };
+    save_index_settings(&state, index_name, &settings);
     state
         .manager
         .add_documents_sync(index_name, docs)

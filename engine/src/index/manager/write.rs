@@ -205,6 +205,9 @@ impl super::IndexManager {
         if let Some((current, max)) = parse_writer_contention_failure(message) {
             return FlapjackError::TooManyConcurrentWrites { current, max };
         }
+        if let Some(detail) = message.strip_prefix("Application configuration unavailable: ") {
+            return FlapjackError::ApplicationConfigurationUnavailable(detail.to_string());
+        }
         FlapjackError::Tantivy(message.to_string())
     }
 
@@ -360,7 +363,7 @@ impl super::IndexManager {
             .admission_generation(tenant)?;
         let mut task = TaskInfo::new(
             format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
-            self.next_numeric_task_id(),
+            self.next_numeric_task_id(tenant),
             1,
         );
         task.ha_registration_generation = Some(generation);
@@ -1015,7 +1018,7 @@ impl super::IndexManager {
         permit: tokio::sync::mpsc::Permit<'_, WriteOp>,
         ha_generation: Option<uuid::Uuid>,
     ) -> Result<TaskInfo> {
-        let numeric_id = self.next_numeric_task_id();
+        let numeric_id = self.next_numeric_task_id(tenant_id);
         #[cfg(feature = "s3-snapshots")]
         let internal = actions.iter().any(
             |action| matches!(action, WriteAction::HaMetadata(action) if action.client.is_some()),

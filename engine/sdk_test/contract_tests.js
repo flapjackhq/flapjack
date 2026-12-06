@@ -480,6 +480,25 @@ test('POST /1/indexes/{indexName}/browse - cursor pagination', async () => {
   if (page2.hits.length < 1) {
     throw new Error('Second page should have hits');
   }
+
+  // The stock helper stops only when the response has no `cursor` key
+  // (`response.cursor === undefined`); an explicit null makes it loop.
+  const exported = [];
+  let pages = 0;
+  await client.browseObjects({
+    indexName: BROWSE_TEST_INDEX,
+    browseParams: { hitsPerPage: 2 },
+    aggregator: (response) => {
+      pages += 1;
+      if (pages > 3) {
+        throw new Error(`browseObjects did not stop after ${pages} pages`);
+      }
+      exported.push(...response.hits.map((hit) => hit.objectID));
+    },
+  });
+  if (exported.sort().join() !== 'b1,b2,b3,b4,b5') {
+    throw new Error(`browseObjects exported ${exported.join()}`);
+  }
 });
 
 test('POST /1/indexes/{indexName}/deleteByQuery', async () => {

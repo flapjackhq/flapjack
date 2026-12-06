@@ -305,8 +305,6 @@ async fn tags_change_no_searchable_path_or_order() {
     write_unstamped(&manager.get_or_load("without").unwrap(), &corpus, None);
     let with = manager.get_or_load("with").unwrap();
     let without = manager.get_or_load("without").unwrap();
-    with.invalidate_searchable_paths_cache();
-    without.invalidate_searchable_paths_cache();
     assert_eq!(with.searchable_paths(), without.searchable_paths());
     for query in ["lamp", "lam", "lamb", "red lamp", "acme", "zeta", "harbor"] {
         let a = manager.search("with", query, None, None, 30).unwrap();

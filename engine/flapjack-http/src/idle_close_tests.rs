@@ -246,26 +246,30 @@ async fn contended_writer_yield_measures_the_unchanged_customer_wait() {
             budget,
         )
         .unwrap();
+    let competing = || {
+        vec![flapjack::types::Document {
+            id: "competing".into(),
+            fields: Default::default(),
+        }]
+    };
     let other = fixture.manager.clone();
+    let held = fixture.gate.clone();
+    // The contender is refused, not queued, since the client wait became 1.5 s.
     let contender = tokio::spawn(async move {
-        let task = other
-            .add_documents(
-                "contender",
-                vec![flapjack::types::Document {
-                    id: "competing".into(),
-                    fields: Default::default(),
-                }],
-            )
-            .unwrap();
-        other.wait_for_write_durable(&task.id).await.unwrap();
-        assert_eq!(
-            other.get_task(&task.id).unwrap().status,
-            flapjack::types::TaskStatus::Succeeded
+        let task = other.add_documents("contender", competing()).unwrap();
+        let error = other.wait_for_write_durable(&task.id).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                flapjack::error::FlapjackError::TooManyConcurrentWrites { .. }
+            ),
+            "{error:?}"
         );
-        assert!(other
-            .get_document("contender", "competing")
-            .unwrap()
-            .is_some());
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(1)));
+        assert!(
+            !*held.released.lock().unwrap(),
+            "the refusal must come while the holder's merge is held"
+        );
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         while !fixture
@@ -308,6 +312,29 @@ async fn contended_writer_yield_measures_the_unchanged_customer_wait() {
             .iter()
             .any(|event| event.reason == "waiter_yield" && event.phase == "merge_quiesced")
     );
+    assert!(fixture
+        .manager
+        .get_document("contender", "competing")
+        .unwrap()
+        .is_none());
+    let resent = fixture
+        .manager
+        .add_documents("contender", competing())
+        .unwrap();
+    fixture
+        .manager
+        .wait_for_write_durable(&resent.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.manager.get_task(&resent.id).unwrap().status,
+        flapjack::types::TaskStatus::Succeeded
+    );
+    assert!(fixture
+        .manager
+        .get_document("contender", "competing")
+        .unwrap()
+        .is_some());
     fixture.manager.graceful_shutdown().await;
 }
 

@@ -68,8 +68,8 @@ checks precede execution, and every grouped build runs a miniature real-archive
 coverage proof plus a scheduler-isolation proof. The browse-scalability and crash
 durability executables retain isolated groups; every Rust consumer uses a standard
 runner, keeping consumer work out of the archive builders' larger-runner pool. The shared fault build uses two compiler jobs on a standard runner, and all
-HA consumers use standard runners after flushing their verified binary. Within this PR graph, only
-vector archive construction uses the existing larger-runner pool. Offline transport
+HA consumers use standard runners after flushing their verified binary. Within this PR graph, vector archive construction and the candidate core builder
+use the existing eight-core pool. The two core test halves stay on standard runners. Offline transport
 cases still run once. No new runners are provisioned.
 
 Each grouped archive carries a measured unpacked footprint and digest. Consumers
@@ -206,9 +206,10 @@ Vector and workspace shards retain cleanup because the vector trial exhausted
 standard-runner disk without it. Already-compressed nextest archives use artifact
 transport compression level 0.
 
-Only private vector archives use the `flapjack-archive-8` hosted runner;
-keep its Ubuntu image aligned with the standard Ubuntu runner so their binaries
-and dependency caches stay compatible. Feature archives use the host's available
+Private vector archives and the candidate core builder use the
+`flapjack-archive-8` hosted runner. Keep its Ubuntu image aligned with
+`ubuntu-latest`: the standard-runner core halves execute the builder’s binary,
+and dependency caches must stay compatible. Feature archives use the host's available
 CPUs, while workspace archives retain two build jobs. Test shards stay on standard
 runners. Larger archive hosts have enough measured free space to omit cleanup.
 
@@ -220,7 +221,7 @@ The configured pool has 8 vCPUs, 32 GB RAM, 300 GB disk and a limit of two
 concurrent archive jobs. Concurrent PR queue latency was not measured in the
 bounded trial. Retain a lane on this pool only when its cold and warm build steps
 are at least 50% shorter than the standard runner; recheck after compiler or
-profile changes. Candidate tests and Clippy continue to use standard runners.
+profile changes. Candidate core test halves and Clippy continue to use standard runners.
 
 Private PRs also run the complete HA HTTP fault/review/revision suite against a
 disposable SeaweedFS store in `HA local protocol suite`. Its engine has the

@@ -44,6 +44,7 @@ async fn setup_virtual_replica_index(
         searchable_attributes: Some(vec!["title".to_string()]),
         custom_ranking: Some(vec!["desc(priority)".to_string()]),
         relevancy_strictness: stored_strictness,
+        dynamic_re_ranking: Some(true),
         ..Default::default()
     };
     save_index_settings(state, virtual_replica_name, &virtual_settings);
@@ -146,6 +147,7 @@ async fn setup_standard_replica_index(
     let standard_settings = flapjack::index::settings::IndexSettings {
         primary: Some(primary_index_name.to_string()),
         searchable_attributes: Some(vec!["title".to_string()]),
+        dynamic_re_ranking: Some(true),
         ..Default::default()
     };
     save_index_settings(state, standard_replica_name, &standard_settings);
@@ -446,5 +448,66 @@ async fn standard_replica_ctr_reranking_without_query_strictness_keeps_default_f
     assert_eq!(
         ids[0], "doc_clicked",
         "standard replicas should keep CTR reranking's default 50/50 blend when no query strictness is provided"
+    );
+}
+
+/// A replica is re-ranked by its own `dynamicReRanking`, never its
+/// primary's: with only the primary opted in, the replica keeps its natural
+/// order; once the replica opts in, its clicks reorder it.
+#[tokio::test]
+async fn standard_replica_re_ranks_by_its_own_opt_in_not_its_primarys() {
+    let tmp = TempDir::new().unwrap();
+    let analytics_cfg = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(analytics_cfg.clone());
+    let analytics_engine = Arc::new(AnalyticsQueryEngine::new(analytics_cfg));
+    let state = make_basic_search_state_with_analytics(&tmp, Some(analytics_engine));
+    let primary = "stage5b_primary_own_opt_in";
+    let replica = "stage5b_standard_own_opt_in";
+    let docs = vec![
+        make_priority_doc("doc_a", "foo".to_string(), 1),
+        make_priority_doc("doc_b", "foo".to_string(), 1),
+    ];
+    setup_standard_replica_index(&state, primary, replica, docs).await;
+    let replica_settings = |opted_in| flapjack::index::settings::IndexSettings {
+        primary: Some(primary.to_string()),
+        searchable_attributes: Some(vec!["title".to_string()]),
+        dynamic_re_ranking: opted_in,
+        ..Default::default()
+    };
+    // Only the primary opts in.
+    save_index_settings(
+        &state,
+        primary,
+        &flapjack::index::settings::IndexSettings {
+            searchable_attributes: Some(vec!["title".to_string()]),
+            replicas: Some(vec![replica.to_string()]),
+            dynamic_re_ranking: Some(true),
+            ..Default::default()
+        },
+    );
+    save_index_settings(&state, replica, &replica_settings(None));
+    let app = search_router(Arc::clone(&state));
+    let search = |body: Value| {
+        let app = app.clone();
+        async move { hit_ids(&body_json(post_search(&app, replica, body, None).await).await) }
+    };
+
+    let natural = search(json!({"query": "foo", "enableReRanking": false})).await;
+    assert_eq!(natural.len(), 2);
+    // Clicks on the record ranked second, so re-ranking shows as a swap.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    record_click_events(&collector, "user-own", replica, &natural[1], 6, now_ms);
+    collector.flush_all();
+    assert_eq!(
+        search(json!({"query": "foo"})).await,
+        natural,
+        "the primary's opt-in must not re-rank its replica"
+    );
+
+    save_index_settings(&state, replica, &replica_settings(Some(true)));
+    assert_eq!(
+        search(json!({"query": "foo"})).await[0],
+        natural[1],
+        "the replica's own opt-in re-ranks it"
     );
 }

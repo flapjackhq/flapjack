@@ -114,7 +114,7 @@ All shipped capability status lives in the feature tables below. Other documents
 | Personalization in search | ✅ | Profile applied at query time |
 | Recommendations API | ✅ | `related-products`, `bought-together`, and `trending` ship unconditionally. `looking-similar` works on every published target, using vector similarity when vector search and an embedder are available and content/term similarity otherwise. The shipped fallback needs no model download or new runtime dependency; it replaced the default-feature empty response on 2026-08-04 while preserving legitimate empty vector answers instead of silently changing strategies. |
 | AI Search / RAG endpoint | ✅ | Chat-style query with LLM reranking |
-| Re-ranking (enableReRanking) | ✅ | |
+| Re-ranking (enableReRanking) | ✅ | Off until the index sets `dynamicReRanking: true` (Algolia activates Dynamic Re-Ranking per index). Insight events alone never change ranking. An opted-in index with events ranks every match on each search, off the fast route. |
 | Vector search | ✅ | usearch + fastembed, compile-time feature flag with runtime capability detection via `/health`. Dashboard is capability-aware. See [VECTOR_SEARCH_QUICKSTART.md](3_IMPLEMENTATION/VECTOR_SEARCH_QUICKSTART.md) for setup |
 
 ## API Keys & Security

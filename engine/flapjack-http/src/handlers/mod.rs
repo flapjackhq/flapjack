@@ -142,6 +142,9 @@ mod wire_format_tests;
 #[cfg(test)]
 mod null_preservation_tests;
 
+#[cfg(test)]
+mod task_read_restart_tests;
+
 pub mod dictionary_configuration;
 
 #[cfg(test)]

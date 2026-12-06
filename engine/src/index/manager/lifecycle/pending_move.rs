@@ -99,6 +99,9 @@ impl IndexManager {
                 "Source and destination index names must differ".into(),
             ));
         }
+        // The floor read opens the source's store: never under the
+        // engine-wide move mutex, which every move request waits on.
+        self.raise_task_floor_for_index(source);
         let mut requests = self.move_requests.lock().unwrap();
         self.load_move_requests_locked(&mut requests)?;
         self.prune_finished_moves_locked(&mut requests, std::time::SystemTime::now());

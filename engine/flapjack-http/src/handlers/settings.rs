@@ -205,6 +205,9 @@ pub struct SetSettingsRequest {
     #[serde(rename = "enableReRanking", skip_serializing_if = "Option::is_none")]
     pub enable_re_ranking: Option<bool>,
 
+    #[serde(rename = "dynamicReRanking", skip_serializing_if = "Option::is_none")]
+    pub dynamic_re_ranking: Option<bool>,
+
     #[serde(
         rename = "disableTypoToleranceOnWords",
         skip_serializing_if = "Option::is_none"
@@ -386,6 +389,7 @@ fn settings_changed_fields(payload: &SetSettingsRequest) -> SettingsChangedField
         replace_synonyms_in_highlight => "replaceSynonymsInHighlight",
         attribute_criteria_computed_by_min_proximity => "attributeCriteriaComputedByMinProximity",
         enable_re_ranking => "enableReRanking",
+        dynamic_re_ranking => "dynamicReRanking",
         disable_typo_tolerance_on_words => "disableTypoToleranceOnWords",
         disable_typo_tolerance_on_attributes => "disableTypoToleranceOnAttributes",
         replicas => "replicas",

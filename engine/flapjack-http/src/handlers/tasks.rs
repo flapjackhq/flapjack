@@ -9,6 +9,7 @@ use utoipa::ToSchema;
 
 use super::AppState;
 use flapjack::error::FlapjackError;
+use flapjack::index::version_store::{ClientTaskRead, VersionStore};
 use flapjack::index::write_queue::{delete_term_observation, DeleteTermObservation};
 use flapjack::types::{TaskInfo, TaskStatus};
 
@@ -105,20 +106,33 @@ pub async fn get_task_for_index(
         format!("task_{}_{}", index_name, task_id)
     };
 
-    let task = if state.manager.ha_log().is_some() {
-        state.manager.ha_client_task(Some(&index_name), &task_id)?
-    } else {
-        state
-            .manager
-            .get_task(&full_task_id)
-            .or_else(|_| state.manager.get_task(&task_id))?
-    };
-
     // Validate the task belongs to this index.
     // Task IDs have the format "task_{index_name}_{uuid}", so check that
     // the expected prefix matches. We can't naively split on '_' because
     // index names themselves may contain underscores.
     let expected_prefix = format!("task_{}_", index_name);
+    let task = if state.manager.ha_log().is_some() {
+        state.manager.ha_client_task(Some(&index_name), &task_id)?
+    } else {
+        // The name becomes a folder path in the fallback below: refuse it first.
+        if flapjack::validate_index_name(&index_name).is_err() {
+            return Err(FlapjackError::TaskNotFound(task_id));
+        }
+        match state
+            .manager
+            .get_task(&full_task_id)
+            .or_else(|_| state.manager.get_task(&task_id))
+        {
+            Ok(task) if task.id.starts_with(&expected_prefix) => task,
+            // The id floor is per index: after a restart another index can be
+            // issued a number this index stored. Its task is a miss here.
+            Ok(_) | Err(FlapjackError::TaskNotFound(_)) => {
+                return client_task_after_restart(&state, &index_name, task_id).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+
     if !task.id.starts_with(&expected_prefix) {
         return Err(FlapjackError::TaskNotFound(task_id));
     }
@@ -138,6 +152,34 @@ pub async fn get_task_for_index(
         }
     }
     Ok(Json(result))
+}
+
+/// Memory no longer holds this id (restart, or 1,000 later tasks): answer from
+/// the index's `client_tasks` table. A row is a finished record write. A busy or
+/// failing store answers `notPublished` so the client polls again, never 404.
+async fn client_task_after_restart(
+    state: &AppState,
+    index_name: &str,
+    task_id: String,
+) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+    let Ok(number) = task_id.parse::<i64>() else {
+        return Err(FlapjackError::TaskNotFound(task_id));
+    };
+    let index_path = state.manager.base_path.join(index_name);
+    let read =
+        tokio::task::spawn_blocking(move || VersionStore::read_client_task(&index_path, number))
+            .await
+            .unwrap_or(ClientTaskRead::Busy);
+    let (status, pending_task) = match read {
+        ClientTaskRead::Published => ("published", false),
+        ClientTaskRead::Busy => ("notPublished", true),
+        ClientTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id)),
+    };
+    Ok(Json(AlgoliaTaskResponse {
+        status: status.into(),
+        pending_task,
+        source_seq: None,
+    }))
 }
 
 fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {

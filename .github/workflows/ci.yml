@@ -99,6 +99,9 @@ jobs:
       - name: Release workflow structure contract
         run: bash engine/tests/test_release_workflow_structure.sh
 
+      - name: Upgrade tag readiness contract
+        run: python3 engine/tests/test_upgrade_tag_wait.py
+
       - name: Published predecessor selection contracts
         run: python3 engine/tests/test_release_predecessors.py
 

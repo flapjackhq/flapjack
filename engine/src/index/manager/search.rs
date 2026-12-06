@@ -1,5 +1,17 @@
 use super::*;
 
+#[cfg(any(test, feature = "test-support"))]
+static UNDERSTATED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
+fn understate_for_test(tenant_id: &str, mut result: SearchResult) -> SearchResult {
+    let totals = UNDERSTATED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, total)) = totals.iter().find(|(tenant, _)| tenant == tenant_id) {
+        result.total = result.total.min(*total);
+    }
+    result
+}
+
 impl super::IndexManager {
     /// Caps the bytes a `distinct: 1` request grouping on `attribute` may
     /// hold, until the guard drops, so a test can pass the cap without
@@ -43,7 +55,28 @@ impl super::IndexManager {
         query_text: &str,
         opts: &SearchOptions<'_>,
     ) -> Result<SearchResult> {
-        self.search_full_with_stop_words_with_hits_per_page_cap(tenant_id, query_text, opts)
+        let result =
+            self.search_full_with_stop_words_with_hits_per_page_cap(tenant_id, query_text, opts)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let result = understate_for_test(tenant_id, result);
+        Ok(result)
+    }
+
+    /// Until the guard drops, searches of `tenant_id` report at most `total`
+    /// matches, as an estimating search may. Exact walks (browse,
+    /// deleteByQuery) must not read a search total, so they are unaffected.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn understate_search_total_for_test(&self, tenant_id: &str, total: usize) -> impl Drop {
+        struct Guard(String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut totals = UNDERSTATED.lock().unwrap_or_else(|e| e.into_inner());
+                totals.retain(|(tenant, _)| *tenant != self.0);
+            }
+        }
+        let mut totals = UNDERSTATED.lock().unwrap_or_else(|e| e.into_inner());
+        totals.push((tenant_id.to_string(), total));
+        Guard(tenant_id.to_string())
     }
 
     /// Top-level search entry point: resolve tenant settings, apply stop-word-aware

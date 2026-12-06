@@ -1040,8 +1040,11 @@ async fn assert_public_timeout_retries_compensation() {
         matches!(durable_result, Err(FlapjackError::WriteAckTimeout)),
         "the bounded public waiter must surface its client error path, got {durable_result:?}"
     );
+    // The waiter's deadline is what runs the retried compensation; nothing moves
+    // the stopped task, so a short deadline reaches the same path as the 30 s
+    // public one.
     let post_stop_result = manager
-        .wait_for_write_durable_with_timeout_for_test(&task.id, WRITE_QUEUE_PROGRESS_TIMEOUT)
+        .wait_for_write_durable_with_timeout_for_test(&task.id, Duration::from_millis(25))
         .await;
     assert!(
         matches!(post_stop_result, Err(FlapjackError::WriteAckTimeout)),
@@ -4203,9 +4206,12 @@ fn newest_replacement_drop_keeps_older_queue_metric_labels_registered() {
     );
 }
 
-/// TODO: Document test_acquire_writer_for_queue_returns_writer_contention_error_not_queue_full.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
+/// A queue writer that finds every slot held past its bound gets the typed
+/// contention error (503), never QueueFull (429). The bound is passed in, so
+/// the test waits a fraction of a second instead of the 30 s default.
+#[tokio::test(flavor = "current_thread")]
 async fn test_acquire_writer_for_queue_returns_writer_contention_error_not_queue_full() {
+    const BOUND: Duration = Duration::from_millis(100);
     let tmp = tempfile::TempDir::new().unwrap();
     let shared_budget = Arc::new(MemoryBudget::new(MemoryBudgetConfig {
         max_concurrent_writers: 1,
@@ -4219,23 +4225,19 @@ async fn test_acquire_writer_for_queue_returns_writer_contention_error_not_queue
     );
     let _held_writer = index.writer().unwrap();
 
-    let acquire = tokio::spawn({
-        let index = Arc::clone(&index);
-        async move {
-            acquire_writer_for_queue(
-                &index,
-                "writer_contention_tenant",
-                crate::index::Index::DEFAULT_BUFFER_SIZE,
-            )
-            .await
-        }
-    });
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(31)).await;
-
-    let result = acquire
-        .await
-        .expect("writer acquisition task must not panic");
+    let started = std::time::Instant::now();
+    let result = acquire_writer_for_queue(
+        &index,
+        "writer_contention_tenant",
+        crate::index::Index::DEFAULT_BUFFER_SIZE,
+        BOUND,
+    )
+    .await;
+    let waited = started.elapsed();
+    assert!(
+        waited >= BOUND,
+        "gave up after {waited:?}, before the bound"
+    );
     let Err(error) = result else {
         panic!("held writer slot must exhaust writer acquisition retries");
     };
@@ -4543,9 +4545,10 @@ async fn test_batch_settings_load_failure_marks_all_tasks_failed() {
 
     drop(tx);
     let queue_result = handle.await.unwrap();
+    // The batch never started, so the worker answers it and carries on.
     assert!(
-        queue_result.is_err(),
-        "invalid tenant settings should fail the batch flush"
+        queue_result.is_ok(),
+        "invalid tenant settings must fail the batch without stopping the worker, got {queue_result:?}"
     );
 
     assert_task_failed(tasks.as_ref(), &task_1);
@@ -5238,3 +5241,8 @@ async fn test_create_write_queue_with_vector_indices() {
 #[cfg(feature = "vector-search")]
 #[path = "write_queue_auto_embed_tests.rs"]
 mod auto_embed_tests;
+
+// ── Client task rows (task read after restart) ──
+
+#[path = "write_queue_client_task_tests.rs"]
+mod client_task_tests;

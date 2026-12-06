@@ -1,0 +1,151 @@
+name: Competitor search baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      source-ref:
+        description: Full private main SHA (empty selects current main)
+        type: string
+        default: ''
+      fixture:
+        description: Immutable search-speed fixture
+        type: choice
+        options: [both, synthetic, natural]
+        default: both
+      smoke:
+        description: API/cleanup control with 50 synthetic records (not a baseline)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: competitor-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'workflow_dispatch'
+    runs-on: flapjack-archive-8
+    timeout-minutes: 60
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    env:
+      CARGO_BUILD_JOBS: 8
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: -C debuginfo=1
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the measurement contracts
+        run: python3 -m unittest discover -s engine/tests/competitor_baseline -p 'test_*.py'
+      - name: Select an immutable private-main revision
+        id: source
+        env:
+          REQUESTED_COMMIT: ${{ inputs.source-ref }}
+        run: |
+          commit="${REQUESTED_COMMIT:-$(git rev-parse origin/main)}"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$commit" origin/main
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.source.outputs.commit }}
+          path: engine-source
+      - name: Read pinned Rust toolchain
+        id: rust
+        run: |
+          toolchain="$(sed -nE 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' engine-source/engine/rust-toolchain.toml)"
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+      - name: Normalize pinned Rust cache toolchains
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PINNED_TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: python3 .github/scripts/pinned_rust_cache.py "$PINNED_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: false
+          workspaces: engine-source/engine
+          shared-key: search-phases-release-symbols-v1
+          cache-workspace-crates: true
+      - name: Build a plain release binary
+        working-directory: engine-source/engine
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          mkdir -p dashboard/dist/assets
+          printf '<html></html>\n' > dashboard/dist/index.html
+          cargo build --locked --release -p flapjack-server --features vector-search
+          mkdir -p "$RUNNER_TEMP/competitor-engine"
+          cp target/release/flapjack "$RUNNER_TEMP/competitor-engine/flapjack"
+          "$RUNNER_TEMP/competitor-engine/flapjack" build-info --json > "$RUNNER_TEMP/competitor-engine/build-info.json"
+          python3 -c 'import json,os; d=json.load(open(os.environ["RUNNER_TEMP"]+"/competitor-engine/build-info.json")); assert d["profile"]=="release" and d["revision"]==os.environ["SOURCE_COMMIT"]; assert "fault-injection" not in d.get("features",[])'
+          cd "$RUNNER_TEMP/competitor-engine"
+          sha256sum flapjack build-info.json > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: competitor-engine
+          path: ${{ runner.temp }}/competitor-engine
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  measure:
+    needs: build
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'workflow_dispatch'
+    runs-on: flapjack-archive-8
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: ${{ fromJSON(inputs.smoke && '["synthetic"]' || inputs.fixture == 'synthetic' && '["synthetic"]' || inputs.fixture == 'natural' && '["natural"]' || '["synthetic","natural"]') }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: competitor-engine
+          path: ${{ runner.temp }}/competitor-engine
+      - name: Verify the binary and build its isolated runtime
+        env:
+          EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          cd "$RUNNER_TEMP/competitor-engine"
+          sha256sum -c SHA256SUMS
+          chmod +x flapjack
+          python3 -c 'import json,os; d=json.load(open("build-info.json")); assert d["profile"]=="release" and d["revision"]==os.environ["EXPECTED_COMMIT"]'
+          cp "$GITHUB_WORKSPACE/engine/tests/large_ha_nightly/Dockerfile" Dockerfile
+          printf '\nCOPY flapjack /engine/flapjack\n' >> Dockerfile
+          docker build --platform linux/amd64 --tag competitor-ours:local .
+      - name: Install the existing natural-corpus preparation dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/competitor-python"
+          "$RUNNER_TEMP/competitor-python/bin/pip" install rapidfuzz==3.12.2
+      - name: Measure all engines sequentially on this worker
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+          SMOKE: ${{ inputs.smoke }}
+        run: |
+          args=()
+          if test "$SMOKE" = true; then args+=(--smoke); fi
+          "$RUNNER_TEMP/competitor-python/bin/python" engine/tests/competitor_baseline/run.py \
+            --fixture "$FIXTURE" --revision "$SOURCE_COMMIT" --image competitor-ours:local \
+            --build-info "$RUNNER_TEMP/competitor-engine/build-info.json" \
+            --output "$RUNNER_TEMP/competitor-results" "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: competitor-${{ matrix.fixture }}${{ inputs.smoke && '-smoke' || '' }}
+          path: ${{ runner.temp }}/competitor-results
+          if-no-files-found: error
+          retention-days: 7

@@ -210,13 +210,11 @@ pub fn assert_browse_exactly_once_invariants(
         visited.len()
     );
 
-    let cursor_value = last_body
-        .get("cursor")
-        .expect("terminal response must include cursor key");
+    // Algolia clients' `browseObjects` stop only when `cursor` is absent.
     assert!(
-        cursor_value.is_null(),
-        "terminal response must set cursor to explicit null, got {:?}",
-        cursor_value
+        last_body.get("cursor").is_none(),
+        "terminal response must leave out cursor, got {:?}",
+        last_body.get("cursor")
     );
 
     let expected_pages = expected_doc_count.div_ceil(hits_per_page);

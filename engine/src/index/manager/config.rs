@@ -143,9 +143,6 @@ impl super::IndexManager {
                     IndexConfigurationKind::Settings => {
                         self.invalidate_settings_cache(tenant);
                         self.invalidate_facet_cache(tenant);
-                        if let Some(index) = self.loaded.get(tenant) {
-                            index.invalidate_searchable_paths_cache();
-                        }
                     }
                     IndexConfigurationKind::Rules => self.invalidate_rules_cache(tenant),
                     IndexConfigurationKind::Synonyms => self.invalidate_synonyms_cache(tenant),

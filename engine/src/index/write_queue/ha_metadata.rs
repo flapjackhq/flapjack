@@ -206,7 +206,6 @@ pub(super) async fn apply(
             active.commit()?;
             // A clear leaves no segment to build.
             ctx.index.reload()?.build();
-            ctx.index.invalidate_searchable_paths_cache();
             manager.invalidate_facet_cache(&ctx.tenant_id);
             manager.clear_ha_record_vectors(&ctx.tenant_id)?;
         } else if let Plan::ReplaceCommit(commit) = &plan {

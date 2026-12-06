@@ -68,7 +68,6 @@ impl IndexManager {
             // Use the canonical publisher here, not a later cold-load hook:
             // validate names and materialize every view before the watermark.
             self.apply_ha_replica_settings(tenant, &requested)?;
-            index.invalidate_searchable_paths_cache();
         }
         Ok(())
     }
@@ -136,7 +135,7 @@ mod tests {
             "restart does not reconstruct a client task map"
         );
         assert!(
-            manager.next_numeric_task_id() > observed,
+            manager.next_numeric_task_id("docs") > observed,
             "recovered unuploaded task number was reused"
         );
         manager.graceful_shutdown().await;

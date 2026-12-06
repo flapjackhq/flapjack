@@ -450,6 +450,15 @@ pub struct IndexSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub enable_re_ranking: Option<bool>,
+    /// Turns click re-ranking on for this index (Algolia activates Dynamic
+    /// Re-Ranking per index in its dashboard, not through settings). Off by
+    /// default: insight events alone never change ranking or the route.
+    #[serde(
+        rename = "dynamicReRanking",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dynamic_re_ranking: Option<bool>,
     #[serde(
         rename = "disableTypoToleranceOnWords",
         default,
@@ -566,6 +575,7 @@ impl Default for IndexSettings {
             replace_synonyms_in_highlight: None,
             attribute_criteria_computed_by_min_proximity: None,
             enable_re_ranking: None,
+            dynamic_re_ranking: None,
             allow_compression_of_integer_array: None,
             replicas: None,
             ha_replica_settings: None,

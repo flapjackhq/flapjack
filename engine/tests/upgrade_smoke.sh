@@ -106,6 +106,7 @@ http_json() {
   local method="$1"
   local url="$2"
   local body="${3:-}"
+  local timeout="${4:-}"
   local -a curl_args=(
     -fsS
     -X "$method"
@@ -119,6 +120,9 @@ http_json() {
     curl_args+=(-d "$body")
   fi
 
+  if [ -n "$timeout" ]; then
+    curl_args+=(--max-time "$timeout")
+  fi
   curl "${curl_args[@]}"
 }
 
@@ -148,12 +152,40 @@ verify_search_hits() {
   local hits
 
   request_body="$(jq -cn --arg query "$query" '{query: $query}')"
-  response="$(http_json POST "$base_url/1/indexes/$INDEX_NAME/query" "$request_body")"
+  response="$(http_json POST "$base_url/1/indexes/$INDEX_NAME/query" "$request_body" "${5:-}")"
   hits="$(printf '%s' "$response" | jq -r '.nbHits')"
   [ "$hits" = "$expected_hits" ] || fail "expected $expected_hits hits for query '$query', got $hits"
   printf '%s' "$response" | jq -e --argjson expected "$expected_ids" \
     '([.hits[].objectID] | sort) == ($expected | sort)' >/dev/null \
     || fail "unexpected object IDs for query '$query'"
+}
+
+# Rank arrays are built in the background after opening/moving an index. Only
+# repeat reads, retaining exact hits, until THIS query increments the counter.
+wait_for_tagged_search() {
+  local base_url="$1" query="$2" expected_hits="$3" expected_ids="$4"
+  local deadline=$((SECONDS + 30)) metrics before count remaining
+  metrics="$(http_json GET "$base_url/metrics" "" 30)" \
+    || fail "cannot read tagged search counters"
+  before="$(printf '%s\n' "$metrics" | awk '$1 == "flapjack_tagged_word_searches" { print $2 }')"
+  [[ "$before" =~ ^[0-9]+$ ]] || fail "invalid tagged search counter: $before"
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || break
+    verify_search_hits "$base_url" "$query" "$expected_hits" "$expected_ids" "$remaining"
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || break
+    metrics="$(http_json GET "$base_url/metrics" "" "$remaining")" \
+      || fail "cannot read tagged search counters"
+    count="$(printf '%s\n' "$metrics" | awk '$1 == "flapjack_tagged_word_searches" { print $2 }')"
+    [[ "$count" =~ ^[0-9]+$ ]] || fail "invalid tagged search counter: $count"
+    if awk -v n="$count" -v b="$before" 'BEGIN { exit !(n > b) }'; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  printf '%s\n' "$metrics" | grep '^flapjack_tagged' >&2 || true
+  fail "new binary ranked no moved-index search from posting-list tags within 30 s (before $before, now ${count:-$before})"
 }
 
 # The same persisted fixture is read by both executables and by rollback.
@@ -460,15 +492,10 @@ main() {
     '{"operation":"move","destination":"upgrade_smoke_moved"}' | jq -r '.taskID')"
   wait_for_task_published "$new_base" "$move_task_id"
   INDEX_NAME=upgrade_smoke_moved
-  verify_search_hits "$new_base" "$NEW_QUERY_TOKEN" "1" '["moved-doc-1"]'
+  # This index contains only records written by the candidate. The common
+  # smoke runs on both architectures for every predecessor before HA handoff.
+  wait_for_tagged_search "$new_base" "$NEW_QUERY_TOKEN" "1" '["moved-doc-1"]'
   INDEX_NAME=upgrade_smoke
-  # The moved index holds only records this binary wrote, so its one-word
-  # search ranks from posting-list tags; the predecessor must still read it.
-  local tagged_searches
-  tagged_searches="$(http_json GET "$new_base/metrics" \
-    | awk '$1 == "flapjack_tagged_word_searches" { print $2 }')"
-  awk -v n="${tagged_searches:-0}" 'BEGIN { exit !(n > 0) }' \
-    || fail "new binary ranked no search from posting-list tags (got '${tagged_searches}')"
   pass "new binary ranked a one-word search from posting-list tags"
   # The predecessor must start on a FINISHED move record: require one on disk.
   grep -l '"operation":"move"' "$DATA_DIR"/.settings_tasks/*.json 2>/dev/null \

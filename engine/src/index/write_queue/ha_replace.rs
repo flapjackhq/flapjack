@@ -87,7 +87,6 @@ pub(crate) fn apply(
         }
         #[cfg(not(feature = "vector-search"))]
         manager.clear_ha_record_vectors(tenant)?;
-        index.invalidate_searchable_paths_cache();
         Ok(unbuilt)
     })?
     // A replacement rewrites every record: build on another thread, after

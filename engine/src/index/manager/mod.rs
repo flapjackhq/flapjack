@@ -152,7 +152,7 @@ pub struct IndexManager {
     pub(crate) oplogs: DashMap<TenantId, Arc<OpLog>>,
     tasks: Arc<DashMap<String, TaskInfo>>,
     task_retention: Arc<TaskRetention>,
-    next_task_numeric_id: AtomicI64,
+    next_task_numeric_id: task_ids::TaskNumbers,
     task_queue: TaskQueue,
     settings_cache: DashMap<TenantId, Arc<IndexSettings>>,
     rules_cache: DashMap<TenantId, Arc<RuleStore>>,
@@ -185,7 +185,7 @@ mod config;
 mod config_test_hooks;
 mod deleted_names;
 mod retired_indexes;
-pub use deleted_names::CreateCause;
+pub use {deleted_names::CreateCause, search_phases::BrowsePage};
 mod oplog_append;
 #[cfg(test)]
 use oplog_append::is_immediately_committed_op;
@@ -274,7 +274,7 @@ impl IndexManager {
                 oplogs: DashMap::new(),
                 tasks: tasks.clone(),
                 task_retention: Arc::clone(&task_retention),
-                next_task_numeric_id: AtomicI64::new(current_epoch_millis()),
+                next_task_numeric_id: task_ids::TaskNumbers::new(current_epoch_millis()),
                 task_queue: TaskQueue::new(weak.clone(), tasks, task_retention),
                 settings_cache: DashMap::new(),
                 rules_cache: DashMap::new(),

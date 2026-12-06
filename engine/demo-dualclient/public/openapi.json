@@ -12558,6 +12558,12 @@
                 }
               },
               "distinct": {},
+              "dynamicReRanking": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "embedders": {
                 "type": [
                   "object",

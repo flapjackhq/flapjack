@@ -231,8 +231,8 @@ async fn browse_cursor_pagination_and_response_shape_match_algolia() {
     let page2_hits = page2["hits"].as_array().unwrap();
     assert_eq!(page2_hits.len(), 1);
     assert!(
-        page2.get("cursor").is_some_and(|v| v.is_null()),
-        "last page must include explicit cursor:null"
+        page2.get("cursor").is_none(),
+        "last page must leave out cursor: browseObjects stops only when it is absent"
     );
 }
 
@@ -401,8 +401,8 @@ async fn browse_empty_index_and_invalid_cursor_error_shape() {
     assert_eq!(empty_body["nbPages"], json!(0));
     assert_eq!(empty_body["hitsPerPage"], json!(1000));
     assert!(
-        empty_body.get("cursor").is_some_and(|v| v.is_null()),
-        "empty browse result must include explicit cursor:null"
+        empty_body.get("cursor").is_none(),
+        "empty browse result must leave out cursor"
     );
 
     let (bad_status, err) = common::send_json(
@@ -478,72 +478,53 @@ async fn browse_bulk_seed_10k_smoke() {
 }
 
 // ──────────────────────────────────────────────────────────────────
-// Cursor invalidation under index mutation
+// Cursor continuation across index mutation
 // ──────────────────────────────────────────────────────────────────
 
+/// A write between pages does not invalidate the cursor: the browse goes on
+/// after the last objectID returned and returns every record that existed
+/// for the whole browse exactly once.
 #[tokio::test]
-async fn browse_cursor_invalidation_on_mutation() {
+async fn browse_cursor_continues_across_mutation() {
     let (app, _tmp) = common::build_test_app_for_local_requests(Some(ADMIN_KEY));
     common::seed_docs_bulk(&app, "inval", ADMIN_KEY, 10_000).await;
 
-    // Page 1
-    let (status, page1) = common::send_json(
-        &app,
-        Method::POST,
-        "/1/indexes/inval/browse",
-        ADMIN_KEY,
-        Some(json!({"hitsPerPage": 100})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let cursor = page1["cursor"]
-        .as_str()
-        .expect("first page should have a cursor");
-
-    // Page 2 — should work (no mutation yet)
-    let (status, page2) = common::send_json(
-        &app,
-        Method::POST,
-        "/1/indexes/inval/browse",
-        ADMIN_KEY,
-        Some(json!({"cursor": cursor})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let cursor2 = page2["cursor"]
-        .as_str()
-        .expect("second page should have a cursor");
-
-    // Mutate the index — add a new doc (triggers commit, changes segment UUIDs)
-    common::seed_docs(
-        &app,
-        "inval",
-        ADMIN_KEY,
-        vec![json!({"objectID": "new_doc", "v": 99999})],
-    )
-    .await;
-
-    // Page 3 with old cursor — should fail with generation mismatch
-    let (status, err) = common::send_json(
-        &app,
-        Method::POST,
-        "/1/indexes/inval/browse",
-        ADMIN_KEY,
-        Some(json!({"cursor": cursor2})),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "expected 400 after mutation"
-    );
-    assert!(
-        err["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Cursor is not valid anymore"),
-        "expected generation-mismatch error, got: {err}"
-    );
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut body = json!({"hitsPerPage": 1000});
+    for page in 0.. {
+        if page == 2 {
+            // Triggers a commit and changes the segment set.
+            common::seed_docs(
+                &app,
+                "inval",
+                ADMIN_KEY,
+                vec![json!({"objectID": "new_doc", "v": 99999})],
+            )
+            .await;
+        }
+        let (status, response) = common::send_json(
+            &app,
+            Method::POST,
+            "/1/indexes/inval/browse",
+            ADMIN_KEY,
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "page {page}: {response}");
+        for hit in response["hits"].as_array().unwrap() {
+            *seen
+                .entry(hit["objectID"].as_str().unwrap().to_string())
+                .or_default() += 1;
+        }
+        let Some(cursor) = response["cursor"].as_str() else {
+            break;
+        };
+        body = json!({"cursor": cursor});
+    }
+    assert!(seen.values().all(|&n| n == 1), "no record twice");
+    for i in 0..10_000 {
+        assert!(seen.contains_key(&format!("doc_{i}")), "doc_{i} skipped");
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────

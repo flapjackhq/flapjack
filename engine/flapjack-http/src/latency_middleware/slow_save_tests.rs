@@ -288,7 +288,7 @@ async fn fast_document_write_emits_no_slow_line() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slow_put_reports_delete_and_save_even_when_response_is_a_noop_task() {
+async fn slow_put_reports_delete_and_save_and_answers_with_the_save_task() {
     let (captured, _, response_task, _) = save_at(Duration::from_millis(150), "PUT", false).await;
     let events = captured.0.lock().unwrap();
     assert_eq!(
@@ -298,8 +298,11 @@ async fn slow_put_reports_delete_and_save_even_when_response_is_a_noop_task() {
     );
     assert_ne!(events[0]["task_id"], events[1]["task_id"]);
     assert!(events[1]["before_task_ms"].parse::<f64>().unwrap() >= 150.0);
+    // PUT answers with its last write's own id (the save), not the delete's:
+    // only the save's publication means the new record is visible.
+    assert_ne!(events[0]["task_id"], response_task);
+    assert_eq!(events[1]["task_id"], response_task);
     for event in events.iter() {
-        assert_ne!(event["task_id"], response_task);
         assert_eq!(event["record_count"], "1");
         assert!(event["commit_ms"].parse::<f64>().unwrap() >= 150.0);
         assert_accounted(event);
@@ -329,7 +332,9 @@ async fn slow_document_delete_uses_the_same_admission_timing_hook() {
         1,
         "deleting a record needs the same slow summary: {events:?}"
     );
-    assert_ne!(events[0]["task_id"], response_task);
+    // The response names the delete's own task, so the slow line and the
+    // caller's waitForTask point at the same write.
+    assert_eq!(events[0]["task_id"], response_task);
     assert_eq!(events[0]["record_count"], "1");
     assert_eq!(events[0]["request_bytes"], "0");
     assert!(events[0]["commit_ms"].parse::<f64>().unwrap() >= 150.0);

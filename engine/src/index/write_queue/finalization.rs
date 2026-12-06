@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::types::{TaskInfo, TaskStatus};
 
 use super::{PreparedWriteDocument, PreparedWriteOperation, WriteFinalizationContext};
+use crate::index::version_store::ClientTaskRow;
 
 pub(crate) const PERSISTED_VECTORS_DIR: &str = "vectors";
 
@@ -334,8 +335,12 @@ pub(super) fn finalize_committed_batch(
         save_vector_index(context, prepared_ops)?;
     }
     let version_start = std::time::Instant::now();
-    let committed_watermark =
-        apply_version_receipts(context.base_path, context.tenant_id, prepared_ops)?;
+    let committed_watermark = apply_version_receipts(
+        context.base_path,
+        context.tenant_id,
+        prepared_ops,
+        context.client_task_rows,
+    )?;
     super::observe_write_queue_phase(super::PHASE_VERSION_STORE_UPDATE, version_start);
     let oplog_state_start = std::time::Instant::now();
     persist_oplog_commit_state(
@@ -391,7 +396,6 @@ fn refresh_search_state(
     written: usize,
 ) -> crate::error::Result<()> {
     let unbuilt = index.reload()?;
-    index.invalidate_searchable_paths_cache();
     facet_cache.retain(|cache_key, _| !cache_key.belongs_to_tenant(tenant_id));
     // On the writer thread, only the commit's own segment (no larger than
     // what it wrote); a merged segment this reload reveals, or segments a
@@ -473,23 +477,38 @@ fn apply_version_receipts(
     base_path: &std::path::Path,
     tenant_id: &str,
     prepared_ops: &[PreparedWriteOperation],
+    write_client_rows: bool,
 ) -> crate::error::Result<Option<u64>> {
     let receipts: Vec<_> = prepared_ops
         .iter()
         .flat_map(|prepared| prepared.oplog_receipts.iter().cloned())
         .collect();
-    let finalized_task_ids: Vec<_> = prepared_ops
-        .iter()
-        .map(|prepared| prepared.task_id.as_str())
-        .collect();
-    let Some(committed_watermark) = receipts.last().map(|receipt| receipt.seq) else {
+    let client_tasks = if write_client_rows {
+        client_task_rows(prepared_ops)
+    } else {
+        Vec::new()
+    };
+    let committed_watermark = receipts.last().map(|receipt| receipt.seq);
+    if committed_watermark.is_none() && client_tasks.is_empty() {
         return Ok(None);
+    }
+    // A batch without receipts (nothing matched) still finished its tasks:
+    // it runs the transaction for their rows alone, with no admission evidence.
+    let finalized_task_ids: Vec<_> = if committed_watermark.is_some() {
+        prepared_ops
+            .iter()
+            .map(|prepared| prepared.task_id.as_str())
+            .collect()
+    } else {
+        Vec::new()
     };
     let tenant_path = base_path.join(tenant_id);
     let version_store = crate::index::version_store::VersionStore::open(&tenant_path)?;
     version_store.apply_receipts_and_tasks_with_hook(
         &receipts,
         &finalized_task_ids,
+        &client_tasks,
+        Some(client_task_bound(tenant_id)),
         |_applied_statement_count| {
             #[cfg(any(test, feature = "fault-injection"))]
             if _applied_statement_count == 1 {
@@ -509,7 +528,66 @@ fn apply_version_receipts(
         tenant_id,
         FinalizationFaultPoint::AfterVersionTransactionBeforeCommittedSeq,
     )?;
-    Ok(Some(committed_watermark))
+    Ok(committed_watermark)
+}
+
+/// One row per finished record-write task: its client number and its last
+/// oplog row. The caller skips this for an HA engine (task read design rule 3).
+fn client_task_rows(prepared_ops: &[PreparedWriteOperation]) -> Vec<ClientTaskRow> {
+    prepared_ops
+        .iter()
+        .filter_map(|prepared| {
+            Some(ClientTaskRow {
+                number: prepared.numeric_id.parse().ok()?,
+                last_seq: prepared
+                    .oplog_receipts
+                    .last()
+                    .map_or(0, |receipt| receipt.seq),
+            })
+        })
+        .collect()
+}
+
+/// Lowered client task bounds per index name, for tests that need a trim
+/// within a few writes. Process-wide, like the armed faults above.
+#[cfg(any(test, feature = "fault-injection"))]
+static CLIENT_TASK_BOUNDS: once_cell::sync::Lazy<
+    dashmap::DashMap<String, crate::index::version_store::ClientTaskBound>,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) struct ClientTaskBoundGuard {
+    tenant_id: String,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl Drop for ClientTaskBoundGuard {
+    fn drop(&mut self) {
+        CLIENT_TASK_BOUNDS.remove(&self.tenant_id);
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) fn set_client_task_bound_for_test(
+    tenant_id: &str,
+    keep: usize,
+    every: usize,
+) -> ClientTaskBoundGuard {
+    CLIENT_TASK_BOUNDS.insert(
+        tenant_id.to_string(),
+        crate::index::version_store::ClientTaskBound { keep, every },
+    );
+    ClientTaskBoundGuard {
+        tenant_id: tenant_id.to_string(),
+    }
+}
+
+fn client_task_bound(_tenant_id: &str) -> crate::index::version_store::ClientTaskBound {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some(bound) = CLIENT_TASK_BOUNDS.get(_tenant_id) {
+        return *bound;
+    }
+    Default::default()
 }
 
 pub(super) fn forget_finalized_tasks(
@@ -615,6 +693,15 @@ pub(super) fn mark_task_succeeded(
     tasks: &Arc<dashmap::DashMap<String, TaskInfo>>,
     prepared: &PreparedWriteOperation,
 ) -> Option<super::timing::Completed> {
+    // Runs on this thread before either status flips, so every reader that
+    // sees the task succeeded is ordered after what the hook observed.
+    #[cfg(test)]
+    if let Some(hook) = TASK_SUCCEEDED_HOOKS
+        .get(&prepared.task_id)
+        .map(|hook| Arc::clone(&hook))
+    {
+        hook();
+    }
     let (total_rejected, rejected_documents) = prepared.finalized_rejections();
     let sequences = (std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")).then(|| {
         prepared
@@ -644,6 +731,13 @@ pub(super) fn mark_task_succeeded(
     });
     super::timing::finish(timing, "succeeded")
 }
+
+/// Runs just before a task reads succeeded: what any reader of the success
+/// can rely on being committed.
+#[cfg(test)]
+pub(crate) static TASK_SUCCEEDED_HOOKS: once_cell::sync::Lazy<
+    dashmap::DashMap<String, Arc<dyn Fn() + Send + Sync>>,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
 
 pub(super) fn mark_compact_task_succeeded(
     tasks: &Arc<dashmap::DashMap<String, TaskInfo>>,
@@ -772,7 +866,6 @@ pub(super) fn compact_segments(
         );
 
         let unbuilt = index.reload()?;
-        index.invalidate_searchable_paths_cache();
         // The merged segment is built off the writer thread: the queue's next
         // writes must not wait for a whole-index build.
         unbuilt.build_own(0);
@@ -946,6 +1039,7 @@ mod tests {
             tenant_id,
             index: &index,
             tasks: &tasks,
+            client_task_rows: true,
             base_path: temp_dir.path(),
             oplog: Some(&oplog),
             admission_store: &admission_store,

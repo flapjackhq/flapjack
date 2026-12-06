@@ -3983,3 +3983,57 @@ async fn virtual_facets_follow_the_active_primary_snapshot_without_forwarding() 
     assert_eq!(result["nbHits"], 1);
     assert_eq!(result["facets"], serde_json::json!({"group":{"new":1}}));
 }
+
+/// `dynamicReRanking` (the index's opt-in to click re-ranking) is a stored
+/// setting: it round-trips through the HTTP settings API, survives a later
+/// partial update, replays onto an HA follower from the leader's settings
+/// operation, and toggling it rewrites no record.
+#[tokio::test]
+async fn dynamic_re_ranking_roundtrips_and_replays_without_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let app = settings_router(Arc::clone(&state));
+
+    let resp = post_settings(&app, r#"{"dynamicReRanking": true}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        response_json.get("unsupportedParams").is_none(),
+        "{response_json}"
+    );
+    assert_eq!(get_settings_json(&app).await["dynamicReRanking"], true);
+    post_settings(&app, r#"{"hitsPerPage": 7}"#).await;
+    assert_eq!(get_settings_json(&app).await["dynamicReRanking"], true);
+
+    let entry = state
+        .manager
+        .get_oplog("test_idx")
+        .unwrap()
+        .read_since(0)
+        .unwrap()
+        .into_iter()
+        .rfind(|entry| entry.op_type == "settings")
+        .expect("the leader logs its settings operation");
+    let follower_tmp = TempDir::new().unwrap();
+    let follower = TestStateBuilder::new(&follower_tmp).build_shared();
+    crate::handlers::internal::apply_ops_to_state(&follower, "test_idx", &[entry])
+        .await
+        .unwrap();
+    let replayed = follower.manager.get_settings("test_idx").unwrap();
+    assert_eq!(
+        serde_json::to_value(&*replayed).unwrap()["dynamicReRanking"],
+        true
+    );
+
+    let off: IndexSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    let on: IndexSettings =
+        serde_json::from_value(serde_json::json!({"dynamicReRanking": true})).unwrap();
+    assert!(!on.requires_record_rewrite_from(&off));
+    assert!(!off.requires_record_rewrite_from(&on));
+
+    post_settings(&app, r#"{"dynamicReRanking": false}"#).await;
+    assert_eq!(get_settings_json(&app).await["dynamicReRanking"], false);
+}

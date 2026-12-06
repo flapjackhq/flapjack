@@ -9,6 +9,129 @@ pub const VERSION_STORE_DIR: &str = "version_store";
 
 const VERSION_STORE_DATABASE: &str = "versions.sqlite3";
 
+/// Newest client task numbers an index keeps rows for (task read design rule 8).
+pub(crate) const CLIENT_TASK_KEEP: usize = 200_000;
+
+/// Client task rows inserted between two trims.
+pub(crate) const CLIENT_TASK_TRIM_EVERY: usize = 20_000;
+
+/// How many client task rows an index keeps, and how often a commit trims.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClientTaskBound {
+    pub keep: usize,
+    pub every: usize,
+}
+
+impl Default for ClientTaskBound {
+    fn default() -> Self {
+        Self {
+            keep: CLIENT_TASK_KEEP,
+            every: CLIENT_TASK_TRIM_EVERY,
+        }
+    }
+}
+
+/// SQLite virtual-machine steps the client task statements took, per store
+/// file: a test reads how many rows a commit walked.
+#[cfg(test)]
+pub(crate) static CLIENT_TASK_VM_STEPS: once_cell::sync::Lazy<dashmap::DashMap<PathBuf, i64>> =
+    once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+/// How long a task read waits for the store before answering `notPublished`.
+/// The stock client polls again within about 200 ms, so waiting longer buys nothing.
+pub(crate) const CLIENT_TASK_READ_BUSY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long issuing an index's first id waits for its store. A busy store
+/// issues the id without a floor and the next id reads it again.
+pub(crate) const CLIENT_TASK_FLOOR_BUSY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What the id floor learned from an index's client task table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClientTaskFloor {
+    /// Read: the highest stored number, or none (no store, table or row).
+    Read(Option<i64>),
+    /// Busy or failing: no floor for this id; read again for the next one.
+    Retry,
+}
+
+/// One finished record-write task: its client number and its last oplog row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClientTaskRow {
+    pub number: i64,
+    pub last_seq: u64,
+}
+
+/// Answer of the restart-safe task read for one (index folder, number).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientTaskRead {
+    /// A row exists: the task finished and was acknowledged.
+    Published,
+    /// No folder, store, table or row: the engine never published this number here.
+    Unknown,
+    /// The store could not answer in time or failed: ask again.
+    Busy,
+}
+
+impl VersionStore {
+    /// Read one client task row without creating anything: no file, no table.
+    /// Runs on a blocking thread on its own connection.
+    pub fn read_client_task(tenant_path: &Path, number: i64) -> ClientTaskRead {
+        let path = Self::database_path(tenant_path);
+        if !path.is_file() {
+            return ClientTaskRead::Unknown;
+        }
+        // Not SQLITE_OPEN_READ_ONLY: a read-only handle cannot roll back a
+        // journal a crash left behind. No CREATE flag, and no schema statement.
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let result = Connection::open_with_flags(&path, flags).and_then(|connection| {
+            connection.busy_timeout(CLIENT_TASK_READ_BUSY)?;
+            connection
+                .query_row(
+                    "SELECT 1 FROM client_tasks WHERE number = ?1",
+                    [number],
+                    |_| Ok(()),
+                )
+                .optional()
+        });
+        match result {
+            Ok(Some(())) => ClientTaskRead::Published,
+            Ok(None) => ClientTaskRead::Unknown,
+            Err(error) if is_missing_client_table(&error) => ClientTaskRead::Unknown,
+            Err(_) => ClientTaskRead::Busy,
+        }
+    }
+
+    /// Highest client task number stored for an index, for the id floor.
+    /// Never creates anything, and waits at most `CLIENT_TASK_FLOOR_BUSY`.
+    pub(crate) fn max_client_task(tenant_path: &Path) -> ClientTaskFloor {
+        let path = Self::database_path(tenant_path);
+        if !path.is_file() {
+            return ClientTaskFloor::Read(None);
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let result = Connection::open_with_flags(&path, flags).and_then(|connection| {
+            connection.busy_timeout(CLIENT_TASK_FLOOR_BUSY)?;
+            connection.query_row("SELECT MAX(number) FROM client_tasks", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+        });
+        match result {
+            Ok(highest) => ClientTaskFloor::Read(highest),
+            Err(error) if is_missing_client_table(&error) => ClientTaskFloor::Read(None),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "client task floor unreadable");
+                ClientTaskFloor::Retry
+            }
+        }
+    }
+}
+
+fn is_missing_client_table(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message.starts_with("no such table"))
+}
+
 #[derive(Debug, Error)]
 pub enum VersionStoreError {
     #[error("failed to prepare version-store directory: {0}")]
@@ -166,6 +289,14 @@ impl VersionStore {
             );
             CREATE TABLE IF NOT EXISTS finalized_write_tasks (
                 task_id TEXT PRIMARY KEY NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS client_tasks (
+                number INTEGER PRIMARY KEY,
+                last_seq INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS client_task_trim (
+                id INTEGER PRIMARY KEY CHECK (id = 0),
+                since_trim INTEGER NOT NULL
             );",
         )?;
         ensure_nullable_column(&connection, "origin_seq", "BLOB")?;
@@ -192,16 +323,25 @@ impl VersionStore {
         receipts: &[crate::index::oplog::OpLogReceipt],
         after_receipt_statement: impl FnMut(usize) -> Result<()>,
     ) -> Result<usize> {
-        self.apply_receipts_and_tasks_with_hook(receipts, &[], after_receipt_statement)
+        self.apply_receipts_and_tasks_with_hook(receipts, &[], &[], None, after_receipt_statement)
     }
 
+    /// Apply one committed batch in one transaction: object versions, the
+    /// finalized-admission evidence, and one `client_tasks` row per finished
+    /// record-write task (a row means published: the task read after a restart
+    /// answers from it). With `bound`, the store counts the rows it inserted
+    /// since its last trim and trims to `bound.keep` in the commit that brings
+    /// the count to `bound.every`: no commit walks the table otherwise.
     pub(crate) fn apply_receipts_and_tasks_with_hook(
         &self,
         receipts: &[crate::index::oplog::OpLogReceipt],
         finalized_task_ids: &[&str],
+        client_tasks: &[ClientTaskRow],
+        bound: Option<ClientTaskBound>,
         mut after_receipt_statement: impl FnMut(usize) -> Result<()>,
     ) -> Result<usize> {
         if finalized_task_ids.is_empty()
+            && client_tasks.is_empty()
             && !receipts.iter().any(|receipt| receipt.object_id.is_some())
         {
             return Ok(0);
@@ -214,6 +354,55 @@ impl VersionStore {
                 [task_id],
             )?;
         }
+        // VM steps of the client task statements: what a test counts as rows walked.
+        let mut steps = 0_i64;
+        let vm_steps = |statement: &rusqlite::Statement<'_>| {
+            i64::from(statement.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        if !client_tasks.is_empty() {
+            let mut insert = transaction.prepare(
+                "INSERT OR REPLACE INTO client_tasks (number, last_seq) VALUES (?1, ?2)",
+            )?;
+            for row in client_tasks {
+                insert.execute(params![
+                    row.number,
+                    i64::try_from(row.last_seq).unwrap_or(i64::MAX)
+                ])?;
+            }
+            steps += vm_steps(&insert);
+        }
+        if let Some(bound) = bound.filter(|_| !client_tasks.is_empty()) {
+            // The count lives beside the rows, so a queue start or a restart
+            // never walks the table to learn whether a trim is due.
+            let mut count = transaction.prepare(
+                "INSERT INTO client_task_trim (id, since_trim) VALUES (0, ?1)
+                 ON CONFLICT (id) DO UPDATE SET since_trim = since_trim + excluded.since_trim
+                 RETURNING since_trim",
+            )?;
+            let since: i64 = count.query_row([client_tasks.len() as i64], |row| row.get(0))?;
+            steps += vm_steps(&count);
+            if since >= i64::try_from(bound.every).unwrap_or(i64::MAX) {
+                // Numbers in one table only grow (the allocator floor), so the
+                // lowest are the oldest.
+                let mut trim = transaction.prepare(
+                    "DELETE FROM client_tasks WHERE number <= (
+                        SELECT number FROM client_tasks ORDER BY number DESC LIMIT 1 OFFSET ?1
+                    )",
+                )?;
+                trim.execute([i64::try_from(bound.keep).unwrap_or(i64::MAX)])?;
+                steps += vm_steps(&trim);
+                transaction.execute(
+                    "UPDATE client_task_trim SET since_trim = 0 WHERE id = 0",
+                    [],
+                )?;
+            }
+        }
+        #[cfg(test)]
+        if let Some(path) = transaction.path() {
+            *CLIENT_TASK_VM_STEPS.entry(PathBuf::from(path)).or_default() += steps;
+        }
+        #[cfg(not(test))]
+        let _ = steps;
         let mut changed_rows = 0;
         let mut receipt_statement_count = 0;
         for receipt in receipts {
@@ -1057,6 +1246,71 @@ mod tests {
         assert_eq!(
             staged.get("destination-only").unwrap(),
             Some(destination_only)
+        );
+    }
+
+    /// A crash mid-commit leaves a hot journal beside a database file holding
+    /// uncommitted pages. The task read opens without create but read-write,
+    /// so it rolls the journal back and answers from the last committed state.
+    #[test]
+    fn task_read_rolls_back_a_journal_a_crash_left_and_answers_from_the_last_commit() {
+        use super::{ClientTaskRead, ClientTaskRow};
+        let journal =
+            |db: &std::path::Path| std::path::PathBuf::from(format!("{}-journal", db.display()));
+        let live = tempfile::tempdir().unwrap();
+        VersionStore::open(live.path())
+            .unwrap()
+            .apply_receipts_and_tasks_with_hook(
+                &[],
+                &[],
+                &[ClientTaskRow {
+                    number: 7,
+                    last_seq: 0,
+                }],
+                None,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let db = VersionStore::database_path(live.path());
+        let committed = std::fs::read(&db).unwrap();
+
+        // A commit in flight whose pages already spilled into the database.
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE; DELETE FROM client_tasks;")
+            .unwrap();
+        for number in 1_000..3_000_i64 {
+            writer
+                .execute(
+                    "INSERT INTO client_tasks (number, last_seq) VALUES (?1, 0)",
+                    [number],
+                )
+                .unwrap();
+        }
+        // The crash image: both files as they are mid-commit.
+        let crashed = tempfile::tempdir().unwrap();
+        let crashed_db = VersionStore::database_path(crashed.path());
+        std::fs::create_dir_all(crashed_db.parent().unwrap()).unwrap();
+        std::fs::copy(&db, &crashed_db).unwrap();
+        std::fs::copy(journal(&db), journal(&crashed_db)).unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_ne!(
+            std::fs::read(&crashed_db).unwrap(),
+            committed,
+            "fixture: the crash image must hold uncommitted pages"
+        );
+
+        assert_eq!(
+            VersionStore::read_client_task(crashed.path(), 7),
+            ClientTaskRead::Published
+        );
+        assert_eq!(
+            VersionStore::read_client_task(crashed.path(), 1_000),
+            ClientTaskRead::Unknown
+        );
+        assert!(
+            std::fs::metadata(journal(&crashed_db)).map_or(true, |meta| meta.len() == 0),
+            "the read left the journal hot"
         );
     }
 }

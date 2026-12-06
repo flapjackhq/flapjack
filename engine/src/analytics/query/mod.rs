@@ -71,6 +71,14 @@ pub struct AnalyticsQueryEngine {
     config: AnalyticsConfig,
     /// Per index: when click-event presence was read, and the answer.
     event_presence: dashmap::DashMap<String, (std::time::Instant, bool)>,
+    /// Test-only count of calls to `events_dir`: `has_event_files` reading
+    /// the disk, `query_events`, and registering the `events` table. Not
+    /// counted: `has_event_files` answers served from its 5-second cache, and
+    /// reads that touch the analytics tree without `events_dir`
+    /// (`list_analytics_indices`, `begin_index_read`). A test relying on it
+    /// must search a cold engine.
+    #[cfg(any(test, feature = "test-support"))]
+    event_dir_reads: std::sync::atomic::AtomicU64,
 }
 
 /// How long an index's click-event presence answer is reused.
@@ -179,6 +187,8 @@ impl AnalyticsQueryEngine {
         Self {
             config,
             event_presence: dashmap::DashMap::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            event_dir_reads: Default::default(),
         }
     }
 
@@ -192,10 +202,26 @@ impl AnalyticsQueryEngine {
                 return entry.1;
             }
         }
-        let present = contains_parquet_file(&self.config.events_dir(index)).unwrap_or(true);
+        let present = contains_parquet_file(&self.events_dir(index)).unwrap_or(true);
         self.event_presence
             .insert(index.to_string(), (std::time::Instant::now(), present));
         present
+    }
+
+    /// The insight-event folder of `index`; every reader of event files
+    /// takes the path from here (see `event_dir_reads` for what is counted).
+    fn events_dir(&self, index: &str) -> std::path::PathBuf {
+        #[cfg(any(test, feature = "test-support"))]
+        self.event_dir_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.config.events_dir(index)
+    }
+
+    /// Calls to `events_dir` so far (test builds only; see the field).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn event_dir_reads(&self) -> u64 {
+        self.event_dir_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn config(&self) -> &AnalyticsConfig {
@@ -221,7 +247,7 @@ impl AnalyticsQueryEngine {
         sql: &str,
     ) -> Result<Vec<serde_json::Value>, String> {
         let _snapshot = super::mutation::begin_index_read(&self.config, index_name).await?;
-        let dir = self.config.events_dir(index_name);
+        let dir = self.events_dir(index_name);
         self.query_parquet_dir(&dir, "events", sql).await
     }
 
@@ -605,7 +631,7 @@ impl AnalyticsQueryEngine {
         index_name: &str,
     ) -> Result<(), String> {
         run_analytics_read_stage_hook(AnalyticsReadStage::BeforeEventsRegistration, index_name);
-        let dir = self.config.events_dir(index_name);
+        let dir = self.events_dir(index_name);
         if !contains_parquet_file(&dir)? {
             let batch =
                 arrow::record_batch::RecordBatch::new_empty(super::schema::insight_event_schema());

@@ -652,6 +652,10 @@ impl super::IndexManager {
         self.synonyms_cache.remove(tenant_id);
         #[cfg(feature = "vector-search")]
         self.vector_indices.remove(tenant_id);
+        // Every publication that replaces the folder (copy, replica rebuild,
+        // move, import) clears here after activation: the next id reads the
+        // new folder's client task numbers again.
+        self.forget_task_floor(tenant_id);
         #[cfg(test)]
         self.cache_load_checkpoint(tenant_id, "runtime-cleared");
     }
@@ -836,7 +840,7 @@ impl super::IndexManager {
                 "export destination must not contain '..' path traversal".into(),
             ));
         }
-        let numeric_id = self.next_numeric_task_id();
+        let numeric_id = self.next_numeric_task_id(tenant_id);
         let task_id = format!("export_{}_{}", tenant_id, uuid::Uuid::new_v4());
         let task = TaskInfo::new(task_id.clone(), numeric_id, 0);
         self.task_queue
@@ -905,14 +909,17 @@ impl super::IndexManager {
             publication
                 .activate()
                 .map_err(pre_staged_activation_error)?;
-            Ok(())
+            Ok::<_, FlapjackError>(())
         })
         .await
         .map_err(|error| {
             FlapjackError::Io(format!(
                 "tenant import activation task failed for {tenant_id}: {error}"
             ))
-        })?
+        })??;
+        // The imported folder brings its own client task numbers.
+        self.forget_task_floor(tenant_id);
+        Ok(())
     }
 
     /// Move an index from source to destination path, cleaning up existing state.
