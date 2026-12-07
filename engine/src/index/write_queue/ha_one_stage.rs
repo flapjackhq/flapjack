@@ -2,7 +2,7 @@
 use super::*;
 
 enum Completion {
-    Committed,
+    Committed(u64),
     Compensated(crate::FlapjackError),
 }
 
@@ -50,20 +50,34 @@ pub(super) fn commit(
                 }
             };
             finalization_context.vector_undo.commit();
-            publish_committed_batch(
+            finalization::publish_ha_search_state(
+                finalization_context,
+                &batch.operations,
+                build_secs,
+            )?;
+            Ok(Completion::Committed(build_secs))
+        })?;
+    match completion {
+        Completion::Committed(build_secs) => {
+            // Keep the existing single version/task transaction; only its place
+            // moves. Searches can read the coherent native view during its sync.
+            if let Err(error) = publish_committed_batch(
                 finalization_context,
                 permit.as_ref(),
                 &batch.operations,
                 build_secs,
                 tasks,
-            )?;
+                true,
+            ) {
+                return ha_publication::publish(&manager, &ctx.tenant_id, Some(&context), || {
+                    Err(error)
+                });
+            }
             if let Some(permit) = permit {
                 permit.mark_safe();
             }
-            Ok(Completion::Committed)
-        })?;
-    match completion {
-        Completion::Committed => Ok(()),
+            Ok(())
+        }
         Completion::Compensated(error) => Err(error),
     }
 }

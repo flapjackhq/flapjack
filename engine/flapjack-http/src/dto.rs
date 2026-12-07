@@ -193,6 +193,11 @@ pub struct SearchRequest {
     #[serde(skip)]
     #[schema(ignore)]
     pub tag_fan_out: Option<std::sync::Arc<flapjack::index::tag_budget::TagFanOut>>,
+    /// When the request (a multi-query request: the whole request) reached
+    /// the server; bounds its wait for rank builds. Never deserialized.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub arrived: Option<std::time::Instant>,
     #[serde(default)]
     pub index_name: Option<String>,
     #[serde(default)]

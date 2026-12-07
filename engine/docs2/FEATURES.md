@@ -22,7 +22,7 @@ All shipped capability status lives in the feature tables below. Other documents
 |---|---|---|
 | Full-text search (BM25 scoring) | ✅ | |
 | Typo tolerance | ✅ | strsim, configurable minWordLength |
-| Prefix search | ✅ | edge-ngram tokenizer (custom Tantivy fork), queryType: prefixLast/prefixAll/prefixNone |
+| Prefix search | ✅ | edge-ngram tokenizer (vendored Tantivy), queryType: prefixLast/prefixAll/prefixNone |
 | Exact phrase / word search | ✅ | `_json_exact` field for non-prefix tokens |
 | Faceted search | ✅ | Hierarchical facets, facet counts, facet stats |
 | Numeric + string filters | ✅ | Both Algolia syntaxes: `field:value` and `field OP number`, ranges |

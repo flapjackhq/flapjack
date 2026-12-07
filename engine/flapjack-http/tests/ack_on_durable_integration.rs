@@ -850,8 +850,11 @@ fn record_json(manager: &Arc<IndexManager>, index: &str, object_id: &str) -> Opt
         .get_document(index, object_id)
         .expect("document read should work")
         .map(|document| {
+            // The record as a client reads it: named by objectID.
             let mut record = document.to_json();
-            record.as_object_mut().unwrap().remove("_id");
+            let fields = record.as_object_mut().unwrap();
+            fields.remove("_id");
+            fields.insert("objectID".to_string(), document.id.clone().into());
             record
         })
 }

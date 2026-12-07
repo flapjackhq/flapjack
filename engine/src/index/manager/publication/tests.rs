@@ -5163,7 +5163,6 @@ fn assert_fixture_generation_reopenable(
 fn expected_fixture_document_json(kind: FixtureTreeKind) -> serde_json::Value {
     serde_json::json!({
         "_id": kind.object_id(),
-        "objectID": kind.object_id(),
         "title": kind.title(),
         "body": kind.body(),
         "generation": kind.generation()
@@ -5177,7 +5176,6 @@ fn assert_fixture_control_reopenable(base: &Path) {
         "control-widget",
         serde_json::json!({
             "_id": "control-widget",
-            "objectID": "control-widget",
             "title": "control waffle iron",
             "body": "unchanged control guide",
             "generation": "control"

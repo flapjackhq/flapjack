@@ -98,10 +98,14 @@ async fn route_cases() {
     let plain = search(&m, "lamp", &base());
     assert!(plain.total > 0);
 
-    // R3: more than one token, empty, CJK.
-    pair("R3 two words", &plain, &search(&m, "red lamp", &base()));
+    // R3: no token, a CJK token alone or among words.
     pair("R3 empty", &plain, &search(&m, "", &base()));
     pair("R3 CJK", &plain, &search(&m, "東", &base()));
+    pair(
+        "R3 CJK among words",
+        &plain,
+        &search(&m, "lamp 東", &base()),
+    );
 
     // R5: plural forms exist for the word.
     let plurals = IgnorePluralsValue::All;
@@ -475,7 +479,7 @@ async fn route_cases() {
     }
 }
 
-fn plan(query: &str, query_type: &str) -> GlobalRankingPlan {
+pub(super) fn plan(query: &str, query_type: &str) -> GlobalRankingPlan {
     let paths = vec!["title".to_string()];
     GlobalRankingPlan::new(super::Stage2RankingContext {
         query_text: query,
@@ -501,7 +505,7 @@ fn facts(token: &str, prefix: bool) -> RouteFacts {
     RouteFacts {
         variants: 1,
         tokens: vec![token.to_string()],
-        prefix,
+        prefixes: vec![prefix],
         query_type: "prefixLast".into(),
         typo_tolerance: true,
         ..Default::default()
@@ -576,7 +580,7 @@ async fn tag_budget_returns_to_zero_and_reports_layouts() {
         super::tagged_word::WordSpec::for_tests("lamp"),
         super::tagged_word::TagConfig::default(),
     );
-    state.hold(charge, None);
+    state.hold(Some(charge), None);
     assert_eq!(budget.used(), 4096);
     drop(state);
     assert_eq!(budget.used(), 0, "after a state dropped unfinished");
@@ -1031,6 +1035,16 @@ fn product(i: usize) -> Value {
 
 fn timed_build(m: &IndexManager, tenant: &str, records: usize, stamped: bool) -> (f64, u64) {
     m.create_tenant(tenant).unwrap();
+    if stamped {
+        // The hosted rows rank with custom ranking, as most catalogs do.
+        IndexSettings {
+            custom_ranking: Some(vec!["desc(price)".into()]),
+            ..Default::default()
+        }
+        .save(m.base_path.join(tenant).join("settings.json"))
+        .unwrap();
+        m.invalidate_settings_cache(tenant);
+    }
     let index = m.get_or_load(tenant).unwrap();
     let started = std::time::Instant::now();
     let mut writer = index.writer().unwrap();
@@ -1102,8 +1116,10 @@ fn tagged_word_gate_rows() {
     println!("| Index | Indexing s | Size bytes |\n|---|---:|---:|");
     println!("| without marker and stamp | {plain_seconds:.1} | {plain_bytes} |");
     println!("| with marker and stamp | {tag_seconds:.1} | {tag_bytes} |");
-    println!("| Row | Path | alone p50 ms | alone p99 ms | 20 at once p99 ms | hits |");
-    println!("|---|---|---:|---:|---:|---:|");
+    println!(
+        "| Row | Path | alone p50 ms | alone p99 ms | 20 at once p99 ms | hits | position reads |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|");
     let today = SearchOptions {
         requires_todays_ranking: true,
         ..base()
@@ -1113,6 +1129,11 @@ fn tagged_word_gate_rows() {
         ("two letters", "la"),
         ("one letter", "a"),
         ("rare word of 4+ letters", "zephyrus"),
+        ("two common words", "reading lamp"),
+        ("two words, 2-letter last", "reading la"),
+        ("two words, 1-letter last", "reading l"),
+        ("three common words", "reading lamp shade"),
+        ("two words, last by typo", "reading lamx"),
     ] {
         for (path, opts) in [("tags", base()), ("today", today)] {
             let first = search(&m, query, &opts);
@@ -1145,11 +1166,16 @@ fn tagged_word_gate_rows() {
                     .collect()
             });
             println!(
-                "| {row} | {path} | {:.1} | {:.1} | {:.1} | {} |",
+                "| {row} | {path} | {:.1} | {:.1} | {:.1} | {} | {} |",
                 percentile(&mut alone, 0.5),
                 percentile(&mut alone, 0.99),
                 percentile(&mut together, 0.99),
-                first.total
+                first.total,
+                first.tag_report.as_ref().map_or(0, |r| r
+                    .executions
+                    .iter()
+                    .map(|e| e.position_reads)
+                    .sum())
             );
         }
     }

@@ -116,7 +116,7 @@ pub(super) async fn set_settings(
                 .task_published(&task)?;
             #[cfg(any(test, feature = "fault-injection"))]
             settings_handoff_checkpoint(&name).await?;
-            let (metadata, worker_done) = {
+            let (settings_payload, worker_done) = {
                 let log = owner
                     .manager
                     .ha_log()
@@ -132,13 +132,14 @@ pub(super) async fn set_settings(
                     return Err(flapjack::FlapjackError::WriteAckTimeout);
                 }
                 let worker_done = owner.manager.ha_settings_worker_completion(&name)?;
-                let metadata = owner.manager.enqueue_ha_settings_metadata(
-                    &name,
-                    serde_json::to_value(plan.settings)?,
-                    &target,
-                )?;
-                (metadata, worker_done)
+                (serde_json::to_value(plan.settings)?, worker_done)
             };
+            // Revalidate the client generation after reserving capacity. The
+            // planning pin above ends before the capacity wait begins.
+            let metadata = owner
+                .manager
+                .enqueue_ha_settings_metadata(&name, settings_payload, &target)
+                .await?;
             #[cfg(any(test, feature = "fault-injection"))]
             settings_completion_checkpoint(&name).await?;
             owner

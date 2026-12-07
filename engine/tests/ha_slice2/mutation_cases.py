@@ -103,7 +103,11 @@ class MutationCases:
         self.wait_metadata_matches(fresh,expected)
 
     def test_ha_delete_by_query_refuses_above_match_limit_before_any_effect(self):
-        writer=self.engine(extra_env={'FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES':'2'})
+        self.delete_query_refuses_above_match_limit('0')
+
+    def delete_query_refuses_above_match_limit(self, pipeline):
+        writer=self.engine(extra_env={'FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES':'2',
+                                     'FLAPJACK_HA_PIPELINE':pipeline})
         self.assertEqual(self.batch(writer,[{'objectID':'oak-0','brand':'oak'}])[0],200)
         settings=self.metadata_call(writer,'PUT','settings',{'attributesForFaceting':['filterOnly(brand)']})
         self.wait_settings_published(writer,settings['taskID'])
@@ -180,6 +184,13 @@ class MutationCases:
      self.assertTrue(keys_path.read_bytes()==stored_keys,'derivation must not change stored keys')
      self.assertEqual((READS|CONTROL|LOGGED)-set(rows),set(), 'declared closed-list routes must remain mounted')
      for method,path in rows:
+      if (method,path) in SETTLE_CONTROLS:
+       with self.subTest(method=method,path=path):
+        code,raw,_=request(engine.base+concrete(path),method,{})
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
+        engine_controls[method+' '+path]=code
+       continue
       if (method,path) in FENCE_CONTROLS:
        with self.subTest(method=method,path=path):
         body={'transactionId':'closed-list-engine-control'}
@@ -200,7 +211,7 @@ class MutationCases:
        statuses[method+' '+path]=code
        self.assertEqual(code,409,raw)
        self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
-     self.assertEqual(set(engine_controls),{method+' '+path for method,path in FENCE_CONTROLS})
+     self.assertEqual(set(engine_controls),{method+' '+path for method,path in FENCE_CONTROLS|SETTLE_CONTROLS})
      self.assertEqual(self.logs(include_takeovers=True),before,'engine controls and refused routes must not append index rows')
      self.assertEqual(self.batch(engine,[{'objectID':'after-engine-controls','marker':'writable'}])[0],200)
      self.measurements['router_closed_list']={'route_method_pairs':len(rows),'refusals_checked':len(statuses),'statuses':statuses,'engine_controls':engine_controls,'batch_actions':batch_action_inventory(ENGINE)}
@@ -262,7 +273,8 @@ READS={
 for provider in ['algolia','meilisearch','typesense']:
  for suffix in ['preview','list-indexes']:READS.add(('POST',f'/1/migrations/{provider}/{suffix}'))
 FENCE_CONTROLS={('POST','/internal/release-write-fence/acquire'),('POST','/internal/release-write-fence/release')}
-CONTROL=FENCE_CONTROLS|{('POST','/internal/ha/indexes'),('DELETE','/internal/ha/indexes'),('POST','/internal/ha/promote'),('POST','/internal/ha/replace'),('POST','/internal/ha/replace/start'),('PUT','/internal/application-configuration'),('POST','/1/indexes/:indexName/snapshot')}
+SETTLE_CONTROLS={('POST','/internal/ha/settle/:index')}
+CONTROL=FENCE_CONTROLS|SETTLE_CONTROLS|{('POST','/internal/ha/indexes'),('DELETE','/internal/ha/indexes'),('POST','/internal/ha/promote'),('POST','/internal/ha/replace'),('POST','/internal/ha/replace/start'),('PUT','/internal/application-configuration'),('POST','/1/indexes/:indexName/snapshot')}
 LOGGED={('POST','/1/indexes/:indexName'),('POST','/1/indexes/:indexName/batch'),('PUT','/1/indexes/:indexName/:objectID'),('DELETE','/1/indexes/:indexName/:objectID')}
 for method in ['POST','PUT']:LOGGED.update([(method,'/1/indexes/:indexName/settings'),(method,'/1/indexes/:indexName/:objectID/partial')])
 LOGGED.update([('POST','/1/indexes/:indexName/clear'),('POST','/1/indexes/:indexName/deleteByQuery')])
@@ -270,4 +282,4 @@ for resource in ['rules','synonyms']:
  LOGGED.update([(method,f'/1/indexes/:indexName/{resource}/:objectID') for method in ['PUT','DELETE']])
  LOGGED.update([('POST',f'/1/indexes/:indexName/{resource}/{suffix}') for suffix in ['batch','clear']])
 def concrete(path):
- return '/'.join('docs' if part in [':indexName',':_wildcard'] else 'probe' if part.startswith(':') else part for part in path.split('/'))
+ return '/'.join('docs' if part in [':index',':indexName',':_wildcard'] else 'probe' if part.startswith(':') else part for part in path.split('/'))

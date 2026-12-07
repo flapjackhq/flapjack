@@ -54,7 +54,7 @@ pub(crate) enum ClientTaskFloor {
     Retry,
 }
 
-/// One finished record-write task: its client number and its last oplog row.
+/// One finished eligible write: its client number and its last oplog row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ClientTaskRow {
     pub number: i64,
@@ -64,9 +64,10 @@ pub(crate) struct ClientTaskRow {
 /// Answer of the restart-safe task read for one (index folder, number).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientTaskRead {
-    /// A row exists: the task finished and was acknowledged.
-    Published,
-    /// No folder, store, table or row: the engine never published this number here.
+    /// Native effects finished. Ordinary task reads can publish from this row;
+    /// HA also requires applied and confirmed coverage of its source sequence.
+    Published(u64),
+    /// No retained row (or no folder, store or table) for this number.
     Unknown,
     /// The store could not answer in time or failed: ask again.
     Busy,
@@ -88,14 +89,14 @@ impl VersionStore {
             connection.busy_timeout(CLIENT_TASK_READ_BUSY)?;
             connection
                 .query_row(
-                    "SELECT 1 FROM client_tasks WHERE number = ?1",
+                    "SELECT last_seq FROM client_tasks WHERE number = ?1",
                     [number],
-                    |_| Ok(()),
+                    |row| row.get::<_, i64>(0),
                 )
                 .optional()
         });
         match result {
-            Ok(Some(())) => ClientTaskRead::Published,
+            Ok(Some(last_seq)) => ClientTaskRead::Published(u64::try_from(last_seq).unwrap_or(0)),
             Ok(None) => ClientTaskRead::Unknown,
             Err(error) if is_missing_client_table(&error) => ClientTaskRead::Unknown,
             Err(_) => ClientTaskRead::Busy,
@@ -125,6 +126,27 @@ impl VersionStore {
                 ClientTaskFloor::Retry
             }
         }
+    }
+}
+
+impl VersionStore {
+    /// Record finished client tasks of an HA engine (rows a native APPLY
+    /// commit finished) in one synced transaction, trimmed as an
+    /// ordinary commit is.
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn record_client_tasks(tenant_path: &Path, rows: &[ClientTaskRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        Self::open(tenant_path)?
+            .apply_receipts_and_tasks_with_hook(
+                &[],
+                &[],
+                rows,
+                Some(ClientTaskBound::default()),
+                |_| Ok(()),
+            )
+            .map(drop)
     }
 }
 
@@ -434,6 +456,10 @@ impl VersionStore {
             receipt_statement_count += 1;
             after_receipt_statement(receipt_statement_count)?;
         }
+        #[cfg(all(feature = "s3-snapshots", any(test, feature = "fault-injection")))]
+        if !client_tasks.is_empty() {
+            task_sync_checkpoint()?;
+        }
         transaction.commit()?;
         Ok(changed_rows)
     }
@@ -552,7 +578,7 @@ impl VersionStore {
             if entry.op_type != expected_op
                 || entry.timestamp_ms != record.timestamp_ms
                 || entry.node_id != record.node_id
-                || crate::index::oplog::payload_object_id(&entry.payload)
+                || crate::index::oplog::payload_object_id(&entry.payload).as_deref()
                     != Some(object_id.as_str())
             {
                 return Err(missing_retained_proof(&object_id));
@@ -802,6 +828,33 @@ fn decode_optional_digest(row: &Row<'_>, index: usize) -> rusqlite::Result<Optio
             )),
         )),
     }
+}
+
+/// A fault-build-only handoff while the client-task transaction is awaiting its
+/// commit. Tests arm it after seeding the index and always release it in cleanup.
+#[cfg(all(feature = "s3-snapshots", any(test, feature = "fault-injection")))]
+fn task_sync_checkpoint() -> Result<()> {
+    let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_TASK_SYNC_GATE") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    if !path.with_extension("armed").exists() {
+        return Ok(());
+    }
+    std::fs::write(
+        path.with_extension("reached"),
+        b"task transaction before commit",
+    )?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.with_extension("release").exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(VersionStoreError::Injected(
+                "task sync checkpoint not released".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1302,7 +1355,7 @@ mod tests {
 
         assert_eq!(
             VersionStore::read_client_task(crashed.path(), 7),
-            ClientTaskRead::Published
+            ClientTaskRead::Published(0)
         );
         assert_eq!(
             VersionStore::read_client_task(crashed.path(), 1_000),

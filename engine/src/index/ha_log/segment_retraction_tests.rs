@@ -34,7 +34,7 @@ async fn one_stage_compensation_after_verified_trim_preserves_segment_id_and_seq
     oplog.rotate_segment_for_test().unwrap();
     let index = manager.get_or_load("docs").unwrap();
     let task = manager
-        .admit_ha_metadata_action(
+        .admit_ha_metadata_action_wait(
             "docs",
             &index,
             metadata::MetadataAction {
@@ -44,7 +44,9 @@ async fn one_stage_compensation_after_verified_trim_preserves_segment_id_and_seq
                 replay: None,
                 client: None,
             },
+            None,
         )
+        .await
         .unwrap();
     manager.wait_for_write_durable(&task.id).await.unwrap();
     manager

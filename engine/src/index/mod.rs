@@ -251,6 +251,9 @@ pub struct SearchOptions<'a> {
     pub requires_todays_ranking: bool,
     /// One multi-query request's tagged sub-searches (see `TagFanOut`).
     pub tag_fan_out: Option<&'a std::sync::Arc<tag_budget::TagFanOut>>,
+    /// When the customer's request reached the server. Its searches wait for
+    /// a running rank build until 1.5 s after this; `None` never waits.
+    pub arrived: Option<std::time::Instant>,
 }
 
 impl<'a> SearchOptions<'a> {
@@ -316,6 +319,7 @@ impl<'a> Default for SearchOptions<'a> {
             ranking_plural_map: None,
             requires_todays_ranking: false,
             tag_fan_out: None,
+            arrived: None,
         }
     }
 }

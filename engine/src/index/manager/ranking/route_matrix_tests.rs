@@ -693,11 +693,11 @@ expect: &["fast", "fast"],
         },
         Case {
             feature: "array text attribute, two words",
-            sites: "rk/fast_text.rs searchable_text_columns (multivalued)",
-            note: "decided per segment in prepare",
+            sites: "rk/tagged_route.rs decide; rk/fast_text.rs searchable_text_columns (multivalued)",
+            note: "the words rank from tags; under 50 hits the split-and-join second run keeps today's path (R7)",
             docs: Docs::Array,
             run: |m, t| search(m, t, "anchor harbor"),
-            expect: &["collector:searchable_columns", "collector:searchable_columns"],
+            expect: &["fast", "collector:searchable_columns"],
             ..BASE
         },
         Case {
@@ -709,11 +709,11 @@ expect: &["fast", "fast"],
         },
         Case {
             feature: "nested text attribute, two words",
-            sites: "rk/fast_text.rs searchable_text_columns (subpaths)",
-            note: "decided per segment in prepare",
+            sites: "rk/tagged_route.rs decide; rk/fast_text.rs searchable_text_columns (subpaths)",
+            note: "the words rank from tags; under 50 hits the split-and-join second run keeps today's path (R7)",
             docs: Docs::Nested,
             run: |m, t| search(m, t, "anchor harbor"),
-            expect: &["collector:searchable_columns", "collector:searchable_columns"],
+            expect: &["fast", "collector:searchable_columns"],
             ..BASE
         },
         Case {
@@ -725,11 +725,11 @@ expect: &["fast", "fast"],
         },
         Case {
             feature: "numbers or booleans in a searchable attribute, two words",
-            sites: "rk/fast_text.rs searchable_text_columns (non-text column)",
-            note: "decided per segment in prepare",
+            sites: "rk/tagged_route.rs decide; rk/fast_text.rs searchable_text_columns (non-text column)",
+            note: "the words rank from tags; under 50 hits the split-and-join second run keeps today's path (R7)",
             docs: Docs::Numeric,
             run: |m, t| search(m, t, "anchor harbor"),
-            expect: &["collector:searchable_columns", "collector:searchable_columns"],
+            expect: &["fast", "collector:searchable_columns"],
             ..BASE
         },
         Case {

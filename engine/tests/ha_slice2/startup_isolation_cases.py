@@ -464,7 +464,10 @@ class StartupIsolationCases:
                 self.assertIn('retry-after', {key.lower(): value for key, value in response_headers.items()})
 
     def isolation_loaded_hold(self, cause):
-        writer = self.isolation_pair(extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS': '500'})
+        # Setup and healthy-index writes need the product's normal deadline.
+        # The uploader's broken journal must cause a hold and 503; a short
+        # engine-wide timeout is neither the fault nor proof of that refusal.
+        writer = self.isolation_pair()
         task = self.metadata_call(writer, 'PUT', 'settings', {'unretrievableAttributes': ['secret']})
         self.wait_settings_published(writer, task['taskID'])
         code, raw, _ = self.batch(writer, [{'objectID': 'kept', 'marker': 'docs', 'secret': 'private-marker'}])
@@ -488,7 +491,9 @@ class StartupIsolationCases:
         elif cause == 'uploader':
             state = folder/'ha-log-state.json'; state.rename(folder/'retained-journal')
             state.mkdir()
+            started = time.monotonic()
             code, raw, _ = self.batch(writer, [{'objectID': 'unconfirmed'}])
+            self.measurements['isolation_uploader_refusal_ms'] = (time.monotonic()-started)*1000
             self.assertEqual(code, 503, raw)
         elif cause == 'disappeared-folder':
             folder.rename(self.root/'retained-docs')
@@ -504,6 +509,16 @@ class StartupIsolationCases:
             time.sleep(.01)
         self.isolation_reads_refuse(writer, search_key)
         self.isolation_healthy(writer)
+
+    def test_startup_isolation_healthy_commit_uses_the_product_deadline(self):
+        from unittest.mock import patch
+        original = self.engine
+        def slow_engine(**options):
+            env = dict(options.pop('extra_env', {}))
+            env['FLAPJACK_WRITE_QUEUE_TEST_COMMIT_DELAY_MS'] = '750'
+            return original(extra_env=env, **options)
+        with patch.object(self, 'engine', side_effect=slow_engine):
+            self.isolation_loaded_hold('fencing')
 
     def test_startup_isolation_loaded_reads_refuse_after_catchup_hold(self):
         self.isolation_loaded_hold('startup-catchup')

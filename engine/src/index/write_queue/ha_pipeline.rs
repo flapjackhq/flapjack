@@ -231,7 +231,11 @@ fn barrier(op: &WriteOp) -> bool {
     op.actions.iter().any(|action| {
         matches!(
             action,
-            WriteAction::HaMetadata(_) | WriteAction::RebuildFacets(_) | WriteAction::Compact
+            WriteAction::HaMetadata(_)
+                | WriteAction::RebuildFacets(_)
+                | WriteAction::Compact
+                | WriteAction::DeleteByQuery { .. }
+                | WriteAction::HaSettle
         )
     })
 }
@@ -360,7 +364,7 @@ async fn numbering_loop(
     let mut next = Some(first);
     loop {
         shared.check()?;
-        let op = match next.take() {
+        let mut op = match next.take() {
             Some(op) => op,
             None => {
                 let receive = async {
@@ -378,6 +382,30 @@ async fn numbering_loop(
                 }
             }
         };
+        let query = match op.actions.as_slice() {
+            [WriteAction::DeleteByQuery {
+                filter,
+                max_matches,
+            }] => Some((filter.clone(), *max_matches)),
+            _ => None,
+        };
+        if let Some((filter, max_matches)) = query.as_ref() {
+            drain(oplog, shared).await?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            ha_metadata::document_checkpoint(ctx).await?;
+            match ha_actions::delete_query_actions(ctx, filter, *max_matches) {
+                Ok(actions) => op.actions = actions,
+                Err(error) => {
+                    finalization::mark_tasks_failed(
+                        &ctx.tasks,
+                        std::slice::from_ref(&op.task_id),
+                        &error,
+                    );
+                    ctx.admission_store.remove_task(&op.task_id)?;
+                    continue;
+                }
+            }
+        }
         if barrier(&op) {
             #[cfg(any(test, feature = "fault-injection"))]
             metadata_checkpoint(ctx, &op, shared).await?;
@@ -447,7 +475,7 @@ async fn numbering_loop(
                     ctx.admission_store.remove_task(&op.task_id)?;
                 }
             }
-            if operations.len() >= GROUP_OPERATIONS || bytes >= GROUP_BYTES {
+            if query.is_some() || operations.len() >= GROUP_OPERATIONS || bytes >= GROUP_BYTES {
                 break;
             }
             match rx.try_recv() {
@@ -825,6 +853,13 @@ async fn apply_group_inner(
             .manager
             .upgrade()
             .ok_or_else(|| FlapjackError::Io("index manager dropped".into()))?;
+        // Task evidence may precede APPLY: publication still requires applied
+        // and confirmed coverage. Its sync and trim never hold search readers.
+        crate::index::ha_log::task_numbers::record_applied_tasks(
+            Some(oplog),
+            &ctx.base_path.join(&ctx.tenant_id),
+            &group.rows,
+        )?;
         ha_rows::apply_rows(
             ha_rows::ApplyRowsContext {
                 manager: &manager,
@@ -865,6 +900,9 @@ async fn apply_group_inner(
                 }
                 info.status = TaskStatus::Succeeded;
                 info.indexed_documents = task.count;
+                if task.count == 0 {
+                    info.ha_noop_source_seq = Some(oplog.current_seq());
+                }
                 info.explicit_delete_term_count = task.explicit_deletes;
                 info.document_write_delete_term_count = task.upserts;
                 info

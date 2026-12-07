@@ -238,6 +238,31 @@ fn mixed_actions_become_ordered_homogeneous_envelopes() {
     );
 }
 
+/// The server's objectID rule decides identity: `id` is an ordinary attribute
+/// (the server generates the objectID) and an integer objectID is sent as a string.
+#[test]
+fn record_identity_follows_the_server_object_id_rule() {
+    let sink = FakeBatchSink::start(vec![SinkResponse::ok(); 1]);
+    let source = write_source(
+        "object_id_rule",
+        "{\"id\":\"p1\",\"t\":1}\n{\"objectID\":12,\"t\":2}\n",
+    );
+
+    ingest_cmd(sink.endpoint(), source.source_path())
+        .arg("--batch-size")
+        .arg("2")
+        .assert()
+        .success();
+
+    assert_eq!(
+        sink.drain_bodies(),
+        vec![json!({"requests":[
+            {"action":"addObject","body":{"id":"p1","t":1}},
+            {"action":"addObject","body":{"objectID":"12","t":2}}
+        ]})]
+    );
+}
+
 #[test]
 fn acknowledged_batches_report_exact_confirmed_counts() {
     let sink = FakeBatchSink::start(vec![SinkResponse::ok(); 2]);

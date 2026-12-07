@@ -34,6 +34,7 @@ mod ha_parity_view_gate;
 mod key_header_restrictions;
 mod multiword_recall;
 mod numeric_sort_paths;
+mod rank_wait;
 mod rule_counts;
 mod secondary_sort;
 mod tagged_route;

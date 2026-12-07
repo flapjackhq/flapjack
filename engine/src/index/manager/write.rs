@@ -123,6 +123,12 @@ pub(crate) struct TenantWriteQueue {
     pub(crate) index: Arc<Index>,
 }
 
+struct ReservedWrite<'a> {
+    permit: tokio::sync::mpsc::Permit<'a, WriteOp>,
+    epoch: publication::PublicationEpoch,
+    generation: Option<uuid::Uuid>,
+}
+
 impl super::IndexManager {
     #[cfg(test)]
     pub(crate) fn set_write_admission_checkpoint_hook_for_test(
@@ -207,6 +213,9 @@ impl super::IndexManager {
         }
         if let Some(detail) = message.strip_prefix("Application configuration unavailable: ") {
             return FlapjackError::ApplicationConfigurationUnavailable(detail.to_string());
+        }
+        if message == FlapjackError::HaOperationRefused.to_string() {
+            return FlapjackError::HaOperationRefused;
         }
         FlapjackError::Tantivy(message.to_string())
     }
@@ -372,6 +381,40 @@ impl super::IndexManager {
         Ok(task)
     }
 
+    #[cfg(feature = "s3-snapshots")]
+    pub async fn settle_ha_accepted_tasks(&self, tenant: &str) -> Result<()> {
+        let log = self.ha_log().ok_or(FlapjackError::WriteAckTimeout)?;
+        let generation = log.admission_generation(tenant)?;
+        let deadline = log.write_deadline();
+        let prefix = format!("task_{tenant}_");
+        let pending: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|entry| {
+                entry.key().starts_with(&prefix)
+                    && entry.ha_registration_generation == Some(generation)
+                    && !Self::is_task_terminal(&entry.status)
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(path) = std::env::var_os("FLAPJACK_HA_TEST_SETTLE_PENDING_FILE") {
+            crate::index::utils::atomic_write(
+                std::path::Path::new(&path),
+                pending.len().to_string().as_bytes(),
+            )?;
+        }
+        for id in pending {
+            // Another client's validation failure, rejection or eviction is
+            // settled work. This barrier keeps its own deadline and authority.
+            let _ = tokio::time::timeout_at(deadline, self.wait_for_write_durable(&id))
+                .await
+                .map_err(|_| FlapjackError::WriteAckTimeout)?;
+            log.validate_admission_generation(tenant, generation)?;
+        }
+        Ok(())
+    }
+
     /// Ensure and observe the canonical worker without closing its sender or
     /// cancelling it. Capture under the publication pin before admitting metadata;
     /// an empty registered index may not have created its lazy worker yet.
@@ -494,21 +537,6 @@ impl super::IndexManager {
             Err(error) => return Err(error.into()),
         }
         Ok(())
-    }
-
-    #[cfg(feature = "s3-snapshots")]
-    pub(crate) fn admit_ha_metadata_action(
-        &self,
-        tenant: &str,
-        index: &Arc<Index>,
-        action: crate::index::ha_log::metadata::MetadataAction,
-    ) -> Result<TaskInfo> {
-        self.admit_write_actions(
-            tenant,
-            index,
-            vec![WriteAction::HaMetadata(Box::new(action))],
-            WriteAdmissionMode::Live,
-        )
     }
 
     /// HA recovery is a sequential log, not peer conflict resolution. Distinct
@@ -655,19 +683,30 @@ impl super::IndexManager {
         index: &Arc<Index>,
         actions: Vec<WriteAction>,
     ) -> Result<TaskInfo> {
+        let context = self
+            .get_existing_oplog(tenant)?
+            .and_then(|oplog| oplog.ha_pipeline_context());
+        let deadline = context.map(|context| Instant::now() + context.config().ack_timeout);
         loop {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(FlapjackError::WriteAckTimeout);
+            }
             if let Some(context) = self
                 .get_existing_oplog(tenant)?
                 .and_then(|oplog| oplog.ha_index_context())
             {
                 context.pipeline_check()?;
             }
-            match self.admit_write_actions(
-                tenant,
-                index,
-                actions.clone(),
-                WriteAdmissionMode::HaReplay,
-            ) {
+            match self
+                .admit_write_actions_wait(
+                    tenant,
+                    index,
+                    actions.clone(),
+                    WriteAdmissionMode::HaReplay,
+                    None,
+                )
+                .await
+            {
                 // These errors precede task allocation and durable admission.
                 // Retry the same ordered actions without bypassing pressure or
                 // publication fences. Once admitted, the caller retains its owner.
@@ -910,12 +949,26 @@ impl super::IndexManager {
     /// TODO: Document IndexManager.admit_write_actions.
     fn admit_write_actions(
         &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        actions: Vec<WriteAction>,
+        mode: WriteAdmissionMode,
+    ) -> Result<TaskInfo> {
+        self.admit_write_actions_reserved(tenant, index, actions, mode, None, None)
+    }
+
+    fn admit_write_actions_reserved(
+        &self,
         tenant_id: &str,
         index: &Arc<Index>,
         actions: Vec<WriteAction>,
         admission_mode: WriteAdmissionMode,
+        reservation: Option<ReservedWrite<'_>>,
+        expected_generation: Option<uuid::Uuid>,
     ) -> Result<TaskInfo> {
-        crate::index::write_queue::timing::admission_started();
+        if reservation.is_none() {
+            crate::index::write_queue::timing::admission_started();
+        }
         #[cfg(feature = "s3-snapshots")]
         let ha_generation = if !matches!(admission_mode, WriteAdmissionMode::HaReplay) {
             self.ha_log
@@ -927,11 +980,21 @@ impl super::IndexManager {
         };
         #[cfg(not(feature = "s3-snapshots"))]
         let ha_generation: Option<uuid::Uuid> = None;
+        if (expected_generation.is_some() && expected_generation != ha_generation)
+            || reservation
+                .as_ref()
+                .is_some_and(|reserved| reserved.generation != ha_generation)
+        {
+            return Err(FlapjackError::WriteAckTimeout);
+        }
         #[cfg(test)]
         self.cache_load_checkpoint(tenant_id, "write-resolved");
         let target = publication::PublicationTarget::new(tenant_id)?;
-        let observed_epoch = publication::capture_publication_epoch(&self.base_path, &target)
-            .map_err(|error| Self::admission_epoch_error(tenant_id, error))?;
+        let observed_epoch = match reservation.as_ref() {
+            Some(reservation) => reservation.epoch,
+            None => publication::capture_publication_epoch(&self.base_path, &target)
+                .map_err(|error| Self::admission_epoch_error(tenant_id, error))?,
+        };
         #[cfg(test)]
         Self::run_write_admission_checkpoint_for_test(
             tenant_id,
@@ -945,10 +1008,13 @@ impl super::IndexManager {
         if let Some(queue) = self.write_queues.get(tenant_id).map(|queue| queue.clone()) {
             // Preserve the pre-admission API contract from `try_send`: callers can retry
             // both capacity pressure and a queue consumer that is being restarted.
-            let permit = queue
-                .sender
-                .try_reserve()
-                .map_err(|_| FlapjackError::QueueFull)?;
+            let permit = match reservation {
+                Some(reservation) => reservation.permit,
+                None => queue
+                    .sender
+                    .try_reserve()
+                    .map_err(|_| FlapjackError::QueueFull)?,
+            };
             let admission_guard = publication::try_validate_publication_epoch_admission(
                 &self.base_path,
                 &target,
@@ -997,7 +1063,10 @@ impl super::IndexManager {
         let tx = self.get_or_create_write_queue(tenant_id, &current)?.sender;
         // Preserve the pre-admission API contract from `try_send`: callers can retry
         // both capacity pressure and a queue consumer that is being restarted.
-        let permit = tx.try_reserve().map_err(|_| FlapjackError::QueueFull)?;
+        let permit = match reservation {
+            Some(reservation) => reservation.permit,
+            None => tx.try_reserve().map_err(|_| FlapjackError::QueueFull)?,
+        };
 
         self.send_admitted_write(
             tenant_id,
@@ -1007,6 +1076,182 @@ impl super::IndexManager {
             permit,
             ha_generation,
         )
+    }
+
+    /// The opt-in pipeline reserves without a publication pin, then enters
+    /// the same admission owner with its original epoch, generation and permit.
+    async fn admit_write_actions_wait(
+        &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        actions: Vec<WriteAction>,
+        mode: WriteAdmissionMode,
+        expected_generation: Option<uuid::Uuid>,
+    ) -> Result<TaskInfo> {
+        #[cfg(feature = "s3-snapshots")]
+        let context = if self.ha_log().is_none() && !matches!(mode, WriteAdmissionMode::HaReplay) {
+            None
+        } else {
+            self.get_existing_oplog(tenant)?
+                .and_then(|oplog| oplog.ha_pipeline_context())
+        };
+        #[cfg(feature = "s3-snapshots")]
+        let pipeline = context.is_some()
+            || self
+                .ha_log()
+                .is_some_and(|log| log.config.pipeline_enabled());
+        #[cfg(not(feature = "s3-snapshots"))]
+        let pipeline = false;
+        if !pipeline {
+            return self.admit_write_actions_reserved(
+                tenant,
+                index,
+                actions,
+                mode,
+                None,
+                expected_generation,
+            );
+        }
+        crate::index::write_queue::timing::admission_started();
+        #[cfg(feature = "s3-snapshots")]
+        let generation = if matches!(mode, WriteAdmissionMode::HaReplay) {
+            None
+        } else {
+            Some(
+                self.ha_log()
+                    .ok_or(FlapjackError::WriteAckTimeout)?
+                    .admission_generation(tenant)?,
+            )
+        };
+        #[cfg(not(feature = "s3-snapshots"))]
+        let generation = None;
+        if expected_generation.is_some() && expected_generation != generation {
+            return Err(FlapjackError::WriteAckTimeout);
+        }
+        let target = publication::PublicationTarget::new(tenant)?;
+        let epoch = publication::capture_publication_epoch(&self.base_path, &target)
+            .map_err(|error| Self::admission_epoch_error(tenant, error))?;
+        let queue = {
+            let _guard = publication::try_validate_publication_epoch_admission(
+                &self.base_path,
+                &target,
+                epoch,
+            )
+            .map_err(|error| Self::admission_epoch_error(tenant, error))?;
+            self.validate_ha_admission(tenant, index, generation)?;
+            if !self
+                .loaded
+                .get(tenant)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), index))
+            {
+                return Err(FlapjackError::IndexPaused(tenant.to_owned()));
+            }
+            crate::index::write_queue::backpressure::ensure_bulk_admission_allowed(
+                &self.base_path,
+                tenant,
+                index,
+            )?;
+            self.get_or_create_write_queue(tenant, index)?
+        };
+        #[cfg(feature = "s3-snapshots")]
+        let context = context.ok_or(FlapjackError::WriteAckTimeout)?;
+        #[cfg(feature = "s3-snapshots")]
+        let deadline = self.ha_log().map_or_else(
+            || Instant::now() + context.config().ack_timeout,
+            |log| log.write_deadline(),
+        );
+        #[cfg(not(feature = "s3-snapshots"))]
+        let deadline = Instant::now() + Self::durable_write_timeout();
+        let reserve = async {
+            #[cfg(feature = "s3-snapshots")]
+            let _waiter = context.reserve_admission_waiter()?;
+            #[cfg(feature = "s3-snapshots")]
+            {
+                context.pipeline_check()?;
+                tokio::select! {
+                    biased;
+                    _ = context.pipeline_held() => Err(FlapjackError::IndexPaused(tenant.to_owned())),
+                    permit = queue.sender.reserve() => permit.map_err(|_| FlapjackError::IndexPaused(tenant.to_owned())),
+                }
+            }
+            #[cfg(not(feature = "s3-snapshots"))]
+            queue
+                .sender
+                .reserve()
+                .await
+                .map_err(|_| FlapjackError::IndexPaused(tenant.to_owned()))
+        };
+        let permit = match queue.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tokio::time::timeout_at(deadline, reserve)
+                    .await
+                    .map_err(|_| FlapjackError::WriteAckTimeout)??
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err(FlapjackError::IndexPaused(tenant.to_owned()))
+            }
+        };
+        #[cfg(feature = "s3-snapshots")]
+        context.pipeline_check()?;
+        self.admit_write_actions_reserved(
+            tenant,
+            index,
+            actions,
+            mode,
+            Some(ReservedWrite {
+                permit,
+                epoch,
+                generation,
+            }),
+            None,
+        )
+    }
+
+    /// Ordered document admission for supported HA routes; ordinary callers
+    /// retain their existing nonblocking capacity contract.
+    pub async fn admit_ha_document_actions(
+        &self,
+        tenant: &str,
+        actions: Vec<WriteAction>,
+    ) -> Result<TaskInfo> {
+        let index = self.get_or_load(tenant)?;
+        self.admit_write_actions_wait(tenant, &index, actions, WriteAdmissionMode::Live, None)
+            .await
+    }
+
+    pub async fn admit_documents_durable_wait(
+        &self,
+        tenant: &str,
+        docs: Vec<Document>,
+    ) -> Result<TaskInfo> {
+        let index = self.get_or_load(tenant)?;
+        self.admit_write_actions_wait(
+            tenant,
+            &index,
+            docs.into_iter().map(WriteAction::Upsert).collect(),
+            WriteAdmissionMode::Durable,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) async fn admit_ha_metadata_action_wait(
+        &self,
+        tenant: &str,
+        index: &Arc<Index>,
+        action: crate::index::ha_log::metadata::MetadataAction,
+        generation: Option<uuid::Uuid>,
+    ) -> Result<TaskInfo> {
+        self.admit_write_actions_wait(
+            tenant,
+            index,
+            vec![WriteAction::HaMetadata(Box::new(action))],
+            WriteAdmissionMode::Live,
+            generation,
+        )
+        .await
     }
 
     fn send_admitted_write(
@@ -1066,9 +1311,20 @@ impl super::IndexManager {
                         .append_record(record)?
                 }
             }
-            WriteAdmissionMode::Durable => self
-                .get_or_create_admission_store(tenant_id)?
-                .append_record(record)?,
+            WriteAdmissionMode::Durable => {
+                #[cfg(feature = "s3-snapshots")]
+                let pipeline = self
+                    .get_existing_oplog(tenant_id)?
+                    .is_some_and(|oplog| oplog.ha_pipeline_context().is_some());
+                #[cfg(not(feature = "s3-snapshots"))]
+                let pipeline = false;
+                if pipeline {
+                    record
+                } else {
+                    self.get_or_create_admission_store(tenant_id)?
+                        .append_record(record)?
+                }
+            }
         };
         let mut task = record.task_info();
         if document_write {
@@ -1388,7 +1644,7 @@ impl super::IndexManager {
         docs: Vec<Document>,
         timeout: Duration,
     ) -> Result<TaskInfo> {
-        let task = self.admit_documents_durable(tenant_id, docs)?;
+        let task = self.admit_documents_durable_wait(tenant_id, docs).await?;
         self.wait_for_write_durable_with_timeout_for_test(&task.id, timeout)
             .await?;
         Ok(task)
@@ -1403,8 +1659,15 @@ impl super::IndexManager {
     ) -> Result<TaskInfo> {
         let index = self.get_or_load(tenant_id)?;
         let actions = docs.into_iter().map(WriteAction::Add).collect();
-        let task =
-            self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Durable)?;
+        let task = self
+            .admit_write_actions_wait(
+                tenant_id,
+                &index,
+                actions,
+                WriteAdmissionMode::Durable,
+                None,
+            )
+            .await?;
         self.wait_for_write_durable_with_timeout_for_test(&task.id, timeout)
             .await?;
         Ok(task)
@@ -1461,7 +1724,7 @@ impl super::IndexManager {
         tenant_id: &str,
         docs: Vec<Document>,
     ) -> Result<TaskInfo> {
-        let task = self.admit_documents_durable(tenant_id, docs)?;
+        let task = self.admit_documents_durable_wait(tenant_id, docs).await?;
         self.wait_for_write_durable(&task.id).await?;
         Ok(task)
     }

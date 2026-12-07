@@ -57,6 +57,7 @@ mod sorting;
 pub use facets::FacetSearchParams;
 #[cfg(test)]
 pub(crate) use metrics::capture_query_phase_reports;
+pub(crate) use metrics::observe_rank_wait;
 pub use metrics::{gather_query_phase_metric_families, QueryPhaseReport};
 use metrics::{QueryExecutionPath, QueryPhase, QueryPhaseCell, QueryPhaseGuard};
 #[cfg(test)]

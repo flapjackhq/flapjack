@@ -64,6 +64,25 @@ static QUERY_PHASE_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     histogram
 });
 
+/// Time searches slept waiting for a running rank build, by how the wait
+/// ended: `built` (the fast route) or `gave_up` (bound reached, build ended
+/// without arrays, or job queued behind other builds: the exact ranker).
+static RANK_WAIT_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    let opts = HistogramOpts::new(
+        "flapjack_rank_wait_seconds",
+        "Time searches waited for a running static rank build",
+    )
+    .buckets(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0]);
+    HistogramVec::new(opts, &["outcome"]).expect("rank wait histogram should be constructible")
+});
+
+pub(crate) fn observe_rank_wait(waited: Duration, built: bool) {
+    let outcome = if built { "built" } else { "gave_up" };
+    RANK_WAIT_SECONDS
+        .with_label_values(&[outcome])
+        .observe(waited.as_secs_f64());
+}
+
 struct TrackedSearcherGeneration<T: ?Sized> {
     index_identity: Weak<T>,
     generation_id: u64,
@@ -386,6 +405,7 @@ pub fn gather_query_phase_metric_families() -> Vec<MetricFamily> {
         .collect()
         .into_iter()
         .chain(RANKING_ROUTES.collect())
+        .chain(RANK_WAIT_SECONDS.collect())
         .filter(|family| !family.get_metric().is_empty())
         .collect()
 }

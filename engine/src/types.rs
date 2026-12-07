@@ -18,10 +18,68 @@ pub struct Document {
 }
 
 impl Document {
-    /// Parse a [`Document`] from a JSON object.
-    ///
-    /// Accepts either `"objectID"` (Algolia convention) or `"_id"` as the
-    /// document identifier. All other fields are converted to [`FieldValue`]s.
+    /// The one identity rule for a record's JSON form: a present `objectID`
+    /// names the record (an integer is stringified, as Algolia does; any other
+    /// type is refused), and `_id` does only when `objectID` is absent (the
+    /// internal form [`Document::to_json`] writes). The flag says whether `_id`
+    /// was consumed as the identity; otherwise it is an ordinary attribute, as
+    /// in Algolia, where MongoDB exports carry one.
+    pub fn json_identity(
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> crate::error::Result<(std::borrow::Cow<'_, str>, bool)> {
+        if let Some(id) = Self::object_id_value(obj.get("objectID"))? {
+            return Ok((id, false));
+        }
+        match obj.get("_id").and_then(|v| v.as_str()) {
+            Some(id) => Ok((id.into(), true)),
+            None => Err(crate::error::FlapjackError::MissingField(
+                "objectID".to_string(),
+            )),
+        }
+    }
+
+    /// The public `objectID` rule, shared by every write path: a nonempty string
+    /// is the identity, an integer is stringified (Algolia stores integer
+    /// objectIDs as strings) and any other value is refused; an empty string
+    /// names no record a URL can address. `None` when there is none.
+    pub fn object_id_value(
+        value: Option<&serde_json::Value>,
+    ) -> crate::error::Result<Option<std::borrow::Cow<'_, str>>> {
+        use serde_json::Value;
+        match value {
+            None => Ok(None),
+            Some(Value::String(id)) if id.is_empty() => {
+                Err(crate::error::FlapjackError::InvalidDocument(
+                    "objectID must not be empty".to_string(),
+                ))
+            }
+            Some(Value::String(id)) => Ok(Some(id.as_str().into())),
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Ok(Some(n.to_string().into())),
+            Some(_) => Err(crate::error::FlapjackError::InvalidDocument(
+                "objectID must be a string or an integer".to_string(),
+            )),
+        }
+    }
+
+    /// Build a record named by `object_id` alone: every body attribute,
+    /// including one named `_id`, is stored as an ordinary field.
+    pub fn from_body(
+        object_id: String,
+        body: impl IntoIterator<Item = (String, serde_json::Value)>,
+    ) -> Self {
+        let fields = body
+            .into_iter()
+            .filter(|(key, _)| key != "objectID")
+            .filter_map(|(key, val)| json_value_to_field_value(&val).map(|v| (key, v)))
+            .collect();
+        Document {
+            id: object_id,
+            fields,
+        }
+    }
+
+    /// Parse a [`Document`] from a JSON object named by [`Document::json_identity`].
+    /// All other fields are converted to [`FieldValue`]s.
     ///
     /// # Errors
     ///
@@ -35,17 +93,11 @@ impl Document {
             .as_object()
             .ok_or_else(|| FlapjackError::InvalidDocument("Expected JSON object".to_string()))?;
 
-        // Accept both "_id" (internal) and "objectID" (Algolia-compatible)
-        let id = obj
-            .get("_id")
-            .or_else(|| obj.get("objectID"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| FlapjackError::MissingField("objectID".to_string()))?
-            .to_string();
+        let (id, id_is_internal) = Self::json_identity(obj)?;
 
         let mut fields = HashMap::new();
         for (key, val) in obj {
-            if key == "_id" || key == "objectID" {
+            if key == "objectID" || (id_is_internal && key == "_id") {
                 continue;
             }
             if let Some(field_value) = json_value_to_field_value(val) {
@@ -53,20 +105,34 @@ impl Document {
             }
         }
 
-        Ok(Document { id, fields })
+        Ok(Document {
+            id: id.into_owned(),
+            fields,
+        })
     }
 
-    /// Convert Document back to flat JSON format (Algolia-compatible)
-    /// Returns {"_id": "...", "field1": value1, "field2": value2, ...}
+    /// Convert Document back to flat JSON format: {"_id": "...", "field1": value1, ...}.
+    /// A record with its own `_id` attribute is named by `objectID` instead, so
+    /// [`Document::from_json`] reads the same identity back; every other record
+    /// keeps the `_id` form. A field named `objectID` is never written: it is
+    /// only the filter copy a record read back from the index carries, and
+    /// writing it beside `_id` would turn that `_id` into an attribute.
     pub fn to_json(&self) -> serde_json::Value {
+        let identity_key = if self.fields.contains_key("_id") {
+            "objectID"
+        } else {
+            "_id"
+        };
         let mut map = serde_json::Map::new();
         map.insert(
-            "_id".to_string(),
+            identity_key.to_string(),
             serde_json::Value::String(self.id.clone()),
         );
 
         for (key, field_value) in &self.fields {
-            map.insert(key.clone(), field_value_to_json_value(field_value));
+            if key != identity_key && key != "objectID" {
+                map.insert(key.clone(), field_value_to_json_value(field_value));
+            }
         }
 
         serde_json::Value::Object(map)
@@ -250,17 +316,20 @@ pub struct FacetRequest {
     pub value_query: Option<String>,
 }
 
-/// How the one-word route served each execution of a search: the first
+/// How the tag route served each execution of a search: the first
 /// variants, then the split alternatives' second run when there is one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagReport {
     pub executions: Vec<TagExecution>,
 }
 
-/// One execution: routed or today's path, and what its tags cost.
+/// One execution: routed or today's path, and what its tags cost, every
+/// word of the query together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TagExecution {
     pub routed: bool,
+    /// Query words ranked from tags (one tag per word and record).
+    pub words: u64,
     /// Segments whose tags were built, and segments that reused them.
     pub builds: u64,
     pub reuses: u64,
@@ -271,6 +340,8 @@ pub struct TagExecution {
     /// Bytes the planned list maps held: the part the route's fixed
     /// allowance must cover besides the tags.
     pub list_map_bytes: u64,
+    /// One record's positions decoded from one list, for proximity.
+    pub position_reads: u64,
 }
 
 impl TagExecution {
@@ -437,11 +508,54 @@ mod tests {
     }
 
     #[test]
-    fn from_json_underscore_id_takes_priority() {
-        // _id is checked before objectID
-        let json = serde_json::json!({"_id": "first", "objectID": "second", "v": 1});
+    fn from_json_object_id_names_the_record_and_keeps_body_id() {
+        let json = serde_json::json!({"_id": "mongo", "objectID": "public", "v": 1});
         let doc = Document::from_json(&json).unwrap();
-        assert_eq!(doc.id, "first");
+        assert_eq!(doc.id, "public");
+        assert_eq!(doc.fields["_id"], FieldValue::Text("mongo".to_string()));
+    }
+
+    #[test]
+    fn from_json_present_object_id_is_the_identity_or_the_record_is_refused() {
+        // Algolia stringifies an integer objectID.
+        let doc = Document::from_json(&serde_json::json!({"objectID": 123, "_id": "m"})).unwrap();
+        assert_eq!(doc.id, "123");
+        assert_eq!(doc.fields["_id"], FieldValue::Text("m".to_string()));
+        for object_id in [
+            serde_json::json!(1.5),
+            serde_json::json!(null),
+            serde_json::json!({}),
+        ] {
+            let record = serde_json::json!({"objectID": object_id, "_id": "m"});
+            assert!(Document::from_json(&record).is_err(), "{record}");
+        }
+    }
+
+    #[test]
+    fn to_json_of_a_read_back_record_does_not_grow_an_id_attribute() {
+        // Stored records read back carry a filter copy of objectID as a field.
+        let doc = Document::from_body(
+            "x".to_string(),
+            [("title".to_string(), serde_json::json!("t"))],
+        );
+        let mut read_back = doc.clone();
+        read_back
+            .fields
+            .insert("objectID".to_string(), FieldValue::Text("x".to_string()));
+        let restored = Document::from_json(&read_back.to_json()).unwrap();
+        assert_eq!(restored.id, "x");
+        assert_eq!(restored.fields, doc.fields);
+    }
+
+    #[test]
+    fn to_json_round_trips_a_record_with_its_own_id_attribute() {
+        let doc = Document::from_body(
+            "public".to_string(),
+            [("_id".to_string(), serde_json::json!("mongo"))],
+        );
+        let restored = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(restored.id, "public");
+        assert_eq!(restored.fields, doc.fields);
     }
 
     #[test]

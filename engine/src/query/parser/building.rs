@@ -688,11 +688,12 @@ impl QueryParser {
     }
 }
 
-/// The parser's view of one execution for the one-word route.
+/// The parser's view of one execution for the tag route.
 pub(crate) struct ParserRouteFacts {
     pub tokens: Vec<String>,
     pub has_trailing_space: bool,
-    pub prefix: bool,
+    /// Each token's prefix flag, as `build_word_query` sets it.
+    pub prefixes: Vec<bool>,
     pub query_type: String,
     pub plural_forms: bool,
     pub stemmer: bool,
@@ -704,9 +705,9 @@ pub(crate) struct ParserRouteFacts {
 }
 
 impl QueryParser {
-    /// The parser's view of `text` for the one-word route: tokens, trailing
-    /// space and prefix flag exactly as `parse` computes them, and the
-    /// parser settings the route reads.
+    /// The parser's view of `text` for the tag route: tokens, trailing space
+    /// and prefix flags exactly as `parse` computes them, and the parser
+    /// settings the route reads.
     pub(crate) fn route_facts(&self, text: &str) -> ParserRouteFacts {
         let normalized = normalize_for_search(
             text,
@@ -716,14 +717,17 @@ impl QueryParser {
         let has_trailing_space = normalized.ends_with(' ');
         let trimmed = normalized.trim_end_matches('*').to_string();
         let tokens = split_cjk_aware_with_indexed_separators(&trimmed, &self.indexed_separators);
-        let prefix = self.is_prefix_token(0, 0, has_trailing_space);
+        let last = tokens.len().saturating_sub(1);
+        let prefixes = (0..tokens.len())
+            .map(|at| self.is_prefix_token(at, last, has_trailing_space))
+            .collect();
         let plural_forms = tokens
-            .first()
-            .is_some_and(|token| !self.plural_forms_for_token(token).is_empty());
+            .iter()
+            .any(|token| !self.plural_forms_for_token(token).is_empty());
         ParserRouteFacts {
             tokens,
             has_trailing_space,
-            prefix,
+            prefixes,
             query_type: self.query_type.clone(),
             plural_forms,
             stemmer: self.stemmer_language.is_some(),
@@ -738,12 +742,15 @@ impl QueryParser {
         }
     }
 
-    /// The clauses `build_word_query` would build for one plain word, as data:
-    /// per path the typo distance `typo_distance_for_path` gives it.
+    /// The clauses `parse` would build for one plain word, as data: per path
+    /// the typo distance `typo_distance_for_path` gives it. `alone`: the word
+    /// is the whole query, so a 1-2 letter word is a short query (no typos)
+    /// whatever its prefix flag; among several words only a prefix one is.
     pub(crate) fn tag_spec(
         &self,
         token: &str,
         prefix: bool,
+        alone: bool,
     ) -> Option<crate::index::manager::tagged_word::WordSpec> {
         let exact_field = self.json_exact_field?;
         let search_field = self.fields[0];
@@ -754,7 +761,7 @@ impl QueryParser {
             .iter()
             .enumerate()
             .map(|(path_idx, path)| {
-                let distance = if short {
+                let distance = if short && (prefix || alone) {
                     0
                 } else {
                     self.typo_distance_for_path(&FieldQueryContext {

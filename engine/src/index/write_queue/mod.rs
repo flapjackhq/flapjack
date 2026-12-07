@@ -13,6 +13,8 @@ mod compensation;
 mod facet_rebuild;
 mod finalization;
 #[cfg(feature = "s3-snapshots")]
+mod ha_actions;
+#[cfg(feature = "s3-snapshots")]
 mod ha_metadata;
 #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
 mod ha_one_stage;
@@ -893,6 +895,13 @@ impl ReplicatedWriteOrigin {
 pub enum WriteAction {
     #[cfg(feature = "s3-snapshots")]
     HaMetadata(Box<crate::index::ha_log::metadata::MetadataAction>),
+    #[cfg(feature = "s3-snapshots")]
+    HaSettle,
+    #[cfg(feature = "s3-snapshots")]
+    DeleteByQuery {
+        filter: String,
+        max_matches: usize,
+    },
     RebuildFacets(Box<crate::index::settings::IndexSettings>),
     Add(Document),
     Upsert(Document),
@@ -2065,9 +2074,17 @@ async fn handle_received_write_op(
     let tenant_id = &ctx.tenant_id;
     let action_count = op.actions.len();
     #[cfg(feature = "s3-snapshots")]
-    if let Some(WriteAction::HaMetadata(action)) = op.actions.first() {
-        ha_metadata::apply(ctx, writer, pending, &op, action, cancellation).await?;
-        return Ok(true);
+    match op.actions.first() {
+        Some(WriteAction::HaMetadata(action)) => {
+            ha_metadata::apply(ctx, writer, pending, &op, action, cancellation).await?;
+            return Ok(true);
+        }
+        Some(WriteAction::HaSettle) => {
+            flush_pending_batch(ctx, writer, pending, cancellation).await?;
+            ha_actions::mark_noop(ctx, &op.task_id)?;
+            return Ok(true);
+        }
+        _ => {}
     }
     if let Some(WriteAction::RebuildFacets(settings)) = op.actions.first() {
         let result = async {
@@ -2459,6 +2476,7 @@ async fn commit_batch_inner(
         &prepared_batch.operations,
         build_secs,
         &batch_task_ids,
+        false,
     );
     publication?;
     if let Some(permit) = &mut finalization_permit {
@@ -2504,6 +2522,7 @@ fn publish_committed_batch(
     prepared_ops: &[PreparedWriteOperation],
     build_secs: u64,
     batch_task_ids: &[String],
+    search_already_published: bool,
 ) -> crate::error::Result<()> {
     #[cfg(any(test, feature = "fault-injection"))]
     if let Err(error) = finalization::inject_finalization_fault(
@@ -2519,6 +2538,7 @@ fn publish_committed_batch(
         finalization_permit,
         prepared_ops,
         build_secs,
+        search_already_published,
     ) {
         timing::record_publication(publication_started);
         if !finalization::ha_vector_save_failure(&error) {
@@ -2823,7 +2843,9 @@ fn prepare_write_actions(
             }
             WriteAction::Compact | WriteAction::RebuildFacets(_) => {}
             #[cfg(feature = "s3-snapshots")]
-            WriteAction::HaMetadata(_) => {
+            WriteAction::HaMetadata(_)
+            | WriteAction::HaSettle
+            | WriteAction::DeleteByQuery { .. } => {
                 return Err(crate::FlapjackError::Io(
                     "metadata entered document preparation".into(),
                 ))

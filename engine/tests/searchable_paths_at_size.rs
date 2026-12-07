@@ -19,6 +19,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+/// Every search right after a merge or a cold open answers within this: the
+/// Node client gives up on a host after 2 s without response headers.
+const LIMIT_MS: f64 = 2000.0;
+
 fn runs() -> usize {
     std::env::var("FLAPJACK_SIZE_RUNS")
         .ok()
@@ -39,12 +43,15 @@ fn clone_fixture() -> (PathBuf, tempfile::TempDir) {
     (run.path().to_path_buf(), run)
 }
 
+/// As a server runs a request that arrives now: its searches may wait for a
+/// running rank build until 1.5 s after arrival.
 fn timed_search(manager: &IndexManager, query: &str) -> f64 {
+    let started = Instant::now();
     let opts = SearchOptions {
         limit: 20,
+        arrived: Some(started),
         ..Default::default()
     };
-    let started = Instant::now();
     manager.search_with_options("bench", query, &opts).unwrap();
     started.elapsed().as_secs_f64() * 1e3
 }
@@ -145,6 +152,7 @@ async fn searches_right_after_a_whole_index_merge_at_size() {
                 .collect();
             std::thread::sleep(Duration::from_millis(200).saturating_sub(merged.elapsed()));
             start.wait();
+            let mut slowest: f64 = 0.0;
             for search in searches {
                 let (query, ms) = search.join().unwrap();
                 let kind = if query.is_empty() {
@@ -153,8 +161,10 @@ async fn searches_right_after_a_whole_index_merge_at_size() {
                     "one-word"
                 };
                 eprintln!("MERGE run {run} at_once {at_once} {kind} {ms:.1} ms");
+                slowest = slowest.max(ms);
             }
             manager.graceful_shutdown().await;
+            assert!(slowest <= LIMIT_MS, "a search took {slowest:.1} ms");
         }
     }
 }
@@ -171,5 +181,6 @@ async fn cold_open_and_first_search_at_size() {
         let first = timed_search(&manager, "alpha");
         eprintln!("OPEN run {run} open {open:.1} ms first-search {first:.1} ms");
         manager.graceful_shutdown().await;
+        assert!(first <= LIMIT_MS, "the first search took {first:.1} ms");
     }
 }

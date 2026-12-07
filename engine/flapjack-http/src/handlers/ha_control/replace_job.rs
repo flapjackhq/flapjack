@@ -584,12 +584,15 @@ async fn submit(job: &Job, operation: &str, payload: Value) -> Result<(), Stop> 
         .index_context(&job.destination)
         .filter(|context| context.generation() == job.generation)
         .ok_or_else(|| Stop::Failed("destination is deleted".into()))?;
-    let _pin = context
-        .pin(&state.manager, log)
-        .map_err(|error| Stop::Failed(format!("writer changed: {error}")))?;
+    {
+        let _pin = context
+            .pin(&state.manager, log)
+            .map_err(|error| Stop::Failed(format!("writer changed: {error}")))?;
+    }
     let task = state
         .manager
-        .enqueue_ha_metadata(&job.destination, operation, payload)
+        .enqueue_ha_accepted_metadata(&job.destination, operation, payload, job.generation)
+        .await
         .map_err(|error| Stop::Failed(format!("{operation} refused: {error}")))?;
     // The worker marks a task failed only before it numbers the row; after
     // numbering an error leaves the task uncertain, never failed.

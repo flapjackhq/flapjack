@@ -161,7 +161,15 @@ impl super::IndexManager {
             ..Default::default()
         };
         let (resolved, _, query) = self.exact_match(tenant_id, "", &opts)?;
-        let searcher = &resolved.searcher;
+        Self::matching_object_ids_on_searcher(&resolved.searcher, query.as_ref(), max)
+    }
+
+    /// Exact bounded IDs on the caller's pinned reader; no stored-record reads.
+    pub(crate) fn matching_object_ids_on_searcher(
+        searcher: &tantivy::Searcher,
+        query: &dyn TantivyQuery,
+        max: Option<usize>,
+    ) -> Result<Option<Vec<String>>> {
         let weight = query.weight(EnableScoring::disabled_from_searcher(searcher))?;
         let mut ids = Vec::new();
         for reader in searcher.segment_readers() {

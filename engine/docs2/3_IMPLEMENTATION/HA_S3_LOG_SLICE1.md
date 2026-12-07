@@ -585,14 +585,24 @@ epoch millisecond. This is a per-process counter, not a globally coordinated ID.
 Settings retain their existing early response: poll the returned client number
 until published. A no-row operation can publish on its issuing generation.
 
-Unknown client task numbers return 404. Task records are memory-only and retained
-within the existing 1,000-record per-index bound (private work also occupies
-records). Four limits remain: restart loses those records; a restored snapshot
-contains no task map for rows already captured; a no-row operation is unknown
-after failover; and fresh-folder restore uses a throwaway replay manager, so its
-replayed task map is not transferred to the live manager. The scalar maximum is
-persisted and transferred even when the task map is not. Old rows lacking a task
-frame remain readable but cannot reconstruct a client task number.
+The hot task map keeps its existing 1,000-record per-index bound (private work
+also occupies records). Native APPLY records complete eligible frames in the
+index's bounded client-task table, trimmed to the newest 200,000 numbers every
+20,000 inserts. The final-frame commit owns the row; uploader confirmation writes no
+task-table transaction. After a same-disk restart or replay, an index task read
+can use that row only when both native applied and remote confirmed positions
+cover its source sequence in the captured registration generation.
+
+A missing row returns 404 only from the admitted writer after a forced log-end
+probe (at most 500 ms) and another admission check. Other uncertain reads return
+`notPublished`: a follower or superseded writer cannot certify an absent row,
+and a busy store or uncovered row cannot certify publication. The engine-wide
+task route remains memory-only. No-row tasks have no durable frame
+and remain unknown after restart or failover. Snapshots captured from a writer
+commit omit the client-task table, so task history already inside that snapshot
+is not transferred; native replay of the log tail can create its own rows.
+Retention and an unavailable frame prefix can also leave an old number unknown.
+Only complete eligible frames can create a client task certificate.
 
 The private removal call accepts `retire: true`. It persistently fences the exact
 index identity, joins its remote workers and any captured snapshots, settles
@@ -707,9 +717,11 @@ Settings keep A3's asynchronous acknowledgement: wait for the returned task to
 be `published` before relying on a newly created replica or its settings. Task
 polling under an existing view's name resolves only to that view's primary and
 uses its original row/generation certificate, including replay after promotion.
-It cannot look up another primary's task. Fresh-folder startup keeps the primary's
-existing memory-only task-history policy, including possible 404 after snapshot
-or staged restore; a copier resends settings on that response. Record, rule and synonym mutations to
+It cannot look up another primary's task. Restart and native replay use the
+primary's bounded client-task table when both applied and confirmed positions
+cover the row. History captured inside a snapshot can still be absent after a
+fresh-folder restore; a copier resends settings on an admitted writer's 404.
+Record, rule and synonym mutations to
 a view return 400 before any admission or effect. Document/browse/search and
 resource reads resolve to the same primary; the view has no separate records,
 rules or synonyms.
@@ -812,7 +824,7 @@ Active-work waits keep their existing budgets; idle receives do not poll timers.
 
 HTTP 200 still waits for Succeeded and S3 confirmation, and the uploader still
 reads only committed rows. The switch remains off in every deployment. It adds
-no route or log format. Both local HA drivers accept `--pipeline` to opt their
+no log-format change. Both local HA drivers accept `--pipeline` to opt their
 HA engines into the temporary path; neither enables it by default.
 
 HA startup refuses ordinary replication peers/bootstrap engine-wide. A registered
@@ -838,3 +850,37 @@ keyword search. This API gap is separate from the worker pipeline. The local
 vector publication tests supply a precomputed query through a fault-build-only
 fixture, which still requires the named userProvided embedder and its matching
 dimensions; they do not prove a production query-vector API.
+
+
+### Ordered admissions and writer settle
+
+With `FLAPJACK_HA_PIPELINE=1`, supported document, metadata/settings and replay
+producers wait for per-index channel capacity. At most four producers may wait
+per index; another is refused immediately with 429. Cancellation releases its
+place. They hold no publication pin while waiting, and revalidate the captured
+epoch, registration, hold and canonical loaded index before sending. Capacity
+waits, including background settings, replacement jobs and replay, have the HA
+acknowledgment deadline. With the pipeline off, admission keeps the existing
+nonblocking capacity behavior, including on an HA engine.
+
+With `FLAPJACK_HA_PIPELINE=1`, non-partial batches retain each requested upsert
+and delete in order. Delete-by-query resolves its filter on the canonical worker
+reader after preceding APPLY work drains; an over-limit match has no effect.
+`FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES` is positive and at most 100,000 (also
+the default). Resolving the query parks all numbering for that index and reads
+one stored document per match, up to this cap; this is a size-dependent write
+stall, not an unbounded background scan.
+Empty operations are marked in queue order and confirm the tail captured at that
+mark, then force the existing full authority probe. Pipeline document admissions
+have no restart journal: restart replays numbered log rows, not queued requests.
+Partial-update read/merge is handled by the separate write-thread change.
+
+`POST /internal/ha/settle/:index` is an admin-only HA control route. It first joins
+the snapshot of already accepted tasks in that registration generation, including background settings
+which have answered before reaching the channel. It then queues a zero-row
+barrier, waits for preceding APPLY work, and uses the same tail/probe
+confirmation. Settings keep their asynchronous task API. Settle owns the HA
+acknowledgment deadline and refuses followers,
+held or superseded writers. It is not mounted when HA is off. The temporary
+pipeline switch and `FLAPJACK_HA_S3_LOG` remain off by default; neither early ACK
+nor the uploader's committed-row limit changes here.

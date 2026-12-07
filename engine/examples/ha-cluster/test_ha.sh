@@ -274,7 +274,7 @@ object_id, title, body = sys.argv[1], sys.argv[2], sys.argv[3]
 print(json.dumps({
     "requests": [{
         "action": "addObject",
-        "body": {"_id": object_id, "title": title, "body": body},
+        "body": {"objectID": object_id, "title": title, "body": body},
     }]
 }))
 PY
@@ -293,7 +293,7 @@ print(json.dumps({
         {
             "action": "addObject",
             "body": {
-                "_id": f"{object_id}-{i}",
+                "objectID": f"{object_id}-{i}",
                 "title": f"{title} {i}",
                 "body": body,
             },
@@ -436,11 +436,11 @@ curl -sf -X POST "$LB/1/indexes/$INDEX/batch" \
   -H 'Content-Type: application/json' \
   -d '{
     "requests": [
-      {"action":"addObject","body":{"_id":"1","title":"Cinnamon Rolls","flavor":"sweet"}},
-      {"action":"addObject","body":{"_id":"2","title":"Blueberry Scones","flavor":"sweet"}},
-      {"action":"addObject","body":{"_id":"3","title":"Earl Grey Tea","flavor":"bitter"}},
-      {"action":"addObject","body":{"_id":"4","title":"Espresso Shots","flavor":"bitter"}},
-      {"action":"addObject","body":{"_id":"5","title":"Vanilla Latte","flavor":"sweet"}}
+      {"action":"addObject","body":{"objectID":"1","title":"Cinnamon Rolls","flavor":"sweet"}},
+      {"action":"addObject","body":{"objectID":"2","title":"Blueberry Scones","flavor":"sweet"}},
+      {"action":"addObject","body":{"objectID":"3","title":"Earl Grey Tea","flavor":"bitter"}},
+      {"action":"addObject","body":{"objectID":"4","title":"Espresso Shots","flavor":"bitter"}},
+      {"action":"addObject","body":{"objectID":"5","title":"Vanilla Latte","flavor":"sweet"}}
     ]
   }' >/dev/null
 echo "  Indexed 5 docs via LB"
@@ -478,7 +478,7 @@ curl -sf -X POST "$LB/1/indexes/$INDEX/batch" \
   -H 'Content-Type: application/json' \
   -d '{
     "requests": [
-      {"action":"addObject","body":{"_id":"6","title":"Hazelnut Biscotti","flavor":"nutty"}}
+      {"action":"addObject","body":{"objectID":"6","title":"Hazelnut Biscotti","flavor":"nutty"}}
     ]
   }' >/dev/null 2>&1 || true
 

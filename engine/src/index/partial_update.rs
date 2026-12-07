@@ -121,7 +121,7 @@ pub fn merge_partial_update(
         Some(doc) => {
             let mut fields = doc.fields.clone();
             for (k, v) in body {
-                if k == "objectID" || k == "id" {
+                if k == "objectID" {
                     continue;
                 }
                 if is_operation(v) {
@@ -144,15 +144,11 @@ pub fn merge_partial_update(
             if !create_if_not_exists {
                 return Ok(None);
             }
-            let mut json_obj = serde_json::Map::new();
-            json_obj.insert(
-                "_id".to_string(),
-                serde_json::Value::String(object_id.to_string()),
-            );
+            let mut plain = Vec::new();
             // For new documents, apply operations to empty fields
             let mut fields_from_ops = std::collections::HashMap::new();
             for (k, v) in body {
-                if k == "objectID" || k == "id" {
+                if k == "objectID" {
                     continue;
                 }
                 if is_operation(v) {
@@ -163,10 +159,10 @@ pub fn merge_partial_update(
                         fields_from_ops.insert(k.clone(), new_val);
                     }
                 } else {
-                    json_obj.insert(k.clone(), v.clone());
+                    plain.push((k.clone(), v.clone()));
                 }
             }
-            let mut doc = Document::from_json(&serde_json::Value::Object(json_obj))?;
+            let mut doc = Document::from_body(object_id.to_string(), plain);
             for (k, v) in fields_from_ops {
                 doc.fields.insert(k, v);
             }

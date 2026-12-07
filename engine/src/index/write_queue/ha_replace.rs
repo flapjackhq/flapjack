@@ -270,6 +270,62 @@ mod tests {
             .is_some());
     }
 
+    /// A replace job copies records read back from a local index; each copy
+    /// must hold exactly the attributes its source record was written with.
+    #[tokio::test]
+    async fn replacement_copies_records_without_inventing_attributes() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = crate::IndexManager::new(temp.path());
+        let records = [
+            json!({"objectID":"plain","v":1}),
+            json!({"objectID":"mongo","_id":"m","v":2}),
+            json!({"objectID":"same","_id":"same"}),
+        ];
+        let written: Vec<Document> = records
+            .iter()
+            .map(|record| Document::from_json(record).unwrap())
+            .collect();
+        manager.create_tenant("source").unwrap();
+        manager
+            .add_documents_sync("source", written.clone())
+            .await
+            .unwrap();
+        let mut copied = Vec::new();
+        crate::index::ha_log::replace_stage::read_local_records(
+            &manager.get_or_load("source").unwrap(),
+            |record| {
+                copied.push(record);
+                true
+            },
+        )
+        .unwrap();
+        manager.create_tenant("docs").unwrap();
+        let index = manager.get_or_load("docs").unwrap();
+        let stage = crate::index::ha_log::replace_stage::Stage {
+            id: "copy".into(),
+            part: 0,
+            vectors: vec![None; copied.len()],
+            records: copied,
+        };
+        stage.apply_at(&temp.path().join("docs"), 1).unwrap();
+        let mut writer = index.writer().unwrap();
+        let commit = Commit {
+            id: "copy".into(),
+            parts: 1,
+        };
+        let recorded = RecordedCommit {
+            commit: &commit,
+            sequence: 2,
+            context: None,
+        };
+        apply(&manager, &index, &mut writer, None, "docs", recorded).unwrap();
+        for source in written {
+            let mut copy = manager.get_document("docs", &source.id).unwrap().unwrap();
+            copy.fields.remove("objectID"); // the stored filter copy
+            assert_eq!(copy.fields, source.fields, "copy of `{}`", source.id);
+        }
+    }
+
     #[tokio::test]
     async fn replacement_vectors_follow_accepted_duplicate_order() {
         for (last, title, expected) in [

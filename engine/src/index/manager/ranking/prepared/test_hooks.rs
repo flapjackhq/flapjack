@@ -1,5 +1,7 @@
 //! Test-only control of builds, keyed by index directory name: hold a build
-//! at its start, make it fail or panic, or refuse it memory.
+//! at its start, make it fail or panic, or refuse it memory. With the
+//! `test-support` feature, other crates' tests can hold builds too.
+#![cfg_attr(not(test), allow(dead_code))]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -31,13 +33,13 @@ fn failures() -> &'static Mutex<HashMap<String, Arc<Fault>>> {
     FAILURES.get_or_init(Default::default)
 }
 
-pub(crate) struct HoldGuard {
+pub struct HoldGuard {
     index: String,
     hold: Arc<Hold>,
 }
 
 impl HoldGuard {
-    pub(crate) fn wait_reached(&self, timeout: Duration) -> bool {
+    pub fn wait_reached(&self, timeout: Duration) -> bool {
         let state = self.hold.state.lock().unwrap();
         let (state, _) = self
             .hold
@@ -53,6 +55,15 @@ impl Drop for HoldGuard {
         holds().lock().unwrap().remove(&self.index);
         self.hold.state.lock().unwrap().1 = true;
         self.hold.changed.notify_all();
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl crate::IndexManager {
+    /// Holds every rank build of `index`, the writer's own included, until
+    /// the guard drops.
+    pub fn hold_rank_builds_for_test(&self, index: &str) -> HoldGuard {
+        hold_static_rank_builds_for_test(index)
     }
 }
 

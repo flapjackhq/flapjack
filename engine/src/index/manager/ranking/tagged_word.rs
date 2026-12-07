@@ -1,10 +1,12 @@
-//! One-word searches ranked from posting lists instead of stored text.
+//! Searches of plain words ranked from posting lists instead of stored text.
 //!
-//! A routed query is one plain word. Once per query per segment, one `u32`
-//! tag per record is built from the very lists the parser's clauses for that
-//! word would read: a non-zero tag is the match, and the fast ranker takes the
-//! word's typo tier, best attribute, exact word and one-word attribute from
-//! it. No text column is opened and no score is computed.
+//! A routed query is 1 to 32 plain words. Once per query per segment, each
+//! word gets one `u32` tag per record, built from the very lists the parser's
+//! clauses for that word would read: a non-zero tag is the word's match, and
+//! the fast ranker takes the word's typo tier, best attribute, exact word and
+//! one-word attribute from it. Proximity comes from the positions of the
+//! word's exact or prefix lists (`tagged_proximity`). No text column is
+//! opened and no score is computed.
 //!
 //! The route (`route`) decides once per executed query, before the parse;
 //! any condition it names keeps today's path for that execution.
@@ -75,7 +77,6 @@ pub(crate) struct TagConfig {
 // Tag layout, fixed width whatever the attribute count: three bytes hold
 // 255 minus the lowest path index with a zero-typo, one-typo and two-typo
 // match (0 = none), then flags.
-const EXACT_ANY: u32 = 1 << 24;
 const EXACT_ELIGIBLE: u32 = 1 << 25;
 const ALONE_ELIGIBLE: u32 = 1 << 26;
 const MATCHED: u32 = 1 << 27;
@@ -101,11 +102,8 @@ fn contribution(
     match distance {
         0 => {
             tag |= inv;
-            if exact_word {
-                tag |= EXACT_ANY;
-                if eligible {
-                    tag |= EXACT_ELIGIBLE;
-                }
+            if exact_word && eligible {
+                tag |= EXACT_ELIGIBLE;
             }
         }
         1 if allowed >= 1 => tag |= inv << 8,
@@ -119,12 +117,11 @@ pub(crate) struct TagText {
     pub typo: u8,
     pub attribute: u32,
     pub exact: u8,
-    pub words: u32,
 }
 
-/// The text ranking values of one record from its tag alone.
+/// Rank a single word directly from its tag, without aggregation or positions.
+#[inline]
 pub(crate) fn text_from_tag(plan: &GlobalRankingPlan, tag: u32) -> TagText {
-    let prefix = plan.prefix_eligible.first().copied().unwrap_or(false);
     let (zero, one, two) = (tag & 0xFF, (tag >> 8) & 0xFF, (tag >> 16) & 0xFF);
     let typo = if zero != 0 {
         0
@@ -135,13 +132,38 @@ pub(crate) fn text_from_tag(plan: &GlobalRankingPlan, tag: u32) -> TagText {
     } else {
         3
     };
-    // Under min-proximity one word counts exact and prefix matches only.
     let any = if plan.attribute_criteria_computed_by_min_proximity {
         zero
     } else {
         zero.max(one).max(two)
     };
-    let attribute = if !plan.attribute_criterion_enabled {
+    TagText {
+        typo,
+        attribute: tag_attribute(plan, any),
+        exact: tag_exact(
+            tag,
+            plan.prefix_eligible.first().copied().unwrap_or(false),
+            &plan.exact_on_single_word_query,
+        ),
+    }
+}
+
+#[inline]
+fn tag_exact(tag: u32, prefix: bool, mode: &str) -> u8 {
+    if mode == "none" || !prefix {
+        return 0;
+    }
+    let is_exact = if mode == "attribute" {
+        tag & ALONE_ELIGIBLE != 0
+    } else {
+        tag & EXACT_ELIGIBLE != 0
+    };
+    u8::from(!is_exact && tag & 0xFF != 0)
+}
+
+#[inline]
+fn tag_attribute(plan: &GlobalRankingPlan, any: u32) -> u32 {
+    if !plan.attribute_criterion_enabled {
         0
     } else if any == 0 {
         u32::MAX
@@ -152,24 +174,47 @@ pub(crate) fn text_from_tag(plan: &GlobalRankingPlan, tag: u32) -> TagText {
             .flatten()
             .map(|(rank, _)| rank as u32)
             .unwrap_or(u32::MAX)
-    };
-    let mode = plan.exact_on_single_word_query.as_str();
-    let exact = if mode == "none" || !prefix {
-        0
+    }
+}
+
+/// Aggregate each word's typo tier, best attribute and prefix exactness.
+/// Proximity is separate because it needs positions.
+pub(crate) fn text_from_tags(plan: &GlobalRankingPlan, tags: &[u32]) -> TagText {
+    let several = tags.len() > 1;
+    // Several words: exactness is per word ("word"), whatever the setting.
+    let mode = if several {
+        "word"
     } else {
-        let is_exact = if mode == "attribute" {
-            tag & ALONE_ELIGIBLE != 0
-        } else {
-            tag & EXACT_ELIGIBLE != 0
-        };
-        u8::from(!is_exact && zero != 0)
+        plan.exact_on_single_word_query.as_str()
     };
-    let words = u32::from(plan.all_query_words_optional && tag & EXACT_ANY != 0);
+    let (mut typo, mut any, mut exact) = (0u8, 0u32, 0u8);
+    for (i, &tag) in tags.iter().enumerate() {
+        let (zero, one, two) = (tag & 0xFF, (tag >> 8) & 0xFF, (tag >> 16) & 0xFF);
+        let word_typo = if zero != 0 {
+            0
+        } else if one != 0 {
+            1
+        } else if two != 0 {
+            2
+        } else {
+            3
+        };
+        typo = typo.max(word_typo);
+        // Under min-proximity one word counts exact and prefix matches only;
+        // several words under it keep today's path (R33).
+        any = any.max(if plan.attribute_criteria_computed_by_min_proximity {
+            zero
+        } else {
+            zero.max(one).max(two)
+        });
+        let prefix = plan.prefix_eligible.get(i).copied().unwrap_or(false);
+        exact |= tag_exact(tag, prefix, mode);
+    }
+    let attribute = tag_attribute(plan, any);
     TagText {
         typo,
         attribute,
         exact,
-        words,
     }
 }
 
@@ -201,6 +246,10 @@ impl SegmentTags {
 /// Per-execution counters, returned as the search's tag report.
 #[derive(Default)]
 pub(crate) struct TagCounters {
+    #[cfg(test)]
+    multiword_records: AtomicU64,
+    #[cfg(test)]
+    boolean_wrappers: AtomicU64,
     /// Segment tag builds.
     builds: AtomicU64,
     /// Requests served by an earlier build of the same query.
@@ -211,6 +260,10 @@ pub(crate) struct TagCounters {
     bytes: AtomicU64,
     /// Bytes the planned list maps held, every segment together.
     list_maps: AtomicU64,
+    /// List entries the matching lists hold, every segment together.
+    matching: AtomicU64,
+    /// One record's positions read from one list, for proximity.
+    position_reads: AtomicU64,
 }
 
 /// One segment's planned reads: every dictionary read done, layout fixed.
@@ -221,10 +274,22 @@ struct SegmentPlan {
     matching: u64,
 }
 
+/// A list whose positions are the word's positions on one path: the tokens
+/// equal to the word, or starting with it when it is a prefix. Typo matches
+/// carry no position for today's ranker (`find_term_positions`), so no typo
+/// list is one.
+#[derive(Clone)]
+pub(crate) struct PositionList {
+    pub path: usize,
+    pub on_search: bool,
+    pub info: TermInfo,
+}
+
 #[derive(Default)]
 struct SegmentCell {
     plan: Option<SegmentPlan>,
     tags: Option<Arc<SegmentTags>>,
+    positions: Arc<Vec<PositionList>>,
 }
 
 pub(crate) struct TagState {
@@ -297,11 +362,12 @@ impl Reads {
         key: Vec<u8>,
         bits: u32,
         label_only: bool,
-    ) -> tantivy::Result<()> {
-        if let Some(info) = index.terms().get(&key)? {
-            self.add(on_search, key, info, bits, label_only);
+    ) -> tantivy::Result<Option<TermInfo>> {
+        let info = index.terms().get(&key)?;
+        if let Some(info) = &info {
+            self.add(on_search, key, info.clone(), bits, label_only);
         }
-        Ok(())
+        Ok(info)
     }
 
     /// Bytes the map held at its largest.
@@ -311,6 +377,27 @@ impl Reads {
 }
 
 impl TagState {
+    #[cfg(test)]
+    pub(crate) fn note_multiword_record(&self) {
+        self.counters
+            .multiword_records
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_boolean_wrapper(&self) {
+        self.counters
+            .boolean_wrappers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn multiword_work(&self) -> (u64, u64) {
+        (
+            self.counters.multiword_records.load(Ordering::Relaxed),
+            self.counters.boolean_wrappers.load(Ordering::Relaxed),
+        )
+    }
     pub(crate) fn new(spec: WordSpec, config: TagConfig) -> Self {
         TagState {
             spec,
@@ -322,9 +409,16 @@ impl TagState {
         }
     }
 
-    pub(crate) fn hold(&self, charge: BudgetCharge, slot: Option<FanOutSlot>) {
-        *self.charge.lock().unwrap() = Some(charge);
+    pub(crate) fn hold(&self, charge: Option<BudgetCharge>, slot: Option<FanOutSlot>) {
+        *self.charge.lock().unwrap() = charge;
         *self._slot.lock().unwrap() = slot;
+    }
+
+    /// Replaces the held charge; the old one is released first.
+    pub(crate) fn replace_charge(&self, charge: Option<BudgetCharge>) {
+        let mut held = self.charge.lock().unwrap();
+        *held = None;
+        *held = charge;
     }
 
     /// Sets the held charge to `bytes` without waiting: shrinking always
@@ -337,17 +431,56 @@ impl TagState {
             .is_none_or(|charge| charge.resize(bytes))
     }
 
+    /// Entries of the word's matching lists in every segment, once planned.
+    pub(crate) fn matching(&self) -> u64 {
+        self.counters.matching.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_position_reads(&self, reads: u64) {
+        self.counters
+            .position_reads
+            .fetch_add(reads, Ordering::Relaxed);
+    }
+
+    /// This word's part of the execution's report.
     pub(crate) fn report(&self) -> TagExecution {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         TagExecution {
             routed: true,
+            words: 1,
             builds: load(&self.counters.builds),
             reuses: load(&self.counters.reuses),
             dense: load(&self.counters.dense),
             sparse: load(&self.counters.sparse),
             bytes: load(&self.counters.bytes),
             list_map_bytes: load(&self.counters.list_maps),
+            position_reads: load(&self.counters.position_reads),
         }
+    }
+
+    /// The segment's position lists, one or more per path the word can be
+    /// found on by an exact or prefix token. Planned with the tags.
+    pub(crate) fn positions(
+        &self,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Arc<Vec<PositionList>>> {
+        let cell = self
+            .cells
+            .get()
+            .and_then(|cells| cells.get(&reader.segment_id()))
+            .ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument("tagged word segment was not planned".into())
+            })?;
+        Ok(Arc::clone(&cell.lock().unwrap().positions))
+    }
+
+    /// Once planned: some segment holds an exact or prefix list of the word.
+    pub(crate) fn has_positions(&self) -> bool {
+        self.cells.get().is_some_and(|cells| {
+            cells
+                .values()
+                .any(|cell| !cell.lock().unwrap().positions.is_empty())
+        })
     }
 
     /// Every segment's dictionary reads, before any posting is read: fixes
@@ -361,7 +494,7 @@ impl TagState {
             ));
         }
         let mut cells = HashMap::new();
-        let (mut bytes, mut list_maps) = (0u64, 0u64);
+        let (mut bytes, mut list_maps, mut matching) = (0u64, 0u64, 0u64);
         // Per path, the parser's whole-word typo clause on the exact field
         // (`build_term_query`): the same query, so the same cached walk.
         let walks: Vec<Option<TypoWalk>> = self
@@ -379,19 +512,22 @@ impl TagState {
             })
             .collect();
         for reader in searcher.segment_readers() {
-            let (plan, tag_bytes, map_bytes) = self.plan_segment(reader, &walks)?;
+            let (plan, positions, tag_bytes, map_bytes) = self.plan_segment(reader, &walks)?;
             bytes = bytes.saturating_add(tag_bytes).saturating_add(map_bytes);
             list_maps = list_maps.saturating_add(map_bytes);
+            matching = matching.saturating_add(plan.matching);
             cells.insert(
                 reader.segment_id(),
                 Mutex::new(SegmentCell {
                     plan: Some(plan),
                     tags: None,
+                    positions: Arc::new(positions),
                 }),
             );
         }
         let _ = self.cells.set(cells);
         self.counters.list_maps.store(list_maps, Ordering::Relaxed);
+        self.counters.matching.store(matching, Ordering::Relaxed);
         Ok(bytes)
     }
 
@@ -419,12 +555,13 @@ impl TagState {
         Ok(tags)
     }
 
-    /// One segment's plan, its tag bytes and its list-map bytes.
+    /// One segment's plan, its position lists, its tag bytes and its
+    /// list-map bytes.
     fn plan_segment(
         &self,
         reader: &SegmentReader,
         walks: &[Option<TypoWalk>],
-    ) -> tantivy::Result<(SegmentPlan, u64, u64)> {
+    ) -> tantivy::Result<(SegmentPlan, Vec<PositionList>, u64, u64)> {
         let spec = &self.spec;
         let config = self.config;
         let search = reader.inverted_index(spec.search_field)?;
@@ -436,6 +573,7 @@ impl TagState {
             lists: HashMap::new(),
             key_bytes: 0,
         };
+        let mut positions = Vec::new();
         for (i, (path, distance)) in spec.paths.iter().enumerate() {
             let eligible = i < 64 && (config.exact_eligible >> i) & 1 == 1;
             let inv = 255 - i as u32;
@@ -444,6 +582,18 @@ impl TagState {
                 let mut key = base.clone();
                 key.extend_from_slice(token.as_bytes());
                 key
+            };
+            // A prefix word's tokens are its n-gram list on the search field
+            // (n-grams keep their token's position); a whole word's are its
+            // list on the exact field. Both fields share one base tokenizer.
+            let mut position = |on_search: bool, info: Option<TermInfo>| {
+                if let Some(info) = info {
+                    positions.push(PositionList {
+                        path: i,
+                        on_search,
+                        info,
+                    });
+                }
             };
             // The label of a whole indexed token: the ranker's own distance.
             let whole = |token: &str| {
@@ -461,7 +611,7 @@ impl TagState {
             if spec.short {
                 // Two letters: the word is its own indexed prefix. One letter:
                 // the one-letter token plus every two-letter prefix under it.
-                reads.get(&search, true, key(word), starts, false)?;
+                position(true, reads.get(&search, true, key(word), starts, false)?);
                 if word_chars == 1 {
                     let from = key(word);
                     let mut to = from.clone();
@@ -477,12 +627,13 @@ impl TagState {
                                 starts,
                                 false,
                             );
+                            position(true, Some(stream.value().clone()));
                         }
                     }
                 }
                 reads.get(&exact, false, key(word), exact_word, true)?;
             } else if spec.prefix {
-                reads.get(&search, true, key(word), starts, false)?;
+                position(true, reads.get(&search, true, key(word), starts, false)?);
                 if *distance > 0 {
                     walk(reader, &walks[i], &base, &mut reads, &whole)?;
                     // The clause that drops the word's first letter.
@@ -521,7 +672,10 @@ impl TagState {
                     reads.get(&exact, false, key(word), exact_word, true)?;
                 }
             } else {
-                reads.get(&exact, false, key(word), whole(word), false)?;
+                position(
+                    false,
+                    reads.get(&exact, false, key(word), whole(word), false)?,
+                );
                 if *distance > 0 {
                     walk(reader, &walks[i], &base, &mut reads, &whole)?;
                 }
@@ -565,6 +719,7 @@ impl TagState {
                 dense,
                 matching,
             },
+            positions,
             tag_bytes,
             map_bytes,
         ))

@@ -206,20 +206,28 @@ impl Plan {
 
 impl IndexManager {
     /// The existing per-index write worker is the metadata lock and effect owner.
-    pub fn enqueue_ha_metadata(
+    pub async fn enqueue_ha_metadata(
         &self,
         tenant: &str,
         operation: &str,
         payload: serde_json::Value,
+        expected_generation: Option<uuid::Uuid>,
     ) -> Result<crate::types::TaskInfo> {
         if !is_metadata(operation) {
             return Err(invalid("unsupported metadata admission"));
         }
-        self.ha_log()
-            .ok_or_else(|| invalid("HA metadata is disabled"))?
-            .admit(tenant)?;
+        let log = self
+            .ha_log()
+            .ok_or_else(|| invalid("HA metadata is disabled"))?;
+        let generation = match expected_generation {
+            Some(generation) => {
+                log.validate_admission_generation(tenant, generation)?;
+                generation
+            }
+            None => log.admission_generation(tenant)?,
+        };
         let index = self.get_or_load(tenant)?;
-        self.admit_ha_metadata_action(
+        self.admit_ha_metadata_action_wait(
             tenant,
             &index,
             MetadataAction {
@@ -228,36 +236,80 @@ impl IndexManager {
                 replay: None,
                 client: None,
             },
+            Some(generation),
         )
+        .await
     }
 }
 
 impl IndexManager {
-    pub fn enqueue_ha_settings_metadata(
+    /// Admission owned by a background replacement job already acknowledged.
+    pub async fn enqueue_ha_accepted_metadata(
+        &self,
+        tenant: &str,
+        operation: &str,
+        payload: serde_json::Value,
+        generation: uuid::Uuid,
+    ) -> Result<crate::types::TaskInfo> {
+        let deadline = self
+            .ha_log()
+            .ok_or(FlapjackError::WriteAckTimeout)?
+            .write_deadline();
+        retry_accepted_admission(deadline, || {
+            self.enqueue_ha_metadata(tenant, operation, payload.clone(), Some(generation))
+        })
+        .await
+    }
+
+    pub async fn enqueue_ha_settings_metadata(
         &self,
         tenant: &str,
         payload: serde_json::Value,
         client_id: &str,
     ) -> Result<crate::types::TaskInfo> {
         let log = self.ha_log().ok_or(FlapjackError::WriteAckTimeout)?;
+        let deadline = log.write_deadline();
         let generation = log.admission_generation(tenant)?;
         let client = self.get_task(client_id)?;
         if client.ha_registration_generation != Some(generation) {
             return Err(FlapjackError::WriteAckTimeout);
         }
         let index = self.get_or_load(tenant)?;
-        self.admit_ha_metadata_action(
-            tenant,
-            &index,
-            MetadataAction {
-                operation: "settings".into(),
-                payload,
-                replay: None,
-                client: Some(ClientTask {
-                    id: client.id,
-                    number: client.numeric_id,
-                }),
-            },
-        )
+        let action = MetadataAction {
+            operation: "settings".into(),
+            payload,
+            replay: None,
+            client: Some(ClientTask {
+                id: client.id,
+                number: client.numeric_id,
+            }),
+        };
+        retry_accepted_admission(deadline, || {
+            self.admit_ha_metadata_action_wait(tenant, &index, action.clone(), Some(generation))
+        })
+        .await
     }
+}
+
+/// The accepted background owner retains one budget across pre-admission retries.
+async fn retry_accepted_admission<F, Fut>(
+    deadline: tokio::time::Instant,
+    mut admit: F,
+) -> Result<crate::types::TaskInfo>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::types::TaskInfo>>,
+{
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            match admit().await {
+                Err(FlapjackError::QueueFull) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| FlapjackError::WriteAckTimeout)?
 }

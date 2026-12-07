@@ -457,11 +457,15 @@ pub(crate) async fn clear_index_impl(
 ) -> Result<i64, FlapjackError> {
     if state.manager.ha_log().is_some() {
         crate::ha_log::admit_document_index(&state.manager, index_name)?;
-        let task = state.manager.enqueue_ha_metadata(
-            index_name,
-            "clear_index",
-            serde_json::json!({"index_name":index_name}),
-        )?;
+        let task = state
+            .manager
+            .enqueue_ha_metadata(
+                index_name,
+                "clear_index",
+                serde_json::json!({"index_name":index_name}),
+                None,
+            )
+            .await?;
         state.manager.wait_for_write_durable(&task.id).await?;
         return Ok(task.numeric_id);
     }

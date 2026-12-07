@@ -209,9 +209,16 @@ class MetadataCases:
         self.assertFalse((self.root/'data/docs').exists(),'removal completed without deleting the old generation')
         self.assertEqual(self.register(writer,self.registration_body())[0],202)
         self.wait_registered(writer)
-        for suffix in [f"/1/indexes/docs/task/{pending['taskID']}",f"/1/task/{pending['taskID']}"]:
-            code,raw,_=request(writer.base+suffix)
-            self.assertEqual(code,404,raw)
+        # The replacement registration is a follower: absence is not proof
+        # that its current writer never issued this number.
+        code, raw, _ = request(writer.base+f"/1/indexes/docs/task/{pending['taskID']}")
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw), {'status': 'notPublished', 'pendingTask': True})
+        self.assertEqual(request(writer.base+f"/1/task/{pending['taskID']}")[0], 404)
+        # An admitted writer can prove the failed, unnumbered task is absent.
+        self.assertEqual(self.promote(writer, 3)[0], 200)
+        for suffix in [f"/1/indexes/docs/task/{pending['taskID']}", f"/1/task/{pending['taskID']}"]:
+            self.assertEqual(request(writer.base+suffix)[0], 404)
 
     def test_ha_queued_settings_cannot_borrow_replacement_generation_at_handoff(self):
         gate=self.root/'settings-handoff'

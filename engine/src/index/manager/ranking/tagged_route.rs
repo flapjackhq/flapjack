@@ -1,23 +1,43 @@
 //! The single decision, once per executed query and before its parse: rank
-//! this execution's one word from tags, or take today's path.
+//! this execution's words from tags, or take today's path.
+use super::complex_text::MAX_TERMS;
 use super::fast::FastRankingComputer;
-use super::tagged_word::{TagConfig, TagState, WordSpec};
+use super::tagged_word::{TagConfig, TagState, TaggedWordQuery, WordSpec};
 use super::GlobalRankingPlan;
 use crate::error::{FlapjackError, Result};
 use crate::index::document::DocumentConverter;
+use crate::index::settings::IndexSettings;
 use crate::index::tag_budget::{TagBudget, TagFanOut};
 use crate::index::tag_terms;
+use crate::query::filter::FilterCompiler;
+use crate::types::{FieldValue, Filter, TagExecution};
 use std::sync::Arc;
-use tantivy::schema::{Field, Schema};
+use tantivy::query::{BooleanQuery, Occur, Query};
+use tantivy::schema::{Field, Schema, Term};
 use tantivy::Searcher;
 
-/// List-map bytes charged before planning, besides the tags. Measured on the
-/// typo walk of `route_allowance_covers_the_typo_walk_map`: see that test.
+/// List-map bytes charged per word while it plans. Measured on the typo walk
+/// of `route_allowance_covers_the_typo_walk_map`: see that test.
 pub(crate) const LIST_MAP_ALLOWANCE: u64 = 8 * 1024 * 1024;
 
-/// A routed execution's tag state and the plan it was built for.
+/// R34: several words keep today's path when the rarest word's list entries,
+/// or the filter's matches if fewer, times this are fewer than all words'
+/// entries. Today's path ranks each match of the rarest word (and of the
+/// filter) at most once; tags read every entry of every word. The factor is today's cost per match over the tags' cost per entry
+/// (10.8 ns, the one-word prototype at 605k): 37 us per match for a word
+/// matched only by typo (`reading lamx`), against 6.9 us for two words held
+/// exactly (both on engine 48b9, 3M). The typo row's factor is taken, so
+/// today's path is chosen only when it is cheaper even at its slower rate.
+pub(crate) const RARE_WORD_FACTOR: u64 = 3_400;
+
+/// R34 for a filter's matches when every word has an exact or prefix list:
+/// today's path at 8.9 us per match over the tags' 10.8 ns per entry.
+const FILTERED_FACTOR: u64 = 820;
+
+/// A routed execution's tag states (one per word) and the plan they were
+/// built for.
 #[cfg(test)]
-pub(crate) type Captured = (Arc<TagState>, Arc<GlobalRankingPlan>);
+pub(crate) type Captured = (Vec<Arc<TagState>>, Arc<GlobalRankingPlan>);
 
 #[cfg(test)]
 thread_local! {
@@ -31,11 +51,12 @@ thread_local! {
 /// Why an execution keeps today's path. One variant per numbered condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TodaysPath {
-    /// R3: the variant is not exactly one token, or the token holds CJK.
-    NotOnePlainWord,
-    /// R4: the ranker's terms are not exactly that token, or it has another form.
+    /// R3: the variant has no token, or a token holds CJK.
+    NotPlainWords,
+    /// R4: the ranker's terms are not exactly those tokens, or one has
+    /// another form.
     RankerTerms,
-    /// R5: plural forms exist for the word.
+    /// R5: plural forms exist for a word.
     PluralForms,
     /// R6: a stemmer is on.
     Stemmer,
@@ -67,24 +88,34 @@ pub(crate) enum TodaysPath {
     Distinct,
     /// R23: more than 64 searchable paths.
     ManyPaths,
-    /// R24: a 1-2 letter word whose expansion differs from its prefix flag.
+    /// R24: a 1-2 letter word alone whose expansion differs from its prefix
+    /// flag.
     ShortWordShape,
     /// R27: a segment of the searcher is unstamped.
     Unstamped,
     /// R29: the fast ranker cannot prepare.
     CannotPrepare,
-    /// R30: parser and ranker disagree on the prefix flag.
+    /// R30: parser and ranker disagree on a word's prefix flag.
     PrefixFlag,
-    /// R31: the search's own upper bound exceeds the whole budget.
+    /// R31: the search's own upper bound exceeds the whole budget, or a
+    /// quarter of it for several words.
     OverBudget,
+    /// R32: more words than the several-word ranker holds.
+    ManyWords,
+    /// R33: several words with `attributeCriteriaComputedByMinProximity`
+    /// (the attribute then needs every path's positions).
+    MinProximityAttribute,
+    /// R34: the rarest word, or the filter, is rare enough that today's path
+    /// is cheaper.
+    RareWord,
 }
 
 impl TodaysPath {
     /// Every reason, in declaration order (`reason as usize` indexes it).
-    pub(crate) const ALL: [TodaysPath; 23] = {
+    pub(crate) const ALL: [TodaysPath; 26] = {
         use TodaysPath::*;
         [
-            NotOnePlainWord,
+            NotPlainWords,
             RankerTerms,
             PluralForms,
             Stemmer,
@@ -107,6 +138,9 @@ impl TodaysPath {
             CannotPrepare,
             PrefixFlag,
             OverBudget,
+            ManyWords,
+            MinProximityAttribute,
+            RareWord,
         ]
     };
 }
@@ -128,8 +162,8 @@ pub(crate) struct RouteFacts {
     /// The parser's tokens for the variant, as `parse` splits them.
     pub tokens: Vec<String>,
     pub has_trailing_space: bool,
-    /// The parser's prefix flag for the one token.
-    pub prefix: bool,
+    /// The parser's prefix flag for each token.
+    pub prefixes: Vec<bool>,
     pub query_type: String,
     pub plural_forms: bool,
     pub stemmer: bool,
@@ -148,18 +182,35 @@ pub(crate) struct RouteFacts {
 /// today's path; the segment, budget and ranker checks follow.
 pub(crate) fn todays_path(facts: &RouteFacts, plan: &GlobalRankingPlan) -> Option<TodaysPath> {
     use TodaysPath::*;
-    let one = match facts.tokens.as_slice() {
-        [token] if !token.chars().any(crate::query::parser::is_cjk) => token,
-        _ => return Some(NotOnePlainWord),
-    };
-    let alternatives_are_the_word = plan
-        .term_alternatives
-        .first()
-        .is_none_or(|forms| forms.iter().all(|form| form == one));
-    if plan.query_terms.len() != 1 || &plan.query_terms[0] != one || !alternatives_are_the_word {
+    let tokens = facts.tokens.as_slice();
+    if tokens.is_empty()
+        || tokens
+            .iter()
+            .any(|token| token.chars().any(crate::query::parser::is_cjk))
+    {
+        return Some(NotPlainWords);
+    }
+    if tokens.len() > MAX_TERMS {
+        return Some(ManyWords);
+    }
+    let alternatives_are_the_words = tokens.iter().enumerate().all(|(i, token)| {
+        plan.term_alternatives
+            .get(i)
+            .is_none_or(|forms| forms.iter().all(|form| form == token))
+    });
+    if plan.query_terms != tokens || !alternatives_are_the_words {
         return Some(RankerTerms);
     }
-    let chars = one.chars().count();
+    let several = tokens.len() > 1;
+    let long_prefix = tokens.iter().zip(&facts.prefixes).any(|(token, prefix)| {
+        *prefix && token.chars().count() > crate::index::MAX_INDEXED_PREFIX_CHARS
+    });
+    // One word alone of 1-2 letters is parsed as a short query, whose
+    // expansion follows the trailing space, not the query type.
+    let short_shape = !several
+        && tokens[0].chars().count() <= 2
+        && ((!facts.has_trailing_space && facts.query_type == "prefixNone")
+            || (facts.has_trailing_space && facts.query_type == "prefixAll"));
     let checks = [
         (facts.plural_forms, PluralForms),
         (facts.stemmer, Stemmer),
@@ -173,10 +224,7 @@ pub(crate) fn todays_path(facts: &RouteFacts, plan: &GlobalRankingPlan) -> Optio
         (facts.requires_todays_ranking, Requested),
         (!facts.typo_tolerance, TypoOff),
         (facts.typo_disabled, TypoDisabled),
-        (
-            facts.prefix && chars > crate::index::MAX_INDEXED_PREFIX_CHARS,
-            LongPrefix,
-        ),
+        (long_prefix, LongPrefix),
         (facts.tokenization_changed, Tokenization),
         (facts.advanced_syntax, AdvancedSyntax),
         (
@@ -190,15 +238,13 @@ pub(crate) fn todays_path(facts: &RouteFacts, plan: &GlobalRankingPlan) -> Optio
         (facts.rules_shape_results, Rules),
         (facts.distinct, Distinct),
         (plan.searchable_paths.len() > 64, ManyPaths),
+        (short_shape, ShortWordShape),
+        (plan.prefix_eligible != facts.prefixes, PrefixFlag),
         (
-            chars <= 2
-                && ((!facts.has_trailing_space && facts.query_type == "prefixNone")
-                    || (facts.has_trailing_space && facts.query_type == "prefixAll")),
-            ShortWordShape,
-        ),
-        (
-            plan.prefix_eligible.first().copied() != Some(facts.prefix),
-            PrefixFlag,
+            several
+                && plan.attribute_criterion_enabled
+                && plan.attribute_criteria_computed_by_min_proximity,
+            MinProximityAttribute,
         ),
     ];
     checks
@@ -206,9 +252,54 @@ pub(crate) fn todays_path(facts: &RouteFacts, plan: &GlobalRankingPlan) -> Optio
         .find_map(|(holds, reason)| holds.then_some(reason))
 }
 
-/// The upper bound charged before the word's lists are read: a dense tag for
-/// every record of the searcher, plus the fixed list-map allowance. The stamp
-/// lookups and the ranker's preparation come before the charge.
+/// At most this many records pass `filter`, from the dictionary alone (no
+/// pass over the filter's lists): an equality is at most the summed document
+/// frequencies of the terms it compiles to, `And` the smallest of its known
+/// parts, `Or` the sum of its parts. `None` for anything else (ranges,
+/// negations): R34 then looks at the words alone.
+pub(crate) fn filter_bound(
+    filter: &Filter,
+    compiler: &FilterCompiler,
+    settings: Option<&IndexSettings>,
+    searcher: &Searcher,
+) -> Option<u64> {
+    match filter {
+        // A number compiles to a fast-field range, which names no term; the
+        // inverted index holds it as the i64 term indexing writes.
+        Filter::Equals {
+            field,
+            value: FieldValue::Integer(number),
+        } => {
+            let json = searcher.schema().get_field("_json_filter").ok()?;
+            let mut term = Term::from_field_json_path(json, field, false);
+            term.append_type_and_fast_value(*number);
+            searcher.doc_freq(&term).ok()
+        }
+        Filter::Equals { .. } => {
+            let query = compiler.compile(filter, settings).ok()?;
+            let mut terms = Vec::new();
+            query.query_terms(&mut |term, _| terms.push(term.clone()));
+            if terms.is_empty() {
+                return None;
+            }
+            terms.iter().try_fold(0u64, |sum, term| {
+                searcher.doc_freq(term).ok().map(|n| sum.saturating_add(n))
+            })
+        }
+        Filter::And(parts) => parts
+            .iter()
+            .filter_map(|part| filter_bound(part, compiler, settings, searcher))
+            .min(),
+        Filter::Or(parts) => parts
+            .iter()
+            .map(|part| filter_bound(part, compiler, settings, searcher))
+            .try_fold(0u64, |sum, part| part.map(|n| sum.saturating_add(n))),
+        _ => None,
+    }
+}
+
+/// One word's upper bound: a dense tag for every record of the searcher,
+/// plus the fixed list-map allowance.
 pub(crate) fn upper_bound(searcher: &Searcher) -> u64 {
     let records: u64 = searcher
         .segment_readers()
@@ -218,10 +309,55 @@ pub(crate) fn upper_bound(searcher: &Searcher) -> u64 {
     4 * records + LIST_MAP_ALLOWANCE
 }
 
-/// A routed execution: the tag state and the ranker prepared over it.
+/// A routed execution: one tag state per word, in query order, and the
+/// ranker prepared over them.
 pub(crate) struct Routed {
-    pub state: Arc<TagState>,
+    pub states: Vec<Arc<TagState>>,
     pub computer: FastRankingComputer,
+}
+
+impl Routed {
+    /// The query standing in for the parse: every word's tags, joined by
+    /// `Must` as the parser joins words.
+    pub(crate) fn query(&self) -> Box<dyn Query> {
+        if let [state] = self.states.as_slice() {
+            return Box::new(TaggedWordQuery {
+                state: Arc::clone(state),
+            });
+        }
+        #[cfg(test)]
+        self.states[0].note_boolean_wrapper();
+        Box::new(BooleanQuery::new(
+            self.states
+                .iter()
+                .map(|state| {
+                    let word = TaggedWordQuery {
+                        state: Arc::clone(state),
+                    };
+                    (Occur::Must, Box::new(word) as Box<dyn Query>)
+                })
+                .collect(),
+        ))
+    }
+
+    /// The execution's report: every word's counters summed.
+    pub(crate) fn report(&self) -> TagExecution {
+        self.states
+            .iter()
+            .map(|state| state.report())
+            .reduce(|a, b| TagExecution {
+                routed: true,
+                words: a.words + b.words,
+                builds: a.builds + b.builds,
+                reuses: a.reuses + b.reuses,
+                dense: a.dense + b.dense,
+                sparse: a.sparse + b.sparse,
+                bytes: a.bytes + b.bytes,
+                list_map_bytes: a.list_map_bytes + b.list_map_bytes,
+                position_reads: a.position_reads + b.position_reads,
+            })
+            .unwrap_or_default()
+    }
 }
 
 pub(crate) struct RouteContext<'a> {
@@ -232,6 +368,9 @@ pub(crate) struct RouteContext<'a> {
     pub exact_field: Field,
     pub budget: &'a Arc<TagBudget>,
     pub fan_out: Option<&'a Arc<TagFanOut>>,
+    /// At most this many records pass the request's filter, when known
+    /// (`filter_bound`); asked only by R34.
+    pub filter_bound: &'a dyn Fn() -> Option<u64>,
 }
 
 /// Decides the route and, when routed, charges, plans and prepares. Errors
@@ -239,10 +378,10 @@ pub(crate) struct RouteContext<'a> {
 pub(crate) fn route(
     facts: &RouteFacts,
     context: RouteContext<'_>,
-    spec: impl FnOnce() -> Option<WordSpec>,
+    specs: impl FnOnce() -> Option<Vec<WordSpec>>,
 ) -> Result<std::result::Result<Routed, TodaysPath>> {
     let budget = Arc::clone(context.budget);
-    let decided = decide(facts, context, spec);
+    let decided = decide(facts, context, specs);
     match &decided {
         Ok(Err(reason)) => budget.note_todays_path(*reason),
         Err(FlapjackError::SearchBudgetExhausted) => budget.note_exhausted(),
@@ -254,7 +393,7 @@ pub(crate) fn route(
 fn decide(
     facts: &RouteFacts,
     context: RouteContext<'_>,
-    spec: impl FnOnce() -> Option<WordSpec>,
+    specs: impl FnOnce() -> Option<Vec<WordSpec>>,
 ) -> Result<std::result::Result<Routed, TodaysPath>> {
     let RouteContext {
         plan,
@@ -264,6 +403,7 @@ fn decide(
         exact_field,
         budget,
         fan_out,
+        filter_bound,
     } = context;
     if let Some(reason) = todays_path(facts, plan) {
         return Ok(Err(reason));
@@ -273,44 +413,81 @@ fn decide(
             return Ok(Err(TodaysPath::Unstamped));
         }
     }
-    let bound = upper_bound(searcher);
-    if bound > budget.limit() {
+    let words = facts.tokens.len() as u64;
+    let bound = words.saturating_mul(upper_bound(searcher));
+    // W5: several words may hold at most a quarter of the budget, so one
+    // long query cannot block every other search.
+    let share = if words > 1 { 4 } else { 1 };
+    if bound > budget.limit() / share {
         return Ok(Err(TodaysPath::OverBudget));
     }
-    let Some(spec) = spec() else {
-        return Ok(Err(TodaysPath::NotOnePlainWord));
+    let Some(specs) = specs().filter(|specs| specs.len() as u64 == words) else {
+        return Ok(Err(TodaysPath::NotPlainWords));
     };
     let Ok(computer) =
         FastRankingComputer::prepare_tagged(Arc::clone(plan), searcher, converter, schema)?
     else {
         return Ok(Err(TodaysPath::CannotPrepare));
     };
-    let config = TagConfig {
-        exact_eligible: exact_eligible(plan),
-        alone: spec.prefix && plan.exact_on_single_word_query == "attribute",
-    };
+    let states: Vec<Arc<TagState>> = specs
+        .into_iter()
+        .map(|spec| {
+            let config = TagConfig {
+                exact_eligible: exact_eligible(plan),
+                alone: words == 1 && spec.prefix && plan.exact_on_single_word_query == "attribute",
+            };
+            Arc::new(TagState::new(spec, config))
+        })
+        .collect();
     // The fan-out wait comes first and holds no budget; the budget wait is
-    // bounded and holds the fan-out slot. Neither waits holding tag memory.
+    // bounded and holds the fan-out slot. Neither waits holding budget.
+    // While the words plan, only their list-map allowance is charged (W4a),
+    // tried without waiting. With no room the words plan anyway (dictionary
+    // reads, within that allowance): a search R34 sends to today's path
+    // neither waits nor answers 503; one that stays on the tags waits once
+    // below, for the planned size.
     let slot = fan_out.map(|group| group.enter(bound, budget.limit() / 2));
-    let Some(charge) = budget.charge(bound, budget.wait()) else {
-        return Err(FlapjackError::SearchBudgetExhausted);
-    };
-    let state = Arc::new(TagState::new(spec, config));
-    state.hold(charge, slot);
-    let planned = state.plan(searcher)?;
-    if !state.resize_charge(planned) {
-        return Err(FlapjackError::SearchBudgetExhausted);
+    let allowance = budget.charge(words * LIST_MAP_ALLOWANCE, std::time::Duration::ZERO);
+    let uncharged = allowance.is_none();
+    let holder = &states[0];
+    holder.hold(allowance, slot);
+    let mut planned = 0u64;
+    for state in &states {
+        planned = planned.saturating_add(state.plan(searcher)?);
+    }
+    let matching = || states.iter().map(|state| state.matching());
+    let (entries, rarest): (u64, u64) = (matching().sum(), matching().min().unwrap_or(0));
+    if words > 1 {
+        // A word matched only by typo costs today's path more per match.
+        let factor = if states.iter().all(|state| state.has_positions()) {
+            FILTERED_FACTOR
+        } else {
+            RARE_WORD_FACTOR
+        };
+        let filtered = filter_bound().is_some_and(|f| f.saturating_mul(factor) < entries);
+        if filtered || rarest.saturating_mul(RARE_WORD_FACTOR) < entries {
+            return Ok(Err(TodaysPath::RareWord));
+        }
+    }
+    // The tags: grown now if the budget has room, else waited for once,
+    // holding no budget while waiting.
+    if uncharged || !holder.resize_charge(planned) {
+        holder.replace_charge(None);
+        let Some(charge) = budget.charge(planned, budget.wait()) else {
+            return Err(FlapjackError::SearchBudgetExhausted);
+        };
+        holder.replace_charge(Some(charge));
     }
     budget.note_routed();
     #[cfg(test)]
     CAPTURE.with(|capture| {
-        if let Some(states) = capture.borrow_mut().as_mut() {
-            states.push((Arc::clone(&state), Arc::clone(plan)));
+        if let Some(captured) = capture.borrow_mut().as_mut() {
+            captured.push((states.clone(), Arc::clone(plan)));
         }
     });
     Ok(Ok(Routed {
-        computer: computer.with_tags(Arc::clone(&state)),
-        state,
+        computer: computer.with_tags(states.clone()),
+        states,
     }))
 }
 

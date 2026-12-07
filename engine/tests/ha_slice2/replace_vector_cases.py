@@ -106,6 +106,43 @@ class ReplaceVectorCases:
         self.assertEqual(provider.documents, [])
         self.assertEqual(provider.refused_documents, [], 'replay called the document embedder')
 
+    def task_sync_does_not_hold_hybrid_record_snapshot(self, pipeline):
+        import concurrent.futures
+        gate = self.root / 'task-sync'
+        writer, _, _ = self.vector_setup({
+            'FLAPJACK_HA_PIPELINE': str(pipeline),
+            'FLAPJACK_HA_TEST_TASK_SYNC_GATE': str(gate),
+            'TOKIO_WORKER_THREADS': '4'})
+        gate.with_suffix('.armed').write_text('arm')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(self.vector_batch, writer, [
+                {'objectID': 'new', 'title': 'new-title', '_vectors': {'default': [1., 0., 0.]}}])
+            try:
+                deadline = time.monotonic() + 20
+                while not gate.with_suffix('.reached').exists():
+                    if pending.done():
+                        self.fail('write did not reach task-sync checkpoint: '+str(pending.result()))
+                    self.assertLess(time.monotonic(), deadline, 'task sync checkpoint not reached')
+                    time.sleep(.005)
+                query = pool.submit(self.vector_query, writer)
+                try:
+                    result = query.result(timeout=2)
+                except concurrent.futures.TimeoutError:
+                    self.fail('hybrid search waited on the task-store sync')
+                expected = {'old'} if pipeline else {'old', 'new'}
+                self.assertEqual({hit['objectID'] for hit in result['hits']}, expected, result)
+                self.assertFalse(gate.with_suffix('.release').exists())
+            finally:
+                gate.with_suffix('.release').write_text('release')
+            self.assertEqual(pending.result(timeout=20)[0], 200)
+        self.assertEqual({hit['objectID'] for hit in self.vector_query(writer)['hits']}, {'old', 'new'})
+
+    def test_pipeline6_task_sync_does_not_hold_hybrid_record_snapshot(self):
+        self.task_sync_does_not_hold_hybrid_record_snapshot(1)
+
+    def test_pipeline6_one_stage_task_sync_does_not_hold_hybrid_record_snapshot(self):
+        self.task_sync_does_not_hold_hybrid_record_snapshot(0)
+
     def test_ha_replace_commit_preserves_supplied_vectors_writer(self):
         writer, provider, _ = self.vector_setup()
         provider.allow_documents = False
@@ -415,23 +452,33 @@ class ReplaceVectorCases:
         # the failure-first proofs for holds racing admitted reads.
         import concurrent.futures
         gate = self.root / 'cache-held'
+        late = self.root / 'cache-held-uncertain'
         writer, provider, _ = self.vector_setup({
             'FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE': str(gate),
-            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'never-wait'})
+            'FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE': 'never-wait',
+            'FLAPJACK_HA_TEST_METADATA_UNCERTAIN_GATE': str(late),
+            'TOKIO_WORKER_THREADS': '4'})
         provider.allow_documents = False
         gate.with_suffix('.armed').write_text('arm')
+        late.with_suffix('.armed').write_text('arm')
         gate.with_suffix('.after_reader_before_vectors.seen').mkdir()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             commit = pool.submit(self.replace_commit_call, writer, 'vectors', 1)
-            deadline = time.monotonic() + 20
-            while self.status(writer)['state'] != 'needs_rebuild':
-                self.assertLess(time.monotonic(), deadline, 'failed publication did not hold')
-                time.sleep(.01)
-            for kind, path, body in self.cache_read_calls():
-                with self.subTest(kind=kind):
-                    self.cache_read_unavailable(request(writer.base + path, 'POST', body))
-            # The direct native metadata I/O error remains 500; reads must be 503.
-            self.assertEqual(commit.result(timeout=20)[0], 500)
+            try:
+                self.cache_checkpoint(late.with_suffix('.reached'), 'uncertainty cleanup did not park')
+                deadline = time.monotonic() + 20
+                while self.status(writer)['state'] != 'needs_rebuild':
+                    self.assertLess(time.monotonic(), deadline, 'failed publication did not hold')
+                    time.sleep(.01)
+                for kind, path, body in self.cache_read_calls():
+                    with self.subTest(kind=kind):
+                        self.cache_read_unavailable(request(writer.base + path, 'POST', body))
+                # The publication already held this generation. Keep cleanup
+                # parked so the client waiter observes that retryable refusal,
+                # before a completed task without a certificate can return 500.
+                self.cache_read_unavailable(commit.result(timeout=20))
+            finally:
+                late.with_suffix('.release').write_text('continue')
         self.cache_failure_fresh_restore(writer)
 
     def test_ha_failed_vector_publication_releases_parked_reader_with_503(self):
@@ -467,9 +514,9 @@ class ReplaceVectorCases:
                 # The old cleanup is still parked. Only cleanup under the write
                 # guard can make this reader see the held-generation refusal.
                 response = query.result(timeout=10)
-                # Keep uncertainty cleanup parked until the acknowledgement
-                # deadline refuses the commit. Releasing it first races the
-                # timeout against the direct native error (which returns 500).
+                # Keep cleanup parked until the held-generation waiter refuses.
+                # Releasing it first races that 503 against a completed task
+                # without a row certificate (which can return 500).
                 self.assertEqual(commit.result(timeout=20)[0], 503)
             finally:
                 publication.with_suffix('.release').write_text('continue')

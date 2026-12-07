@@ -1,6 +1,6 @@
 //! Stub summary for query_execution.rs.
 use super::super::*;
-use crate::index::manager::{tagged_route, tagged_word};
+use crate::index::manager::tagged_route;
 use crate::index::FacetCacheKey;
 use crate::types::TagExecution;
 
@@ -233,7 +233,7 @@ fn route_execution(
         variants: variants.len(),
         tokens: parser.tokens,
         has_trailing_space: parser.has_trailing_space,
-        prefix: parser.prefix,
+        prefixes: parser.prefixes,
         query_type: parser.query_type,
         plural_forms: parser.plural_forms,
         stemmer: parser.stemmer,
@@ -250,6 +250,16 @@ fn route_execution(
         distinct: context.distinct.is_some_and(|count| count > 0),
     };
     let converter = context.index.converter();
+    let filter_bound = || {
+        let filter = context.effective_filter?;
+        let compiler = crate::query::filter::FilterCompiler::new(context.schema.clone());
+        tagged_route::filter_bound(
+            filter,
+            &compiler,
+            context.settings.as_deref(),
+            context.searcher,
+        )
+    };
     let routed = tagged_route::route(
         &facts,
         tagged_route::RouteContext {
@@ -260,10 +270,16 @@ fn route_execution(
             exact_field: context.json_exact_field,
             budget: &context.manager.tag_budget,
             fan_out: request.fan_out,
+            filter_bound: &filter_bound,
         },
         || {
-            let token = facts.tokens.first()?;
-            context.parser.tag_spec(token, facts.prefix)
+            let alone = facts.tokens.len() == 1;
+            facts
+                .tokens
+                .iter()
+                .zip(&facts.prefixes)
+                .map(|(token, prefix)| context.parser.tag_spec(token, *prefix, alone))
+                .collect()
         },
     )?;
     Ok(routed.ok().map(Arc::new))
@@ -279,9 +295,7 @@ fn execute_global_queries(
         // Routed, the tag query stands in for the parsed one: never both.
         let routed = route_execution(variants, context)?;
         let query: Box<dyn tantivy::query::Query> = match &routed {
-            Some(routed) => Box::new(tagged_word::TaggedWordQuery {
-                state: Arc::clone(&routed.state),
-            }),
+            Some(routed) => routed.query(),
             None => Box::new(tantivy::query::BooleanQuery::union(
                 variants
                     .iter()
@@ -327,13 +341,19 @@ fn execute_global_queries(
         if counted_before {
             ROUTED_FACET_CACHE_READS.with(|reads| reads.set(reads.get() + 1));
         }
-        executions.push(routed.map_or_else(TagExecution::todays_path, |r| r.state.report()));
+        let execution = routed.map_or_else(TagExecution::todays_path, |r| r.report());
+        if execution.routed {
+            context.manager.tag_budget.note_execution(&execution);
+        }
+        executions.push(execution);
         result
     };
     let (mut result, mut matching) = execute(&variants)?;
+    // Decided from a fixed 50 hits, not limit + offset, so every page of a
+    // query takes the same path and reports the same nbHits.
     if context.allow_split_alternatives
         && !context.query_text.trim().is_empty()
-        && result.documents.len() < context.effective_limit
+        && result.documents.len() < 50
     {
         let initial = variants.len();
         append_split_alternatives(

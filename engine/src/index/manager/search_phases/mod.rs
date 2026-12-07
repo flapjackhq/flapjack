@@ -607,6 +607,7 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         // The route is part of the cache key (`FacetCacheKey::tagged`).
         requires_todays_ranking: _,
         tag_fan_out: _,
+        arrived: _,
     } = opts;
 
     distinct.is_none()

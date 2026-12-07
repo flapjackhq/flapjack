@@ -255,7 +255,7 @@ async fn test_internal_helper_router_write_path_injects_app_id_extension() {
     let write_resp = client
         .post(format!("http://{}/1/indexes/repl_idx/batch", addr))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "doc1", "title": "Parity"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "doc1", "title": "Parity"}}]
         }))
         .send()
         .await
@@ -1759,7 +1759,7 @@ async fn test_two_node_copy_index_replicates() {
         .map(|i| {
             serde_json::json!({
                 "action": "addObject",
-                "body": {"_id": format!("src_{}", i), "title": format!("Copy Source {}", i)}
+                "body": {"objectID": format!("src_{}", i), "title": format!("Copy Source {}", i)}
             })
         })
         .collect();
@@ -1810,7 +1810,7 @@ async fn test_two_node_copy_index_scoped_replicates() {
         .map(|i| {
             serde_json::json!({
                 "action": "addObject",
-                "body": {"_id": format!("scoped_{}", i), "title": format!("Scoped Copy Source {}", i)}
+                "body": {"objectID": format!("scoped_{}", i), "title": format!("Scoped Copy Source {}", i)}
             })
         })
         .collect();
@@ -1894,7 +1894,7 @@ async fn test_two_node_copy_index_scoped_synonyms_replicates() {
         .map(|i| {
             serde_json::json!({
                 "action": "addObject",
-                "body": {"_id": format!("syn_scope_{}", i), "title": format!("Syn Scope {}", i)}
+                "body": {"objectID": format!("syn_scope_{}", i), "title": format!("Syn Scope {}", i)}
             })
         })
         .collect();
@@ -1982,7 +1982,7 @@ async fn test_two_node_copy_index_scoped_rules_replicates() {
         .map(|i| {
             serde_json::json!({
                 "action": "addObject",
-                "body": {"_id": format!("rule_scope_{}", i), "title": format!("Rule Scope {}", i)}
+                "body": {"objectID": format!("rule_scope_{}", i), "title": format!("Rule Scope {}", i)}
             })
         })
         .collect();
@@ -2089,7 +2089,7 @@ async fn test_two_node_move_index_replicates() {
         .map(|i| {
             serde_json::json!({
                 "action": "addObject",
-                "body": {"_id": format!("move_{}", i), "title": format!("Move Source {}", i)}
+                "body": {"objectID": format!("move_{}", i), "title": format!("Move Source {}", i)}
             })
         })
         .collect();
@@ -2174,7 +2174,7 @@ async fn test_internal_ops_moved_source_fallback_stops_at_move_boundary() {
     let seed_resp = client
         .post(format!("http://{}/1/indexes/src_idx/batch", addr))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "before_move", "title": "Before Move"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "before_move", "title": "Before Move"}}]
         }))
         .send()
         .await
@@ -2196,7 +2196,7 @@ async fn test_internal_ops_moved_source_fallback_stops_at_move_boundary() {
     let dst_write_resp = client
         .post(format!("http://{}/1/indexes/dst_idx/batch", addr))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "after_move", "title": "After Move"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "after_move", "title": "After Move"}}]
         }))
         .send()
         .await
@@ -2275,7 +2275,7 @@ async fn test_two_node_clear_index_replicates() {
         .map(|i| {
             serde_json::json!({
                 "action": "addObject",
-                "body": {"_id": format!("clear_{}", i), "title": format!("Clear Source {}", i)}
+                "body": {"objectID": format!("clear_{}", i), "title": format!("Clear Source {}", i)}
             })
         })
         .collect();
@@ -2322,7 +2322,7 @@ async fn test_two_node_write_replicates_to_peer() {
     let resp = client
         .post(format!("http://{}/1/indexes/repltest/batch", addr_a))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "doc1", "title": "Saffron Pancakes"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "doc1", "title": "Saffron Pancakes"}}]
         }))
         .send()
         .await
@@ -2362,7 +2362,7 @@ async fn test_two_node_delete_propagates_to_peer() {
     let resp = client
         .post(format!("http://{}/1/indexes/repltest/batch", addr_a))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "to-delete", "title": "Lavender Coffee"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "to-delete", "title": "Lavender Coffee"}}]
         }))
         .send()
         .await
@@ -2423,7 +2423,7 @@ async fn test_two_node_bidirectional_replication() {
     let resp = client
         .post(format!("http://{}/1/indexes/bidir/batch", addr_b))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "b1", "title": "Cardamom Croissant"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "b1", "title": "Cardamom Croissant"}}]
         }))
         .send()
         .await
@@ -2471,8 +2471,8 @@ async fn test_two_node_startup_catchup_via_get_ops() {
         .post(format!("http://{}/1/indexes/catchup/batch", addr_a))
         .json(&serde_json::json!({
             "requests": [
-                {"action": "addObject", "body": {"_id": "c1", "title": "Matcha Waffles"}},
-                {"action": "addObject", "body": {"_id": "c2", "title": "Turmeric Toast"}}
+                {"action": "addObject", "body": {"objectID": "c1", "title": "Matcha Waffles"}},
+                {"action": "addObject", "body": {"objectID": "c2", "title": "Turmeric Toast"}}
             ]
         }))
         .send()
@@ -3708,8 +3708,8 @@ async fn test_periodic_sync_pulls_missed_ops_from_peer() {
         .post(format!("http://{}/1/indexes/sync-test/batch", addr_a))
         .json(&serde_json::json!({
             "requests": [
-                {"action": "addObject", "body": {"_id": "s1", "title": "Espresso Martini"}},
-                {"action": "addObject", "body": {"_id": "s2", "title": "Cold Brew Float"}}
+                {"action": "addObject", "body": {"objectID": "s1", "title": "Espresso Martini"}},
+                {"action": "addObject", "body": {"objectID": "s2", "title": "Cold Brew Float"}}
             ]
         }))
         .send()
@@ -3799,7 +3799,7 @@ async fn test_periodic_sync_catches_up_multiple_tenants() {
     let resp1 = client
         .post(format!("http://{}/1/indexes/tenant-alpha/batch", addr_a))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "a1", "title": "Maple Syrup"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "a1", "title": "Maple Syrup"}}]
         }))
         .send()
         .await
@@ -3810,7 +3810,7 @@ async fn test_periodic_sync_catches_up_multiple_tenants() {
     let resp2 = client
         .post(format!("http://{}/1/indexes/tenant-beta/batch", addr_a))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "b1", "title": "Vanilla Extract"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "b1", "title": "Vanilla Extract"}}]
         }))
         .send()
         .await
@@ -3899,7 +3899,7 @@ async fn test_periodic_sync_discovers_peer_only_tenant() {
     let resp = client
         .post(format!("http://{}/1/indexes/peer-only/batch", addr_a))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "p1", "title": "Saffron Bun"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "p1", "title": "Saffron Bun"}}]
         }))
         .send()
         .await
@@ -3975,7 +3975,7 @@ async fn test_spawn_periodic_sync_fires_within_interval() {
     let resp = client
         .post(format!("http://{}/1/indexes/spawn-test/batch", addr_a))
         .json(&serde_json::json!({
-            "requests": [{"action": "addObject", "body": {"_id": "p1", "title": "Pistachio Latte"}}]
+            "requests": [{"action": "addObject", "body": {"objectID": "p1", "title": "Pistachio Latte"}}]
         }))
         .send()
         .await

@@ -692,6 +692,7 @@ fn build_internal_routes(
             admin_internal_routes.merge(
                 Router::new()
                     .route("/internal/ha/replace", post(handlers::ha_control::replace))
+                    .route("/internal/ha/settle/:index", post(crate::ha_log::settle))
                     .route(
                         "/internal/ha/replace/start",
                         post(handlers::ha_control::replace_start),

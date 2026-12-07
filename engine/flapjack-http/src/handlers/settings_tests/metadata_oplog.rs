@@ -67,17 +67,50 @@ enum MetadataOplogFault {
 #[cfg(feature = "fault-injection")]
 async fn issue_metadata_oplog_request(
     app: &Router,
+    state: &AppState,
     tenant_id: &str,
     route: MetadataOplogRoute,
 ) -> axum::http::Response<Body> {
     match route {
         MetadataOplogRoute::Settings => {
-            post_settings_for(
+            let response = post_json_unsettled(
                 app,
-                tenant_id,
+                &format!("/1/indexes/{tenant_id}/settings"),
                 r#"{"searchableAttributes":["metadata_title"]}"#,
             )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = crate::test_helpers::body_json(response).await;
+            let task_id = body["taskID"].as_i64().unwrap().to_string();
+            // Keep the scoped fault armed until the admitted worker fails.
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                state.manager.wait_for_write_durable(&task_id),
+            )
             .await
+            .expect("settings task must reach its injected failure")
+            .unwrap_err();
+            // The settings owner sanitizes internal errors before storing them.
+            assert_eq!(
+                error.to_string(),
+                "Tantivy error: IO error: Internal server error"
+            );
+            assert_eq!(
+                state.manager.get_task(&task_id).unwrap().status,
+                flapjack::types::TaskStatus::Failed("IO error: Internal server error".into())
+            );
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/1/task/{task_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            response
         }
         MetadataOplogRoute::Rule => {
             post_rules_batch(
@@ -164,13 +197,13 @@ async fn assert_metadata_oplog_fault_response(
             let _fault = state
                 .manager
                 .fail_next_taskless_oplog_row_sync_for_test(tenant_id);
-            issue_metadata_oplog_request(&app, tenant_id, route).await
+            issue_metadata_oplog_request(&app, &state, tenant_id, route).await
         }
         MetadataOplogFault::BeforeWatermark => {
             let _fault = state
                 .manager
                 .fail_next_committed_seq_publication_for_test(tenant_id);
-            issue_metadata_oplog_request(&app, tenant_id, route).await
+            issue_metadata_oplog_request(&app, &state, tenant_id, route).await
         }
     };
 

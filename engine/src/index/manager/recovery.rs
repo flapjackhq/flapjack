@@ -76,7 +76,9 @@ impl RecoveryOriginProofs {
             | WriteAction::Compact
             | WriteAction::RebuildFacets(_) => None,
             #[cfg(feature = "s3-snapshots")]
-            WriteAction::HaMetadata(_) => None,
+            WriteAction::HaMetadata(_)
+            | WriteAction::HaSettle
+            | WriteAction::DeleteByQuery { .. } => None,
         }
     }
 }
@@ -109,7 +111,9 @@ fn recovery_action_matches(
         }
         WriteAction::Compact | WriteAction::RebuildFacets(_) => false,
         #[cfg(feature = "s3-snapshots")]
-        WriteAction::HaMetadata(_) => false,
+        WriteAction::HaMetadata(_) | WriteAction::HaSettle | WriteAction::DeleteByQuery { .. } => {
+            false
+        }
     }
 }
 
@@ -149,16 +153,19 @@ impl IndexManager {
         let mut recovery_permit = oplog.acquire_recovery()?;
 
         #[cfg(feature = "s3-snapshots")]
-        let bounded = self.ha_log.get().is_some();
+        let bounded = self.ha_recovery_enabled(tenant_path);
         #[cfg(not(feature = "s3-snapshots"))]
         let bounded = false;
         let mut through = committed_seq;
         loop {
+            #[cfg(feature = "s3-snapshots")]
             let ops = if bounded {
-                oplog.read_recovery_bounded(through, 8 * 1024 * 1024)?
+                crate::index::ha_log::task_numbers::recovery_window(&oplog, through)?
             } else {
                 oplog.read_since(through)?
             };
+            #[cfg(not(feature = "s3-snapshots"))]
+            let ops = oplog.read_since(through)?;
             if ops.is_empty() {
                 break;
             }
@@ -198,9 +205,9 @@ impl IndexManager {
                 row_count: ops.len(),
             };
             if document_ops.is_empty() {
-                self.finish_config_only_recovery(tenant_id, tenant_path, seq_window)?;
+                self.finish_config_only_recovery(tenant_id, tenant_path, seq_window, &ops)?;
             } else {
-                self.recover_document_ops(
+                self.recover_document_ops_with_frames(
                     RecoveryDocumentContext {
                         tenant_id,
                         index,
@@ -209,6 +216,7 @@ impl IndexManager {
                         settings: settings.as_ref(),
                     },
                     &document_ops,
+                    &ops,
                 )?;
             }
             through = final_seq;
@@ -268,11 +276,21 @@ impl IndexManager {
         tenant_id: &str,
         tenant_path: &Path,
         seq_window: RecoverySeqWindow,
+        ops: &[OpLogEntry],
     ) -> Result<()> {
         if seq_window.final_seq <= seq_window.committed_seq {
             return Ok(());
         }
 
+        let _ = ops;
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_recovery_enabled(tenant_path) {
+            crate::index::ha_log::task_numbers::record_applied_tasks(
+                self.get_existing_oplog(tenant_id)?.as_deref(),
+                tenant_path,
+                ops,
+            )?;
+        }
         write_committed_seq(tenant_path, seq_window.final_seq)?;
         tracing::info!(
             "[RECOVERY {}] applied config-only ops, new committed_seq={}",
@@ -363,12 +381,61 @@ impl IndexManager {
         }
     }
 
-    /// Recover document operations through the durable Tantivy/version/watermark order.
+    /// HA applies every canonical row in sequence. Ordinary recovery retains
+    /// its durable Tantivy/version/watermark certification order.
     pub(super) fn recover_document_ops(
         &self,
         context: RecoveryDocumentContext<'_>,
         ops: &[OpLogEntry],
     ) -> Result<()> {
+        self.recover_document_ops_with_frames(context, ops, ops)
+    }
+
+    fn recover_document_ops_with_frames(
+        &self,
+        context: RecoveryDocumentContext<'_>,
+        ops: &[OpLogEntry],
+        all_ops: &[OpLogEntry],
+    ) -> Result<()> {
+        let _ = all_ops;
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_recovery_enabled(context.tenant_path) {
+            use crate::index::write_queue::ha_rows::{apply_rows, ApplyRowsContext};
+            let mut writer = context.index.writer()?;
+            return apply_rows(
+                ApplyRowsContext {
+                    manager: self,
+                    index: context.index,
+                    writer: &mut writer,
+                    tenant: context.tenant_id,
+                    path: context.tenant_path,
+                    settings: context.settings,
+                    ha_context: None,
+                },
+                ops,
+                || {
+                    let actual = read_checked_committed_seq(context.tenant_path)?.unwrap_or(0);
+                    if actual != context.seq_window.committed_seq
+                        || actual.checked_add(context.seq_window.row_count as u64)
+                            != Some(context.seq_window.final_seq)
+                        || context.seq_window.final_seq <= actual
+                    {
+                        return Err(FlapjackError::Io(
+                            "HA recovery watermark changed outside its permit".into(),
+                        ));
+                    }
+                    // The strict reader validated the whole sequence window,
+                    // including metadata. HA never selects effects by LWW proof.
+                    crate::index::ha_log::task_numbers::record_applied_tasks(
+                        self.get_existing_oplog(context.tenant_id)?.as_deref(),
+                        context.tenant_path,
+                        all_ops,
+                    )?;
+                    write_committed_seq(context.tenant_path, context.seq_window.final_seq)?;
+                    Ok(())
+                },
+            );
+        }
         let mut origin_proofs = RecoveryOriginProofs::load(context.tenant_id, context.tenant_path)?;
         let version_store = crate::index::version_store::VersionStore::open(context.tenant_path)?;
         let plans = self.prepare_recovery_document_plans(
@@ -384,47 +451,6 @@ impl IndexManager {
             .filter_map(|(entry, plan)| plan.apply_effect.then_some(entry.clone()))
             .collect::<Vec<_>>();
         let mut writer = context.index.writer()?;
-        #[cfg(feature = "s3-snapshots")]
-        if self.ha_recovery_enabled(context.tenant_path) {
-            use crate::index::write_queue::ha_rows::{apply_rows, ApplyRowsContext};
-            #[cfg(not(feature = "vector-search"))]
-            let selected_vector_ops = ops
-                .iter()
-                .zip(&plans)
-                .filter_map(|(entry, plan)| plan.apply_effect.then_some(entry.clone()))
-                .collect::<Vec<_>>();
-            return apply_rows(
-                ApplyRowsContext {
-                    manager: self,
-                    index: context.index,
-                    writer: &mut writer,
-                    tenant: context.tenant_id,
-                    path: context.tenant_path,
-                    settings: context.settings,
-                    ha_context: None,
-                },
-                &selected_vector_ops,
-                || {
-                    let actual = read_checked_committed_seq(context.tenant_path)?.unwrap_or(0);
-                    if actual != context.seq_window.committed_seq
-                        || actual.checked_add(context.seq_window.row_count as u64)
-                            != Some(context.seq_window.final_seq)
-                        || context.seq_window.final_seq <= actual
-                    {
-                        return Err(FlapjackError::Io(
-                            "HA recovery watermark changed outside its permit".into(),
-                        ));
-                    }
-                    // The caller validated the whole contiguous window, including
-                    // metadata rows, before selecting these document effects.
-                    version_store.apply_receipts(
-                        &plans.iter().map(|p| p.receipt.clone()).collect::<Vec<_>>(),
-                    )?;
-                    write_committed_seq(context.tenant_path, context.seq_window.final_seq)?;
-                    Ok(())
-                },
-            );
-        }
         let schema = context.index.inner().schema();
         let id_field = schema.get_field("_id").unwrap();
         {
@@ -1532,3 +1558,7 @@ mod ha_rows_tests;
 #[cfg(test)]
 #[path = "tag_writer_tests.rs"]
 pub(super) mod tag_writer_tests;
+
+#[cfg(all(test, feature = "s3-snapshots"))]
+#[path = "recovery_sequence_tests.rs"]
+mod sequence_tests;
