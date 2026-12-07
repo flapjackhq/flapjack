@@ -1074,7 +1074,7 @@ async fn hybrid_vector_hits_respect_secured_api_key_filters() {
     request
         .extensions_mut()
         .insert(crate::auth::SecuredKeyRestrictions {
-            filters: Some("tenant:a".to_string()),
+            filter: Some(crate::filter_parser::parse_filter("tenant:a").unwrap()),
             ..Default::default()
         });
 

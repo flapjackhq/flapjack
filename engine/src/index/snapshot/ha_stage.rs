@@ -28,6 +28,18 @@ impl HaSnapshotStage {
         self.tree.path()
     }
 
+    /// Capture immutable certificates bounded by the frozen native prefix.
+    /// Run after the writer/apply guards have been released.
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn capture_tasks(&mut self, source: &Path, contents: u64) -> Result<()> {
+        write_staged(
+            self.tree.path(),
+            super::ha_tasks::FILE,
+            &super::ha_tasks::capture(source, contents)?,
+            &mut self.stats,
+        )
+    }
+
     pub fn archive(self) -> Result<tempfile::NamedTempFile> {
         let volume = self
             .tree
@@ -406,6 +418,98 @@ mod tests {
     use std::fs;
 
     #[test]
+    #[cfg(feature = "s3-snapshots")]
+    fn committed_stage_restores_only_task_certificates_inside_contents() {
+        use crate::index::version_store::{ClientTaskRead, ClientTaskRow, VersionStore};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index");
+        let index = crate::index::Index::create_in_dir(&path).unwrap();
+        index
+            .add_documents_simple(&[serde_json::json!({"objectID":"kept"})])
+            .unwrap();
+        fs::write(path.join("committed_seq"), b"2").unwrap();
+        VersionStore::record_client_tasks(
+            &path,
+            &[
+                ClientTaskRow {
+                    number: 701,
+                    last_seq: 1,
+                },
+                ClientTaskRow {
+                    number: 702,
+                    last_seq: 2,
+                },
+                ClientTaskRow {
+                    number: 703,
+                    last_seq: 3,
+                },
+                ClientTaskRow {
+                    number: 704,
+                    last_seq: 0,
+                },
+            ],
+        )
+        .unwrap();
+        let note = crate::index::ha_log::SnapshotNote {
+            format: 1,
+            tenant_id: "index".into(),
+            index_identity: "fixture".into(),
+            cursor: Default::default(),
+            floor: 0,
+            snapshot_key: String::new(),
+            snapshot_sha256: String::new(),
+            promotion_number: 0,
+            writer_id: String::new(),
+        };
+        let mut stage = stage_ha_commit(
+            &index,
+            &note,
+            2,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            !stage.path().join(super::super::ha_tasks::FILE).exists(),
+            "certificate export must not run inside the native capture hold"
+        );
+        VersionStore::record_client_tasks(
+            &path,
+            &[ClientTaskRow {
+                number: 705,
+                last_seq: 4,
+            }],
+        )
+        .unwrap();
+        stage.capture_tasks(&path, 2).unwrap();
+        assert!(
+            !stage.path().join("version_store").exists(),
+            "never copy the object-version database"
+        );
+        let archive = stage.archive().unwrap();
+        let restored = root.path().join("restored");
+        import_ha_from_file(archive.path(), &restored).unwrap();
+        assert_eq!(
+            VersionStore::read_client_task(&restored, 701),
+            ClientTaskRead::Published(1)
+        );
+        assert_eq!(
+            VersionStore::read_client_task(&restored, 702),
+            ClientTaskRead::Published(2)
+        );
+        for number in [703, 704, 705] {
+            assert_eq!(
+                VersionStore::read_client_task(&restored, number),
+                ClientTaskRead::Unknown,
+                "a snapshot cannot certify an unapplied, zero-position or unknown task"
+            );
+        }
+        assert_eq!(
+            VersionStore::read_client_task(&path, 703),
+            ClientTaskRead::Published(3)
+        );
+    }
+
+    #[test]
     fn committed_stage_keeps_hex_named_replacement_directories() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
@@ -581,7 +685,6 @@ mod tests {
         }
         for name in [
             "oplog/segment_0001.jsonl",
-            "version_store/versions.sqlite3",
             "write_admission/owner",
             "write_backpressure_pause.json",
             ".tmp-partial",
@@ -589,6 +692,7 @@ mod tests {
         ] {
             fs::write(path.join(name), b"must not be captured").unwrap();
         }
+        crate::index::version_store::VersionStore::open(&path).unwrap();
         for name in [
             "settings.json",
             "rules.json",
@@ -614,13 +718,15 @@ mod tests {
             promotion_number: 0,
             writer_id: String::new(),
         };
-        let stage = stage_ha_commit(
+        let mut stage = stage_ha_commit(
             &index,
             &note,
             1,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         )
         .unwrap();
+        // Complete the same post-hold certificate export as the runtime owner.
+        stage.capture_tasks(&path, 1).unwrap();
         let committed = tantivy::Index::open_in_dir(stage.path()).unwrap();
         let mut expected = BTreeSet::from_iter(
             [
@@ -630,6 +736,7 @@ mod tests {
                 ".tantivy-writer.lock",
                 "committed_seq",
                 "ha-snapshot.json",
+                "ha-client-tasks.json",
                 "settings.json",
                 "rules.json",
                 "synonyms.json",

@@ -5,6 +5,8 @@
 //! make waits for it, up to its request's bound (`lookup`), then takes the
 //! exact ranker; the reason names whether a build was running or none will
 //! come.
+//! Prefix catalogs use one separate worker in this same pool owner; they
+//! never consume array slots or make an array lookup give up its wait.
 use super::{
     configured_static_fields, poisoned, CacheState, RankingColumns, RankingColumnsCache,
     UnbuiltRanks,
@@ -46,8 +48,16 @@ pub(crate) struct BuildPool {
 struct PoolState {
     running: usize,
     waiting: VecDeque<UnbuiltRanks>,
+    catalog_running: bool,
+    catalogs: VecDeque<CatalogBuild>,
     #[cfg(test)]
     log: PoolLog,
+}
+
+struct CatalogBuild {
+    cache: Weak<RankingColumnsCache>,
+    reader: IndexReader,
+    dir: PathBuf,
 }
 
 /// What a pool did, for tests.
@@ -80,6 +90,44 @@ impl BuildPool {
         self.state
             .lock()
             .is_ok_and(|state| !state.waiting.is_empty())
+    }
+
+    fn queue_catalog(self: &Arc<Self>, ranks: &UnbuiltRanks) {
+        let job = CatalogBuild {
+            cache: Arc::downgrade(&ranks.cache),
+            reader: ranks.reader.clone(),
+            dir: ranks.dir.clone(),
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.catalog_running {
+            // At most one waiting reader per index, superseded by its latest
+            // commit. Closed indexes are weak and skipped when their turn comes.
+            if let Some(queued) = state
+                .catalogs
+                .iter_mut()
+                .find(|queued| queued.cache.ptr_eq(&job.cache))
+            {
+                *queued = job;
+            } else {
+                state.catalogs.push_back(job);
+            }
+            return;
+        }
+        state.catalog_running = true;
+        drop(state);
+        let pool = Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("prefix-catalog".into())
+            .spawn(move || catalog_work(&pool, job))
+        {
+            if let Ok(mut state) = self.state.lock() {
+                state.catalog_running = false;
+                state.catalogs.clear();
+            }
+            tracing::warn!(%error, "prefix catalog worker unavailable; keeping dictionary scans");
+        }
     }
 }
 
@@ -291,6 +339,11 @@ impl Drop for Running {
 }
 
 impl UnbuiltRanks {
+    pub(super) fn spawn_catalog(&self) {
+        if self.cache.prefixes_pending(&self.reader) {
+            self.cache.pool.get().queue_catalog(self);
+        }
+    }
     /// Builds in the background; requests take the exact ranker until it
     /// ends. While this index's build is queued or running, this queues a
     /// rerun on it instead of starting another.
@@ -352,7 +405,7 @@ impl UnbuiltRanks {
     /// Runs passes while this index has a rerun queued. Returns the job,
     /// now holding its rerun, when other indexes' jobs wait for a slot: it
     /// goes to the back of the queue so one busy index cannot keep a slot.
-    fn run_background(mut self, pool: &BuildPool) -> Option<Self> {
+    fn run_background(mut self, pool: &Arc<BuildPool>) -> Option<Self> {
         let mut guard = Running(Some(Arc::downgrade(&self.cache)));
         let mut ran = false;
         loop {
@@ -394,7 +447,8 @@ impl UnbuiltRanks {
                 let name = self.dir.file_name().unwrap_or_default();
                 slots.log.passes.push(name.to_string_lossy().into_owned());
             }
-            self.run(None);
+            self.run_arrays(None);
+            self.spawn_catalog();
             ran = true;
         }
     }
@@ -406,7 +460,7 @@ mod wake_tests;
 
 /// A build slot's thread: runs jobs until none wait. A job that panics ends
 /// only its own index's build (its `Running` guard), never the slot.
-fn work(pool: &BuildPool, mut job: UnbuiltRanks) {
+fn work(pool: &Arc<BuildPool>, mut job: UnbuiltRanks) {
     loop {
         let unwound = std::panic::AssertUnwindSafe(|| job.run_background(pool));
         let requeued = std::panic::catch_unwind(unwound).ok().flatten();
@@ -425,6 +479,34 @@ fn work(pool: &BuildPool, mut job: UnbuiltRanks) {
         match next {
             Some(next) => job = next,
             None => return,
+        }
+    }
+}
+
+/// Catalog work has its own single slot, outside the rank-array count.
+fn catalog_work(pool: &BuildPool, mut job: CatalogBuild) {
+    loop {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let index = job.dir.file_name().unwrap_or_default().to_string_lossy();
+            RankingColumnsCache::build_prefixes(
+                &job.cache,
+                &job.reader,
+                &index,
+                crate::MemoryObserver::global(),
+            );
+        }));
+        if result.is_err() {
+            tracing::warn!(index = %job.dir.display(), "prefix catalog build panicked; keeping dictionary scans");
+        }
+        let Ok(mut state) = pool.state.lock() else {
+            return;
+        };
+        match state.catalogs.pop_front() {
+            Some(next) => job = next,
+            None => {
+                state.catalog_running = false;
+                return;
+            }
         }
     }
 }

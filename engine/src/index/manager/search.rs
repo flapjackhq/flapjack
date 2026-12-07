@@ -13,6 +13,46 @@ fn understate_for_test(tenant_id: &str, mut result: SearchResult) -> SearchResul
 }
 
 impl super::IndexManager {
+    /// Load the records among `object_ids` that `filter` admits, compiled with
+    /// the keyword search's compiler and settings, so a vector neighbour or a
+    /// record read by ID under a key filter obeys exactly the filters a keyword
+    /// hit obeys. One query for the whole set, no rules and no ranking; deleted
+    /// records are simply absent.
+    pub fn get_documents_matching_filter(
+        &self,
+        tenant_id: &str,
+        object_ids: &[&str],
+        filter: &Filter,
+    ) -> Result<HashMap<String, Document>> {
+        use tantivy::query::{BooleanQuery, Occur, Query, TermSetQuery};
+        let resolved = self.resolve_search_settings(tenant_id, None)?;
+        let schema = resolved.searcher.schema().clone();
+        let id_field = schema
+            .get_field("_id")
+            .map_err(|_| FlapjackError::FieldNotFound("_id".to_string()))?;
+        let filter_query = crate::query::FilterCompiler::new(schema.clone())
+            .compile(filter, resolved.settings.as_deref())?;
+        let ids = object_ids
+            .iter()
+            .map(|id| tantivy::Term::from_field_text(id_field, id));
+        let ids_query: Box<dyn Query> = Box::new(TermSetQuery::new(ids));
+        let query = BooleanQuery::new(vec![(Occur::Must, ids_query), (Occur::Must, filter_query)]);
+        let addresses = resolved
+            .searcher
+            .search(&query, &tantivy::collector::DocSetCollector)?;
+        let mut documents = HashMap::with_capacity(addresses.len());
+        for address in addresses {
+            let stored = resolved.searcher.doc(address)?;
+            let document =
+                resolved
+                    .index
+                    .converter()
+                    .from_tantivy(stored, &schema, String::new())?;
+            documents.insert(document.id.clone(), document);
+        }
+        Ok(documents)
+    }
+
     /// Caps the bytes a `distinct: 1` request grouping on `attribute` may
     /// hold, until the guard drops, so a test can pass the cap without
     /// millions of keys. Requests on other attributes are unaffected.

@@ -16,7 +16,7 @@ pub(super) async fn batch(
     for (position, operation) in operations {
         let body = batch::operation_body(&operation.action, operation.body)?;
         let (id, action) = match operation.action.as_str() {
-            "deleteObject" | "delete" => {
+            "deleteObject" => {
                 let id = batch::required_object_id(&body, &operation.action)?;
                 deleted += 1;
                 (id.clone(), WriteAction::Delete(id))

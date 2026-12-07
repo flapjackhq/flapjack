@@ -116,6 +116,12 @@ class RestoreIntegrityCases:
                     body = json.dumps(state).encode()
                 if name == 'ha-snapshot.json':
                     body = json.dumps(note).encode()
+                elif name == 'ha-client-tasks.json' and invalid == 'unconfirmed':
+                    # Keep the task metadata consistent so the deliberate
+                    # forged watermark reaches the confirmed-tail check.
+                    certificates = json.loads(body)
+                    certificates['contents'] = contents + 1
+                    body = json.dumps(certificates).encode()
                 elif name == 'committed_seq' and invalid:
                     value = note['cursor']['source_seq'] - 1 if invalid == 'below' else contents + 1
                     body = str(value).encode()

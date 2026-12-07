@@ -17,6 +17,14 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
 
     register_system_runtime_gauges(&registry, state);
     register_replication_gauges(&registry, state);
+    if let Some(log) = state.manager.ha_log() {
+        register_gauge(
+            &registry,
+            "flapjack_ha_held_indexes",
+            "Number of locally held HA indexes",
+            log.held_index_count() as f64,
+        );
+    }
     register_live_index_state_gauges(&registry, state);
     register_analytics_gauges(&registry);
 
@@ -104,6 +112,41 @@ fn register_tagged_word_gauges(registry: &Registry, state: &AppState) {
         "flapjack_tagged_position_reads",
         "Record positions read for proximity by tag searches since start",
         budget.position_reads() as f64,
+    );
+    // Count, then rank: searches answered by ranking every counted match,
+    // and searches that counted and then fell back (a count paid for).
+    let stop = GaugeVec::new(
+        Opts::new(
+            "flapjack_search_stop",
+            "Routed search executions since start, by how ranking stopped",
+        ),
+        &["reason"],
+    )
+    .unwrap();
+    registry.register(Box::new(stop.clone())).unwrap();
+    stop.with_label_values(&["all"])
+        .set(budget.ranked_all_searches() as f64);
+    let [top, proved, stopped, walked, rounds] = budget.walk_stops();
+    for (reason, value) in [("top", top), ("proved", proved), ("budget", stopped)] {
+        stop.with_label_values(&[reason]).set(value as f64);
+    }
+    register_gauge(
+        registry,
+        "flapjack_search_walked_records",
+        "Static-order records walked by searches whose matches did not fit the work since start",
+        walked as f64,
+    );
+    register_gauge(
+        registry,
+        "flapjack_search_walk_rounds",
+        "Walk rounds of searches whose matches did not fit the work since start",
+        rounds as f64,
+    );
+    register_gauge(
+        registry,
+        "flapjack_search_count_fallbacks",
+        "Routed search executions that counted their matches, then ranked from tags since start",
+        budget.count_fallbacks() as f64,
     );
     let todays_path = GaugeVec::new(
         Opts::new(
@@ -654,6 +697,11 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
 
+        assert!(
+            !text.contains("flapjack_ha_held_indexes"),
+            "HA-off metric output must stay unchanged"
+        );
+
         // Check key gauges are present
         assert!(
             text.contains("flapjack_active_writers"),
@@ -815,6 +863,22 @@ mod tests {
         };
         assert_eq!(reason("Requested"), 2.0);
         assert_eq!(reason("Unstamped"), 0.0);
+        // `reading lamp` (one match) counted, then ranked its match.
+        let stop = "flapjack_search_stop{reason=\"all\"}";
+        let stopped: f64 = text
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(stop))
+            .unwrap_or_else(|| panic!("{stop} missing in:\n{text}"))
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(stopped, 1.0);
+        assert_eq!(
+            extract_unlabeled_metric_value(&text, "flapjack_search_count_fallbacks"),
+            0.0
+        );
         assert_eq!(
             extract_unlabeled_metric_value(&text, "flapjack_tagged_search_budget_503s"),
             0.0

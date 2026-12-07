@@ -26,10 +26,12 @@ mod ha_publication;
 pub(crate) mod ha_replace;
 #[cfg(feature = "s3-snapshots")]
 pub(crate) mod ha_rows;
+pub(crate) mod patches;
 pub mod timing;
 #[cfg(all(test, feature = "vector-search", feature = "s3-snapshots"))]
 mod vector_compensation_tests;
 use facet_rebuild::rebuild_facets;
+pub(crate) use patches::read_record;
 pub(crate) mod segment_observation;
 #[cfg(feature = "vector-search")]
 mod vector_undo;
@@ -919,6 +921,11 @@ pub enum WriteAction {
         origin: ReplicatedWriteOrigin,
     },
     Compact,
+    /// Patches of one record, merged on the write thread onto the newest
+    /// state of that record (`patches`). Always admitted with no admission
+    /// record, so a merge is never replayed; the log receives the merged
+    /// record as an ordinary upsert.
+    PartialUpdate(crate::index::partial_update::RecordPatches),
 }
 
 #[derive(Debug, Clone)]
@@ -1078,6 +1085,9 @@ struct PreparedWriteOperation {
     oplog_receipts: Vec<crate::index::oplog::OpLogReceipt>,
     explicit_delete_term_count: usize,
     document_write_delete_term_count: usize,
+    /// Actions that write no row: a patch of an absent record with creation
+    /// off, and an upsert a later patch of the same operation replaced.
+    unwritten_actions: usize,
     #[cfg(feature = "vector-search")]
     doc_vectors: Vec<Option<std::collections::HashMap<String, Vec<f32>>>>,
     #[cfg(feature = "vector-search")]
@@ -1105,6 +1115,7 @@ impl PreparedWriteOperation {
             oplog_receipts: Vec::new(),
             explicit_delete_term_count: 0,
             document_write_delete_term_count: 0,
+            unwritten_actions: 0,
             #[cfg(feature = "vector-search")]
             doc_vectors: Vec::new(),
             #[cfg(feature = "vector-search")]
@@ -2075,7 +2086,7 @@ async fn handle_received_write_op(
     let action_count = op.actions.len();
     #[cfg(feature = "s3-snapshots")]
     match op.actions.first() {
-        Some(WriteAction::HaMetadata(action)) => {
+        Some(WriteAction::HaMetadata(action)) if !action.replayed_task_complete() => {
             ha_metadata::apply(ctx, writer, pending, &op, action, cancellation).await?;
             return Ok(true);
         }
@@ -2426,6 +2437,48 @@ async fn commit_batch_inner(
         std::thread::sleep(delay);
     }
 
+    #[cfg(feature = "s3-snapshots")]
+    if let Some(context) = ctx
+        .oplog
+        .as_ref()
+        .and_then(|log| log.ha_index_context())
+        .filter(|_| {
+            !prepared_batch.operations.is_empty()
+                && prepared_batch.operations.iter().all(|op| {
+                    op.rejected.is_empty()
+                        && !op.oplog_ops.is_empty()
+                        && op
+                            .oplog_ops
+                            .iter()
+                            .all(|row| row.op_type == "task_complete")
+                })
+        })
+    {
+        // The exact rows still need their durable task transaction and log
+        // watermark. No native state changed, so no commit, reload or cache work.
+        if let Err(error) = publish_committed_batch(
+            &finalization_context,
+            finalization_permit.as_ref(),
+            &prepared_batch.operations,
+            0,
+            &batch_task_ids,
+            true,
+        ) {
+            let manager = ctx
+                .manager
+                .upgrade()
+                .ok_or(crate::FlapjackError::WriteAckTimeout)?;
+            return ha_publication::publish(&manager, &ctx.tenant_id, Some(&context), || {
+                Err(error)
+            });
+        }
+        if let Some(permit) = &mut finalization_permit {
+            permit.mark_safe();
+        }
+        observe_write_queue_phase(PHASE_COMMIT_BATCH, phase_start);
+        return Ok(());
+    }
+
     #[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
     if ctx
         .oplog
@@ -2497,11 +2550,12 @@ async fn stage_batch_for_commit(
     let mut added_count = 0;
     let mut deleted_count = 0;
     let mut rejected_count = 0;
+    let mut bases = patches::PatchBases::for_ops(context.index, ops)?;
 
     for op in ops.drain(..) {
         // Stage every queued operation into one writer so a queue flush pays
         // Tantivy's fixed commit cost only once.
-        let prepared = stage_write_op_for_commit(context, settings, writer, op).await?;
+        let prepared = stage_write_op_for_commit(context, settings, writer, op, &mut bases).await?;
         added_count += prepared.valid_docs.len();
         deleted_count += prepared.deleted_ids.len();
         rejected_count += prepared.rejected.len();
@@ -2524,12 +2578,18 @@ fn publish_committed_batch(
     batch_task_ids: &[String],
     search_already_published: bool,
 ) -> crate::error::Result<()> {
+    // HA has already published coherent records before the history sync.
+    // Its caller holds the captured generation on any later error, retaining
+    // this task as uncertain until recovery can certify the durable rows.
+    // Ordinary publication still reports its existing terminal failures.
     #[cfg(any(test, feature = "fault-injection"))]
     if let Err(error) = finalization::inject_finalization_fault(
         context.tenant_id,
         finalization::FinalizationFaultPoint::AfterTantivyCommitBeforeVersionReceipts,
     ) {
-        finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
+        if !search_already_published {
+            finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
+        }
         return Err(error);
     }
     let publication_started = Instant::now();
@@ -2541,7 +2601,7 @@ fn publish_committed_batch(
         search_already_published,
     ) {
         timing::record_publication(publication_started);
-        if !finalization::ha_vector_save_failure(&error) {
+        if !search_already_published && !finalization::ha_vector_save_failure(&error) {
             finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
         }
         return Err(error);
@@ -2552,16 +2612,20 @@ fn publish_committed_batch(
             .map(|prepared| prepared.task_id.as_str()),
     ) {
         timing::record_publication(publication_started);
-        finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
+        if !search_already_published {
+            finalization::mark_tasks_failed(context.tasks, batch_task_ids, &error);
+        }
         return Err(error);
     }
     finalization::forget_finalized_tasks(context.base_path, context.tenant_id, prepared_ops);
     timing::record_publication(publication_started);
+    // Every row of this batch is appended: a task with none is read after it.
+    let log_tail = context.oplog.map(|oplog| oplog.current_seq());
     let logs: Vec<_> = prepared_ops
         .iter()
         .filter_map(|prepared| {
             record_delete_term_observation(context.tasks, prepared);
-            finalization::mark_task_succeeded(context.tasks, prepared)
+            finalization::mark_task_succeeded(context.tasks, prepared, log_tail)
         })
         .collect();
     drop(logs);
@@ -2639,6 +2703,7 @@ async fn stage_write_op_for_commit(
     settings: Option<&crate::index::settings::IndexSettings>,
     writer: &mut crate::index::ManagedIndexWriter,
     op: WriteOp,
+    bases: &mut patches::PatchBases,
 ) -> crate::error::Result<PreparedWriteOperation> {
     let numeric_id = mark_task_processing(context.tasks, &op.task_id);
     let id_field = context.index.inner().schema().get_field("_id").unwrap();
@@ -2654,7 +2719,7 @@ async fn stage_write_op_for_commit(
             #[cfg(feature = "vector-search")]
             embedder_configs: context.embedder_configs,
         };
-        prepare_write_actions(&mut preparation_context, &mut prepared, op.actions)?;
+        prepare_write_actions(&mut preparation_context, &mut prepared, op.actions, bases)?;
     }
     #[cfg(feature = "s3-snapshots")]
     refuse_rejected_source_rows(context, &prepared, &source_rows)?;
@@ -2679,16 +2744,11 @@ async fn stage_write_op_for_commit(
             .numeric_id
             .parse::<i64>()
             .map_err(|_| crate::FlapjackError::WriteAckTimeout)?;
-        let total = prepared.oplog_ops.len();
-        for (ordinal, operation) in prepared.oplog_ops.iter_mut().enumerate() {
-            crate::index::ha_log::task_numbers::TaskFrame {
-                number,
-                ordinal,
-                total,
-                eligible: prepared.rejected.is_empty(),
-            }
-            .insert(&mut operation.payload)?;
-        }
+        crate::index::ha_log::task_numbers::frame_client_operations(
+            &mut prepared.oplog_ops,
+            number,
+            prepared.rejected.is_empty(),
+        )?;
     }
     let _valid_docs_json = finalization::write_valid_documents(writer, &prepared.valid_docs)?;
     prepared.oplog_receipts = finalization::append_batch_to_oplog(
@@ -2784,8 +2844,14 @@ fn prepare_write_actions(
     preparation_context: &mut WritePreparationContext<'_>,
     prepared: &mut PreparedWriteOperation,
     actions: Vec<WriteAction>,
+    bases: &mut patches::PatchBases,
 ) -> crate::error::Result<()> {
+    let Some(actions) = patches::resolve(preparation_context, bases, actions, prepared)? else {
+        return Ok(());
+    };
     for action in actions {
+        let target = bases.target(&action);
+        let staged_before = prepared.valid_docs.len();
         match action {
             WriteAction::Delete(object_id) => {
                 prepare_delete_action(
@@ -2843,6 +2909,26 @@ fn prepare_write_actions(
             }
             WriteAction::Compact | WriteAction::RebuildFacets(_) => {}
             #[cfg(feature = "s3-snapshots")]
+            WriteAction::HaMetadata(action) if action.replayed_task_complete() => {
+                crate::index::ha_log::metadata::Plan::prepare(
+                    preparation_context.index.path(),
+                    &action.operation,
+                    &action.payload,
+                )?;
+                let row = action.replay.as_ref().unwrap();
+                prepared
+                    .oplog_ops
+                    .push(crate::index::oplog::OpLogOperation::replicated(
+                        "task_complete",
+                        action.payload.clone(),
+                        crate::index::oplog::OpLogOrigin::new(
+                            row.timestamp_ms,
+                            row.node_id.clone(),
+                        )
+                        .with_origin_seq(row.seq),
+                    ));
+            }
+            #[cfg(feature = "s3-snapshots")]
             WriteAction::HaMetadata(_)
             | WriteAction::HaSettle
             | WriteAction::DeleteByQuery { .. } => {
@@ -2850,7 +2936,13 @@ fn prepare_write_actions(
                     "metadata entered document preparation".into(),
                 ))
             }
+            WriteAction::PartialUpdate(_) => {
+                return Err(crate::FlapjackError::Io(
+                    "an unresolved partial update entered document preparation".into(),
+                ))
+            }
         }
+        bases.observe(preparation_context, target, prepared, staged_before)?;
     }
     Ok(())
 }

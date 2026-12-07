@@ -2,7 +2,7 @@
 //! Completion joins both stages. Nothing in this slice acknowledges before APPLY.
 use super::*;
 use crate::error::{FlapjackError, Result};
-use crate::index::ha_log::{task_numbers::TaskFrame, HaIndexContext};
+use crate::index::ha_log::{task_numbers::frame_client_operations, HaIndexContext};
 use crate::index::oplog::{OpLog, OpLogEntry, OpLogOperation};
 use futures::FutureExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -227,15 +227,21 @@ fn finish_result(shared: &Shared, result: Result<()>) -> Result<()> {
     }
 }
 
+/// An operation that APPLY runs alone once every earlier row is applied. A
+/// partial update is one: its merge then reads a reader that shows every
+/// earlier write, and it goes through the one-stage commit code.
 fn barrier(op: &WriteOp) -> bool {
     op.actions.iter().any(|action| {
+        if let WriteAction::HaMetadata(action) = action {
+            return !action.replayed_task_complete();
+        }
         matches!(
             action,
-            WriteAction::HaMetadata(_)
-                | WriteAction::RebuildFacets(_)
+            WriteAction::RebuildFacets(_)
                 | WriteAction::Compact
                 | WriteAction::DeleteByQuery { .. }
                 | WriteAction::HaSettle
+                | WriteAction::PartialUpdate(_)
         )
     })
 }
@@ -443,14 +449,15 @@ async fn numbering_loop(
                         .map(|row| row.op_type.len() + row.payload.to_string().len() + 256)
                         .sum::<usize>();
                     let explicit_deletes = rows.iter().filter(|r| r.op_type == "delete").count();
-                    let count = rows.len();
+                    let upserts = rows.iter().filter(|r| r.op_type == "upsert").count();
+                    let count = upserts + explicit_deletes;
                     tasks.push(NumberedTask {
                         id: op.task_id.clone(),
                         numeric,
                         sequences: Arc::from([]),
                         count,
                         explicit_deletes,
-                        upserts: count - explicit_deletes,
+                        upserts,
                     });
                     operations.push((op.task_id, rows));
                 }
@@ -596,13 +603,33 @@ fn prepare(
                 serde_json::json!({"objectID":object_id}),
                 Some(origin.clone()),
             ),
+            WriteAction::HaMetadata(action) if action.replayed_task_complete() => {
+                let row = action.replay.as_ref().unwrap();
+                (
+                    "task_complete",
+                    action.payload.clone(),
+                    Some(
+                        ReplicatedWriteOrigin::new(row.timestamp_ms, row.node_id.clone())
+                            .with_origin_seq(row.seq),
+                    ),
+                )
+            }
             _ => {
                 return Err(FlapjackError::InvalidDocument(
                     "unsupported HA pipeline record action".into(),
                 ))
             }
         };
-        let mut payload = ha_rows::prepare_row(&ctx.index, settings, kind, &body)?.payload;
+        let mut payload = if kind == "task_complete" {
+            crate::index::ha_log::metadata::Plan::prepare(
+                &ctx.base_path.join(&ctx.tenant_id),
+                kind,
+                &body,
+            )?;
+            body
+        } else {
+            ha_rows::prepare_row(&ctx.index, settings, kind, &body)?.payload
+        };
         if let Some(frame) = origin.as_ref().and_then(|origin| origin.ha_task.as_ref()) {
             frame.insert(&mut payload)?;
         }
@@ -615,16 +642,7 @@ fn prepare(
         let number = numeric
             .parse()
             .map_err(|_| FlapjackError::WriteAckTimeout)?;
-        let total = rows.len();
-        for (ordinal, row) in rows.iter_mut().enumerate() {
-            TaskFrame {
-                number,
-                ordinal,
-                total,
-                eligible: true,
-            }
-            .insert(&mut row.payload)?;
-        }
+        frame_client_operations(&mut rows, number, true)?;
     }
     Ok(rows)
 }
@@ -872,11 +890,13 @@ async fn apply_group_inner(
             },
             &group.rows,
             || {
-                finalization::persist_index_metadata(
-                    &ctx.base_path,
-                    &ctx.tenant_id,
-                    started.elapsed().as_secs(),
-                );
+                if group.rows.iter().any(|row| row.op_type != "task_complete") {
+                    finalization::persist_index_metadata(
+                        &ctx.base_path,
+                        &ctx.tenant_id,
+                        started.elapsed().as_secs(),
+                    );
+                }
                 permit.advance_committed_seq(
                     group.rows.last().unwrap().seq,
                     group.rows.iter().map(|r| r.seq),
@@ -901,7 +921,8 @@ async fn apply_group_inner(
                 info.status = TaskStatus::Succeeded;
                 info.indexed_documents = task.count;
                 if task.count == 0 {
-                    info.ha_noop_source_seq = Some(oplog.current_seq());
+                    info.ha_noop_source_seq =
+                        task.sequences.last().copied().or(Some(oplog.current_seq()));
                 }
                 info.explicit_delete_term_count = task.explicit_deletes;
                 info.document_write_delete_term_count = task.upserts;

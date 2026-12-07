@@ -57,7 +57,7 @@ fn setup_write_queue_core(
     let index = Arc::new(crate::index::Index::create(&tenant_path, schema).unwrap());
 
     let tasks: Arc<dashmap::DashMap<String, TaskInfo>> = Arc::new(dashmap::DashMap::new());
-    let facet_cache = Arc::new(dashmap::DashMap::new());
+    let facet_cache = Arc::new(crate::index::FacetCache::default());
     let vector_indices: VectorIndicesMap = Arc::new(dashmap::DashMap::new());
     let vector_ctx = VectorWriteContext::new(Arc::clone(&vector_indices));
     let admission_store =
@@ -805,7 +805,7 @@ async fn test_vectors_field_stripped_from_tantivy() {
     let index = Arc::new(crate::index::Index::create(&tenant_path, schema).unwrap());
 
     let tasks: Arc<dashmap::DashMap<String, TaskInfo>> = Arc::new(dashmap::DashMap::new());
-    let facet_cache = Arc::new(dashmap::DashMap::new());
+    let facet_cache = Arc::new(crate::index::FacetCache::default());
     let vector_indices: VectorIndicesMap = Arc::new(dashmap::DashMap::new());
     let vector_ctx = VectorWriteContext::new(Arc::clone(&vector_indices));
     let admission_store =

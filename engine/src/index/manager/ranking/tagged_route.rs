@@ -48,6 +48,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, timed parts of each search on this thread, in order:
+    /// `count` and `rank` (count, then rank) and each execution's ranking
+    /// call (`execution`), in milliseconds. For the measurement harness.
+    pub(crate) static TIMES: std::cell::RefCell<Option<Vec<(&'static str, f64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn note_time(part: &'static str, since: std::time::Instant) {
+    TIMES.with(|times| {
+        if let Some(times) = times.borrow_mut().as_mut() {
+            times.push((part, since.elapsed().as_secs_f64() * 1e3));
+        }
+    });
+}
+
 /// Why an execution keeps today's path. One variant per numbered condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TodaysPath {
@@ -314,6 +332,8 @@ pub(crate) fn upper_bound(searcher: &Searcher) -> u64 {
 pub(crate) struct Routed {
     pub states: Vec<Arc<TagState>>,
     pub computer: FastRankingComputer,
+    /// What count, then rank did for this execution.
+    pub count: Arc<super::count_rank::CountStats>,
 }
 
 impl Routed {
@@ -342,7 +362,8 @@ impl Routed {
 
     /// The execution's report: every word's counters summed.
     pub(crate) fn report(&self) -> TagExecution {
-        self.states
+        let words = self
+            .states
             .iter()
             .map(|state| state.report())
             .reduce(|a, b| TagExecution {
@@ -355,8 +376,10 @@ impl Routed {
                 bytes: a.bytes + b.bytes,
                 list_map_bytes: a.list_map_bytes + b.list_map_bytes,
                 position_reads: a.position_reads + b.position_reads,
+                ..Default::default()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.count.report(words)
     }
 }
 
@@ -436,7 +459,7 @@ fn decide(
                 exact_eligible: exact_eligible(plan),
                 alone: words == 1 && spec.prefix && plan.exact_on_single_word_query == "attribute",
             };
-            Arc::new(TagState::new(spec, config))
+            Arc::new(TagState::new(spec, config).with_prefix_cache(plan.column_cache.clone()))
         })
         .collect();
     // The fan-out wait comes first and holds no budget; the budget wait is
@@ -488,6 +511,7 @@ fn decide(
     Ok(Ok(Routed {
         computer: computer.with_tags(states.clone()),
         states,
+        count: Default::default(),
     }))
 }
 

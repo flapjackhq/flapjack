@@ -71,7 +71,7 @@ async fn index_with_uncommitted_vector_tail(
         crate::index::write_queue::fail_next_finalization_for_test(tenant_id, fault_point)
     });
     let task = manager
-        .apply_document_changes(tenant_id, tail_deletes, tail_upserts)
+        .apply_document_changes(tenant_id, tail_deletes, tail_upserts, Vec::new())
         .unwrap();
     let outcome = manager.wait_for_write_durable(&task.id).await;
     if fault.is_none() {

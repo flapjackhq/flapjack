@@ -14,7 +14,8 @@ use crate::MemoryObserver;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, TryLockError};
 use tantivy::columnar::{Cardinality, DynamicColumn, StrColumn};
 use tantivy::index::SegmentId;
 use tantivy::{DocId, IndexReader, SegmentReader};
@@ -59,6 +60,9 @@ struct CacheState {
 type Built<T> = Result<Arc<T>, CollectorReason>;
 
 struct SegmentRanks {
+    short_prefixes: Option<Arc<super::tagged_word::ShortPrefixes>>,
+    // Claimed once: building, ready or unavailable until this segment is merged.
+    prefixes_attempted: bool,
     /// An error: the whole segment takes the exact ranker.
     ids: Built<Vec<u32>>,
     /// An error: this attribute takes the exact ranker on this segment.
@@ -70,6 +74,8 @@ impl Default for SegmentRanks {
     // Every new entry gets its ids from the build that creates it.
     fn default() -> Self {
         Self {
+            short_prefixes: None,
+            prefixes_attempted: false,
             ids: Err(CollectorReason::RanksUnbuilt),
             columns: HashMap::new(),
             ordered: Arc::default(),
@@ -84,6 +90,95 @@ struct SegmentBuild {
 }
 
 impl RankingColumnsCache {
+    pub(super) fn short_prefixes(
+        &self,
+        id: SegmentId,
+    ) -> Option<Arc<super::tagged_word::ShortPrefixes>> {
+        self.state
+            .lock()
+            .ok()?
+            .segments
+            .get(&id)?
+            .short_prefixes
+            .clone()
+    }
+
+    fn prefixes_pending(&self, reader: &IndexReader) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            let searcher = reader.searcher();
+            let segments = searcher.segment_readers();
+            // No catalog-only job while missing/failed ids prevent routing.
+            // A needed rank build already queues its own background pass.
+            let usable = segments.iter().all(|segment| {
+                state
+                    .segments
+                    .get(&segment.segment_id())
+                    .is_some_and(|entry| entry.ids.is_ok())
+            });
+            usable
+                && segments.iter().any(|segment| {
+                    state
+                        .segments
+                        .get(&segment.segment_id())
+                        .is_some_and(|entry| entry.ids.is_ok() && !entry.prefixes_attempted)
+                })
+        })
+    }
+
+    // Rank arrays are already published. This neither holds their claim nor
+    // makes a writer wait: inline preparation only queues this existing job.
+    fn build_prefixes(
+        weak: &std::sync::Weak<Self>,
+        reader: &IndexReader,
+        index: &str,
+        budget: &MemoryObserver,
+    ) {
+        for segment in reader.searcher().segment_readers() {
+            let Some(cache) = weak.upgrade() else {
+                return;
+            };
+            let id = segment.segment_id();
+            let Ok(mut state) = cache.state.lock() else {
+                return;
+            };
+            let Some(entry) = state.segments.get_mut(&id) else {
+                continue;
+            };
+            if entry.ids.is_err() || entry.prefixes_attempted {
+                continue;
+            }
+            entry.prefixes_attempted = true;
+            drop(state);
+            // A queued or running catalog does not keep a closed index's
+            // array job alive. Upgrade again only to publish its result.
+            drop(cache);
+            #[cfg(test)]
+            test_hooks::checkpoint(&format!("short-prefix:{index}"), segment.max_doc());
+            let start = std::time::Instant::now();
+            let catalog = match super::tagged_word::ShortPrefixes::build(segment, budget) {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    tracing::warn!(index, segment = %id.uuid_string(), %error,
+                        "short-prefix catalog unavailable; keeping dictionary scan");
+                    None
+                }
+            };
+            if let Some(catalog) = &catalog {
+                tracing::debug!(index, segment = %id.uuid_string(), terms = catalog.visited,
+                    bytes = catalog.bytes, elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
+                    "short-prefix catalog built");
+            }
+            let Some(cache) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(mut state) = cache.state.lock() {
+                if let Some(entry) = state.segments.get_mut(&id) {
+                    entry.short_prefixes = catalog.map(Arc::new);
+                }
+            };
+        }
+    }
+
     /// Segments whose rank arrays were built, by any caller.
     #[cfg(test)]
     pub(crate) fn built_segment_count(&self) -> usize {
@@ -420,7 +515,14 @@ impl UnbuiltRanks {
     /// arrays, and also for any segment another build holds: right after a
     /// cold open or settings change, that can be most of a whole-index build.
     pub fn build(self) {
-        self.run(None);
+        self.run_arrays(None);
+        let index = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        RankingColumnsCache::build_prefixes(
+            &Arc::downgrade(&self.cache),
+            &self.reader,
+            &index,
+            MemoryObserver::global(),
+        );
     }
 
     /// On a writer thread after its own commit, which wrote `records`
@@ -430,12 +532,14 @@ impl UnbuiltRanks {
     /// change's segments) without waiting for it. Searches take the exact
     /// ranker on those segments until it ends.
     pub fn build_own(self, records: u32) {
-        if self.run(Some(records)) {
+        if self.run_arrays(Some(records)) {
             self.spawn();
+        } else {
+            self.spawn_catalog();
         }
     }
 
-    fn run(&self, inline_limit: Option<u32>) -> bool {
+    fn run_arrays(&self, inline_limit: Option<u32>) -> bool {
         let index = self
             .dir
             .file_name()
@@ -721,7 +825,27 @@ impl StaticValues {
 
 type StaticOrder = Vec<(String, bool)>;
 const MAX_STATIC_ORDERS: usize = 4;
-type PreparedOrder = VecDeque<(StaticOrder, Arc<Vec<DocId>>)>;
+
+/// A segment's sorted static orders, newest use last, and the orders a
+/// background sort is making.
+#[derive(Default)]
+struct PreparedOrder {
+    orders: VecDeque<(StaticOrder, Arc<Vec<DocId>>)>,
+    sorting: Vec<StaticOrder>,
+}
+
+/// Background order sorts running at once, process-wide, at most.
+const MAX_SORTS: usize = 2;
+pub(crate) static SORTS: AtomicUsize = AtomicUsize::new(0);
+
+// Sorts run on this thread, lookups here that found no sorted order, and
+// this thread's cap on background sorts.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SORTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static MISSED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static SORT_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_SORTS) };
+}
 
 /// Record ids from the `_id` fast column. Its dictionary is sorted bytewise,
 /// exactly as ids compare, so ordinals order ids without reading the store.
@@ -773,33 +897,146 @@ impl RankingColumns {
             .map(|&(column, ascending)| (self.fields[column].clone(), ascending))
             .collect();
         let mut cached = self.ordered.lock().map_err(|_| poisoned())?;
-        if let Some(position) = cached.iter().position(|(k, _)| *k == key) {
-            let entry = cached.remove(position).unwrap();
-            let order = Arc::clone(&entry.1);
-            cached.push_back(entry);
+        if let Some(order) = cached.find(&key) {
             return Ok(order);
         }
-        let mut order: Vec<_> = (0..self.id_ranks.len() as u32).collect();
-        order.sort_unstable_by(|a, b| {
-            for &(column, ascending) in fields {
-                let comparison = self.columns[column]
-                    .rank(*a, ascending)
-                    .cmp(&self.columns[column].rank(*b, ascending));
-                if comparison.is_ne() {
-                    return comparison;
-                }
-            }
-            self.id_ranks[*a as usize]
-                .cmp(&self.id_ranks[*b as usize])
-                .then(a.cmp(b))
-        });
-        let order = Arc::new(order);
-        if cached.len() == MAX_STATIC_ORDERS {
-            cached.pop_front();
-        }
-        cached.push_back((key, Arc::clone(&order)));
+        let order = Arc::new(sort_order(&self.columns, &self.id_ranks, fields));
+        cached.insert(key, Arc::clone(&order));
         Ok(order)
     }
+
+    /// The order when it is sorted; else `None` (the search takes the tags)
+    /// and, when there is room, one background thread sorts it, off the
+    /// search thread and outside the lock, so a later search finds it. It
+    /// never waits: a sort under the lock (`complete_order`) is a miss.
+    /// It never evicts: with four orders cached or being sorted, or
+    /// `MAX_SORTS` sorts running, no sort starts and this order keeps the
+    /// tags, as on main.
+    pub(super) fn cached_order(
+        &self,
+        fields: &[(usize, bool)],
+    ) -> tantivy::Result<Option<Arc<Vec<DocId>>>> {
+        let key: StaticOrder = fields
+            .iter()
+            .map(|&(column, ascending)| (self.fields[column].clone(), ascending))
+            .collect();
+        let mut cached = match self.ordered.try_lock() {
+            Ok(cached) => cached,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
+        };
+        if let Some(order) = cached.find(&key) {
+            return Ok(Some(order));
+        }
+        #[cfg(test)]
+        MISSED_HERE.with(|missed| missed.set(missed.get() + 1));
+        let full = cached.orders.len() + cached.sorting.len() >= MAX_STATIC_ORDERS;
+        #[cfg(not(test))]
+        let cap = MAX_SORTS;
+        #[cfg(test)]
+        let cap = SORT_CAP.with(std::cell::Cell::get);
+        if full
+            || cached.sorting.contains(&key)
+            || SORTS
+                .fetch_update(SeqCst, SeqCst, |running| {
+                    (running < cap).then_some(running + 1)
+                })
+                .is_err()
+        {
+            return Ok(None);
+        }
+        cached.sorting.push(key.clone());
+        drop(cached);
+        let mark = key.clone();
+        let (columns, id_ranks) = (self.columns.clone(), Arc::clone(&self.id_ranks));
+        let (ordered, fields) = (Arc::clone(&self.ordered), fields.to_vec());
+        let sort = move || {
+            let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sort_order(&columns, &id_ranks, &fields)
+            }));
+            if let Ok(mut cached) = ordered.lock() {
+                // Cleared either way, so a later search can retry.
+                cached.sorting.retain(|sorting| *sorting != key);
+                match sorted {
+                    Ok(order) if cached.orders.len() < MAX_STATIC_ORDERS => {
+                        cached.orders.push_back((key, Arc::new(order)));
+                    }
+                    Ok(_) => {}
+                    Err(_) => tracing::warn!("static order sort panicked; a later search retries"),
+                }
+            }
+            SORTS.fetch_sub(1, SeqCst);
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("static-order".into())
+            .spawn(sort)
+        {
+            tracing::warn!(%error, "static order sort unavailable; this search keeps the tags");
+            SORTS.fetch_sub(1, SeqCst);
+            let mut cached = self.ordered.lock().map_err(|_| poisoned())?;
+            cached.sorting.retain(|sorting| *sorting != mark);
+        }
+        Ok(None)
+    }
+
+    /// Holds the order lock on another thread for `held`; returns once held.
+    #[cfg(test)]
+    pub(super) fn hold_orders_for_test(
+        &self,
+        held: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let ordered = Arc::clone(&self.ordered);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = ordered.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(held);
+        });
+        rx.recv().unwrap();
+        holder
+    }
+}
+
+impl PreparedOrder {
+    fn find(&mut self, key: &StaticOrder) -> Option<Arc<Vec<DocId>>> {
+        let position = self.orders.iter().position(|(k, _)| k == key)?;
+        let entry = self.orders.remove(position)?;
+        let order = Arc::clone(&entry.1);
+        self.orders.push_back(entry);
+        Some(order)
+    }
+
+    fn insert(&mut self, key: StaticOrder, order: Arc<Vec<DocId>>) {
+        if self.orders.len() == MAX_STATIC_ORDERS {
+            self.orders.pop_front();
+        }
+        self.orders.push_back((key, order));
+    }
+}
+
+/// Every record id of the segment in the static parts' order, then objectID.
+fn sort_order(
+    columns: &[Arc<RankingColumn>],
+    id_ranks: &[u32],
+    fields: &[(usize, bool)],
+) -> Vec<DocId> {
+    #[cfg(test)]
+    SORTED_HERE.with(|sorted| sorted.set(sorted.get() + 1));
+    let mut order: Vec<_> = (0..id_ranks.len() as u32).collect();
+    order.sort_unstable_by(|a, b| {
+        for &(column, ascending) in fields {
+            let comparison = columns[column]
+                .rank(*a, ascending)
+                .cmp(&columns[column].rank(*b, ascending));
+            if comparison.is_ne() {
+                return comparison;
+            }
+        }
+        id_ranks[*a as usize]
+            .cmp(&id_ranks[*b as usize])
+            .then(a.cmp(b))
+    });
+    order
 }
 
 mod background;

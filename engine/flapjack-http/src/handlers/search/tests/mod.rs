@@ -649,46 +649,42 @@ fn build_params_echo_includes_around_lat_lng() {
     );
 }
 
-// ── merge_secured_filters ──
+// ── apply_key_restrictions ──
 
-#[test]
-fn merge_secured_filters_adds_to_empty() {
+fn parsed_filter(text: &str) -> Option<flapjack::types::Filter> {
+    Some(crate::filter_parser::parse_filter(text).unwrap())
+}
+
+fn secured(restrictions: crate::auth::SecuredKeyRestrictions) -> SearchRequest {
     let mut req = SearchRequest::default();
-    let restrictions = crate::auth::SecuredKeyRestrictions {
-        filters: Some("brand:Nike".to_string()),
-        ..Default::default()
-    };
-    merge_secured_filters(&mut req, &restrictions);
-    assert_eq!(req.filters, Some("brand:Nike".to_string()));
+    apply_key_restrictions(&mut req, None, Some(&restrictions)).unwrap();
+    req
 }
 
 #[test]
-fn merge_secured_filters_combines_with_existing() {
+fn apply_key_restrictions_keeps_the_secured_filter_apart_from_request_text() {
     let mut req = SearchRequest {
         filters: Some("color:Red".to_string()),
         ..Default::default()
     };
     let restrictions = crate::auth::SecuredKeyRestrictions {
-        filters: Some("brand:Nike".to_string()),
+        filter: parsed_filter("brand:Nike"),
         ..Default::default()
     };
-    merge_secured_filters(&mut req, &restrictions);
-    assert_eq!(
-        req.filters,
-        Some("(color:Red) AND (brand:Nike)".to_string())
-    );
+    apply_key_restrictions(&mut req, None, Some(&restrictions)).unwrap();
+    assert_eq!(req.filters, Some("color:Red".to_string()));
+    assert_eq!(req.key_filter, parsed_filter("brand:Nike"));
 }
 
 #[test]
-fn merge_secured_filters_no_filters() {
-    let mut req = SearchRequest::default();
-    let restrictions = crate::auth::SecuredKeyRestrictions::default();
-    merge_secured_filters(&mut req, &restrictions);
+fn apply_key_restrictions_without_restrictions_sets_no_key_filter() {
+    let req = secured(Default::default());
     assert!(req.filters.is_none());
+    assert!(req.key_filter.is_none());
 }
 
 #[test]
-fn merge_secured_filters_caps_hits_per_page() {
+fn apply_key_restrictions_caps_hits_per_page() {
     let mut req = SearchRequest {
         hits_per_page: Some(100),
         ..Default::default()
@@ -697,12 +693,12 @@ fn merge_secured_filters_caps_hits_per_page() {
         hits_per_page: Some(20),
         ..Default::default()
     };
-    merge_secured_filters(&mut req, &restrictions);
+    apply_key_restrictions(&mut req, None, Some(&restrictions)).unwrap();
     assert_eq!(req.hits_per_page, Some(20));
 }
 
 #[test]
-fn merge_secured_filters_no_cap_when_lower() {
+fn apply_key_restrictions_no_cap_when_lower() {
     let mut req = SearchRequest {
         hits_per_page: Some(10),
         ..Default::default()
@@ -711,68 +707,21 @@ fn merge_secured_filters_no_cap_when_lower() {
         hits_per_page: Some(20),
         ..Default::default()
     };
-    merge_secured_filters(&mut req, &restrictions);
+    apply_key_restrictions(&mut req, None, Some(&restrictions)).unwrap();
     assert_eq!(req.hits_per_page, Some(10));
 }
 
 #[test]
-fn merge_secured_filters_applies_when_none() {
-    let mut req = SearchRequest::default();
-    assert!(req.hits_per_page.is_none()); // precondition
-    let restrictions = crate::auth::SecuredKeyRestrictions {
+fn apply_key_restrictions_caps_when_request_sets_none() {
+    let req = secured(crate::auth::SecuredKeyRestrictions {
         hits_per_page: Some(20),
         ..Default::default()
-    };
-    merge_secured_filters(&mut req, &restrictions);
+    });
     assert_eq!(req.hits_per_page, Some(20));
 }
 
 #[test]
-fn merge_secured_filters_empty_filter_string() {
-    let mut req = SearchRequest {
-        filters: Some("color:Red".to_string()),
-        ..Default::default()
-    };
-    let restrictions = crate::auth::SecuredKeyRestrictions {
-        filters: Some("".to_string()),
-        ..Default::default()
-    };
-    merge_secured_filters(&mut req, &restrictions);
-    // Empty string still gets combined — caller should avoid passing empty
-    assert_eq!(req.filters, Some("(color:Red) AND ()".to_string()));
-}
-
-#[test]
-fn merge_secured_filters_both_filters_and_hpp() {
-    let mut req = SearchRequest {
-        hits_per_page: Some(100),
-        ..Default::default()
-    };
-    let restrictions = crate::auth::SecuredKeyRestrictions {
-        filters: Some("brand:Nike".to_string()),
-        hits_per_page: Some(20),
-        ..Default::default()
-    };
-    merge_secured_filters(&mut req, &restrictions);
-    assert_eq!(req.filters, Some("brand:Nike".to_string()));
-    assert_eq!(req.hits_per_page, Some(20));
-}
-
-#[test]
-fn merge_secured_filters_sets_forced_user_token() {
-    let mut req = SearchRequest::default();
-    let restrictions = crate::auth::SecuredKeyRestrictions {
-        user_token: Some("secured-user".to_string()),
-        ..Default::default()
-    };
-
-    merge_secured_filters(&mut req, &restrictions);
-
-    assert_eq!(req.user_token, Some("secured-user".to_string()));
-}
-
-#[test]
-fn merge_secured_filters_overrides_request_user_token() {
+fn apply_key_restrictions_overrides_request_user_token() {
     let mut req = SearchRequest {
         user_token: Some("request-user".to_string()),
         ..Default::default()
@@ -781,10 +730,48 @@ fn merge_secured_filters_overrides_request_user_token() {
         user_token: Some("secured-user".to_string()),
         ..Default::default()
     };
-
-    merge_secured_filters(&mut req, &restrictions);
-
+    apply_key_restrictions(&mut req, None, Some(&restrictions)).unwrap();
     assert_eq!(req.user_token, Some("secured-user".to_string()));
+}
+
+/// The parent key's non-filter parameters still replace the request's; its
+/// filters join the key filter, ANDed with the secured key's and the request's.
+#[test]
+fn apply_key_restrictions_ands_parent_filters_with_secured_and_request() {
+    let parent = crate::auth::ApiKey {
+        query_parameters: "hitsPerPage=7&filters=status%3Alive".to_string(),
+        hash: String::new(),
+        salt: String::new(),
+        hmac_key: None,
+        created_at: 0,
+        acl: vec!["search".to_string()],
+        description: String::new(),
+        indexes: Vec::new(),
+        max_hits_per_query: 0,
+        max_queries_per_ip_per_hour: 0,
+        referers: Vec::new(),
+        restrict_sources: None,
+        validity: 0,
+    };
+    let mut req = SearchRequest {
+        filters: Some("color:Red".to_string()),
+        hits_per_page: Some(50),
+        ..Default::default()
+    };
+    let restrictions = crate::auth::SecuredKeyRestrictions {
+        filter: parsed_filter("brand:Nike"),
+        ..Default::default()
+    };
+    apply_key_restrictions(&mut req, Some(&parent), Some(&restrictions)).unwrap();
+    assert_eq!(req.hits_per_page, Some(7));
+    assert_eq!(req.filters, Some("color:Red".to_string()));
+    assert_eq!(
+        req.key_filter,
+        Some(flapjack::types::Filter::And(vec![
+            parsed_filter("status:live").unwrap(),
+            parsed_filter("brand:Nike").unwrap(),
+        ]))
+    );
 }
 
 // ── resolve_search_mode ──

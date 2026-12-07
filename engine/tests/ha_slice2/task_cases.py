@@ -29,6 +29,72 @@ def capture_prefix_follower_stack(fixture, follower):
 
 
 class TaskCases:
+    def assert_task_published_within_few_polls(self, engine, number):
+        replies = []
+        for _ in range(10):
+            code, raw, _ = request(engine.base+f'/1/indexes/docs/task/{number}')
+            self.assertEqual(code, 200, raw)
+            reply = json.loads(raw); replies.append(reply)
+            if reply.get('status') == 'published':
+                self.assertGreater(reply.get('sourceSeq', 0), 0, reply)
+                return reply['sourceSeq']
+            time.sleep(.2)
+        self.fail(f'no-effect task {number} remained unpublished after {len(replies)} polls: {replies}')
+
+    def test_ha_no_effect_task_publishes_on_follower_restart_and_snapshot_restore(self):
+        self.no_effect_task_history_case('0')
+
+    def test_pipeline_no_effect_task_publishes_on_follower_restart_and_snapshot_restore(self):
+        self.no_effect_task_history_case('1')
+
+    def no_effect_task_history_case(self, pipeline):
+        env = {'FLAPJACK_HA_PIPELINE': pipeline, 'FLAPJACK_HA_POLL_INTERVAL_MS': '25'}
+        writer = self.engine(extra_env=env)
+        follower = self.engine('no-effect-follower', promote=False, extra_env=env)
+        settings = self.metadata_call(writer, 'PUT', 'settings', {'attributesForFaceting': ['marker']})
+        self.wait_settings_published(writer, settings['taskID'])
+        seed = {'objectID': 'seed', 'marker': 'retained'}
+        code, raw, _ = self.batch(writer, [seed])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        self.wait_document(follower, 'seed', seed)
+        calls = [
+            ('missing-single/partial?createIfNotExists=false', {'value': 1}),
+            ('batch', {'requests': [{'action': 'partialUpdateObjectNoCreate', 'body': {'objectID': 'missing', 'value': 1}}]}),
+            ('batch', {'requests': []}),
+            ('deleteByQuery', {'filters': 'marker:absent'}),
+        ]
+        positions = {}
+        for suffix, body in calls:
+            code, raw, _ = request(writer.base+'/1/indexes/docs/'+suffix, 'POST', body)
+            self.assertEqual(code, 200, raw)
+            number = json.loads(raw)['taskID']
+            self.wait_settings_published(writer, number)
+            positions[number] = self.assert_task_published_within_few_polls(follower, number)
+            for missing in ['missing', 'missing-single']:
+                self.assertEqual(request(follower.base+'/1/indexes/docs/'+missing)[0], 404)
+        self.assertEqual(set(self.contents(follower)), {'seed'}, 'no-effect certificates created records')
+        self.assertEqual(len(set(positions.values())), len(calls), positions)
+        follower.process.kill(); follower.process.wait()
+        restarted = self.engine('no-effect-follower', promote=False, extra_env=env)
+        for number, sequence in positions.items():
+            self.assertEqual(self.assert_task_published_within_few_polls(restarted, number), sequence)
+        code, raw, _ = request(writer.base+'/1/indexes/docs/snapshot', 'POST', {})
+        self.assertEqual(code, 200, raw)
+        restored = self.engine('no-effect-restored', promote=False, extra_env=env)
+        self.wait_document(restored, 'seed', seed)
+        for number, sequence in positions.items():
+            self.assertEqual(self.assert_task_published_within_few_polls(restored, number), sequence)
+        self.assertEqual(self.promote(restarted, 2)[0], 200)
+        for number, sequence in positions.items():
+            self.assertEqual(self.assert_task_published_within_few_polls(restarted, number), sequence)
+        # A real task certificate never certifies a neighbouring number or index.
+        unknown = max(positions)+1000000
+        self.assertEqual(request(restarted.base+f'/1/indexes/docs/task/{unknown}')[0], 404)
+        code, raw, _ = request(restored.base+f'/1/indexes/docs/task/{unknown}')
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw)['status'], 'notPublished')
+
     def test_ha_sorted_view_task_position_uses_primary_status_namespace(self):
         writer=self.engine();follower=self.engine('position-follower',promote=False)
         self.configure_ha_views(writer)
@@ -52,15 +118,15 @@ class TaskCases:
         self.assertEqual(code,200,raw);empty=json.loads(raw)['taskID']
         self.wait_settings_published(writer,empty)
         code,raw,_=request(writer.base+f'/1/indexes/docs/task/{empty}')
-        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),0)
-        # The seed is the state a zero-row task must make visible on a read copy.
+        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),1)
+        # Every accepted no-effect task now owns one canonical row before the seed.
         code,raw,_=self.batch(writer,[{'objectID':'before','counter':1}])
         self.assertEqual(code,200,raw);seed=json.loads(raw)['taskID']
         self.wait_settings_published(writer,seed)
         code,raw,_=request(writer.base+f'/1/indexes/docs/task/{seed}')
         self.assertEqual(code,200,raw);seed_status=json.loads(raw)
         self.assertEqual(seed_status['status'],'published')
-        self.assertEqual(seed_status.get('sourceSeq'),1,seed_status)
+        self.assertEqual(seed_status.get('sourceSeq'),2,seed_status)
         code,raw,_=request(writer.base+'/1/indexes/docs/batch','POST',{'requests':[]})
         self.assertEqual(code,200,raw);noop=json.loads(raw)['taskID']
         self.wait_settings_published(writer,noop)
@@ -72,14 +138,14 @@ class TaskCases:
             code,raw,_=request(writer.base+prefix+str(noop))
             self.assertEqual(code,200,raw);status=json.loads(raw)
             self.assertEqual(status['status'],'published')
-            self.assertEqual(status.get('sourceSeq'),1,status)
+            self.assertEqual(status.get('sourceSeq'),3,status)
         code,raw,_=request(writer.base+f'/1/indexes/docs/task/{later}')
-        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),3)
+        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),5)
         settings=self.metadata_call(writer,'PUT','settings',{'hitsPerPage':7})
         self.wait_settings_published(writer,settings['taskID'])
         code,raw,_=request(writer.base+f'/1/indexes/docs/task/{settings["taskID"]}')
-        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),4)
-        self.assertEqual(self.status(writer)['source_seq'],4)
+        self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw).get('sourceSeq'),6)
+        self.assertEqual(self.status(writer)['source_seq'],6)
 
     def no_row_refuses_superseded_writer(self, suffix, body):
         # Keep the idle observer outside this bounded schedule: confirmation
@@ -200,7 +266,7 @@ class TaskCases:
         self.measurements['task_takeover_census']={'calls':len(numbers),'failed':failures}
         self.assertEqual(failures,[])
 
-    def test_ha_no_row_tasks_publish_on_issuer_then_are_unknown_after_takeover(self):
+    def test_ha_no_effect_tasks_still_publish_after_takeover(self):
         writer=self.engine();follower=self.engine('follower',promote=False)
         self.assertEqual(self.batch(writer,[{'objectID':'seed','marker':'kept'}])[0],200)
         settings=self.metadata_call(writer,'PUT','settings',{'attributesForFaceting':['marker']})
@@ -213,7 +279,7 @@ class TaskCases:
             self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw)['status'],'published')
         self.wait_document(follower,'seed',{'objectID':'seed','marker':'kept'})
         self.assertEqual(self.promote(follower,2)[0],200)
-        for number in numbers:self.assertEqual(request(follower.base+f'/1/indexes/docs/task/{number}')[0],404)
+        for number in numbers:self.assert_task_published_within_few_polls(follower, number)
 
     def test_ha_task_lookup_binds_exact_index_name(self):
         self.identities['docs_child']='child-'+uuid.uuid4().hex[:12]

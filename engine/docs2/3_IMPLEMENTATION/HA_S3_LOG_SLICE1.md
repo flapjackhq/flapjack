@@ -9,8 +9,9 @@ document batch or individual delete waits for its exact committed task rows to
 be confirmed in the numbered S3 log. Local admission alone cannot satisfy that
 wait. Unsupported HTTP mutations are refused in this mode; POST searches remain
 available. Batch document actions are `addObject`, `updateObject`, `deleteObject`,
-`delete`, `partialUpdateObject` and `partialUpdateObjectNoCreate`. Batch clear and
-unknown actions receive the fixed HA refusal. The ordinary API is unchanged when the flag is off.
+`partialUpdateObject` and `partialUpdateObjectNoCreate`. Batch `delete` is an
+index action and receives HTTP 400 on both batch routes. Batch clear and unknown
+actions receive the fixed HA refusal. The ordinary API is unchanged when the flag is off.
 
 ## Configuration
 

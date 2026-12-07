@@ -1,5 +1,6 @@
 //! Column-backed keys for a bounded top-K collector over matching records.
 use super::complex_text::{ComplexRanks, ComplexText, TextMetrics};
+use super::count_rank::{each_match, Probe};
 use super::fast_filters::{descending_score_rank, OptionalColumns};
 use super::fast_text::{BasicRanks, TextColumn};
 use super::prepared::{RankingColumns, SegmentIds, StaticValues};
@@ -238,20 +239,11 @@ impl FastRankingComputer {
         searcher: &Searcher,
         window: usize,
     ) -> tantivy::Result<Vec<(GlobalRankKey, DocAddress)>> {
-        let order: Vec<_> = self
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                Part::Static { column, ascending } => Some((*column, *ascending)),
-                _ => None,
-            })
-            .collect();
         let mut heap = BinaryHeap::new();
         for (ordinal, reader) in searcher.segment_readers().iter().enumerate() {
             let mut computer = self.segment_sort_key_computer(reader)?;
-            let data = &self.segments[&reader.segment_id()].columns;
-            for &doc in data
-                .complete_order(&order)?
+            for &doc in self
+                .static_order(reader)?
                 .iter()
                 .filter(|doc| !reader.is_deleted(**doc))
                 .take(window)
@@ -271,6 +263,131 @@ impl FastRankingComputer {
             .into_iter()
             .map(|Reverse(hit)| hit)
             .collect())
+    }
+}
+
+impl FastRankingComputer {
+    /// Every record of the segment in the key's static order: its static
+    /// parts, then objectID (descending), as the key ties them.
+    pub(super) fn static_order(&self, reader: &SegmentReader) -> tantivy::Result<Arc<Vec<DocId>>> {
+        self.segments[&reader.segment_id()]
+            .columns
+            .complete_order(&self.static_parts())
+    }
+
+    /// The static order when it is already sorted; else `None`, and it is
+    /// sorted in the background (`cached_order`).
+    pub(super) fn cached_static_order(
+        &self,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Option<Arc<Vec<DocId>>>> {
+        self.segments[&reader.segment_id()]
+            .columns
+            .cached_order(&self.static_parts())
+    }
+
+    fn static_parts(&self) -> Vec<(usize, bool)> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Static { column, ascending } => Some((*column, *ascending)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The static columns a segment ranker opens (`StaticValues`).
+    pub(super) fn static_columns(&self, reader: &SegmentReader) -> u64 {
+        self.segments
+            .get(&reader.segment_id())
+            .map_or(0, |prepared| prepared.columns.fields.len() as u64)
+    }
+
+    /// The walk bounds every part of this key: text parts by the segment's
+    /// floor (`TextFloor`), static parts by the static order.
+    pub(super) fn walks(&self) -> bool {
+        self.parts.iter().all(|part| {
+            matches!(
+                part,
+                Part::Typo | Part::Attribute | Part::Exact | Part::Proximity | Part::Static { .. }
+            )
+        })
+    }
+
+    pub(super) fn plan(&self) -> &GlobalRankingPlan {
+        &self.plan
+    }
+
+    /// The key holds the typo part before the exact part.
+    pub(super) fn typo_before_exact(&self) -> bool {
+        let at = |wanted: fn(&Part) -> bool| self.parts.iter().position(wanted);
+        match (
+            at(|p| matches!(p, Part::Typo)),
+            at(|p| matches!(p, Part::Exact)),
+        ) {
+            (Some(typo), Some(exact)) => typo < exact,
+            _ => false,
+        }
+    }
+
+    /// A segment's ranker for the walk: tags from `probe`, or, without one,
+    /// no tag at all (floor keys only).
+    pub(super) fn ranker(
+        &self,
+        reader: &SegmentReader,
+        probe: Option<Probe>,
+    ) -> tantivy::Result<FastRankingSegment> {
+        self.segment_computer_with(reader, probe, false)
+    }
+}
+
+/// The best text values any not yet ranked match of a segment can hold:
+/// the walk's floor, with the static parts of the next record in the
+/// static order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextFloor {
+    pub typo: u32,
+    pub proximity: u32,
+    pub attribute: u32,
+    pub exact: u32,
+}
+
+impl FastRankingSegment {
+    /// The record's full key.
+    pub(super) fn key(&mut self, doc: DocId) -> GlobalRankKey {
+        let local = self.segment_sort_key(doc, 0.0);
+        self.convert_segment_sort_key(local)
+    }
+
+    /// A key no worse than any match at or after `doc` in the static order
+    /// whose text is no better than `floor`. `walks` admitted the parts.
+    pub(super) fn floor_key(&self, doc: DocId, floor: TextFloor) -> GlobalRankKey {
+        let mut ranks = [0; KEY_WIDTH];
+        for (index, part) in self.parts.iter().enumerate() {
+            ranks[index] = match *part {
+                Part::Typo => floor.typo,
+                Part::Attribute => floor.attribute,
+                Part::Exact => floor.exact,
+                Part::Proximity => floor.proximity,
+                Part::Static { column, ascending } => {
+                    self.prepared.columns.columns[column].rank(doc, ascending)
+                }
+                Part::Words | Part::Filters => 0,
+            };
+        }
+        ranks[self.parts.len()] = self.prepared.columns.id_ranks[doc as usize];
+        #[allow(unused_mut)]
+        let mut key = self.convert_segment_sort_key(LocalRankKey { ranks, doc });
+        // The mutant drops the first static part's value (missing loses in
+        // either direction).
+        #[cfg(test)]
+        if let (Some(super::walk::Part::Static), Some(first)) = (
+            super::walk::MUTANT.with(std::cell::Cell::get),
+            self.parts.iter().position(Part::is_static),
+        ) {
+            key.values[first].0 = RankingSortValue::Missing;
+        }
+        key
     }
 }
 
@@ -421,6 +538,9 @@ pub(crate) struct FastRankingSegment {
     tag_proximity: bool,
     /// Opened on the first record when the key holds proximity.
     positions: Option<TagPositions>,
+    /// Count, then rank: each word's tag read from its lists per record
+    /// instead of built (`count_rank`).
+    probe: Option<Probe>,
 }
 
 impl FastRankingSegment {
@@ -529,19 +649,35 @@ impl FastRankingSegment {
     /// A routed record's text values: every word's tag, and proximity from
     /// the words' positions when the key holds it.
     fn tagged_metrics(&mut self, doc: DocId) -> tantivy::Result<TextMetrics> {
-        if self.tags.is_empty() {
-            for state in self.tag_states.iter() {
-                self.tags.push(state.segment(&self.reader)?);
+        let words = self.tag_states.len();
+        let mut tags = [0u32; super::complex_text::MAX_TERMS];
+        if let Some(probe) = &mut self.probe {
+            probe.tags(doc, &mut tags[..words]);
+            if words == 1 {
+                // As the built tag's one-word path: no aggregation.
+                let text = text_from_tag(&self.plan, tags[0]);
+                return Ok(TextMetrics {
+                    typo: text.typo,
+                    attribute: text.attribute,
+                    exact: text.exact,
+                    nonempty: true,
+                    ..Default::default()
+                });
+            }
+        } else {
+            if self.tags.is_empty() {
+                for state in self.tag_states.iter() {
+                    self.tags.push(state.segment(&self.reader)?);
+                }
+            }
+            for (tag, word) in tags.iter_mut().zip(&self.tags) {
+                *tag = word.get(doc);
             }
         }
         // The tag query yields only records whose every tag is not zero.
         #[cfg(test)]
         self.tag_states[0].note_multiword_record();
-        let mut tags = [0u32; super::complex_text::MAX_TERMS];
-        for (tag, word) in tags.iter_mut().zip(&self.tags) {
-            *tag = word.get(doc);
-        }
-        let text = text_from_tags(&self.plan, &tags[..self.tags.len()]);
+        let text = text_from_tags(&self.plan, &tags[..words]);
         let proximity = if self.tag_proximity {
             if self.positions.is_none() {
                 self.positions = Some(TagPositions::open(
@@ -651,6 +787,29 @@ impl SortKeyComputer for FastRankingComputer {
     type Comparator = NaturalComparator;
 
     fn segment_sort_key_computer(&self, reader: &SegmentReader) -> tantivy::Result<Self::Child> {
+        self.segment_computer(reader, None)
+    }
+}
+
+impl FastRankingComputer {
+    /// A segment's key computer; with a probe, tags are read per record and
+    /// none is built.
+    fn segment_computer(
+        &self,
+        reader: &SegmentReader,
+        probe: Option<Probe>,
+    ) -> tantivy::Result<FastRankingSegment> {
+        let build = probe.is_none();
+        self.segment_computer_with(reader, probe, build)
+    }
+
+    /// `build`: one word's tag is built for the segment (no probe).
+    fn segment_computer_with(
+        &self,
+        reader: &SegmentReader,
+        probe: Option<Probe>,
+        build: bool,
+    ) -> tantivy::Result<FastRankingSegment> {
         let prepared = self.segments.get(&reader.segment_id()).ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument("ranking snapshot segment missing".into())
         })?;
@@ -678,7 +837,7 @@ impl SortKeyComputer for FastRankingComputer {
             tag_states: Arc::clone(&self.tag_states),
             tags: Vec::new(),
             single_tag: match self.tag_states.as_slice() {
-                [word] if prepared.text.is_some() => Some(word.segment(reader)?),
+                [word] if prepared.text.is_some() && build => Some(word.segment(reader)?),
                 _ => None,
             },
             tag_proximity: self.tag_states.len() > 1
@@ -687,7 +846,34 @@ impl SortKeyComputer for FastRankingComputer {
                     .iter()
                     .any(|part| matches!(part, Part::Proximity)),
             positions: None,
+            probe,
         })
+    }
+
+    /// Ranks exactly each segment's counted matches: the same pushes, in the
+    /// same order, as `collector(window)` over a search matching them, each
+    /// match's tags from `probe` instead of a build.
+    pub(crate) fn rank_counted(
+        &self,
+        searcher: &Searcher,
+        window: usize,
+        matches: Vec<tantivy_common::BitSet>,
+        mut probe: impl FnMut(&SegmentReader) -> tantivy::Result<Probe>,
+    ) -> tantivy::Result<Vec<(GlobalRankKey, DocAddress)>> {
+        let collector = self.collector(window);
+        let mut fruits = Vec::new();
+        for ((ordinal, reader), matches) in
+            searcher.segment_readers().iter().enumerate().zip(matches)
+        {
+            if matches.len() == 0 {
+                continue;
+            }
+            let probe = Some(probe(reader)?);
+            let mut segment = collector.segment_collector(ordinal as u32, reader, probe)?;
+            each_match(matches, |doc| segment.collect(doc, 0.0));
+            fruits.push(segment.harvest());
+        }
+        collector.merge_fruits(fruits)
     }
 }
 
@@ -832,7 +1018,29 @@ impl Collector for FastRankingCollector {
         segment_ord: u32,
         reader: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
-        let mut segment = self.computer.segment_sort_key_computer(reader)?;
+        self.segment_collector(segment_ord, reader, None)
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(
+        &self,
+        fruits: Vec<tantivy::Result<Vec<SegmentHit>>>,
+    ) -> tantivy::Result<Self::Fruit> {
+        self.merge(fruits)
+    }
+}
+
+impl FastRankingCollector {
+    fn segment_collector(
+        &self,
+        segment_ord: u32,
+        reader: &SegmentReader,
+        probe: Option<Probe>,
+    ) -> tantivy::Result<FastRankingSegmentCollector> {
+        let mut segment = self.computer.segment_computer(reader, probe)?;
         segment.batched = true;
         Ok(FastRankingSegmentCollector {
             segment,
@@ -854,14 +1062,10 @@ impl Collector for FastRankingCollector {
         })
     }
 
-    fn requires_scoring(&self) -> bool {
-        false
-    }
-
-    fn merge_fruits(
+    fn merge(
         &self,
         fruits: Vec<tantivy::Result<Vec<SegmentHit>>>,
-    ) -> tantivy::Result<Self::Fruit> {
+    ) -> tantivy::Result<Vec<(GlobalRankKey, DocAddress)>> {
         if self.window == 0 {
             return Ok(Vec::new());
         }

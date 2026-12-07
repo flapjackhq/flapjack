@@ -3002,7 +3002,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flapjack"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "aes-gcm-siv",
  "arrow",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-http"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "aes-gcm-siv",
  "aws-config",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-replication"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "dashmap",
  "flapjack",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-server"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-ssl"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "chrono",
  "dashmap",
@@ -6123,10 +6123,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",

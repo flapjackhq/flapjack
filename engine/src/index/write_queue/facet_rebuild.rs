@@ -139,7 +139,7 @@ fn rebuild_documents(
     }
     // Every search takes this lock: build the rewritten segments after it.
     drop(snapshot);
-    unbuilt.build();
+    unbuilt.build_own(u32::MAX);
     let numeric = ctx
         .tasks
         .get(task_id)

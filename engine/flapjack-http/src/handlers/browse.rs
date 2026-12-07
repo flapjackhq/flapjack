@@ -137,7 +137,7 @@ fn shape_browse_hits(
 
             for (key, value) in &document.fields {
                 if let Some(attrs) = attributes_to_retrieve {
-                    if !attrs.contains(key) && !attrs.iter().any(|a| a == "*") {
+                    if !super::restrictions::retrieves(attrs, key) {
                         continue;
                     }
                 }
@@ -175,6 +175,7 @@ pub async fn browse_index(
     Path(index_name): Path<String>,
     application: Option<Extension<AuthenticatedAppId>>,
     required_configuration: Option<Extension<crate::auth::RequiredApplicationConfiguration>>,
+    key: crate::auth::RequestKey,
     headers: axum::http::HeaderMap,
     Json(mut req): Json<BrowseRequest>,
 ) -> Result<axum::response::Response, FlapjackError> {
@@ -204,7 +205,20 @@ pub async fn browse_index(
         None
     };
 
-    let hits_per_page = effective_hits_per_page.min(1000);
+    // The key's forced parameters and filter, applied as on search.
+    let mut keyed = SearchRequest {
+        hits_per_page: Some(effective_hits_per_page),
+        attributes_to_retrieve: req.attributes_to_retrieve.clone(),
+        ..Default::default()
+    };
+    key.apply_to_record_read(&mut keyed)?;
+    req.attributes_to_retrieve = keyed.attributes_to_retrieve;
+    let filter = super::restrictions::and_forced(filter, keyed.key_filter.as_ref());
+
+    let hits_per_page = keyed
+        .hits_per_page
+        .unwrap_or(effective_hits_per_page)
+        .min(1000);
     if hits_per_page == 0 {
         return Err(FlapjackError::InvalidQuery(
             "hitsPerPage must be between 1 and 1000".to_string(),

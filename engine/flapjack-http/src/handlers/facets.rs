@@ -1,14 +1,12 @@
 //! Handlers for the facet-value search endpoint, supporting query highlighting, filtering, and configurable sort order.
 use super::AppState;
 use crate::dto::{FacetHit, SearchFacetValuesRequest, SearchFacetValuesResponse};
-use crate::filter_parser::parse_filter;
 use axum::{
     extract::{Path, State},
     Json,
 };
 use flapjack::error::FlapjackError;
 use flapjack::index::settings::IndexSettings;
-use flapjack::index::SearchOptions;
 use flapjack::types::{FacetCount, FacetRequest};
 use std::sync::Arc;
 use std::time::Instant;
@@ -85,6 +83,8 @@ fn facet_settings(
     state: &AppState,
     index_name: &str,
 ) -> Result<Option<IndexSettings>, FlapjackError> {
+    #[cfg(test)]
+    facet_worker_tests::hold_search(&format!("settings:{index_name}"));
     if state.manager.ha_log().is_some() {
         return state
             .manager
@@ -109,21 +109,44 @@ pub async fn search_facet_values_inline(
     state: Arc<AppState>,
     index_name: &str,
     request: &crate::dto::SearchRequest,
+    dictionary_application_id: Option<String>,
+) -> Result<serde_json::Value, FlapjackError> {
+    let start = Instant::now();
+    let index_name = index_name.to_owned();
+    let request = request.clone();
+    // Ordinary searches use this runtime's blocking pool too. Keep settings
+    // reads, engine execution and facet formatting off async workers.
+    tokio::task::spawn_blocking(move || {
+        search_facet_values_inline_sync(
+            state,
+            &index_name,
+            &request,
+            start,
+            dictionary_application_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| FlapjackError::Io(format!("facet search worker failed: {error}")))?
+}
+
+fn search_facet_values_inline_sync(
+    state: Arc<AppState>,
+    index_name: &str,
+    request: &crate::dto::SearchRequest,
+    start: Instant,
+    dictionary_application_id: Option<&str>,
 ) -> Result<serde_json::Value, FlapjackError> {
     let facet_name = request.facet.as_deref().unwrap_or_default();
     let facet_query = request.facet_query.as_deref().unwrap_or_default();
     let max_facet_hits = request.max_facet_hits.unwrap_or(10);
-    let filters = request.filters.as_deref();
     let sort_facet_values_by = request.sort_facet_values_by.as_deref();
     if request.forced_filter.is_some() {
         super::search::single_execution::reject_forced_non_keyword(&state, index_name, request)?;
     }
-    let start = Instant::now();
     flapjack::index::manager::validate_index_name(index_name)?;
 
     let settings = if request.hide_unretrievable {
-        super::restrictions::settings_for_read_async(&state, index_name)
-            .await?
+        super::restrictions::settings_for_read(&state, index_name)?
             .map(|settings| (*settings).clone())
     } else {
         facet_settings(&state, index_name)?
@@ -143,35 +166,21 @@ pub async fn search_facet_values_inline(
         }));
     }
 
-    let filter = if let Some(filter_str) = filters {
-        Some(
-            parse_filter(filter_str)
-                .map_err(|e| FlapjackError::InvalidQuery(format!("Filter parse error: {}", e)))?,
-        )
-    } else {
-        None
-    };
-
-    let filter = super::restrictions::and_forced(filter, request.forced_filter.as_ref());
-
     let facet_request = FacetRequest {
         field: facet_name.to_string(),
         path: format!("/{}", facet_name),
         value_query: (!facet_query.is_empty()).then(|| facet_query.to_string()),
     };
 
-    let target = super::replicas::resolve_search_target(&state, index_name);
-    let result = state.manager.search_with_options(
-        &target.data_index,
-        "",
-        &SearchOptions {
-            filter: filter.as_ref(),
-            forced_filter: request.forced_filter.as_ref(),
-            facets: Some(&[facet_request]),
-            settings_override: target.settings_override.as_ref(),
-            max_values_per_facet: Some(1000),
-            ..Default::default()
-        },
+    #[cfg(test)]
+    facet_worker_tests::hold_search(index_name);
+    let result = super::search::execute_facet_search(
+        &state,
+        index_name,
+        request,
+        facet_request,
+        &settings,
+        dictionary_application_id,
     )?;
 
     let facet_counts = result.facets.get(facet_name);
@@ -242,11 +251,39 @@ pub async fn search_facet_values_inline(
 pub async fn search_facet_values(
     State(state): State<Arc<AppState>>,
     Path((index_name, facet_name)): Path<(String, String)>,
+    key: crate::auth::RequestKey,
     headers: axum::http::HeaderMap,
+    application: Option<axum::Extension<crate::auth::AuthenticatedAppId>>,
+    configuration: Option<axum::Extension<crate::auth::RequiredApplicationConfiguration>>,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, FlapjackError> {
-    let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let start = Instant::now();
+    let scope = (
+        key,
+        application.map(|axum::Extension(id)| id.0),
+        configuration.map(|axum::Extension(value)| value),
+    );
+    tokio::task::spawn_blocking(move || {
+        search_facet_values_sync(state, index_name, facet_name, headers, body, start, scope)
+    })
+    .await
+    .map_err(|error| FlapjackError::Io(format!("facet search worker failed: {error}")))?
+}
+
+fn search_facet_values_sync(
+    state: Arc<AppState>,
+    index_name: String,
+    facet_name: String,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+    start: Instant,
+    (key, dictionary_application_id, required_configuration): (
+        crate::auth::RequestKey,
+        Option<String>,
+        Option<crate::auth::RequiredApplicationConfiguration>,
+    ),
+) -> Result<axum::response::Response, FlapjackError> {
+    let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
 
     let body_str = String::from_utf8_lossy(&body);
 
@@ -309,53 +346,61 @@ pub async fn search_facet_values(
         ));
     }
 
-    let filter = if let Some(filter_str) = &req.filters {
-        Some(
-            parse_filter(filter_str)
-                .map_err(|e| FlapjackError::InvalidQuery(format!("Filter parse error: {}", e)))?,
-        )
+    let mut search_request: crate::dto::SearchRequest = if body.is_empty() {
+        Default::default()
     } else {
-        None
+        serde_json::from_slice(&body).map_err(|e| FlapjackError::InvalidQuery(e.to_string()))?
     };
+    search_request.apply_params_string();
+    super::search::request::apply_key_restrictions(
+        &mut search_request,
+        key.api_key.as_ref(),
+        key.secured.as_ref(),
+    )?;
+    search_request.validate()?;
+    search_request.dictionary_snapshot = super::search::capture_required_configuration(
+        &state,
+        dictionary_application_id.as_deref(),
+        required_configuration,
+    )?;
+    search_request.forced_filter = restrictions.forced_filter.clone();
 
     if restrictions.forced_filter.is_some() {
-        let mut mode_request: crate::dto::SearchRequest = if body.is_empty() {
-            Default::default()
-        } else {
-            serde_json::from_slice(&body).map_err(|e| FlapjackError::InvalidQuery(e.to_string()))?
-        };
-        mode_request.apply_params_string();
         super::search::single_execution::reject_forced_non_keyword(
             &state,
             &index_name,
-            &mode_request,
+            &search_request,
         )?;
     }
-    let filter = super::restrictions::and_forced(filter, restrictions.forced_filter.as_ref());
-
+    let facet_query = search_request
+        .facet_query
+        .as_deref()
+        .unwrap_or(&req.facet_query);
+    let max_facet_hits = search_request.max_facet_hits.unwrap_or(req.max_facet_hits);
+    let sort_facet_values_by = search_request
+        .sort_facet_values_by
+        .as_deref()
+        .or(req.sort_facet_values_by.as_deref());
     let facet_request = FacetRequest {
         field: facet_name.clone(),
         path: format!("/{}", facet_name),
-        value_query: (!req.facet_query.is_empty()).then(|| req.facet_query.clone()),
+        value_query: (!facet_query.is_empty()).then(|| facet_query.to_owned()),
     };
 
-    let target = super::replicas::resolve_search_target(&state, &index_name);
-    let result = state.manager.search_with_options(
-        &target.data_index,
-        "",
-        &SearchOptions {
-            filter: filter.as_ref(),
-            forced_filter: restrictions.forced_filter.as_ref(),
-            facets: Some(&[facet_request]),
-            settings_override: target.settings_override.as_ref(),
-            max_values_per_facet: Some(1000),
-            ..Default::default()
-        },
+    #[cfg(test)]
+    facet_worker_tests::hold_search(&index_name);
+    let result = super::search::execute_facet_search(
+        &state,
+        &index_name,
+        &search_request,
+        facet_request,
+        &settings,
+        dictionary_application_id.as_deref(),
     )?;
 
     let facet_counts = result.facets.get(&facet_name);
 
-    let query_lower = req.facet_query.to_lowercase();
+    let query_lower = facet_query.to_lowercase();
     let empty_vec = Vec::new();
     let counts = facet_counts.unwrap_or(&empty_vec);
 
@@ -371,20 +416,20 @@ pub async fn search_facet_values(
         .collect();
 
     let sort_alpha = use_alpha_facet_sort(
-        req.sort_facet_values_by.as_deref(),
+        sort_facet_values_by,
         settings.sort_facet_values_by.as_deref(),
     );
     sort_facet_counts(&mut matching, sort_alpha);
 
     let hits: Vec<FacetHit> = matching
         .into_iter()
-        .take(req.max_facet_hits)
+        .take(max_facet_hits)
         .map(|fc| {
             let value = fc.path.clone();
-            let highlighted = if req.facet_query.is_empty() {
+            let highlighted = if facet_query.is_empty() {
                 value.clone()
             } else {
-                highlight_facet_match(&value, &req.facet_query)
+                highlight_facet_match(&value, facet_query)
             };
 
             FacetHit {
@@ -592,3 +637,6 @@ mod tests {
         assert_eq!(ordered, vec![("gamma", 8), ("alpha", 5), ("beta", 5)]);
     }
 }
+
+#[cfg(test)]
+mod facet_worker_tests;

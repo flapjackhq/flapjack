@@ -475,28 +475,34 @@ fn stage3_secured_key_restrictions_round_trip_multibyte_and_empty_values() {
         .expect("default search key must retain HMAC material");
 
     let params = concat!(
-        "filters=category%3Acr%C3%A8me+br%C3%BBl%C3%A9e",
+        "filters=category%3A%22cr%C3%A8me+br%C3%BBl%C3%A9e%22",
         "&restrictIndices=%5B%22prod_cafe_%C3%A9%22%2C%22tenant_%E6%9D%B1%E4%BA%AC%22%5D",
         "&userToken=%E7%94%A8%E6%88%B7-123",
-        "&hitsPerPage=184467440737095516160",
         "&restrictSources="
     );
     let secured_key = generate_secured_api_key(&search_key, params);
+    // An overflowing hitsPerPage must neither wrap nor be dropped (which would
+    // lift the cap): it refuses the key.
+    let overflowing = format!("{params}&hitsPerPage=184467440737095516160");
+    assert!(
+        validate_secured_key(
+            &generate_secured_api_key(&search_key, &overflowing),
+            &key_store
+        )
+        .is_none(),
+        "overflowing hitsPerPage must refuse the key"
+    );
 
     let (_api_key, restrictions) =
         validate_secured_key(&secured_key, &key_store).expect("valid HMAC must parse");
     assert_eq!(
-        restrictions.filters.as_deref(),
-        Some("category:crème brûlée")
+        restrictions.filter,
+        Some(flapjack_http::filter_parser::parse_filter("category:\"crème brûlée\"").unwrap())
     );
     assert_eq!(restrictions.user_token.as_deref(), Some("用户-123"));
     assert_eq!(
         restrictions.restrict_indices,
         Some(vec!["prod_cafe_é".to_string(), "tenant_東京".to_string()])
-    );
-    assert_eq!(
-        restrictions.hits_per_page, None,
-        "overflowing unsigned hitsPerPage must be ignored rather than wrapped"
     );
     assert_eq!(restrictions.restrict_sources.as_deref(), Some(""));
 }

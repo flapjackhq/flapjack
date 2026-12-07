@@ -3,6 +3,9 @@ use crate::error::{FlapjackError, Result};
 use std::collections::HashMap;
 use tantivy::schema::{Field, Schema as TantivySchema};
 
+pub(crate) const GEO_POINTS_FIELD: &str = "_geo_points";
+pub(crate) const GEO_CELLS_FIELD: &str = "_geo_cells";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldType {
     Text,
@@ -117,6 +120,12 @@ impl Schema {
             .set_stored();
         builder.add_f64_field("_geo_lat", f64_opts.clone());
         builder.add_f64_field("_geo_lng", f64_opts);
+
+        builder.add_u64_field(GEO_POINTS_FIELD, tantivy::schema::FAST);
+        builder.add_u64_field(
+            GEO_CELLS_FIELD,
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
 
         builder.build()
     }

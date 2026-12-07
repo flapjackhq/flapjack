@@ -222,6 +222,18 @@ impl HaLog {
             oplog.bind_ha_pipeline(context.clone());
         }
         let mut task_floor = journal_task_floor(&journal)?;
+        // A frozen snapshot omits old log rows but retains their bounded task
+        // certificates. Raise above them before this copy can issue a number.
+        match crate::index::version_store::VersionStore::max_client_task(
+            &manager.base_path.join(tenant),
+        ) {
+            crate::index::version_store::ClientTaskFloor::Read(number) => {
+                task_floor = task_floor.max(number.unwrap_or(0));
+            }
+            crate::index::version_store::ClientTaskFloor::Retry => {
+                return Err(invalid("HA retained client task floor cannot be read"));
+            }
+        }
         // A previous boot may have committed local recovery and died before
         // remote confirmation raised the journal's task maximum. Those rows
         // remain beyond the confirmed cursor until upload/snapshot retention.

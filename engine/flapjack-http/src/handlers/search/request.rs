@@ -67,45 +67,49 @@ pub(super) fn build_search_event(
     }
 }
 
-/// Merges secured API key restrictions into the search request: AND-combines forced
-/// filters, caps `hitsPerPage`, and overrides `userToken` if specified.
-pub(super) fn merge_secured_filters(
+/// The one place a request takes on its key's restrictions, so every path
+/// applies them in the same order. Forced non-filter parameters replace the
+/// request's: the secured key's embedded ones, then the parent key's
+/// `queryParameters`, because a parent's restrictions bind every key derived
+/// from it. A secured key caps `hitsPerPage` and overrides `userToken`. Every
+/// filter either key carries is kept apart in `key_filter` and ANDed with the
+/// request's own filters as a parsed tree, so no request text can change it.
+pub(crate) fn apply_key_restrictions(
     req: &mut SearchRequest,
-    restrictions: &crate::auth::SecuredKeyRestrictions,
-) {
-    if let Some(ref forced_filters) = restrictions.filters {
-        match &req.filters {
-            Some(existing) => {
-                req.filters = Some(format!("({}) AND ({})", existing, forced_filters));
-            }
-            None => {
-                req.filters = Some(forced_filters.clone());
+    api_key: Option<&crate::auth::ApiKey>,
+    secured: Option<&crate::auth::SecuredKeyRestrictions>,
+) -> Result<(), flapjack::error::FlapjackError> {
+    let parent_forced = api_key.map(|key| {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(
+                url::form_urlencoded::parse(key.query_parameters.as_bytes())
+                    .filter(|(name, _)| !crate::auth::is_filter_param(name)),
+            )
+            .finish()
+    });
+    let secured_forced = secured.map(|restrictions| restrictions.forced_params.clone());
+    let mut forces_retrieval = false;
+    for forced in [secured_forced, parent_forced].into_iter().flatten() {
+        forces_retrieval |= url::form_urlencoded::parse(forced.as_bytes())
+            .any(|(name, _)| name == "attributesToRetrieve");
+        req.params = Some(forced);
+        req.apply_params_string();
+    }
+    if forces_retrieval {
+        req.key_attributes_to_retrieve = req.attributes_to_retrieve.clone();
+    }
+    if let Some(restrictions) = secured {
+        if let Some(hpp) = restrictions.hits_per_page {
+            if req.hits_per_page.is_none_or(|h| h > hpp) {
+                req.hits_per_page = Some(hpp);
             }
         }
-    }
-    if let Some(hpp) = restrictions.hits_per_page {
-        if req.hits_per_page.is_none_or(|h| h > hpp) {
-            req.hits_per_page = Some(hpp);
+        if let Some(ref forced_user_token) = restrictions.user_token {
+            req.user_token = Some(forced_user_token.clone());
         }
     }
-    if let Some(ref forced_user_token) = restrictions.user_token {
-        req.user_token = Some(forced_user_token.clone());
-    }
-}
-
-/// Apply forced query parameters from the API key's `queryParameters` field.
-/// Key params override user params (deterministic merge precedence).
-/// Reuses `apply_params_string` to avoid duplicating param-parsing logic.
-pub(super) fn apply_key_restrictions(
-    req: &mut SearchRequest,
-    api_key: &Option<crate::auth::ApiKey>,
-) {
-    let api_key = match api_key {
-        Some(k) if !k.query_parameters.is_empty() => k,
-        _ => return,
-    };
-    req.params = Some(api_key.query_parameters.clone());
-    req.apply_params_string();
+    req.key_filter = crate::auth::key_filter(api_key, secured)?;
+    Ok(())
 }
 
 /// Compute the effective hits cap from both the API key's `maxHitsPerQuery` and
