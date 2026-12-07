@@ -107,7 +107,9 @@ class LanguageCases:
         else:
             self.assertEqual(api(restarted.base,'/1/indexes/docs/query','POST',{'query':'','facets':['category']})['facets']['category'],{'east':1,'west':1})
         self.assertGreaterEqual(int((self.root/'data/docs/committed_seq').read_text()),seq)
-        self.assertEqual(self.batch(restarted,[{'objectID':'after-recovery','title':'walked','category':'north'}])[0],200)
+        code,raw,_=self.batch(restarted,[{'objectID':'after-recovery','title':'walked','category':'north'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(restarted,json.loads(raw)['taskID'])
         self.assertIn('after-recovery',self.contents(restarted))
         self.measurements['same_disk_metadata_recovery']={'language':language,'synced_seq':seq,'accepted_following_write':True}
 

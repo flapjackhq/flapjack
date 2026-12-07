@@ -104,7 +104,9 @@ class RegistrationCases:
     def test_takeover_slot_stays_at_own_claim_through_writes_and_restart(self):
         engine = self.engine()
         self.assertEqual(self.status(engine)['takeover_slot'], 1)
-        self.assertEqual(self.batch(engine, [{'objectID': 'one', 'marker': 'kept'}])[0], 200)
+        code,raw,_=self.batch(engine, [{'objectID': 'one', 'marker': 'kept'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
         self.assertGreater(self.status(engine)['last_applied_slot'], 1)
         self.assertEqual(self.status(engine)['takeover_slot'], 1)
         engine.process.kill(); engine.process.wait()
@@ -187,8 +189,12 @@ class RegistrationCases:
 
     def test_superseded_writer_rebuild_keeps_other_index_searching_and_writing(self):
         engine = self.engine(extra_env={'FLAPJACK_HA_POLL_INTERVAL_MS': '100'})
-        self.assertEqual(self.batch(engine, [{'objectID': 'kept', 'marker': 'accepted'}])[0], 200)
-        self.assertEqual(self.batch(engine, [{'objectID': 'healthy', 'marker': 'other'}], 'second')[0], 200)
+        code,raw,_=self.batch(engine, [{'objectID': 'kept', 'marker': 'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
+        code,raw,_=self.batch(engine, [{'objectID': 'healthy', 'marker': 'other'}], 'second')
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'],tenant='second')
         candidate = self.engine('candidate', promote=False)
         self.assertEqual(self.promote(candidate, 2)[0], 200)
         self.assert_acknowledged_documents(candidate, {'kept': {'marker': 'accepted'}})
@@ -271,9 +277,13 @@ class RegistrationCases:
     def test_runtime_registration_lifecycle_measurement(self):
         writer = self.engine('writer')
         expected = {'snapshot': {'marker': 'base'}, 'tail': {'marker': 'log'}}
-        self.assertEqual(self.batch(writer, [{'objectID': 'snapshot', **expected['snapshot']}])[0], 200)
+        code,raw,_=self.batch(writer, [{'objectID': 'snapshot', **expected['snapshot']}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         api(writer.base, '/1/indexes/docs/snapshot', 'POST', {})
-        self.assertEqual(self.batch(writer, [{'objectID': 'tail', **expected['tail']}])[0], 200)
+        code,raw,_=self.batch(writer, [{'objectID': 'tail', **expected['tail']}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         env = {'FLAPJACK_HA_INDEX_IDENTITIES': None}
         follower = self.engine(promote=False, extra_env=env)
         started = time.monotonic()
@@ -529,7 +539,9 @@ class RegistrationCases:
         self.assertEqual(self.register(engine, self.registration_body(snapshots=True))[0], 202)
         self.wait_registered(engine)
         api(engine.base, '/internal/ha/promote', 'POST', {'tenant_id': 'docs', 'promotion_number': 1})
-        self.assertEqual(self.batch(engine, [{'objectID': 'scheduled', 'marker': 'accepted'}])[0], 200)
+        code,raw,_=self.batch(engine, [{'objectID': 'scheduled', 'marker': 'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
         deadline = time.monotonic()+75
         note_prefix = self.prefix+'/snapshots/'+self.identities['docs']+'/'
         while not any(key.startswith(note_prefix) and key.endswith('.tar.gz.json')

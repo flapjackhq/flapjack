@@ -93,6 +93,7 @@ struct RecoveryMergeDirectory {
     gate: Arc<(Mutex<bool>, Condvar)>,
     entered: mpsc::Sender<()>,
     first: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     readers: Arc<Mutex<Vec<Weak<dyn FileHandle>>>>,
 }
 impl std::fmt::Debug for RecoveryMergeDirectory {
@@ -126,6 +127,7 @@ impl Directory for RecoveryMergeDirectory {
     }
     fn open_write(&self, path: &Path) -> std::result::Result<WritePtr, OpenWriteError> {
         if merge_thread() && !self.first.swap(true, AtomicOrdering::SeqCst) {
+            self.waiting.store(true, AtomicOrdering::SeqCst);
             self.entered.send(()).unwrap();
             let (released, timeout) = self
                 .gate
@@ -136,6 +138,7 @@ impl Directory for RecoveryMergeDirectory {
                     |released| !*released,
                 )
                 .unwrap();
+            self.waiting.store(false, AtomicOrdering::SeqCst);
             assert!(
                 !timeout.timed_out() && *released,
                 "recovery merge gate was not released"
@@ -174,6 +177,7 @@ async fn idle_write_after_real_oplog_recovery_starts_its_own_merge() {
         gate: gate.clone(),
         entered,
         first: Arc::new(AtomicBool::new(false)),
+        waiting: Arc::new(AtomicBool::new(false)),
         readers: readers.clone(),
     };
     let mut index = Index::open(&path).unwrap();
@@ -255,11 +259,13 @@ async fn idle_write_held_large_merge_effective_backlog_admits_without_pause() {
     drop(seed_segments(&path, &counts));
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let (entered, entering) = mpsc::channel();
+    let waiting = Arc::new(AtomicBool::new(false));
     let directory = RecoveryMergeDirectory {
         inner: MmapDirectory::open(&path).unwrap(),
         gate: gate.clone(),
         entered,
         first: Arc::new(AtomicBool::new(false)),
+        waiting: waiting.clone(),
         readers: Arc::new(Mutex::new(Vec::new())),
     };
     // Isolate this writer from other tests' global-budget handoff waiters.
@@ -280,7 +286,7 @@ async fn idle_write_held_large_merge_effective_backlog_admits_without_pause() {
     let index = Arc::new(index);
     let manager = IndexManager::new(root.path());
     // Release on panic before the manager drops and drains its writer.
-    let release = HeldMergeRelease(gate);
+    let release = HeldMergeRelease(gate.clone());
     manager.cache_loaded_index("source", index.clone());
     manager
         .add_documents_sync("source", vec![write_queue_test_document("warm", "steady")])
@@ -337,16 +343,29 @@ async fn idle_write_held_large_merge_effective_backlog_admits_without_pause() {
         "source"
     ));
     let started = Instant::now();
-    manager
-        .add_documents_sync(
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.add_documents_sync(
             "source",
             vec![write_queue_test_document("probe", "accepted")],
-        )
-        .await
-        .expect(
-            "a first write must admit when the held merge leaves effective backlog at the ceiling",
+        ),
+    )
+    .await
+    .expect("the probe stalled while the fixture held the merge")
+    .expect("a first write must admit when the held merge leaves effective backlog at the ceiling");
+    {
+        // The release bit alone stays false after a gate timeout. Check the
+        // waiter too, under its mutex, so an expired merge cannot pass.
+        let held = gate.0.lock().unwrap();
+        assert!(
+            !*held && waiting.load(AtomicOrdering::SeqCst),
+            "the write must answer before the held merge resumes, including on gate timeout"
         );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    eprintln!(
+        "held-merge probe answered after {:.3}s",
+        started.elapsed().as_secs_f64()
+    );
     assert_document_title(&manager, "source", "probe", "accepted");
     assert_eq!(
         manager.search("source", "", None, None, 0).unwrap().total,
@@ -371,6 +390,7 @@ async fn assert_real_policy_backlog(reject_while_held: bool) {
         gate: gate.clone(),
         entered,
         first: Arc::new(AtomicBool::new(false)),
+        waiting: Arc::new(AtomicBool::new(false)),
         readers: Arc::new(Mutex::new(Vec::new())),
     };
     let mut index = Index::open(&path).unwrap();

@@ -22,6 +22,7 @@ import unittest
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from step1_probe import ensure_writer, Engine, api, request
+from large import wait_for_published
 
 
 def snapshot_diagnostic_path(path):
@@ -374,7 +375,9 @@ class Proof(unittest.TestCase):
 
     def test_1_continuous_writes_sigkill_disk_loss_snapshot_replay(self):
         engine = self.engine()
-        self.assertEqual(self.batch(engine, [{"objectID": f"seed-{i}", "marker": f"seed-{i}"} for i in range(16)])[0], 200)
+        code,raw,_=self.batch(engine, [{"objectID": f"seed-{i}", "marker": f"seed-{i}"} for i in range(16)])
+        self.assertEqual(code,200,raw)
+        wait_for_published(engine.base,json.loads(raw)["taskID"],timeout=15)
         api(engine.base, "/1/indexes/docs/snapshot", "POST", {})
         stop = threading.Event()
         lock = threading.Lock()
@@ -476,9 +479,10 @@ class Proof(unittest.TestCase):
             proxy.mode = mode
             for i in range(4):
                 doc = {"objectID": f"{mode}-{i}", "marker": f"{mode}-{i}"}
-                self.assertEqual(self.batch(engine, [doc])[0], 200)
+                code,raw,_=self.batch(engine,[doc]);self.assertEqual(code,200,raw)
                 acks.append(("save", doc["objectID"], doc["marker"]))
         proxy.mode = "normal"
+        wait_for_published(engine.base,json.loads(raw)["taskID"],timeout=15)
         slots, _ = self.assert_acks_logged_and_restored(engine, acks)
         self.assertTrue(all(p["conditional"] == "*" for p in proxy.puts))
         self.assertTrue(all(p["journal_matches"] for p in proxy.puts), "PUT preceded its exact durable journal")
@@ -509,7 +513,8 @@ class Proof(unittest.TestCase):
         held = json.loads(json.loads((self.root / "data/docs/ha-log-state.json").read_text())["pending_wire"])
         self.assertEqual(held, pending)
         proxy.mode = "normal"
-        self.assertEqual(self.batch(restarted, [{"objectID": "after-settle", "marker": "after-settle"}])[0], 200)
+        code,raw,_=self.batch(restarted,[{"objectID":"after-settle","marker":"after-settle"}])
+        self.assertEqual(code,200,raw)
         logs = self.logs()
         self.assertEqual(logs[0]["batch_id"], pending["batch_id"])
         self.assertEqual(sum(o["batch_id"] == pending["batch_id"] for o in logs), 1)
@@ -517,6 +522,7 @@ class Proof(unittest.TestCase):
         self.assertGreaterEqual(len(attempts), 2)
         self.assert_retries_are_immutable(proxy)
         self.assertTrue(all(p["path"] == original["path"] and p["body"] == original["body"] and p["conditional"] == "*" and p["journal_matches"] for p in attempts))
+        wait_for_published(restarted.base,json.loads(raw)["taskID"],timeout=15)
         self.assertEqual(api(restarted.base, "/1/indexes/docs/uncertain")["marker"], "uncertain")
         self.assert_acks_logged_and_restored(restarted, [("save", "after-settle", "after-settle")])
         self.measurements["interrupted_upload"] = {"unlogged_200": 0, "503_responses_checked": 2, "same_pending_batch_after_restart": True, "identical_same_slot_attempts": len(attempts), "automatic_recovery_after_transport_returns": True, "independent_index": "200"}
@@ -621,11 +627,13 @@ class Proof(unittest.TestCase):
             except OSError:
                 pass
         restarted = self.engine(proxy=proxy)
-        self.assertEqual(self.batch(restarted, [{"objectID": "after-crash", "marker": "after-crash"}])[0], 200)
+        code,raw,_=self.batch(restarted,[{"objectID":"after-crash","marker":"after-crash"}])
+        self.assertEqual(code,200,raw)
         logs = self.logs()
         self.assertEqual(logs[0]["batch_id"], pending["batch_id"])
         self.assertEqual(logs[0], pending)
         self.assertEqual(json.loads(proxy.puts[0]["body"]), pending)
+        wait_for_published(restarted.base,json.loads(raw)["taskID"],timeout=15)
         self.assert_acks_logged_and_restored(restarted, [("save", "before-upload", "before-upload"), ("save", "after-crash", "after-crash")])
         self.measurements["post_journal_crash"] = {"puts_before_crash": 0, "recovered_unchanged_batch_and_slot": True, "duplicate_batches": 0}
 
@@ -633,13 +641,15 @@ class Proof(unittest.TestCase):
         proxy = self.proxy()
         engine = self.engine(proxy=proxy)
         proxy.mode = "late_original"
-        self.assertEqual(self.batch(engine, [{"objectID": "late-original", "marker": "late-original"}])[0], 200)
+        code,raw,_=self.batch(engine,[{"objectID":"late-original","marker":"late-original"}])
+        self.assertEqual(code,200,raw)
         self.assertEqual(proxy.late_status, 412)
         self.assertEqual(len(proxy.puts), 2)
         self.assertEqual(proxy.puts[0]["path"], proxy.puts[1]["path"])
         self.assertEqual(proxy.puts[0]["body"], proxy.puts[1]["body"])
         self.assertEqual(len(self.logs()), 1)
         self.assert_retries_are_immutable(proxy)
+        wait_for_published(engine.base,json.loads(raw)["taskID"],timeout=15)
         self.assert_acks_logged_and_restored(engine, [("save", "late-original", "late-original")])
         self.measurements["late_original_after_resend"] = {"identical_put_attempts": 2, "late_original_status": 412, "log_slots": 1, "duplicate_batches": 0}
 
@@ -657,8 +667,10 @@ class Proof(unittest.TestCase):
         self.assertEqual(len(proxy.puts), 1)
         proxy.mode = "normal"
         proxy.read_error = False
-        self.assertEqual(self.batch(engine, [{"objectID": "readable", "marker": "readable"}])[0], 200)
+        code,raw,_=self.batch(engine,[{"objectID":"readable","marker":"readable"}])
+        self.assertEqual(code,200,raw)
         self.assert_retries_are_immutable(proxy)
+        wait_for_published(engine.base,json.loads(raw)["taskID"],timeout=15)
         self.assert_acks_logged_and_restored(engine, [("save", "readable", "readable")])
         self.measurements["failed_read"] = "no resend until a successful GET establishes 404"
 

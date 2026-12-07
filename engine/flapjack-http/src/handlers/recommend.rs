@@ -646,67 +646,84 @@ pub async fn recommend(
         if req.analytics != Some(false) {
             telemetry.push((
                 req.index_name.clone(),
-                req.model.as_str(),
-                req.user_token.as_deref(),
+                req.model.clone(),
+                req.user_token.clone(),
                 query_id,
             ));
         }
     }
 
     let response_body = RecommendBatchResponse { results };
-    if let Ok(_mutation_permit) = state.global_mutation_fence.admit_mutation().await {
-        if let Some(admission) = &idempotency_admission {
-            #[cfg(test)]
-            if let Some(hook) = context
-                .test_hooks
-                .as_ref()
-                .and_then(|hooks| hooks.before_idempotency_store.as_ref())
-            {
-                hook();
-            }
-            let response_bytes = serde_json::to_vec(&response_body).map_err(|error| {
-                FlapjackError::Io(format!(
-                    "failed to serialize idempotent recommendation response: {error}"
-                ))
-            })?;
-            state
-                .idempotency_cache
-                .store_scoped(
-                    &admission.application_id,
-                    &idempotency_scope,
-                    &admission.idempotency_key,
-                    IdempotencyRecord::json(StatusCode::OK, response_bytes.into()),
-                )
-                .map_err(|error| {
-                    tracing::error!(error = %error, "recommend idempotency cache store failed");
-                    FlapjackError::Io("idempotency persistence store failed".to_string())
-                })?;
-        }
-
-        // Every request has completed and any idempotent response is durable before
-        // telemetry becomes visible. Store failure therefore returns no queryID and
-        // creates no count that a retry could duplicate.
+    if let Ok(mutation_permit) = state.global_mutation_fence.admit_mutation().await {
         #[cfg(test)]
         let collector = context
             .test_hooks
             .as_ref()
             .and_then(|hooks| hooks.analytics_collector.as_ref())
-            .or_else(|| flapjack::analytics::get_global_collector());
+            .or_else(|| flapjack::analytics::get_global_collector())
+            .cloned();
         #[cfg(not(test))]
-        let collector = flapjack::analytics::get_global_collector();
-        if let Some(collector) = collector {
-            let timestamp_ms = Utc::now().timestamp_millis();
-            for (requested_index, model, user_token, query_id) in &telemetry {
-                collector.record_recommendation_request(
-                    requested_index,
-                    model,
-                    *user_token,
-                    context.user_ip.as_deref(),
-                    query_id.clone(),
-                    timestamp_ms,
-                );
+        let collector = flapjack::analytics::get_global_collector().cloned();
+        let response_bytes = idempotency_admission
+            .as_ref()
+            .map(|_| {
+                serde_json::to_vec(&response_body).map_err(|error| {
+                    FlapjackError::Io(format!(
+                        "failed to serialize idempotent recommendation response: {error}"
+                    ))
+                })
+            })
+            .transpose()?;
+        let permit = crate::pause_registry::request_mutation_permit();
+        tokio::task::spawn_blocking(move || -> Result<(), FlapjackError> {
+            let _mutation_permit = mutation_permit;
+            let _permit = permit;
+            if let Some(admission) = &idempotency_admission {
+                #[cfg(test)]
+                if let Some(hook) = context
+                    .test_hooks
+                    .as_ref()
+                    .and_then(|hooks| hooks.before_idempotency_store.as_ref())
+                {
+                    hook();
+                }
+                let response_bytes = response_bytes.expect("idempotent response was serialized");
+                state
+                    .idempotency_cache
+                    .store_scoped(
+                        &admission.application_id,
+                        &idempotency_scope,
+                        &admission.idempotency_key,
+                        IdempotencyRecord::json(StatusCode::OK, response_bytes.into()),
+                    )
+                    .map_err(|error| {
+                        tracing::error!(error = %error, "recommend idempotency cache store failed");
+                        FlapjackError::Io("idempotency persistence store failed".to_string())
+                    })?;
             }
-        }
+
+            // Every request has completed and any idempotent response is durable before
+            // telemetry becomes visible. Store failure therefore returns no queryID and
+            // creates no count that a retry could duplicate.
+            if let Some(collector) = collector {
+                let timestamp_ms = Utc::now().timestamp_millis();
+                for (requested_index, model, user_token, query_id) in &telemetry {
+                    collector.record_recommendation_request(
+                        requested_index,
+                        model,
+                        user_token.as_deref(),
+                        context.user_ip.as_deref(),
+                        query_id.clone(),
+                        timestamp_ms,
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| {
+            FlapjackError::Io(format!("Recommend recording worker failed: {error}"))
+        })??;
     } else {
         tracing::debug!("release mutation fence active; optional Recommend persistence suppressed");
     }

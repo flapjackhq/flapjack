@@ -81,7 +81,9 @@ class ReplaceStageCases:
         writer = self.engine(extra_env={'FLAPJACK_HA_TEST_REPLACE_STAGE_GATE': str(gate),
                                         'TOKIO_WORKER_THREADS': '4'})
         old = {'objectID': 'old', 'marker': 'accepted'}
-        self.assertEqual(self.batch(writer, [old])[0], 200)
+        code, raw, _ = self.batch(writer, [old])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
         before = int((self.root / 'data/docs/committed_seq').read_text())
         gate.with_suffix('.armed').write_text('arm')
         body = [{'objectID': 'new', 'marker': 'staged'}]

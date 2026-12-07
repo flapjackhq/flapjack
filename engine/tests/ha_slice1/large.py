@@ -31,9 +31,9 @@ def document(number, size):
     return doc
 
 
-def wait_for_published(base, task):
-    deadline = time.monotonic() + 120
-    while api(base, f"/1/indexes/docs/task/{task}")['status'] != 'published':
+def wait_for_published(base, task, tenant="docs", timeout=120):
+    deadline = time.monotonic() + timeout
+    while api(base, f"/1/indexes/{tenant}/task/{task}")['status'] != 'published':
         if time.monotonic() >= deadline:
             raise RuntimeError(f"task {task} did not publish before the dependent read")
         time.sleep(.02)

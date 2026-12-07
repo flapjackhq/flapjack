@@ -6,7 +6,8 @@ class PromotionCases:
     def test_higher_intent_on_current_writer_adds_permanent_takeover(self):
         writer = self.engine()
         doc = {'objectID':'before-refresh','marker':'accepted'}
-        self.assertEqual(self.batch(writer,[doc])[0],200)
+        code,raw,_=self.batch(writer,[doc]);self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         before = self.status(writer)
         status, raw, _ = self.promote(writer, 2)
         self.assertEqual(status,200,raw)
@@ -16,7 +17,9 @@ class PromotionCases:
         self.assertEqual(after['source_seq'],before['source_seq'])
         self.assertEqual(after['takeover_slot'],before['last_applied_slot']+1)
         self.assertEqual(after['last_applied_slot'],after['takeover_slot'])
-        self.assertEqual(self.batch(writer,[{'objectID':'after-refresh','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(writer,[{'objectID':'after-refresh','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         self.restore_matches_acks(writer,{'before-refresh':doc,'after-refresh':{'marker':'accepted'}})
 
     def test_promotion_scans_tail_before_applying_any_object(self):
@@ -148,17 +151,17 @@ class PromotionCases:
 
     def test_higher_intent_on_active_writer_under_live_writes(self):
         import threading,time
-        writer=self.engine();accepted=[];attempts=[]
+        writer=self.engine();accepted=[];accepted_tasks=[];attempts=[]
         stop=threading.Event();started=threading.Event()
         def traffic():
             n=0
             while not stop.is_set():
                 doc={'objectID':f'refresh-live-{n}','marker':str(n)}
-                try:code,_,_=self.batch(writer,[doc])
+                try:code,raw,_=self.batch(writer,[doc])
                 except OSError:attempts.append('transport-error');return
                 attempts.append(code)
                 if code==200:
-                    accepted.append(doc);started.set()
+                    accepted.append(doc);accepted_tasks.append(json.loads(raw)['taskID']);started.set()
                 n+=1
         worker=threading.Thread(target=traffic);worker.start()
         try:
@@ -172,10 +175,14 @@ class PromotionCases:
             self.assertEqual(after['promotion_number'],2)
             self.assertTrue(after['writable'])
             final={'objectID':'refresh-live-final','marker':'accepted'}
-            self.assertEqual(self.batch(writer,[final])[0],200)
+            code,raw,_=self.batch(writer,[final]);self.assertEqual(code,200,raw)
+            final_task=json.loads(raw)['taskID']
             elapsed=time.monotonic()-t0
         finally:stop.set();worker.join(timeout=30)
         self.assertFalse(worker.is_alive());self.assertNotIn('transport-error',attempts)
+        # Preserve live concurrency and answer timing; publication is awaited
+        # only after the producer has stopped, before the accepted-record read.
+        for task in [*accepted_tasks,final_task]:self.wait_settings_published(writer,task)
         objects=self.logs(include_takeovers=True)
         claim=next(obj for obj in objects if obj['record_type']=='takeover' and obj['promotion_number']==2)
         self.assertEqual(sum(obj['slot']==claim['slot'] for obj in objects),1)

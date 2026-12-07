@@ -135,6 +135,12 @@ impl HaIndexContext {
 
     /// The durable upload frontier, not an uncommitted append, wakes this
     /// captured registration. Notify keeps a permit across the idle transition.
+    /// Wake the same uploader after NUMBERING publishes a durable frontier.
+    /// This is not an APPLY completion or a task-publication notification.
+    pub(crate) fn notify_numbered(&self) {
+        self.upload.committed_wake.notify_one();
+    }
+
     pub(crate) fn notify_committed(&self) {
         #[cfg(test)]
         {

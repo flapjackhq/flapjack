@@ -723,6 +723,13 @@ async fn pipeline_batch_uses_the_same_object_id_rule() {
         ]}),
     )
     .await;
+    assert!(
+        state
+            .manager
+            .wait_for_pending_tasks(std::time::Duration::from_secs(5))
+            .await,
+        "confirmed identity fixture did not finish APPLY before record reads"
+    );
     let generated = saved["objectIDs"][2].as_str().unwrap().to_owned();
     assert_ne!(generated, "old");
     assert_eq!(saved["objectIDs"], json!(["m", "12", generated, "u"]));

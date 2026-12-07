@@ -185,6 +185,12 @@ class HarnessTests(unittest.TestCase):
             raise PublishedFixtureClosed
         disabled=SimpleNamespace(base='http://disabled',close=close_disabled)
         task_reads=[]
+        seed_reads=[]
+        def seed_publication(base,path,method='GET',body=None):
+            self.assertEqual(base,enabled.base)
+            self.assertIn(path,('/1/indexes/docs/task/1','/1/indexes/second/task/1'))
+            seed_reads.append(path)
+            return {'status':'published'}
         def api(base,path,method='GET',body=None):
             nonlocal published
             self.assertEqual(base,disabled.base)
@@ -199,6 +205,7 @@ class HarnessTests(unittest.TestCase):
             return {'replicas':['virtual(docs_replica)']}
         with patch.object(case,'engine',side_effect=[enabled,disabled]) as engines, \
              patch.object(case,'batch',return_value=(200,b'{"taskID":1}',{})), patch('revision_proof.request',return_value=(409,json.dumps({'message':'This operation is not available on a high-availability index'}).encode(),{})) as refused, \
+             patch('large.api',side_effect=seed_publication), \
              patch('revision_proof.api',side_effect=api), patch('revision_proof.time.sleep'):
             with self.assertRaises(PublishedFixtureClosed):
                 case.test_revision_virtual_replicas_refused_at_startup()
@@ -206,6 +213,14 @@ class HarnessTests(unittest.TestCase):
         refused.assert_called_once_with(enabled.base+'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         enabled.close.assert_called_once()
         self.assertEqual(len(task_reads),2)
+        self.assertEqual(seed_reads,['/1/indexes/docs/task/1','/1/indexes/second/task/1'])
+
+    def test_publication_wait_uses_the_requested_tenant_before_returning(self):
+        from large import wait_for_published
+        with patch('large.api',side_effect=[{'status':'notPublished'},{'status':'published'}]) as read, patch('large.time.sleep'):
+            wait_for_published('http://owned',7,tenant='second',timeout=15)
+        self.assertEqual(read.call_count,2)
+        read.assert_called_with('http://owned','/1/indexes/second/task/7')
 
     def test_configuration_snapshot_key_file_is_documented_as_refused(self):
         document=(Path(__file__).resolve().parents[2]/'docs2/3_IMPLEMENTATION/HA_S3_LOG_SLICE1.md').read_text()

@@ -15,6 +15,124 @@ from test_startup_replay_fixtures import StartupReplayFixtureTest
 from test_isolation_budgets import IsolationBudgetTests
 from test_held_vector_waiter import HeldVectorWaiterTests
 
+class MutationPublicationTests(unittest.TestCase):
+    def test_successful_delete_query_publishes_before_reading_primary_or_restore(self):
+        from mutation_cases import MutationCases
+        from types import SimpleNamespace
+
+        class Fixture(MutationCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        fixture = Fixture()
+        writer, fresh = SimpleNamespace(base='http://writer'), SimpleNamespace(base='http://fresh')
+        fixture.engine = Mock(side_effect=[writer, fresh])
+        before = {name: {'objectID': name, 'brand': 'pine' if name == 'pine' else 'oak'}
+                  for name in ['oak-0', 'oak-1', 'oak-2', 'pine']}
+        fixture.batch = Mock(side_effect=[(200, b'{"taskID":1}', {}), (200, b'{"taskID":3}', {})])
+        fixture.metadata_call = Mock(return_value={'taskID': 2})
+        pending, reads, deleted = set(), [], []
+
+        def published(engine, task):
+            pending.discard(task)
+            if task == 4:
+                deleted.append(True)
+
+        def contents(engine):
+            self.assertFalse(pending, 'fixture read before successful delete was published')
+            reads.append(engine.base)
+            return {key: value for key, value in before.items() if key != 'pine'} if deleted else before
+
+        def delete(url, method, body):
+            if body['filters'] == 'brand:oak':
+                return 409, b'{"message":"This operation is not available on a high-availability index"}', {}
+            pending.add(4)
+            return 200, b'{"taskID":4}', {}
+
+        fixture.wait_settings_published = Mock(side_effect=published)
+        fixture.contents = contents
+        with patch('mutation_cases.api', return_value={'nbHits': 3}), patch('mutation_cases.request', side_effect=delete):
+            fixture.delete_query_refuses_above_match_limit('1')
+        self.assertEqual(reads, [writer.base, writer.base, writer.base, fresh.base])
+        fixture.wait_settings_published.assert_any_call(writer, 4)
+
+
+class ProtocolPublicationTests(unittest.TestCase):
+    def test_pending_takeover_publishes_new_write_before_primary_restore_comparison(self):
+        from protocol_cases import ProtocolCases
+        from types import SimpleNamespace
+        import tempfile
+
+        class Fixture(ProtocolCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix='takeover-publication-control-') as temp:
+            fixture = Fixture()
+            fixture.root = Path(temp)
+            pending = {'record_type': 'takeover', 'slot': 1}
+            wire = json.dumps(pending).encode()
+            journal = {'pending_wire': wire.decode(), 'own_writer_id': 'writer'}
+            journal_path = fixture.root / 'data/docs/ha-log-state.json'
+            journal_path.parent.mkdir(parents=True)
+            journal_path.write_text(json.dumps(journal))
+            proxy = SimpleNamespace(takeovers=[], read_error=False)
+            fixture.proxy = lambda: proxy
+            first = SimpleNamespace(process=Mock())
+            resumed = SimpleNamespace(process=Mock())
+            attempt = {'body': wire, 'conditional': '*', 'journal_matches': True, 'path': '/slot/1'}
+            engines, events, unpublished = [], [], set()
+
+            def engine(*args, **kwargs):
+                engines.append(True)
+                if len(engines) == 2:
+                    self.assertFalse(proxy.read_error)
+                    self.assertEqual(proxy.takeover_mode, 'normal')
+                    proxy.takeovers.append(attempt.copy())
+                    return resumed
+                return first
+
+            def promote(current, number):
+                proxy.takeovers.append(attempt.copy())
+                proxy.before_log_put('/slot/1', wire)
+                return 503, b'uncertain takeover', {}
+
+            def logs(**kwargs):
+                self.assertTrue(kwargs['include_takeovers'])
+                events.append('wire-and-slot-checked')
+                return [pending]
+
+            def batch(current, documents):
+                if documents[0]['objectID'] == 'not-admitted':
+                    return 503, b'refused', {}
+                self.assertIs(current, resumed)
+                self.assertEqual(events, ['wire-and-slot-checked'])
+                unpublished.add(77)
+                return 200, b'{"taskID":77}', {}
+
+            def published(current, task):
+                self.assertIs(current, resumed)
+                self.assertEqual(task, 77)
+                unpublished.remove(task)
+                events.append('published')
+
+            def restore(current):
+                self.assertIs(current, resumed)
+                self.assertFalse(unpublished, 'primary was captured before the new write published')
+                events.append('restore')
+
+            fixture.engine, fixture.promote, fixture.logs, fixture.batch = engine, promote, logs, batch
+            fixture.status = Mock(return_value={'role':'writer','promotion_number':1,'own_writer_id':'writer'})
+            fixture.wait_settings_published = Mock(side_effect=published)
+            fixture.restore_equals_primary = Mock(side_effect=restore)
+            with patch('protocol_cases.time.sleep'):
+                fixture.test_pending_takeover_restart_resends_same_wire_and_slot_after_404()
+            self.assertEqual(events, ['wire-and-slot-checked', 'published', 'restore'])
+            first.process.kill.assert_called_once()
+            first.process.wait.assert_called_once()
+            fixture.restore_equals_primary.assert_called_once_with(resumed)
+
+
 class BatchBoundaryTests(unittest.TestCase):
     def ack_timeout_fixture(self, publication_failure=False, recovery_status=503, recovery_publication_failure=False):
         from admission_cases import AdmissionCases

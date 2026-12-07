@@ -701,7 +701,17 @@ impl super::IndexManager {
             self.task_retention.retire_index(&self.tasks, tenant_id);
             #[cfg(feature = "s3-snapshots")]
             self.remove_ha_replica_views(tenant_id)?;
-            return self.reconcile_absent_tenant_deletion(tenant_id, &path);
+            let manager = self.self_weak.upgrade().ok_or_else(|| {
+                FlapjackError::Io("index manager dropped during analytics deletion".into())
+            })?;
+            let tenant_id = tenant_id.clone();
+            return tokio::task::spawn_blocking(move || {
+                manager.reconcile_absent_tenant_deletion(&tenant_id, &path)
+            })
+            .await
+            .map_err(|error| {
+                FlapjackError::Io(format!("analytics deletion worker failed: {error}"))
+            })?;
         }
 
         // Advance the durable epoch while quiescing so repair can distinguish an
@@ -713,6 +723,27 @@ impl super::IndexManager {
         let quiesce = self.quiesce_replacement_tenant(tenant_id, &target).await?;
         #[cfg(any(test, feature = "test-support"))]
         self.cache_load_checkpoint(tenant_id, "delete-holds-admission");
+        let manager = self.self_weak.upgrade().ok_or_else(|| {
+            FlapjackError::Io("index manager dropped during analytics deletion".into())
+        })?;
+        let tenant_id = tenant_id.clone();
+        tokio::task::spawn_blocking(move || {
+            manager.finish_delete_tenant(&tenant_id, record_name, target, path, quiesce)
+        })
+        .await
+        .map_err(|error| FlapjackError::Io(format!("index deletion worker failed: {error}")))?
+    }
+
+    // Own the complete already-quiesced publication, including its fence, on
+    // the blocking pool. Cancellation cannot release admission mid-deletion.
+    fn finish_delete_tenant(
+        &self,
+        tenant_id: &TenantId,
+        record_name: bool,
+        target: PublicationTarget,
+        path: PathBuf,
+        quiesce: ReplacementTenantQuiesce,
+    ) -> Result<()> {
         // A pending MOVE or preceding DELETE may remove this name while waiting.
         if !path.exists() {
             self.task_retention.retire_index(&self.tasks, tenant_id);

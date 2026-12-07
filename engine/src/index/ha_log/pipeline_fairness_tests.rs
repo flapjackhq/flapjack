@@ -77,6 +77,20 @@ async fn assert_reopened_busy_documents(root: &Path, config: HaLogConfig) {
     reopened.graceful_shutdown().await;
 }
 
+async fn both_apply_owners_complete(
+    manager: &IndexManager,
+    tasks: &[crate::types::TaskInfo],
+    other: &IndexManager,
+    waiting: &str,
+) -> bool {
+    wait_until(|| {
+        tasks.iter().all(|task| {
+            manager.get_task(&task.id).unwrap().status == crate::types::TaskStatus::Succeeded
+        }) && other.get_task(waiting).unwrap().status == crate::types::TaskStatus::Succeeded
+    })
+    .await
+}
+
 async fn busy_apply_yields(ha_waiter: bool) {
     let _credentials = super::super::tests::Credentials::local();
     let _pipeline = PipelineOn::new();
@@ -209,6 +223,9 @@ async fn busy_apply_yields(ha_waiter: bool) {
         manager.wait_for_write_durable(&task.id).await.unwrap();
     }
     other.wait_for_write_durable(&waiting.id).await.unwrap();
+    // Acknowledgement is S3 coverage; keep the counted hook until both
+    // actual APPLY owners have completed the work whose fairness we assert.
+    let all_applied = both_apply_owners_complete(&manager, &tasks, &other, &waiting.id).await;
     drop(hook);
     manager.graceful_shutdown().await;
     other.graceful_shutdown().await;
@@ -217,6 +234,20 @@ async fn busy_apply_yields(ha_waiter: bool) {
     drop(log);
     drop(manager);
     assert_reopened_busy_documents(root.path(), config).await;
+    assert_fair_apply_outcome(&gate, all_applied, blocked, contended, ready_backlog);
+}
+
+fn assert_fair_apply_outcome(
+    gate: &FirstCommitGate,
+    all_applied: bool,
+    blocked: bool,
+    contended: bool,
+    ready_backlog: bool,
+) {
+    assert!(
+        all_applied,
+        "both APPLY owners must complete before removing the hook"
+    );
     assert!(
         blocked && contended && ready_backlog,
         "fixture did not establish first commit, real waiter and ready backlog"

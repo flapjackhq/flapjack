@@ -7,6 +7,7 @@ import psutil
 import json
 import time
 from review_proof import ReviewProof
+from large import wait_for_published
 from step1_probe import api, request
 
 class RevisionProof(ReviewProof):
@@ -26,7 +27,9 @@ class RevisionProof(ReviewProof):
     def test_revision_put_log_boundary_never_loses_previous_value(self):
         proxy=self.proxy()
         engine=self.engine(proxy=proxy,extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS':'1500'})
-        self.assertEqual(self.batch(engine,[{'objectID':'A','value':'v1'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'A','value':'v1'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         api(engine.base,'/1/indexes/docs/snapshot','POST',{})
         # Freeze slot 3 so the remaining committed backlog is cut in one pass.
         proxy.mode='interrupt'
@@ -82,7 +85,9 @@ class RevisionProof(ReviewProof):
         identities={**self.identities,'later':'later-history'}
         config={'FLAPJACK_HA_INDEX_IDENTITIES':json.dumps(identities)}
         seed=self.engine('history-source',extra_env=config)
-        self.assertEqual(self.batch(seed,[{'objectID':'history','value':'retained'}],tenant='later')[0],200)
+        status,raw,_=self.batch(seed,[{'objectID':'history','value':'retained'}],tenant='later')
+        self.assertEqual(status,200,raw)
+        wait_for_published(seed.base,json.loads(raw)['taskID'],tenant='later',timeout=15)
         api(seed.base,'/1/indexes/later/snapshot','POST',{})
         seed.close()
         engine=self.engine()
@@ -112,7 +117,9 @@ class RevisionProof(ReviewProof):
     def restart_with_unterminated_tail(self, kind):
         config={'FLAPJACK_HA_ACK_TIMEOUT_MS':'1500'}
         engine=self.engine(extra_env=config)
-        self.assertEqual(self.batch(engine,[{'objectID':'before','value':'retained'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'before','value':'retained'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         row=self.committed_rows()[-1]
         engine.process.kill();engine.process.wait()
         row['seq']+=1
@@ -131,6 +138,7 @@ class RevisionProof(ReviewProof):
         restarted=self.engine(extra_env=config)
         status,raw,_=self.batch(restarted,[{'objectID':'after','value':'whole'}])
         self.assertEqual(status,200,raw.decode())
+        wait_for_published(restarted.base,json.loads(raw)['taskID'],timeout=15)
         self.assertEqual(api(restarted.base,'/1/indexes/docs/before')['value'],'retained')
         self.assertEqual(api(restarted.base,'/1/indexes/docs/after')['value'],'whole')
         self.restore_equals_primary(restarted)
@@ -147,7 +155,9 @@ class RevisionProof(ReviewProof):
     def test_revision_complete_corrupt_oplog_line_stays_fail_closed(self):
         config={'FLAPJACK_HA_ACK_TIMEOUT_MS':'1500'}
         engine=self.engine(extra_env=config)
-        self.assertEqual(self.batch(engine,[{'objectID':'before','value':'retained'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'before','value':'retained'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         engine.process.kill();engine.process.wait()
         segment=sorted((self.root/'data'/'docs'/'oplog').glob('segment_*.jsonl'))[-1]
         with segment.open('ab') as file:
@@ -170,7 +180,9 @@ class RevisionProof(ReviewProof):
 
     def test_revision_tail_repair_does_not_touch_an_index_without_ha_journal(self):
         ordinary=self.engine(enabled=False)
-        self.assertEqual(self.batch(ordinary,[{'objectID':'before','value':'ordinary'}],tenant='ordinary')[0],200)
+        status,raw,_=self.batch(ordinary,[{'objectID':'before','value':'ordinary'}],tenant='ordinary')
+        self.assertEqual(status,200,raw)
+        wait_for_published(ordinary.base,json.loads(raw)['taskID'],tenant='ordinary',timeout=15)
         ordinary.process.kill();ordinary.process.wait()
         segment=sorted((self.root/'data'/'ordinary'/'oplog').glob('segment_*.jsonl'))[-1]
         with segment.open('ab') as file:
@@ -202,18 +214,31 @@ class RevisionProof(ReviewProof):
                 status,raw,_=request(engine.base+path,method,body)
                 expected_status=201 if path=='/1/indexes/docs' and method=='POST' else 200
                 self.assertEqual(status,expected_status,raw.decode())
+                wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
                 rows=self.committed_rows()[before:]
-                self.assertEqual(len(rows),len(expected),'one final row per document in a request')
-                self.assertEqual({r['payload']['objectID']:r['op_type'] for r in rows},expected)
+                if engine.ha_pipeline_for_tests and 'requests' in (body or {}):
+                    ordered=[(action['body']['objectID'],
+                              'delete' if action['action']=='deleteObject' else 'upsert')
+                             for action in body['requests']]
+                    self.assertEqual([(row['payload']['objectID'],row['op_type']) for row in rows],ordered,
+                                     'pipeline keeps every raw action in request order')
+                    frames=[row['payload']['_flapjack_ha_task'] for row in rows]
+                    self.assertEqual(frames,[{'number':json.loads(raw)['taskID'],'ordinal':n,
+                                             'total':len(ordered),'eligible':True} for n in range(len(ordered))])
+                else:
+                    self.assertEqual(len(rows),len(expected),'one final row per document in a request')
+                    self.assertEqual({r['payload']['objectID']:r['op_type'] for r in rows},expected)
         before=len(self.committed_rows())
         status,raw,_=request(engine.base+'/1/indexes/docs','POST',{'value':'anonymous'})
         self.assertEqual(status,201,raw.decode())
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         generated=json.loads(raw)['objectID']
         rows=self.committed_rows()[before:]
         self.assertEqual([(r['payload']['objectID'],r['op_type']) for r in rows],[(generated,'upsert')])
         before=len(self.committed_rows())
         status,raw,_=self.batch(engine,[{'value':'same anonymous body'}]*2)
         self.assertEqual(status,200,raw.decode())
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         generated=json.loads(raw)['objectIDs']
         self.assertEqual(len(set(generated)),2)
         rows=self.committed_rows()[before:]
@@ -226,7 +251,9 @@ class RevisionProof(ReviewProof):
             with self.subTest(value=value):
                 engine=self.engine(name,enabled=False,extra_env={'FLAPJACK_HA_S3_LOG':value})
                 self.assertFalse((self.root/name/'docs').exists())
-                self.assertEqual(self.batch(engine,[{'objectID':'ordinary','value':'off'}])[0],200)
+                status,raw,_=self.batch(engine,[{'objectID':'ordinary','value':'off'}])
+                self.assertEqual(status,200,raw)
+                wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
                 engine.close()
 
     def test_revision_non_binary_ha_flags_refuse_startup(self):
@@ -240,7 +267,9 @@ class RevisionProof(ReviewProof):
             with self.subTest(ha=enabled):
                 proxy=self.proxy()
                 engine=self.engine('data' if enabled else 'flag-off',proxy=proxy,enabled=enabled)
-                self.assertEqual(self.batch(engine,[{'objectID':'one','marker':'keep'}])[0],200)
+                status,raw,_=self.batch(engine,[{'objectID':'one','marker':'keep'}])
+                self.assertEqual(status,200,raw)
+                wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
                 before=api(engine.base,'/internal/ops?tenant_id=docs&since_seq=0')
                 puts=len(proxy.puts)
                 proxy.mode='interrupt'
@@ -273,7 +302,9 @@ class RevisionProof(ReviewProof):
             operations=[{'action':'addObject','body':{'objectID':oid,'x':1}},
                         {'action':'addObject','body':{'objectID':oid,'x':2}},
                         {'action':'deleteObject','body':{'objectID':oid}}]
-            self.assertEqual(request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[operations[i] for i in order]})[0],200)
+            status,raw,_=request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[operations[i] for i in order]})
+            self.assertEqual(status,200,raw)
+            wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
             if order[-1] == 2:
                 self.assertEqual(request(engine.base+f'/1/indexes/docs/{oid}')[0],404)
             else:
@@ -293,8 +324,12 @@ class RevisionProof(ReviewProof):
 
     def test_revision_virtual_replicas_refused_at_startup(self):
         engine=self.engine()
-        self.assertEqual(self.batch(engine,[{'objectID':'one'}])[0],200)
-        self.assertEqual(self.batch(engine,[{'objectID':'healthy-before','marker':'kept'}],tenant='second')[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'one'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
+        status,raw,_=self.batch(engine,[{'objectID':'healthy-before','marker':'kept'}],tenant='second')
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='second',timeout=15)
         code, raw, _ = request(engine.base+'/1/indexes/docs/settings','PUT',{'replicas':['virtual(docs_replica)']})
         self.assertEqual(code, 409, raw)
         self.assertEqual(json.loads(raw)['message'], 'This operation is not available on a high-availability index')
@@ -328,26 +363,38 @@ class RevisionProof(ReviewProof):
                 self.stop_for_safety('accepted write lost',{'tenant':'second','objectID':'healthy-before'})
         self.assertEqual(code,200,raw)
         self.assertEqual(json.loads(raw)['marker'],'kept')
-        self.assertEqual(self.batch(resumed,[{'objectID':'healthy-after','marker':'writable'}],tenant='second')[0],200)
+        status,raw,_=self.batch(resumed,[{'objectID':'healthy-after','marker':'writable'}],tenant='second')
+        self.assertEqual(status,200,raw)
+        wait_for_published(resumed.base,json.loads(raw)['taskID'],tenant='second',timeout=15)
         self.assertEqual(api(resumed.base,'/1/indexes/second/healthy-after')['marker'],'writable')
 
     def test_revision_restore_survives_further_restart_and_writes(self):
         engine=self.engine()
-        self.batch(engine,[{'objectID':'one','x':1}])
+        status,raw,_=self.batch(engine,[{'objectID':'one','x':1}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         api(engine.base,'/1/indexes/docs/snapshot','POST',{})
-        self.batch(engine,[{'objectID':'two','x':2}])
+        status,raw,_=self.batch(engine,[{'objectID':'two','x':2}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         self.restore_equals_primary(engine)
         restored=self.engines[-1]
-        self.assertEqual(self.batch(restored,[{'objectID':'after-restore','x':3}])[0],200)
+        status,raw,_=self.batch(restored,[{'objectID':'after-restore','x':3}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(restored.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         restored.close()
         restarted=self.engine('fresh')
         self.assertEqual(api(restarted.base,'/1/indexes/docs/after-restore')['x'],3)
-        self.assertEqual(self.batch(restarted,[{'objectID':'after-restart','x':4}])[0],200)
+        status,raw,_=self.batch(restarted,[{'objectID':'after-restart','x':4}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(restarted.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         self.assertEqual(len(self.contents(restarted)),4)
 
     def test_revision_crash_restore_cleans_only_owned_leftovers(self):
         engine=self.engine()
-        self.batch(engine,[{'objectID':'one','x':1}])
+        status,raw,_=self.batch(engine,[{'objectID':'one','x':1}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         api(engine.base,'/1/indexes/docs/snapshot','POST',{})
         expected=self.contents(engine)
         engine.close()
@@ -408,26 +455,34 @@ class RevisionProof(ReviewProof):
 
     def test_revision_put_timeout_admits_replacement_before_wait(self):
         proxy=self.proxy();engine=self.engine(proxy=proxy)
-        self.assertEqual(self.batch(engine,[{'objectID':'replace','marker':'old'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'replace','marker':'old'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         proxy.mode='interrupt'
         status,_,_=request(engine.base+'/1/indexes/docs/replace','PUT',{'marker':'new'})
         self.assertEqual(status,503)
         proxy.mode='normal'
         # A subsequent confirmed sentinel establishes that the backlog passed.
-        self.assertEqual(self.batch(engine,[{'objectID':'sentinel','marker':'done'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'sentinel','marker':'done'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         self.assertEqual(api(engine.base,'/1/indexes/docs/replace')['marker'],'new')
         self.restore_equals_primary(engine)
 
     def test_revision_mixed_timeout_admits_all_parts_before_wait(self):
         proxy=self.proxy();engine=self.engine(proxy=proxy)
-        self.assertEqual(self.batch(engine,[{'objectID':'remove','marker':'old'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'remove','marker':'old'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         proxy.mode='interrupt'
         status,_,_=request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[
             {'action':'deleteObject','body':{'objectID':'remove'}},
             {'action':'addObject','body':{'objectID':'added','marker':'new'}}]})
         self.assertEqual(status,503)
         proxy.mode='normal'
-        self.assertEqual(self.batch(engine,[{'objectID':'sentinel','marker':'done'}])[0],200)
+        status,raw,_=self.batch(engine,[{'objectID':'sentinel','marker':'done'}])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],tenant='docs',timeout=15)
         self.assertEqual(request(engine.base+'/1/indexes/docs/remove')[0],404)
         self.assertEqual(api(engine.base,'/1/indexes/docs/added')['marker'],'new')
         self.restore_equals_primary(engine)

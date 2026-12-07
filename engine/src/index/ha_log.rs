@@ -923,8 +923,8 @@ impl HaLog {
         Ok(())
     }
 
-    /// The task identity and its complete committed rows, rather than a high
-    /// watermark alone, establish exactly which operation the caller awaits.
+    /// The exact numbered row certificate identifies the operation being
+    /// confirmed. Pipeline confirmation is independent of APPLY publication.
     pub async fn confirm_task(&self, manager: &IndexManager, task_id: &str) -> Result<()> {
         let task = manager.get_task(task_id)?;
         let (tenant, upload) = {
@@ -941,7 +941,11 @@ impl HaLog {
         if task.ha_registration_generation != Some(upload.generation) {
             return Err(FlapjackError::WriteAckTimeout);
         }
-        if task.status != crate::types::TaskStatus::Succeeded || task.rejected_count != 0 {
+        if (!self.config.pipeline && task.status != crate::types::TaskStatus::Succeeded)
+            || matches!(task.status, crate::types::TaskStatus::Failed(_))
+            || task.rejected_count != 0
+            || !task.rejected_documents.is_empty()
+        {
             return Err(FlapjackError::WriteAckTimeout);
         }
         let sequences = task
@@ -4331,6 +4335,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
         (server, manager, log)
     }
 

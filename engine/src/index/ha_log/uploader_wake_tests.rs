@@ -88,6 +88,9 @@ async fn write(manager: &IndexManager, id: &str) {
         )
         .await
         .unwrap();
+    // Callers establish an idle or committed-work fixture after this helper.
+    // No previous APPLY notification may leak into their captured observation.
+    assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
 }
 
 fn observe(

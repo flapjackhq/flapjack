@@ -509,6 +509,11 @@ async fn numbering_loop(
                 ctx.tasks.alter(id, |_, mut info| {
                     info.committed_oplog_seqs = Some(Arc::clone(&task.sequences));
                     info.received_documents = task.count;
+                    if task.count == 0 {
+                        // Public no-effect work carries one replayable marker.
+                        // Its exact certificate is available before APPLY too.
+                        info.ha_noop_source_seq = task.sequences.last().copied();
+                    }
                     if let Some(timing) = &info.write_timing {
                         timing.numbered(preparation_started, preparation_elapsed, append_elapsed);
                     }
@@ -517,6 +522,7 @@ async fn numbering_loop(
             }
         }
         oplog.raise_ha_upload_ceiling(oplog.current_seq())?;
+        shared.context.notify_numbered();
         let rows = appended.rows;
         observe_numbered_mapping(ctx, &task_ids);
         shared.bytes.fetch_add(bytes, Ordering::AcqRel);
@@ -839,6 +845,12 @@ async fn apply_group_inner(
     let oplog = ctx.oplog.as_ref().unwrap();
     let started = Instant::now();
     if !group.rows.is_empty() {
+        #[cfg(any(test, feature = "fault-injection"))]
+        ha_metadata::metadata_named_checkpoint(
+            ctx,
+            "FLAPJACK_HA_TEST_APPLY_GATE",
+            group.rows.last().unwrap().seq,
+        )?;
         #[cfg(any(test, feature = "fault-injection"))]
         finalization::inject_finalization_fault(
             &ctx.tenant_id,

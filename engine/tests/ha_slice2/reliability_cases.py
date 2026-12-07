@@ -17,9 +17,23 @@ class ReliabilityCases:
             self.assertEqual(self.store.request('/'+bucket+'/'+prefix+'/control')[1],prefix.encode())
         writer=self.engine()
         doc={'objectID':'retained','marker':'prefix-isolated'}
-        self.assertEqual(self.batch(writer,[doc])[0],200)
+        code,raw,_=self.batch(writer,[doc]);self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         self.restore_matches_acks(writer,{doc['objectID']:doc})
         self.measurements['local_collection_capacity']={'logical_cases':180,'buckets':1,'restored_documents':1}
+
+    def assert_pipeline_lock_confirmation(self, engine, code, raw, method):
+        self.assertEqual(code,200,raw)
+        task=json.loads(raw)['taskID']
+        rows=[row for obj in self.logs() for row in obj['entries']
+              if row['payload'].get('_flapjack_ha_task',{}).get('number')==task]
+        self.assertEqual(len(rows),1,'confirmed locked write requires its exact durable row')
+        self.assertEqual(rows[0]['op_type'],'delete' if method=='DELETE' else 'upsert')
+        status,body,_=request(engine.base+f'/1/indexes/docs/task/{task}')
+        self.assertEqual(status,200,body)
+        self.assertEqual(json.loads(body)['status'],'notPublished',
+                         'native lock must still hold APPLY while the row is confirmed')
+        return task
 
     def _native_lock_write(self, method, seeded=False, enabled=True, checkpoint=False):
         if os.name != 'posix':
@@ -40,6 +54,8 @@ class ReliabilityCases:
             # tree before injecting a lock into the next cold writer open.
             engine.close()
             engine=self.engine(promote=False,extra_env=env)
+        pipeline=enabled and engine.ha_pipeline_for_tests
+        confirmed=None
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if method=='BATCH':
@@ -47,14 +63,18 @@ class ReliabilityCases:
             else:
                 code,raw,headers=request(engine.base+'/1/indexes/docs/locked',method,
                     {'marker':'unacknowledged'} if method=='PUT' else None)
-            self.assertEqual(code,503 if enabled else 500,raw)
-            headers={key.lower():value for key,value in headers.items()}
-            if enabled:
-                self.assertEqual(headers.get('retry-after'),'1')
-                self.assertEqual(json.loads(raw)['status'],503)
-                if method!='BATCH':self.assertIn('taskID',json.loads(raw))
-            else:self.assertNotIn('retry-after',headers)
+            if pipeline:
+                confirmed=self.assert_pipeline_lock_confirmation(engine,code,raw,method)
+            else:
+                self.assertEqual(code,503 if enabled else 500,raw)
+                headers={key.lower():value for key,value in headers.items()}
+                if enabled:
+                    self.assertEqual(headers.get('retry-after'),'1')
+                    self.assertEqual(json.loads(raw)['status'],503)
+                    if method!='BATCH':self.assertIn('taskID',json.loads(raw))
+                else:self.assertNotIn('retry-after',headers)
         if not enabled:return
+        if confirmed is not None:self.wait_settings_published(engine,confirmed)
         if checkpoint:
             code,raw,_=request(engine.base+'/1/indexes/docs/snapshot','POST',{})
             self.assertEqual(code,200,raw)
@@ -62,8 +82,9 @@ class ReliabilityCases:
         self.wait_settings_published(engine,json.loads(raw)['taskID'])
         expected={'retry':{'marker':'accepted'}}
         if seeded:expected['seed']={'marker':'previously-accepted'}
+        if pipeline and method!='DELETE':expected['locked']={'marker':'unacknowledged'}
         self.assert_acknowledged_documents(engine,expected)
-        if seeded:self.restore_equals_primary(engine)
+        if seeded or pipeline:self.restore_equals_primary(engine)
 
     def test_ha_native_writer_lock_is_retryable(self):
         self._native_lock_write('BATCH')
@@ -92,14 +113,23 @@ class ReliabilityCases:
     def test_ha_repeated_batch_while_native_lock_held_is_retryable(self):
         import fcntl
         engine=self.engine(extra_env={'FLAPJACK_HA_INDEX_IDENTITIES':json.dumps({'docs':self.identities['docs']})})
+        confirmed=[]
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             for number in range(3):
                 code,raw,headers=self.batch(engine,[{'objectID':'locked-'+str(number),'marker':'unacknowledged'}])
-                self.assertEqual(code,503,(number,raw))
-                self.assertEqual({k.lower():v for k,v in headers.items()}.get('retry-after'),'1')
-        self.assertEqual(self.batch(engine,[{'objectID':'retry','marker':'accepted'}])[0],200)
-        self.assert_acknowledged_documents(engine,{'retry':{'marker':'accepted'}})
+                if engine.ha_pipeline_for_tests:
+                    confirmed.append(self.assert_pipeline_lock_confirmation(engine,code,raw,'BATCH'))
+                else:
+                    self.assertEqual(code,503,(number,raw))
+                    self.assertEqual({k.lower():v for k,v in headers.items()}.get('retry-after'),'1')
+        for task in confirmed:self.wait_settings_published(engine,task)
+        code,raw,_=self.batch(engine,[{'objectID':'retry','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(engine,json.loads(raw)['taskID'])
+        expected={'retry':{'marker':'accepted'}}
+        if confirmed:expected.update({'locked-'+str(n):{'marker':'unacknowledged'} for n in range(3)})
+        self.assert_acknowledged_documents(engine,expected)
         self.restore_equals_primary(engine)
 
     def test_ha_storage_inventory_during_runtime_restore_download(self):

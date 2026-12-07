@@ -1,10 +1,89 @@
-"""Temporary two-stage HA path: explicit opt-in, no early acknowledgement."""
+"""Opt-in HA numbering, log confirmation, application and task publication."""
 import json
 import shutil
 from step1_probe import api, request
 
 
 class PipelineCases:
+    def test_pipeline8_confirmed_write_precedes_apply_and_survives_disk_loss(self):
+        import time
+        gate = self.root/'apply-held'
+        writer = self.engine(extra_env={
+            'FLAPJACK_HA_PIPELINE': '1', 'FLAPJACK_HA_ACK_TIMEOUT_MS': '1500',
+            'FLAPJACK_HA_TEST_APPLY_GATE': str(gate)})
+        seed = {'objectID': 'seed', 'marker': 'snapshot'}
+        code, raw, _ = self.batch(writer, [seed])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        api(writer.base, '/1/indexes/docs/snapshot', 'POST', {})
+        expected = {seed['objectID']: seed}
+        tasks = []
+        try:
+            gate.with_suffix('.armed').write_text('hold APPLY')
+            for turn in range(2):
+                document = {'objectID': f'confirmed-{turn}', 'marker': 'before-apply'}
+                code, raw, _ = self.batch(writer, [document])
+                self.assertEqual(code, 200, 'S3-confirmed write waited for held APPLY: '+raw.decode())
+                task = json.loads(raw)['taskID']; tasks.append(task)
+                expected[document['objectID']] = document
+                deadline = time.monotonic()+5
+                while not gate.with_suffix('.reached').exists():
+                    self.assertLess(time.monotonic(), deadline, 'APPLY did not reach its real row gate')
+                    time.sleep(.01)
+                sequence = int(gate.with_suffix('.reached').read_text())
+                committed = int((self.root/'data/docs/committed_seq').read_text())
+                self.assertLess(committed, sequence, 'fault must hold before searchable publication')
+                rows = [row for obj in self.logs() for row in obj['entries']
+                        if row['payload'].get('objectID') == document['objectID']]
+                self.assertEqual(len(rows), 1, '200 needs exactly one durable row for this upsert')
+                self.assertEqual(rows[0]['payload']['_flapjack_ha_task']['number'], task)
+                code, raw, _ = request(writer.base+f'/1/indexes/docs/task/{task}')
+                self.assertEqual(code, 200, raw)
+                self.assertEqual(json.loads(raw)['status'], 'notPublished')
+                self.assertFalse(gate.with_suffix('.release').exists())
+                if turn == 0:
+                    gate.with_suffix('.release').write_text('apply')
+                    self.wait_settings_published(writer, task)
+                    self.assertEqual(api(writer.base, '/1/indexes/docs/'+document['objectID']), document)
+                    gate.with_suffix('.release').unlink()
+                    gate.with_suffix('.reached').unlink()
+            # Both200s are recorded before killing the paused writer and losing its folder.
+            writer.process.kill(); writer.process.wait()
+            shutil.rmtree(self.root/'data')
+        finally:
+            gate.with_suffix('.release').write_text('cleanup')
+        restored = self.engine('fresh-after-confirmation', extra_env={'FLAPJACK_HA_PIPELINE': '1'})
+        for task in tasks:
+            self.wait_settings_published(restored, task)
+        self.assert_acknowledged_documents(restored, expected)
+        self.measurements['pipeline8_confirmation'] = {
+            'confirmed_before_apply': len(tasks), 'restored_acknowledged_records': len(expected),
+            'snapshot_plus_log': True, 'missing_acknowledged_records': 0}
+
+    def test_pipeline8_no_effect_marker_confirms_before_apply_but_is_not_published(self):
+        gate = self.root/'marker-apply-held'
+        writer = self.engine(extra_env={
+            'FLAPJACK_HA_PIPELINE': '1', 'FLAPJACK_HA_ACK_TIMEOUT_MS': '1500',
+            'FLAPJACK_HA_TEST_APPLY_GATE': str(gate)})
+        seed = {'objectID': 'marker-seed', 'marker': 'unchanged'}
+        code, raw, _ = self.batch(writer, [seed]); self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        gate.with_suffix('.armed').write_text('hold marker APPLY')
+        try:
+            code, raw, _ = self.batch(writer, [])
+            self.assertEqual(code, 200, 'confirmed no-effect marker waited for APPLY: '+raw.decode())
+            task = json.loads(raw)['taskID']
+            code, raw, _ = request(writer.base+f'/1/indexes/docs/task/{task}')
+            self.assertEqual(code, 200, raw)
+            self.assertEqual(json.loads(raw)['status'], 'notPublished')
+            rows = [row for obj in self.logs() for row in obj['entries']
+                    if row['payload'].get('_flapjack_ha_task', {}).get('number') == task]
+            self.assertEqual([row['op_type'] for row in rows], ['task_complete'])
+        finally:
+            gate.with_suffix('.release').write_text('cleanup')
+        self.wait_settings_published(writer, task)
+        self.assert_acknowledged_documents(writer, {seed['objectID']: seed})
+
     def test_pipeline5_all_add_batch_late_vector_validation_admits_nothing(self):
         import subprocess
         build = json.loads(subprocess.check_output([str(self.binary), 'build-info', '--json']))
@@ -46,8 +125,11 @@ class PipelineCases:
         self.assertEqual(code, 200, raw)
         self.wait_settings_published(writer, json.loads(raw)['taskID'])
         writer.process.kill(); writer.process.wait()
+        upload_hold = self.root/'hold-fault-upload'
+        upload_hold.touch()
         writer = self.engine(extra_env={
-            'FLAPJACK_HA_PIPELINE': '1', 'FLAPJACK_HA_ACK_TIMEOUT_MS': '2000',
+            'FLAPJACK_HA_PIPELINE': '1',
+            'FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE': str(upload_hold), 'FLAPJACK_HA_ACK_TIMEOUT_MS': '2000',
             'FLAPJACK_HA_TEST_PANIC_APPLY': '1'})
         pending = {'objectID': 'numbered-tail', 'marker': 'unacknowledged'}
         code, raw, _ = self.batch(writer, [pending])
@@ -89,8 +171,11 @@ class PipelineCases:
         self.assertEqual(code, 200, raw)
         self.wait_settings_published(writer, json.loads(raw)['taskID'])
         writer.process.kill(); writer.process.wait()
+        upload_hold = self.root/'hold-fault-upload'
+        upload_hold.touch()
         writer = self.engine(extra_env={
-            'FLAPJACK_HA_PIPELINE': '1', 'FLAPJACK_HA_ACK_TIMEOUT_MS': '2000',
+            'FLAPJACK_HA_PIPELINE': '1',
+            'FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE': str(upload_hold), 'FLAPJACK_HA_ACK_TIMEOUT_MS': '2000',
             'FLAPJACK_HA_TEST_PANIC_' + phase: '1'})
         ambiguous = {'objectID': 'ambiguous', 'marker': 'whole-task'}
         code, raw, _ = self.batch(writer, [ambiguous])
@@ -135,8 +220,11 @@ class PipelineCases:
         import time
         document_gate = self.root/'numbering-received'
         completion_gate = self.root/'settings-wait'
+        upload_hold = self.root/'hold-fault-upload'
+        upload_hold.touch()
         writer = self.engine(extra_env={
-            'FLAPJACK_HA_PIPELINE': '1', 'FLAPJACK_HA_ACK_TIMEOUT_MS': '2000',
+            'FLAPJACK_HA_PIPELINE': '1',
+            'FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE': str(upload_hold), 'FLAPJACK_HA_ACK_TIMEOUT_MS': '2000',
             'FLAPJACK_HA_TEST_DOCUMENT_GATE': str(document_gate),
             'FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE': str(completion_gate),
             'FLAPJACK_HA_TEST_PANIC_APPLY': 'docs'})
@@ -164,6 +252,7 @@ class PipelineCases:
                 completion_gate.with_suffix('.release').write_text('continue\n')
             code, raw, _ = document.result(timeout=10)
             self.assertEqual(code, 503, raw)
+            upload_hold.unlink()  # The held docs generation cannot upload; let the healthy index work.
             second = self.metadata_call(writer, 'PUT', 'settings', {'hitsPerPage': 9}, tenant='second')
             self.wait_settings_published(writer, second['taskID'], 'second', timeout=10)
         self.assertEqual(api(writer.base, '/1/indexes/second/settings')['hitsPerPage'], 9)
@@ -319,6 +408,8 @@ class PipelineCases:
        for p in files:
         p.rename(backups[p]);replaced.append(p);p.mkdir()
        status,body,_=self.batch(writer,[{'objectID':'plain','title':'no-vector','marker':'unrelated'}])
+       if status == 200:
+        self.wait_settings_published(writer,json.loads(body)['taskID'])
       finally:
        for p in replaced:
         if p.is_dir():p.rmdir()
@@ -492,6 +583,7 @@ class PipelineCases:
                 gate.with_suffix('.release').write_text('continue\n')
             code, raw, _ = pending.result(timeout=15)
             self.assertEqual(code, 201, raw)
+            self.wait_settings_published(writer, json.loads(raw)["taskID"])
         deadline = time.monotonic()+15
         while self.status(follower)['state'] != 'needs_rebuild':
             self.assertLess(time.monotonic(), deadline, 'follower did not hold its failed APPLY')
@@ -691,6 +783,7 @@ class PipelineCases:
         self.wait_settings_published(writer,settings['taskID'])
         expected={str(n):{'objectID':str(n),'brand':'oak'} for n in range(3)}
         code,raw,_=self.batch(writer,list(expected.values()));self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         gate.with_suffix('.reached').unlink(missing_ok=True)
         gate.with_suffix('.release').unlink()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

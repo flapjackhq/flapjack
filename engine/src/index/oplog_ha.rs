@@ -1,4 +1,4 @@
-//! HA append fencing and the upload frontier; no early acknowledgement path.
+//! HA append fencing and the fsynced upload frontier.
 use super::*;
 
 pub(crate) struct AppendedTaskGroup {
@@ -141,8 +141,8 @@ impl OpLog {
                 return self.finish_failed_append(&mut segment, None, error);
             }
         }
-        // NUMBERING may raise the durable row ceiling. Upload also requires
-        // committed_read_ceiling's separately published committed watermark.
+        // NUMBERING raises the durable row ceiling only after the complete
+        // group's sync and task-certificate publication.
         Ok(AppendedTaskGroup {
             receipts: groups,
             rows,

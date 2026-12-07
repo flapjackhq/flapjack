@@ -3,7 +3,7 @@ use crate::auth::{ApiKey, KeyStore};
 use crate::test_helpers::{body_json, send_empty_request, send_json_request, TestStateBuilder};
 use axum::{
     body::Body,
-    http::{Method, StatusCode},
+    http::{Method, Request, StatusCode},
     routing::{delete, get, post},
     Router,
 };
@@ -1064,3 +1064,419 @@ async fn debug_endpoint_rejects_negative_limit() {
 
 #[path = "insights_tests_gdpr.rs"]
 mod gdpr;
+
+mod gate_progress {
+    use super::*;
+    use flapjack::analytics::{hold_index_read_for_test, operation_counts_for_test};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn concurrent_user_token_purges_leave_runtime_workers_available() {
+        isolated_gate_control(false);
+    }
+
+    #[test]
+    fn concurrent_insight_thresholds_leave_runtime_workers_available() {
+        isolated_gate_control(true);
+    }
+
+    fn isolated_gate_control(threshold: bool) {
+        const CHILD: &str = "FLAPJACK_ANALYTICS_CALLER_GATE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            gate_control(threshold);
+            return;
+        }
+        let name = if threshold {
+            "concurrent_insight_thresholds_leave_runtime_workers_available"
+        } else {
+            "concurrent_user_token_purges_leave_runtime_workers_available"
+        };
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("handlers::insights::tests::gate_progress::{name}"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            stdout.contains("running 1 test"),
+            "child must select its control: {stdout}"
+        );
+        assert!(
+            child.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    fn event_json() -> serde_json::Value {
+        json!({
+            "eventType": "click", "eventName": "gate control", "index": "docs",
+            "userToken": "gate-user", "objectIDs": ["a"], "positions": [1]
+        })
+    }
+
+    fn event() -> InsightEvent {
+        serde_json::from_value(event_json()).unwrap()
+    }
+
+    fn wait_for_writer(config: &AnalyticsConfig) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while operation_counts_for_test(config, "docs").1 != 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            operation_counts_for_test(config, "docs"),
+            (1, 1, false),
+            "one real mutation must be waiting behind the reader"
+        );
+    }
+
+    fn gate_control(threshold: bool) {
+        let tmp = TempDir::new().unwrap();
+        let config = test_analytics_config(&tmp);
+        assert_eq!(
+            config.flush_size, 10_000,
+            "exercise the production default threshold"
+        );
+        let collector = AnalyticsCollector::new(config.clone());
+        std::fs::create_dir_all(config.events_dir("docs")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (admitted_tx, admitted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reader_tx, reader_rx) = mpsc::channel();
+        let reader_config = config.clone();
+        runtime.spawn(async move {
+            let guard = hold_index_read_for_test(&reader_config, "docs")
+                .await
+                .unwrap();
+            admitted_tx.send(()).unwrap();
+            let _ = release_rx.await;
+            drop(guard);
+            let _ = reader_tx.send(());
+        });
+        admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let app = app_router(Arc::clone(&collector)).layer(axum::middleware::from_fn({
+            let entered = Arc::clone(&entered);
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                entered.fetch_add(1, Ordering::SeqCst);
+                async move { next.run(request).await }
+            }
+        }));
+        let (done_tx, done_rx) = mpsc::channel();
+        for n in 0..2 {
+            if threshold {
+                // The first flush has taken its buffer before waiting. Give the
+                // second real request its own complete threshold crossing.
+                for _ in 0..config.flush_size - 1 {
+                    collector.record_insight(event());
+                }
+            }
+            let app = app.clone();
+            let done = done_tx.clone();
+            runtime.spawn(async move {
+                let request = if threshold {
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/1/events")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"events": [event_json()]}).to_string()))
+                        .unwrap()
+                } else {
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/1/indexes/docs/usertokens/user-{n}"))
+                        .body(Body::empty())
+                        .unwrap()
+                };
+                let response = app.oneshot(request).await.unwrap();
+                let _ = done.send(response.status());
+            });
+            if n == 0 {
+                wait_for_writer(&config);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entered.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Let the second request reach publication's existing synchronous lock.
+        std::thread::sleep(Duration::from_millis(50));
+        let (probe_tx, probe_rx) = mpsc::channel();
+        runtime.spawn(async move {
+            let _ = probe_tx.send(());
+        });
+        let responsive = probe_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let _ = release_tx.send(());
+        let reader_finished = reader_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let statuses: Vec<_> = (0..2)
+            .filter_map(|_| done_rx.recv_timeout(Duration::from_secs(2)).ok())
+            .collect();
+        runtime.shutdown_background();
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        assert!(
+            responsive,
+            "both runtime workers were parked by analytics callers"
+        );
+        assert!(
+            reader_finished,
+            "the analytics reader could not finish on a runtime worker"
+        );
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::OK]);
+        assert_eq!(operation_counts_for_test(&config, "docs"), (0, 0, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_purge_keeps_request_and_profile_permits_until_completion() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_analytics_config(&tmp);
+        std::fs::create_dir_all(config.events_dir("docs")).unwrap();
+        let collector = AnalyticsCollector::new(config.clone());
+        let reader = hold_index_read_for_test(&config, "docs").await.unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let fence = crate::pause_registry::GlobalMutationFence::open(&data).unwrap();
+        let permit = fence.admit_mutation().await.unwrap();
+        let app = app_router(collector);
+        let deletion = tokio::spawn(crate::pause_registry::scope_request_mutation(
+            permit,
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri("/1/usertokens/cancel-user")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while operation_counts_for_test(&config, "docs").1 != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("purge must reach the held reader");
+        deletion.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(2), deletion)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+        let acquiring = fence.clone();
+        let mut acquire =
+            tokio::spawn(async move { acquiring.acquire("purge-cancellation").await });
+        let store = flapjack::personalization::PersonalizationProfileStore::new(tmp.path());
+        let probe = store.user_operation_probe_for_test("cancel-user").unwrap();
+        assert_eq!(probe.admission_count(), 1);
+        let mut next_profile_operation =
+            tokio::spawn(async move { store.begin_user_operation("cancel-user").await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while probe.admission_count() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second profile operation must actually seek admission");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut acquire)
+                .await
+                .is_err(),
+            "release fence must wait for the detached purge"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut next_profile_operation)
+                .await
+                .is_err(),
+            "the profile operation must remain ordered behind the detached purge"
+        );
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(2), acquire)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(2), next_profile_operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(guard);
+        assert_eq!(operation_counts_for_test(&config, "docs"), (0, 0, false));
+    }
+
+    #[test]
+    fn concurrent_same_key_event_requests_record_once() {
+        isolated_event_retry_control(false);
+    }
+
+    #[test]
+    fn cancelled_event_request_and_same_key_retry_record_once() {
+        isolated_event_retry_control(true);
+    }
+
+    fn isolated_event_retry_control(cancel_first: bool) {
+        const CHILD: &str = "FLAPJACK_EVENT_RETRY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            same_key_event_control(cancel_first);
+            return;
+        }
+        let name = if cancel_first {
+            "cancelled_event_request_and_same_key_retry_record_once"
+        } else {
+            "concurrent_same_key_event_requests_record_once"
+        };
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("handlers::insights::tests::gate_progress::{name}"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            stdout.contains("running 1 test"),
+            "child must select its control: {stdout}"
+        );
+        assert!(
+            child.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    fn same_key_event_control(cancel_first: bool) {
+        use std::future::Future;
+        use std::task::Poll;
+        let tmp = TempDir::new().unwrap();
+        let collector = AnalyticsCollector::new(test_analytics_config(&tmp));
+        let cache = Arc::new(crate::idempotency::IdempotencyCache::new(
+            Duration::from_secs(60),
+        ));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || {
+            blocked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        blocked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (polled_tx, polled_rx) = mpsc::channel();
+        let app = Router::new().route(
+            "/1/events",
+            post({
+                let collector = Arc::clone(&collector);
+                let cache = Arc::clone(&cache);
+                move |headers: HeaderMap, Json(body): Json<InsightsRequest>| {
+                    let collector = Arc::clone(&collector);
+                    let cache = Arc::clone(&cache);
+                    let polled = polled_tx.clone();
+                    async move {
+                        let mut handler = Box::pin(post_events(
+                            State(collector),
+                            None,
+                            None,
+                            None,
+                            Some(Extension(cache)),
+                            headers,
+                            Json(body),
+                        ));
+                        // Poll through the real handler's first scheduling point.
+                        // Its recorder cannot run while the sole blocking thread
+                        // is held; the retry must wait on its key owner instead.
+                        std::future::poll_fn(|cx| {
+                            assert!(handler.as_mut().poll(cx).is_pending());
+                            polled.send(()).unwrap();
+                            Poll::Ready(())
+                        })
+                        .await;
+                        handler.await
+                    }
+                }
+            }),
+        );
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .uri("/1/events")
+                .header("content-type", "application/json")
+                .header("x-algolia-application-id", "same-app")
+                .header(crate::idempotency::IDEMPOTENCY_HEADER, "same-event")
+                .body(Body::from(json!({"events":[event_json()]}).to_string()))
+                .unwrap()
+        };
+        let mut first = Some(runtime.spawn(app.clone().oneshot(request())));
+        polled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if cancel_first {
+            first.as_ref().unwrap().abort();
+            assert!(runtime
+                .block_on(first.take().unwrap())
+                .unwrap_err()
+                .is_cancelled());
+        }
+        let retry = runtime.spawn(app.oneshot(request()));
+        polled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_tx.send(()).unwrap();
+        runtime.block_on(blocker).unwrap();
+        let first = first.map(|task| runtime.block_on(task).unwrap().unwrap());
+        let retry = runtime.block_on(retry).unwrap().unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(
+            collector.analytics_metrics_snapshot().accepted_events_total,
+            1,
+            "one accepted click despite a concurrent or canceled retry"
+        );
+        assert_eq!(
+            collector
+                .get_debug_events(10, Some("docs"), None, None, None, None)
+                .len(),
+            1
+        );
+        assert_eq!(retry.headers()["x-flapjack-idempotency-replayed"], "true");
+        let retry_bytes = runtime
+            .block_on(axum::body::to_bytes(retry.into_body(), usize::MAX))
+            .unwrap();
+        if let Some(first) = first {
+            assert_eq!(first.status(), StatusCode::OK);
+            assert!(first
+                .headers()
+                .get("x-flapjack-idempotency-replayed")
+                .is_none());
+            let first_bytes = runtime
+                .block_on(axum::body::to_bytes(first.into_body(), usize::MAX))
+                .unwrap();
+            assert_eq!(retry_bytes, first_bytes);
+        }
+        let scope = crate::idempotency::event_index_set_segment(["docs"]);
+        let stored = cache
+            .lookup_scoped("same-app", &scope, "same-event")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.body, retry_bytes,
+            "replay keeps the exact stored response bytes"
+        );
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+}

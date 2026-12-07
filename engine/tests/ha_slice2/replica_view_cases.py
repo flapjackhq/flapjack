@@ -67,6 +67,7 @@ class ReplicaViewCases:
         code, raw, _ = request(writer.base + '/1/indexes/other/batch', 'POST', {
             'requests': [{'action': 'addObject', 'body': {'objectID': 'other-only', 'marker': 'other'}}]})
         self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'], tenant='other')
         code, raw, _ = request(writer.base + '/1/indexes/docs/settings', 'PUT', {'replicas': ['other']})
         self.assertIn(code, (400, 409), raw)
         self.assertEqual(api(writer.base, '/1/indexes/other/other-only')['marker'], 'other')

@@ -432,7 +432,7 @@ fn metadata_effect_checkpoint(ctx: &WriteQueueContext, seq: u64) -> crate::error
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
-fn metadata_named_checkpoint(
+pub(super) fn metadata_named_checkpoint(
     ctx: &WriteQueueContext,
     variable: &str,
     seq: u64,

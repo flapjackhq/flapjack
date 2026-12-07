@@ -1469,6 +1469,17 @@ impl super::IndexManager {
     /// calls. A deadline invokes the fail-closed timeout policy; terminal failures
     /// preserve their underlying 5xx error.
     async fn await_task_terminal(&self, task_id: &str, timeout: Option<Duration>) -> Result<()> {
+        self.await_task_progress(task_id, timeout, false).await
+    }
+
+    /// NUMBERING's exact certificate is sufficient to start the S3 wait. A
+    /// task is still not published until the existing APPLY completion path.
+    async fn await_task_progress(
+        &self,
+        task_id: &str,
+        timeout: Option<Duration>,
+        numbered: bool,
+    ) -> Result<()> {
         let mut idle_deadline = timeout.map(|d| Instant::now() + d);
         let mut last_progress = None;
         loop {
@@ -1504,6 +1515,9 @@ impl super::IndexManager {
                         context
                             .pipeline_check()
                             .map_err(|_| FlapjackError::WriteAckTimeout)?;
+                    }
+                    if numbered && status.committed_oplog_seqs.is_some() {
+                        return Self::validate_completed_write(&status);
                     }
                     if let Some(deadline) = idle_deadline {
                         if Instant::now() >= deadline {
@@ -1658,6 +1672,10 @@ impl super::IndexManager {
             // Do not use resolve_durable_write_timeout's admission-only success.
             // Timeout cancels this waiter, never the queue or the uploader.
             return tokio::time::timeout_at(log.write_deadline(), async {
+                if log.config.pipeline_enabled() {
+                    self.await_task_progress(task_id, None, true).await?;
+                    return log.confirm_task(self, task_id).await;
+                }
                 if let Err(error) = self.await_task_terminal(task_id, None).await {
                     if matches!(&error, FlapjackError::Tantivy(message) if message.contains("Failed to acquire Lockfile: LockBusy")) {
                         let task = self.get_task(task_id)?;
