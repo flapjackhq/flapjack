@@ -22,6 +22,9 @@ pub use collector::{AnalyticsCollector, DebugEvent};
 pub use config::AnalyticsConfig;
 pub use query::{AnalyticsQueryEngine, AnalyticsQueryParams};
 
+#[cfg(any(test, feature = "test-support"))]
+pub use mutation::{hold_index_read_for_test, operation_counts_for_test, HeldIndexReadForTest};
+
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 

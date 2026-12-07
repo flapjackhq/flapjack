@@ -337,6 +337,8 @@ fn operation_state(index_root: PathBuf) -> Result<Arc<IndexOperationState>, Stri
     Ok(state)
 }
 
+// This wait must run on a blocking thread, never a Tokio runtime worker:
+// readers keep their guard across DataFusion work that needs those workers.
 fn begin_index_mutation(state: Arc<IndexOperationState>) -> Result<IndexMutationGuard, String> {
     let mut counts = state
         .counts
@@ -419,8 +421,9 @@ pub(super) fn waiting_writers(config: &AnalyticsConfig, index_name: &str) -> usi
     counts.waiting_writers
 }
 
-#[cfg(test)]
-pub(super) fn operation_counts_for_test(
+/// Returns `(active_readers, waiting_writers, writer_active)` for one index.
+#[cfg(any(test, feature = "test-support"))]
+pub fn operation_counts_for_test(
     config: &AnalyticsConfig,
     index_name: &str,
 ) -> (usize, usize, bool) {
@@ -431,6 +434,22 @@ pub(super) fn operation_counts_for_test(
         counts.waiting_writers,
         counts.writer_active,
     )
+}
+
+/// An admitted analytics read held open by a test, standing in for a live
+/// query that keeps the per-index gate across its DataFusion work.
+#[cfg(any(test, feature = "test-support"))]
+pub struct HeldIndexReadForTest {
+    _guard: IndexReadGuard,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn hold_index_read_for_test(
+    config: &AnalyticsConfig,
+    index_name: &str,
+) -> Result<HeldIndexReadForTest, String> {
+    let guard = begin_index_read(config, index_name).await?;
+    Ok(HeldIndexReadForTest { _guard: guard })
 }
 
 #[cfg(test)]

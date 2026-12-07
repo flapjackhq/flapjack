@@ -815,16 +815,11 @@ fn spawn_analytics_tasks(
     let flush_interval_secs = infrastructure.analytics_config.flush_interval_secs;
     let mutation_fence = state.global_mutation_fence.clone();
     spawn_supervised(Arc::clone(health), "analytics-flush", async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(flush_interval_secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut interval = analytics_interval(Duration::from_secs(flush_interval_secs));
         interval.tick().await;
         loop {
             interval.tick().await;
-            if !run_background_mutation_if_admitted(&mutation_fence, || async {
-                collector.run_periodic_flush_pass();
-            })
-            .await
-            {
+            if !run_analytics_flush_tick(&mutation_fence, &collector).await {
                 tracing::debug!(
                     "[analytics] Release mutation fence active; periodic flush skipped"
                 );
@@ -865,6 +860,55 @@ fn spawn_analytics_tasks(
     }
 }
 
+// A slow pass may skip periods, but must never queue a burst of catch-up
+// flushes or rollups when it ends. Preserve the existing delayed cadence.
+fn analytics_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// One scheduled analytics flush: the body of the `analytics-flush` interval
+/// task. Returns false when the release mutation fence skipped the pass.
+async fn run_analytics_flush_tick(
+    mutation_fence: &crate::pause_registry::GlobalMutationFence,
+    collector: &Arc<flapjack::analytics::AnalyticsCollector>,
+) -> bool {
+    let Ok(permit) = mutation_fence.admit_mutation().await else {
+        return false;
+    };
+    let collector = Arc::clone(collector);
+    tokio::task::spawn_blocking(move || {
+        // Keep the permit with the work even if the awaiting task is cancelled.
+        let _permit = permit;
+        collector.run_periodic_flush_pass();
+    })
+    .await
+    .expect("analytics flush worker panicked");
+    true
+}
+
+/// One scheduled local rollup pass: the body of the `local-rollup-generation`
+/// interval task. Returns false when the release mutation fence skipped it.
+async fn run_local_rollup_generation_tick(
+    mutation_fence: &crate::pause_registry::GlobalMutationFence,
+    analytics_config: &flapjack::analytics::AnalyticsConfig,
+    collector: &Arc<flapjack::analytics::AnalyticsCollector>,
+) -> bool {
+    let Ok(permit) = mutation_fence.admit_mutation().await else {
+        return false;
+    };
+    let collector = Arc::clone(collector);
+    let config = analytics_config.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_local_rollup_generation_pass(&config, &collector);
+    })
+    .await
+    .expect("analytics rollup worker panicked");
+    true
+}
+
 /// TODO: Document spawn_local_rollup_generation_task.
 fn spawn_local_rollup_generation_task(
     state: &Arc<AppState>,
@@ -876,16 +920,12 @@ fn spawn_local_rollup_generation_task(
     let analytics_config = infrastructure.analytics_config.clone();
     let mutation_fence = state.global_mutation_fence.clone();
     spawn_supervised(Arc::clone(health), "local-rollup-generation", async move {
-        let mut interval =
-            tokio::time::interval(tokio::time::Duration::from_secs(rollup_interval_secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut interval = analytics_interval(Duration::from_secs(rollup_interval_secs));
         interval.tick().await;
         loop {
             interval.tick().await;
-            if !run_background_mutation_if_admitted(&mutation_fence, || async {
-                run_local_rollup_generation_pass(&analytics_config, &collector);
-            })
-            .await
+            if !run_local_rollup_generation_tick(&mutation_fence, &analytics_config, &collector)
+                .await
             {
                 tracing::debug!(
                     "[analytics] Release mutation fence active; local rollup generation skipped"
