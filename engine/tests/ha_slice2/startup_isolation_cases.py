@@ -93,6 +93,19 @@ class StartupIsolationCases:
                 vector_path.chmod(0o700)
         return resumed
 
+    def test_ha_held_index_metric_reports_live_memory_count(self):
+        writer = self.isolation_pair()
+        code, raw, _ = request(writer.base+'/metrics')
+        self.assertEqual(code, 200, raw)
+        self.assertIn('flapjack_ha_held_indexes 0', raw.decode())
+        writer.close()
+        (self.root/'data/docs/ha-log-state.json').write_text('{')
+        held = self.engine(promote=False)
+        self.isolation_held(held)
+        code, raw, _ = request(held.base+'/metrics')
+        self.assertEqual(code, 200, raw)
+        self.assertIn('flapjack_ha_held_indexes 1', raw.decode())
+
     def test_startup_isolation_corrupt_journal_keeps_other_index_writable(self):
         self.isolation_restart_with_damage('journal')
 

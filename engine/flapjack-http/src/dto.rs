@@ -183,6 +183,16 @@ pub struct SearchRequest {
     #[serde(skip)]
     #[schema(ignore)]
     pub forced_filter: Option<flapjack::types::Filter>,
+    /// The request key's forced filter (`crate::auth::key_filter`), ANDed with
+    /// the request's filters as a tree; never accepted through JSON or echoed.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub key_filter: Option<flapjack::types::Filter>,
+    /// `attributesToRetrieve` when the request's key forces it; highlights and
+    /// snippets are trimmed to it too. Never accepted through JSON or echoed.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub key_attributes_to_retrieve: Option<Vec<String>>,
     /// Trusted request-local view; never deserialized from customer input.
     #[serde(skip)]
     #[schema(ignore)]

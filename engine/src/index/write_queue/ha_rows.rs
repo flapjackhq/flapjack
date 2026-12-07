@@ -130,14 +130,25 @@ pub(crate) fn apply_rows(
     rows: &[OpLogEntry],
     publish_watermark: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    if !rows.is_empty() && rows.iter().all(|row| row.op_type == "task_complete") {
+        for row in rows {
+            crate::index::ha_log::metadata::Plan::prepare(
+                context.path,
+                &row.op_type,
+                &row.payload,
+            )?;
+        }
+        return publish_watermark();
+    }
     let id_field = context.index.inner().schema().get_field("_id")?;
     #[cfg(feature = "vector-search")]
     let unchanged_vectors = rows.iter().all(|row| {
-        row.op_type == "upsert"
-            && row.payload["body"]
-                .get("_vectors")
-                .and_then(serde_json::Value::as_object)
-                .is_none_or(|vectors| vectors.is_empty())
+        row.op_type == "task_complete"
+            || (row.op_type == "upsert"
+                && row.payload["body"]
+                    .get("_vectors")
+                    .and_then(serde_json::Value::as_object)
+                    .is_none_or(|vectors| vectors.is_empty()))
     }) && (context.manager.has_loaded_vector_index(context.tenant)
         || !context.path.join(PERSISTED_VECTORS_DIR).exists());
     #[cfg(feature = "vector-search")]
@@ -164,6 +175,13 @@ pub(crate) fn apply_rows(
     });
     for row in rows {
         match row.op_type.as_str() {
+            "task_complete" => {
+                crate::index::ha_log::metadata::Plan::prepare(
+                    context.path,
+                    &row.op_type,
+                    &row.payload,
+                )?;
+            }
             "upsert" | "delete" => {
                 let prepared =
                     prepare_row(context.index, context.settings, &row.op_type, &row.payload)?;

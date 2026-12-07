@@ -573,6 +573,17 @@ pub(crate) fn build_test_router_for_data_dir(
     data_dir: &std::path::Path,
 ) -> axum::Router {
     let state = TestStateBuilder::new(tmp).with_analytics().build_shared();
+    build_test_router_for_state(state, tmp, key_store, data_dir)
+}
+
+/// Build a full test router over a state the caller keeps, for tests that
+/// also drive the index manager directly.
+pub(crate) fn build_test_router_for_state(
+    state: Arc<AppState>,
+    tmp: &TempDir,
+    key_store: Option<Arc<crate::auth::KeyStore>>,
+    data_dir: &std::path::Path,
+) -> axum::Router {
     let analytics_config = AnalyticsConfig {
         enabled: false,
         data_dir: tmp.path().join("analytics"),

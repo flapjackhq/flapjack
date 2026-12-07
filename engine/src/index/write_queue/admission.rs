@@ -435,6 +435,16 @@ impl WriteAdmissionStore {
         Ok(records)
     }
 
+    /// Whether `task_id`'s own record is on disk and reads, so a restart can
+    /// replay it. An unreadable record of another task does not change this.
+    pub(crate) fn holds_readable_record(&self, task_id: &str) -> Result<bool> {
+        let _guard = self.lock_lifecycle()?;
+        Ok(self.sorted_record_paths()?.iter().any(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && read_record(path).is_ok_and(|record| record.task_id == task_id)
+        }))
+    }
+
     pub(crate) fn remove_task(&self, task_id: &str) -> Result<()> {
         self.remove_tasks([task_id])
     }

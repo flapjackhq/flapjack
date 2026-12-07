@@ -244,8 +244,10 @@ fn assert_pre_write_brand_cache_state(
 fn capture_unfiltered_cache_entry(
     manager: &std::sync::Arc<IndexManager>,
 ) -> (crate::index::FacetCacheKey, crate::index::FacetCacheEntry) {
+    let identity = serde_json::json!({"request":"", "dictionaryApplication":"_default", "dictionaryContentSha256":null}).to_string();
     let unfiltered_key =
-        crate::index::FacetCacheKey::new("test", "", "", vec!["brand".to_string()]);
+        crate::index::FacetCacheKey::new("test", identity, "", vec!["brand".to_string()])
+            .with_zero_limit(true);
     let stale_unfiltered_entry = manager
         .facet_cache
         .get(&unfiltered_key)

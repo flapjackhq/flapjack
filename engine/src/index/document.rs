@@ -1,7 +1,11 @@
 //! Convert documents between JSON, internal `Document`, and Tantivy representations, handling field splitting for search vs. filter indexes and geo-location extraction.
+#[cfg(test)]
+#[path = "document/geo_write_tests.rs"]
+mod geo_write_tests;
+
 use crate::error::{FlapjackError, Result};
 use crate::index::facet_translation::{extract_facet_paths, is_hierarchical_facet};
-use crate::index::schema::Schema;
+use crate::index::schema::{Schema, GEO_CELLS_FIELD, GEO_POINTS_FIELD};
 use crate::index::settings::IndexSettings;
 use crate::index::tag_terms;
 #[cfg(feature = "decompound")]
@@ -55,6 +59,7 @@ pub fn panic_on_conversion_for_test(object_id: &str) -> ConversionPanicGuard {
 ///
 /// * `json` - A JSON object containing the document. Must have an `_id` or `objectID` string field.
 /// * `id_field` .. `facets_field` - Pre-resolved Tantivy field handles.
+/// * `geo_fields` - Optional packed-point and cell-posting fields, in that order.
 ///
 /// # Errors
 ///
@@ -66,6 +71,7 @@ pub fn json_to_tantivy_doc(
     json_filter_field: Field,
     json_exact_field: Field,
     facets_field: Field,
+    geo_fields: Option<(Field, Field)>,
 ) -> Result<TantivyDocument> {
     let mut tantivy_doc = TantivyDocument::new();
 
@@ -76,6 +82,9 @@ pub fn json_to_tantivy_doc(
     let (id, id_is_internal) = crate::types::Document::json_identity(obj)?;
 
     tantivy_doc.add_text(id_field, &id);
+    if let Some(geoloc) = obj.get("_geoloc") {
+        add_geo_points(&mut tantivy_doc, geo_fields, geoloc);
+    }
 
     let mut json_fields = Map::new();
     for (key, val) in obj {
@@ -121,6 +130,7 @@ pub struct DocumentConverter {
     facets_field: Field,
     geo_lat_field: Option<Field>,
     geo_lng_field: Option<Field>,
+    geo_fields: Option<(Field, Field)>,
     #[cfg(test)]
     decoded_documents: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -214,6 +224,10 @@ impl DocumentConverter {
             .map_err(|_| FlapjackError::FieldNotFound("_facets".to_string()))?;
         let geo_lat_field = tantivy_schema.get_field("_geo_lat").ok();
         let geo_lng_field = tantivy_schema.get_field("_geo_lng").ok();
+        let geo_fields = tantivy_schema
+            .get_field(GEO_POINTS_FIELD)
+            .ok()
+            .zip(tantivy_schema.get_field(GEO_CELLS_FIELD).ok());
 
         Ok(DocumentConverter {
             id_field,
@@ -223,6 +237,7 @@ impl DocumentConverter {
             facets_field,
             geo_lat_field,
             geo_lng_field,
+            geo_fields,
             #[cfg(test)]
             decoded_documents: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -315,6 +330,7 @@ impl DocumentConverter {
             // filter copy is re-injected from `doc.id` below.
             map.remove("objectID");
             if let Some(geoloc) = map.remove("_geoloc") {
+                add_geo_points(&mut tantivy_doc, self.geo_fields, &geoloc);
                 if let Some((lat, lng)) = extract_geoloc(&geoloc) {
                     if let Some(f) = self.geo_lat_field {
                         tantivy_doc.add_f64(f, lat);
@@ -838,6 +854,52 @@ fn json_value_to_owned(value: &Value) -> Result<OwnedValue> {
                 pairs.push((k.clone(), json_value_to_owned(v)?));
             }
             Ok(OwnedValue::Object(pairs))
+        }
+    }
+}
+
+/// Write every valid point without changing the stored JSON or legacy geo fields.
+fn add_geo_points(doc: &mut TantivyDocument, fields: Option<(Field, Field)>, value: &Value) {
+    let Some((points_field, cells_field)) = fields else {
+        return;
+    };
+    let points = value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(value));
+    for point in points {
+        let coordinate = |name: &str, bound: f64| {
+            let value = point.get(name)?;
+            let number = value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+            (number.is_finite() && (-bound..=bound).contains(&number)).then_some(number)
+        };
+        let (Some(lat), Some(lng)) = (coordinate("lat", 90.0), coordinate("lng", 180.0)) else {
+            continue;
+        };
+        // Signed floor quantization, biased to unsigned so increasing coordinates
+        // have increasing codes. Clamp the inclusive north/east endpoint.
+        let encode = |number: f64, span: f64| {
+            let signed = (number / (span / 4_294_967_296.0))
+                .floor()
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i64;
+            (signed + (1_i64 << 31)) as u32
+        };
+        let lat = encode(lat, 180.0);
+        let lng = encode(lng, 360.0);
+        doc.add_u64(points_field, ((lat as u64) << 32) | lng as u64);
+
+        // Leading 1 identifies the level; each pair appends the next lat/lng
+        // bits. Emit levels 0, 2, ... 16 in one pass over the encoded point.
+        let mut cell = 1;
+        doc.add_u64(cells_field, cell);
+        for level in 1..=16 {
+            let shift = 32 - level;
+            cell = (cell << 2) | ((((lat >> shift) & 1) as u64) << 1) | ((lng >> shift) & 1) as u64;
+            if level % 2 == 0 {
+                doc.add_u64(cells_field, cell);
+            }
         }
     }
 }

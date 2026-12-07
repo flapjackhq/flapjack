@@ -1,6 +1,8 @@
 //! Pure partial-update effects shared by HTTP and HA row preparation.
 use crate::types::{Document, FieldValue};
 use crate::FlapjackError;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 /// Apply a built-in partial update operation (Increment, Decrement, Add, Remove, AddUnique).
 /// Returns the new FieldValue for the field, or None if the operation is invalid.
@@ -169,4 +171,71 @@ pub fn merge_partial_update(
             Ok(Some(doc))
         }
     }
+}
+
+/// One client patch of a record, applied in request order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartialPatch {
+    pub body: serde_json::Map<String, serde_json::Value>,
+    pub create_if_not_exists: bool,
+    /// The operation's position in a batch request, named by a size refusal;
+    /// `None` for the single-record call.
+    pub position: Option<usize>,
+}
+
+/// Where the write thread leaves a record's merged state for the request
+/// that sent the patch, which copies it to standard replicas. In memory only.
+#[derive(Debug, Clone, Default)]
+pub struct MergedRecord(Arc<Mutex<Option<Document>>>);
+
+impl MergedRecord {
+    pub(crate) fn set(&self, document: Document) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(document);
+    }
+
+    /// The merged record, or `None` when the update was ignored.
+    pub fn take(&self) -> Option<Document> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// The patches of one record in one write, merged on the index's write
+/// thread onto the newest state of that record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordPatches {
+    pub object_id: String,
+    pub patches: Vec<PartialPatch>,
+    #[serde(skip)]
+    pub merged: MergedRecord,
+    /// The base read before admission, taken by the write thread.
+    #[serde(skip)]
+    pub(crate) read: Arc<Mutex<Option<crate::index::write_queue::patches::ReadBase>>>,
+}
+
+impl RecordPatches {
+    pub fn new(object_id: impl Into<String>, patches: Vec<PartialPatch>) -> Self {
+        Self {
+            object_id: object_id.into(),
+            patches,
+            merged: MergedRecord::default(),
+            read: Arc::default(),
+        }
+    }
+}
+
+/// Apply a record's patches in order onto `base`; `None` means no record.
+pub fn merge_patches(
+    base: Option<Document>,
+    object_id: &str,
+    patches: &[PartialPatch],
+) -> Result<Option<Document>, FlapjackError> {
+    patches.iter().try_fold(base, |current, patch| {
+        merge_partial_update(current, object_id, &patch.body, patch.create_if_not_exists)
+    })
 }

@@ -1,6 +1,6 @@
 //! Stub summary for chat.rs.
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, Sse},
@@ -91,9 +91,14 @@ pub async fn chat_index(
     State(state): State<Arc<AppState>>,
     Path(index_name): Path<String>,
     headers: HeaderMap,
-    api_key: Option<Extension<crate::auth::ApiKey>>,
+    key: crate::auth::RequestKey,
     Json(req): Json<ChatRequest>,
 ) -> Response {
+    // Chat retrieval applies no key filter or forced parameter yet
+    // (flapjack-sush), so a key carrying either is refused rather than read open.
+    if key.carries_restrictions() {
+        return crate::auth::invalid_api_credentials_flapjack_error().into_response();
+    }
     // Validate index exists and is in NeuralSearch mode.
     let settings = if state.manager.ha_log().is_some() {
         match state.manager.try_get_settings(&index_name) {
@@ -151,9 +156,8 @@ pub async fn chat_index(
     let history = state.conversation_store.get_history(&conversation_id);
 
     // RAG retrieval: same path for both JSON and SSE.
-    let can_see_unretrievable_attributes = api_key.as_ref().is_some_and(|key| {
-        key.0
-            .acl
+    let can_see_unretrievable_attributes = key.api_key.as_ref().is_some_and(|key| {
+        key.acl
             .iter()
             .any(|acl| acl == "seeUnretrievableAttributes")
     });

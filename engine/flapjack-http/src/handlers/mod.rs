@@ -158,3 +158,6 @@ mod long_facet_value_tests;
 
 #[cfg(test)]
 mod poison_record_tests;
+
+#[cfg(test)]
+mod partial_update_race_tests;

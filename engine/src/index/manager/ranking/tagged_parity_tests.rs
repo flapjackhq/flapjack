@@ -658,7 +658,7 @@ fn counts(result: &SearchResult) -> BTreeMap<String, Vec<(String, u64)>> {
 /// leaves and a dotted nested name, `exactOnSingleWordQuery` "word" and
 /// "none", `attributeCriteriaComputedByMinProximity` and `unordered()`.
 /// Seed 7 builds object leaves (`title\u{1}inner`), like every `% 4 == 3` seed.
-fn exact_and_attribute_settings(seed: u64) -> IndexSettings {
+pub(super) fn exact_and_attribute_settings(seed: u64) -> IndexSettings {
     let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
     let searchable = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
     match seed {
@@ -1089,13 +1089,13 @@ async fn joined_and_object_tags_equal_the_ranker_over_indexed_tokens() {
 }
 
 /// One named group: its index settings, records and queries.
-type Group = (&'static str, IndexSettings, Vec<Value>, Vec<&'static str>);
+pub(super) type Group = (&'static str, IndexSettings, Vec<Value>, Vec<&'static str>);
 
 /// Named groups: joined words, an object attribute on every record (with
 /// default settings, its parent named in `disableExactOnAttributes`, and its
 /// dotted nested name there), one-element arrays, numbers and booleans in a
 /// searchable attribute, CJK, D8 token pairs and D9 symbols.
-fn groups() -> Vec<Group> {
+pub(super) fn groups() -> Vec<Group> {
     let joined: Vec<Value> = [
         "t-shirt",
         "tshirt",

@@ -354,10 +354,12 @@ impl super::IndexManager {
 
     pub fn invalidate_rules_cache(&self, tenant_id: &str) {
         self.rules_cache.remove(tenant_id);
+        self.invalidate_facet_cache(tenant_id);
     }
 
     pub fn invalidate_synonyms_cache(&self, tenant_id: &str) {
         self.synonyms_cache.remove(tenant_id);
+        self.invalidate_facet_cache(tenant_id);
     }
 
     pub fn invalidate_facet_cache(&self, tenant_id: &str) {

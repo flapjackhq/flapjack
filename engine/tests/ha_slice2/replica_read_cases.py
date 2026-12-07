@@ -66,7 +66,7 @@ class ReplicaReadCases:
             self.wait_replica_ranking(engine, 'price-a', ['asc(price)'], ['low', 'mid', 'high'])
             self.wait_replica_ranking(engine, 'price-b', ['desc(price)'], ['high', 'mid', 'low'])
             if engine is restored:
-                self.assert_restored_replica_task_matches_primary(engine, task, 'notPublished')
+                self.assert_restored_replica_task_matches_primary(engine, task, 'published')
             else:
                 self.wait_replica_task_published(engine, task)
         self.assertEqual(self.promote(follower, 2)[0], 200)

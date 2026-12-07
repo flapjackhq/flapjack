@@ -280,7 +280,7 @@ pub(super) fn setup_write_queue_with_index_and_overrides(
     test_overrides: WriteQueueTestOverrides,
 ) -> WriteQueueSetup {
     let tasks: Arc<dashmap::DashMap<String, TaskInfo>> = Arc::new(dashmap::DashMap::new());
-    let facet_cache = Arc::new(dashmap::DashMap::new());
+    let facet_cache = Arc::new(crate::index::FacetCache::default());
 
     #[cfg(feature = "vector-search")]
     let vector_ctx = VectorWriteContext::new(Arc::new(dashmap::DashMap::new()));
@@ -326,7 +326,7 @@ fn setup_write_queue_with_oplog_and_overrides(
 ) -> OplogWriteQueueSetup {
     let tenant_path = tmp.path().join(tenant_id);
     let tasks: Arc<dashmap::DashMap<String, TaskInfo>> = Arc::new(dashmap::DashMap::new());
-    let facet_cache = Arc::new(dashmap::DashMap::new());
+    let facet_cache = Arc::new(crate::index::FacetCache::default());
     #[cfg(feature = "vector-search")]
     let vector_ctx = VectorWriteContext::new(Arc::new(dashmap::DashMap::new()));
     #[cfg(not(feature = "vector-search"))]
@@ -4886,6 +4886,7 @@ fn legacy_replicated_actions_replay_without_inventing_oplog_origin() {
             WriteAction::UpsertNoLwwUpdate(text_document("legacy_upsert", "name", "Legacy Upsert")),
             WriteAction::DeleteNoLwwUpdate("legacy_delete".to_string()),
         ],
+        &mut patches::PatchBases::default(),
     )
     .unwrap();
 
@@ -5113,7 +5114,7 @@ fn startup_replay_closes_measured_writer_lifecycle() {
         base_path: tmp.path().to_path_buf(),
         oplog: None,
         admission_store,
-        facet_cache: Arc::new(dashmap::DashMap::new()),
+        facet_cache: Arc::new(crate::index::FacetCache::default()),
         #[cfg(feature = "vector-search")]
         vector_ctx: VectorWriteContext::new(Arc::new(dashmap::DashMap::new())),
         #[cfg(not(feature = "vector-search"))]
@@ -5192,7 +5193,7 @@ async fn test_create_write_queue_with_vector_indices() {
     let index = Arc::new(crate::index::Index::create(&tenant_path, schema).unwrap());
 
     let tasks: Arc<dashmap::DashMap<String, TaskInfo>> = Arc::new(dashmap::DashMap::new());
-    let facet_cache = Arc::new(dashmap::DashMap::new());
+    let facet_cache = Arc::new(crate::index::FacetCache::default());
     let vector_indices: Arc<
         dashmap::DashMap<String, Arc<std::sync::RwLock<crate::vector::index::VectorIndex>>>,
     > = Arc::new(dashmap::DashMap::new());

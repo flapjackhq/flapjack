@@ -1,6 +1,9 @@
 mod collector;
 mod comparison;
 mod complex_text;
+pub(crate) mod count_rank;
+#[cfg(test)]
+mod count_rank_tests;
 mod criteria;
 mod fast;
 mod fast_filters;

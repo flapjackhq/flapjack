@@ -28,6 +28,10 @@ pub struct TagBudget {
     /// read for proximity.
     routed_several: AtomicU64,
     position_reads: AtomicU64,
+    /// Routed executions that counted their matches first and ranked them
+    /// all, and those that counted and then fell back to the tags.
+    ranked_all: AtomicU64,
+    count_fallbacks: AtomicU64,
     /// Executions kept on today's path since start, by reason, in
     /// `TodaysPath::ALL` order, for `/metrics`.
     todays_path: [AtomicU64; TodaysPath::ALL.len()],
@@ -64,6 +68,8 @@ impl TagBudget {
             routed: AtomicU64::new(0),
             routed_several: AtomicU64::new(0),
             position_reads: AtomicU64::new(0),
+            ranked_all: AtomicU64::new(0),
+            count_fallbacks: AtomicU64::new(0),
             todays_path: Default::default(),
             exhausted: AtomicU64::new(0),
             waiting: AtomicU64::new(0),
@@ -107,6 +113,23 @@ impl TagBudget {
         }
         self.position_reads
             .fetch_add(execution.position_reads, Ordering::Relaxed);
+        self.ranked_all
+            .fetch_add(execution.ranked_all, Ordering::Relaxed);
+        self.count_fallbacks.fetch_add(
+            execution.counted.saturating_sub(execution.ranked_all),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Routed executions answered by ranking every counted match.
+    pub fn ranked_all_searches(&self) -> u64 {
+        self.ranked_all.load(Ordering::Relaxed)
+    }
+
+    /// Routed executions that counted, then fell back to the tags: each
+    /// paid for a count it did not use.
+    pub fn count_fallbacks(&self) -> u64 {
+        self.count_fallbacks.load(Ordering::Relaxed)
     }
 
     pub(crate) fn note_todays_path(&self, reason: TodaysPath) {

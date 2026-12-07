@@ -673,8 +673,10 @@ mod preflight_write_validation {
             .is_empty());
     }
 
+    // The write thread checks the merged record, so the refused patch has a
+    // task; it applies nothing.
     #[tokio::test]
-    async fn preflight_partial_create_rejects_before_task_admission() {
+    async fn partial_create_over_the_limit_is_refused_and_creates_nothing() {
         let tmp = TempDir::new().unwrap();
         let state = make_write_guard_state(&tmp);
         let response = request(
@@ -687,8 +689,9 @@ mod preflight_write_validation {
         assert_size_error(response, "Record", 120011).await;
         assert!(state
             .manager
-            .tenant_tasks_snapshot_for_test("size")
-            .is_empty());
+            .get_document("size", "missing")
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -753,8 +756,11 @@ mod preflight_write_validation {
         )
         .unwrap()
         .unwrap();
-        let size = serde_json::to_vec(&merged.to_json()).unwrap().len();
-        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
+        // The merged record's content is held to the record-size limit.
+        let mut content = merged.to_json();
+        content.as_object_mut().unwrap().remove("_id");
+        content.as_object_mut().unwrap().remove("objectID");
+        let size = serde_json::to_vec(&content).unwrap().len();
         for (path, body, position) in [
             (
                 "/1/indexes/size/batch",
@@ -775,7 +781,7 @@ mod preflight_write_validation {
             assert_eq!(
                 crate::test_helpers::body_json(response).await,
                 json!({
-                    "message":format!("Record at the position {position} objectID=seed is too big size={size}/3145728 bytes. Please have a look at {SIZE_HELP}"),
+                    "message":format!("Record at the position {position} objectID=seed is too big size={size}/100000 bytes. Please have a look at {SIZE_HELP}"),
                     "status":400
                 })
             );
@@ -788,10 +794,6 @@ mod preflight_write_validation {
                 .unwrap()
                 .to_json(),
             original.to_json()
-        );
-        assert_eq!(
-            state.manager.tenant_tasks_snapshot_for_test("size").len(),
-            before
         );
     }
 
@@ -844,7 +846,6 @@ mod preflight_write_validation {
             .unwrap()
             .unwrap()
             .to_json();
-        let before = state.manager.tenant_tasks_snapshot_for_test("size").len();
         let response = request(
             make_write_guard_app(state.clone()),
             "POST",
@@ -863,10 +864,6 @@ mod preflight_write_validation {
                 .unwrap()
                 .to_json(),
             original
-        );
-        assert_eq!(
-            state.manager.tenant_tasks_snapshot_for_test("size").len(),
-            before
         );
     }
 
@@ -938,7 +935,15 @@ mod preflight_write_validation {
     }
 
     #[cfg(feature = "vector-search")]
-    async fn vector_rejection(method: &str, path: &str, body: Value, message: &str) {
+    /// `refused_on_write_thread`: a partial update is checked once merged, on
+    /// the write thread, so it has a task; other writes are refused before.
+    async fn vector_rejection(
+        method: &str,
+        path: &str,
+        body: Value,
+        message: &str,
+        refused_on_write_thread: bool,
+    ) {
         let tmp = TempDir::new().unwrap();
         let state = make_write_guard_state(&tmp);
         state.manager.create_tenant("size").unwrap();
@@ -982,17 +987,19 @@ mod preflight_write_validation {
                 .to_json(),
             original
         );
-        assert_eq!(
-            state.manager.tenant_tasks_snapshot_for_test("size").len(),
-            before
-        );
+        if !refused_on_write_thread {
+            assert_eq!(
+                state.manager.tenant_tasks_snapshot_for_test("size").len(),
+                before
+            );
+        }
     }
 
     #[cfg(feature = "vector-search")]
     #[tokio::test]
     async fn preflight_put_malformed_vectors_preserves_original() {
         vector_rejection("PUT", "/1/indexes/size/seed", json!({"_vectors":"invalid"}),
-            "embedding error: _vectors must be a JSON object mapping embedder names to vectors, got string").await;
+            "embedding error: _vectors must be a JSON object mapping embedder names to vectors, got string", false).await;
     }
 
     #[cfg(feature = "vector-search")]
@@ -1003,6 +1010,7 @@ mod preflight_write_validation {
             "/1/indexes/size/seed/partial",
             json!({"_vectors":{"test":[0.1,0.2]}}),
             "embedder 'test': expected 3 dimensions, got 2",
+            true,
         )
         .await;
     }
@@ -1011,7 +1019,7 @@ mod preflight_write_validation {
     #[tokio::test]
     async fn preflight_batch_vector_elements_rejected_before_admission() {
         vector_rejection("POST", "/1/indexes/size/batch", json!({"requests":[{"action":"addObject","body":{"objectID":"seed","_vectors":{"test":[0.1,"bad",0.2]}}}]}),
-            "embedder 'test': embedding error: _vectors array element [1] is not a number").await;
+            "embedder 'test': embedding error: _vectors array element [1] is not a number", false).await;
     }
 
     #[cfg(feature = "vector-search")]
@@ -1022,6 +1030,7 @@ mod preflight_write_validation {
             "/1/indexes/size/batch",
             json!({"objectID":"seed","_vectors":{"test":[0.1,0.2]}}),
             "embedder 'test': expected 3 dimensions, got 2",
+            false,
         )
         .await;
     }

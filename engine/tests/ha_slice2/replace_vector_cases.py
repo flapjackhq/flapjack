@@ -106,6 +106,68 @@ class ReplaceVectorCases:
         self.assertEqual(provider.documents, [])
         self.assertEqual(provider.refused_documents, [], 'replay called the document embedder')
 
+    def test_ha_one_stage_sqlite_failure_keeps_visible_write_uncertain(self):
+        import concurrent.futures
+        gate = self.root / 'refused-task-sync'
+        writer, _, _ = self.vector_setup({
+            'FLAPJACK_HA_PIPELINE': '0',
+            'FLAPJACK_HA_TEST_TASK_SYNC_GATE': str(gate),
+            'TOKIO_WORKER_THREADS': '4'})
+        journal = self.root / 'data/docs/version_store/versions.sqlite3-journal'
+        backup = journal.with_suffix('.owned-backup')
+        gate.with_suffix('.armed').write_text('arm')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            write = pool.submit(self.batch, writer, [{
+                'objectID': 'visible', 'title': 'new-title', '_vectors': {'default': [1., 0., 0.]}}])
+            try:
+                self.cache_checkpoint(gate.with_suffix('.reached'), 'write did not reach the task transaction')
+                # This is the existing invariant: coherent searches never wait
+                # on a write's task-table sync, even before that sync succeeds.
+                query = pool.submit(self.vector_query, writer)
+                visible = query.result(timeout=2)
+                self.assertEqual({hit['objectID'] for hit in visible['hits']}, {'old', 'visible'})
+                rows = [row for row in self.committed_rows() if row['op_type'] == 'upsert'
+                        and row['payload'].get('objectID') == 'visible']
+                self.assertEqual(len(rows), 1, 'one real task owns the visible effect')
+                number = rows[0]['payload']['_flapjack_ha_task']['number']
+                self.assertGreater(number, 0)
+                self.assertTrue(journal.is_file(), 'fault must target the actual open DELETE journal')
+                journal.rename(backup)
+                journal.mkdir()  # SQLite cannot delete its journal at COMMIT.
+            finally:
+                gate.with_suffix('.release').write_text('release')
+            code, raw, headers = write.result(timeout=20)
+        task_code, task_raw, _ = request(writer.base+f'/1/indexes/docs/task/{number}')
+        search_code, search_raw, search_headers = request(writer.base+'/1/indexes/docs/query', 'POST', {
+            'query': '', 'hitsPerPage': 1000})
+        self.assertEqual(search_code, 503, search_raw)
+        self.assertEqual(json.loads(search_raw), {'message': 'Index is temporarily unavailable', 'status': 503})
+        self.assertEqual({k.lower(): v for k, v in search_headers.items()}.get('retry-after'), '1')
+        self.measurements['one_stage_sql_refusal'] = {'write_status': code, 'task_status': task_code}
+        # Repair only after the process has released the failed transaction.
+        # Keep its exact journal for ordinary startup recovery, never edit data.
+        writer.close()
+        if journal.is_dir():
+            journal.rmdir()
+        if backup.exists():
+            backup.rename(journal)
+        restarted = self.vector_engine(extra_env={'FLAPJACK_HA_PIPELINE': '0'})
+        self.assert_acknowledged_documents(restarted, {'old': {'title': 'old-title'}})
+        self.assert_acknowledged_documents(restarted, {'visible': {'title': 'new-title'}})
+        recovered = api(restarted.base, '/1/indexes/docs/query', 'POST', {'query': '', 'hitsPerPage': 1000})
+        self.assertEqual({hit['objectID']: hit['title'] for hit in recovered['hits']},
+                         {'old': 'old-title', 'visible': 'new-title'}, recovered)
+        self.wait_settings_published(restarted, number)
+        self.assertEqual(code, 503, raw)
+        self.assertEqual({k.lower():v for k,v in headers.items()}.get('x-flapjack-write-ambiguous'), 'true')
+        error_body = json.loads(raw)
+        self.assertEqual(set(error_body), {'message', 'status'}, raw)
+        self.assertEqual(error_body['status'], 503, raw)
+        self.assertTrue(error_body['message'], raw)
+        self.assertEqual({k.lower(): v for k, v in headers.items()}.get('retry-after'), '1')
+        self.assertEqual(task_code, 200, task_raw)
+        self.assertEqual(json.loads(task_raw)['status'], 'notPublished')
+
     def task_sync_does_not_hold_hybrid_record_snapshot(self, pipeline):
         import concurrent.futures
         gate = self.root / 'task-sync'

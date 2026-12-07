@@ -1,4 +1,8 @@
-//! Hold failed record publication before releasing readers of this generation.
+//! Guard native record/vector publication and hold its failures before readers resume.
+//!
+//! One-stage HA releases this guard after a coherent native view is visible,
+//! before task-history SQLite sync. A later certification failure reacquires
+//! the guard to hold the generation; its already-visible task stays uncertain.
 use crate::error::Result;
 use crate::index::ha_log::HaIndexContext;
 use crate::{FlapjackError, IndexManager};
@@ -25,8 +29,9 @@ pub(super) fn publish_with_guard<T>(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effect(&publication)));
     if !matches!(&result, Ok(Ok(_))) {
         if let Some(context) = context {
-            // This captured owner is held before any reader can observe the
-            // changed native records alongside an old or partially saved cache.
+            // During native publication, hold before exposing an inconsistent
+            // record/cache pair. During later task certification, a coherent
+            // pair was already visible: hold now, without claiming it failed.
             // Cold, unregistered recovery has no serving generation to hold.
             match &result {
                 Ok(Err(error)) => context.fail_pipeline(error),

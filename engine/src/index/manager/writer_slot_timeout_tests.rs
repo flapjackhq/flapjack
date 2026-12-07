@@ -142,6 +142,45 @@ async fn a_refused_write_whose_record_cannot_be_removed_is_not_answered_as_faile
 /// Every slot is held, the free ones by idle queue writers of other indexes,
 /// which give a slot up only to a registered waiter: a write to an index
 /// without a writer lands, also right after another write was refused.
+/// The same refused write whose own record cannot be read has nothing a
+/// restart could replay, so its timed-out wait stays the retryable timeout.
+#[tokio::test]
+#[serial_test::serial(flapjack_write_durable_timeout_env)]
+async fn a_refused_write_whose_own_record_cannot_be_read_stays_a_retryable_timeout() {
+    let _bound = WriteQueueWriterAcquireTimeoutEnvGuard::set("300");
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("own_record").unwrap();
+    let _held = hold_every_slot(&manager.writer_budget);
+    let task = manager
+        .admit_documents_durable(
+            "own_record",
+            vec![write_queue_test_document("refused", "write")],
+        )
+        .unwrap();
+    let admission = root.path().join("own_record").join("write_admission");
+    let own = std::fs::read_dir(&admission)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| std::fs::read_to_string(path).is_ok_and(|r| r.contains(&task.id)))
+        .expect("the write's admission record");
+    std::fs::write(&own, b"not a record").unwrap();
+
+    let worker = manager
+        .write_task_handles
+        .get("own_record")
+        .unwrap()
+        .clone();
+    assert!(worker.drain("own_record".to_string()).await.is_err());
+    let answer = manager
+        .wait_for_write_durable_with_timeout_for_test(&task.id, Duration::from_millis(25))
+        .await;
+    assert!(
+        matches!(answer, Err(FlapjackError::WriteAckTimeout)),
+        "an unreadable own record cannot be replayed, got {answer:?}"
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial(flapjack_write_durable_timeout_env)]
 async fn a_write_lands_when_idle_writers_hold_every_slot() {

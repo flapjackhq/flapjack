@@ -551,10 +551,12 @@ fn every_and_rare() -> Vec<Value> {
 
 /// Test 8: the budget returns to zero after success, after an error inside
 /// the route and after a state dropped unfinished; a word on every record
-/// builds dense tags and a rare word sparse ones.
+/// builds dense tags and a rare word sparse ones. Tags are built only when
+/// count, then rank falls back: it is off here.
 #[tokio::test]
 async fn tag_budget_returns_to_zero_and_reports_layouts() {
     let (_t, m) = fixture(IndexSettings::default(), every_and_rare()).await;
+    super::count_rank::OFF.with(|off| off.set(true));
     let every = search(&m, "lamp", &base());
     let execution = every.tag_report.as_ref().unwrap().executions[0];
     assert!(execution.routed && execution.dense > 0, "{execution:?}");
@@ -567,6 +569,7 @@ async fn tag_budget_returns_to_zero_and_reports_layouts() {
     );
     assert_eq!(rare.total, 1);
     assert_eq!(m.tag_budget.used(), 0);
+    super::count_rank::OFF.with(|off| off.set(false));
 
     super::tagged_word::FAIL_PLAN.with(|fail| fail.set(true));
     let failed = m.search_with_options("t", "lamp", &base());

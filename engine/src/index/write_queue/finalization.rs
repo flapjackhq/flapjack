@@ -311,9 +311,10 @@ pub(super) fn commit_writer_with_panic_guard(
 ///
 /// This is the committed-post-Tantivy path, so an error here cannot retract the
 /// batch — its documents are already durable in the index. The caller
-/// ([`super::publish_committed_batch`]) therefore marks the batch's tasks
-/// terminal `Failed` and exits the tenant writer, while leaving the durable
-/// admission records in place. Only the pre-commit path compensates, via
+/// ([`super::publish_committed_batch`]) leaves already-published HA tasks
+/// uncertain and holds their captured generation; ordinary tasks retain their
+/// terminal `Failed` outcome. Both exit the writer and retain durable recovery
+/// evidence. Only the pre-commit path compensates, via
 /// [`super::compensation::compensate_failed_commit_batch`].
 ///
 /// Recovery is then idempotent re-application, not a blanket replay of oplog
@@ -757,6 +758,7 @@ fn persist_oplog_commit_state(
 pub(super) fn mark_task_succeeded(
     tasks: &Arc<dashmap::DashMap<String, TaskInfo>>,
     prepared: &PreparedWriteOperation,
+    log_tail: Option<u64>,
 ) -> Option<super::timing::Completed> {
     // Runs on this thread before either status flips, so every reader that
     // sees the task succeeded is ordered after what the hook observed.
@@ -775,25 +777,45 @@ pub(super) fn mark_task_succeeded(
             .map(|receipt| receipt.seq)
             .collect::<std::sync::Arc<[u64]>>()
     });
+    // Public no-effect writes own one canonical marker. Keep the ordinary
+    // no-row tail fallback, and preserve ignored-patch counts below.
+    let noop_seq =
+        if prepared.oplog_ops.len() == 1 && prepared.oplog_ops[0].op_type == "task_complete" {
+            sequences.as_ref().and_then(|rows| rows.last().copied())
+        } else {
+            sequences
+                .as_ref()
+                .filter(|rows| rows.is_empty())
+                .and(log_tail)
+        };
     let mut timing = None;
-    tasks.alter(&prepared.task_id, |_, mut task| {
-        timing = task.write_timing.take();
-        task.committed_oplog_seqs = sequences.clone();
-        task.status = TaskStatus::Succeeded;
-        task.indexed_documents = prepared.indexed_document_count();
-        task.rejected_documents = rejected_documents.clone();
-        task.rejected_count = total_rejected;
-        task
-    });
-    tasks.alter(&prepared.numeric_id, |_, mut task| {
-        task.write_timing = None;
-        task.committed_oplog_seqs = sequences.clone();
-        task.status = TaskStatus::Succeeded;
-        task.indexed_documents = prepared.indexed_document_count();
-        task.rejected_documents = rejected_documents.clone();
-        task.rejected_count = total_rejected;
-        task
-    });
+    let mut ids = vec![&prepared.task_id];
+    if prepared.numeric_id != prepared.task_id {
+        ids.push(&prepared.numeric_id);
+    }
+    for id in ids {
+        tasks.alter(id, |_, mut task| {
+            // The string-id entry carries the timing; the numeric copy drops it.
+            if id == &prepared.task_id {
+                timing = task.write_timing.take();
+            } else {
+                task.write_timing = None;
+            }
+            task.committed_oplog_seqs = sequences.clone();
+            task.status = TaskStatus::Succeeded;
+            task.indexed_documents = prepared.indexed_document_count();
+            task.rejected_documents = rejected_documents.clone();
+            task.rejected_count = total_rejected;
+            // The HA count check matches rows; some actions write none.
+            task.received_documents = task
+                .received_documents
+                .saturating_sub(prepared.unwritten_actions);
+            if noop_seq.is_some() {
+                task.ha_noop_source_seq = noop_seq;
+            }
+            task
+        });
+    }
     super::timing::finish(timing, "succeeded")
 }
 
@@ -1095,7 +1117,7 @@ mod tests {
         let admission_store = Arc::new(
             super::super::admission::WriteAdmissionStore::open(temp_dir.path(), tenant_id).unwrap(),
         );
-        let facet_cache = Arc::new(dashmap::DashMap::new());
+        let facet_cache = Arc::new(crate::index::FacetCache::default());
         #[cfg(feature = "vector-search")]
         let vector_ctx = super::super::VectorWriteContext::new(Arc::new(dashmap::DashMap::new()));
         let context = WriteFinalizationContext {

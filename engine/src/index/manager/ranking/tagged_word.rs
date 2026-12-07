@@ -11,7 +11,7 @@
 //! The route (`route`) decides once per executed query, before the parse;
 //! any condition it names keeps today's path for that execution.
 use super::criteria::{max_allowed_typos_for_term_len, typo_distance_strict};
-use super::GlobalRankingPlan;
+use super::{GlobalRankingPlan, RankingColumnsCache};
 use crate::index::tag_budget::{BudgetCharge, FanOutSlot};
 use crate::index::tag_terms;
 use crate::query::typo_terms::{CachedFuzzyTermQuery, TypoWalk};
@@ -86,7 +86,7 @@ const MATCHED: u32 = 1 << 27;
 pub(crate) const LIST_ENTRY_BYTES: u64 = 130;
 
 #[inline]
-fn merge(a: u32, b: u32) -> u32 {
+pub(crate) fn merge(a: u32, b: u32) -> u32 {
     let field = |shift: u32| ((a >> shift) & 0xFF).max((b >> shift) & 0xFF) << shift;
     field(0) | field(8) | field(16) | ((a | b) & 0xFF00_0000)
 }
@@ -243,6 +243,111 @@ impl SegmentTags {
     }
 }
 
+/// Immutable two-letter posting lists, owned by the existing segment-rank
+/// cache. The build prunes dictionary branches after two characters.
+#[derive(Default)]
+pub(super) struct ShortPrefixes {
+    lists: HashMap<Vec<u8>, Vec<(Vec<u8>, TermInfo)>>,
+    pub(super) visited: u64,
+    pub(super) bytes: usize,
+}
+
+impl ShortPrefixes {
+    pub(super) fn build(
+        reader: &SegmentReader,
+        budget: &crate::MemoryObserver,
+    ) -> tantivy::Result<Option<Self>> {
+        let field = reader.schema().get_field("_json_search")?;
+        let inverted = reader.inverted_index(field)?;
+        let mut stream = inverted.terms().search(TwoLetters).into_stream()?;
+        let mut catalog = Self::default();
+        let mut admitted = 0;
+        while stream.advance() {
+            catalog.visited += 1;
+            let key = stream.key();
+            let Some(end) = key.iter().rposition(|byte| *byte == 0) else {
+                continue;
+            };
+            let token = &key[end + 1..];
+            let Some(text) = token
+                .strip_prefix(b"s")
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            else {
+                continue;
+            };
+            let mut chars = text.chars();
+            let (Some(first), Some(_), None) = (chars.next(), chars.next(), chars.next()) else {
+                continue;
+            };
+            let prefix = &key[..end + 2 + first.len_utf8()];
+            // Charge keys, list/map capacity slack and TermInfo before growth.
+            let bytes = catalog
+                .bytes
+                .saturating_add(2 * (key.len() + prefix.len() + 128));
+            if bytes > admitted {
+                // Reserve in chunks, not one allocator-epoch read per entry.
+                admitted = bytes.saturating_add(64 * 1024);
+                if !budget.admits(admitted) {
+                    tracing::warn!(segment = %reader.segment_id().uuid_string(),
+                        requested_bytes = admitted,
+                        "short-prefix catalog memory refused; scanning until segment is merged");
+                    return Ok(None);
+                }
+            }
+            catalog.bytes = bytes;
+            catalog
+                .lists
+                .entry(prefix.to_vec())
+                .or_default()
+                .push((key.to_vec(), stream.value().clone()));
+        }
+        Ok(Some(catalog))
+    }
+}
+
+/// Match `<json path>\0s<two Unicode characters>`. A third character kills
+/// the branch, so longer tokens are never streamed through the builder.
+struct TwoLetters;
+
+#[derive(Clone, Copy)]
+enum PrefixState {
+    Path,
+    Type,
+    Text(u8, u8), // characters started, UTF-8 continuation bytes left
+    Dead,
+}
+
+impl tantivy_fst::Automaton for TwoLetters {
+    type State = PrefixState;
+
+    fn start(&self) -> PrefixState {
+        PrefixState::Path
+    }
+    fn is_match(&self, state: &PrefixState) -> bool {
+        matches!(state, PrefixState::Text(2, 0))
+    }
+    fn can_match(&self, state: &PrefixState) -> bool {
+        !matches!(state, PrefixState::Dead)
+    }
+    fn accept(&self, state: &PrefixState, byte: u8) -> PrefixState {
+        use PrefixState::*;
+        match (*state, byte) {
+            (Path, 0) => Type,
+            (Path, _) => Path,
+            (Type, b's') => Text(0, 0),
+            (Text(n, left), 0x80..=0xbf) if left > 0 => Text(n, left - 1),
+            (Text(n, 0), byte) if n < 2 => match byte {
+                0..=0x7f => Text(n + 1, 0),
+                0xc2..=0xdf => Text(n + 1, 1),
+                0xe0..=0xef => Text(n + 1, 2),
+                0xf0..=0xf4 => Text(n + 1, 3),
+                _ => Dead,
+            },
+            _ => Dead,
+        }
+    }
+}
+
 /// Per-execution counters, returned as the search's tag report.
 #[derive(Default)]
 pub(crate) struct TagCounters {
@@ -264,6 +369,10 @@ pub(crate) struct TagCounters {
     matching: AtomicU64,
     /// One record's positions read from one list, for proximity.
     position_reads: AtomicU64,
+    #[cfg(test)]
+    dictionary_terms: Arc<AtomicU64>,
+    #[cfg(test)]
+    dictionary_scan_terms: AtomicU64,
 }
 
 /// One segment's planned reads: every dictionary read done, layout fixed.
@@ -295,6 +404,7 @@ struct SegmentCell {
 pub(crate) struct TagState {
     pub spec: WordSpec,
     config: TagConfig,
+    prefix_cache: Option<Arc<RankingColumnsCache>>,
     cells: OnceLock<HashMap<SegmentId, Mutex<SegmentCell>>>,
     counters: TagCounters,
     // Released when the state is dropped: the query, its scorers and the
@@ -334,6 +444,8 @@ struct Reads {
     // (on the search field, dictionary key) -> list, tag bits, label-only
     lists: HashMap<(bool, Vec<u8>), (TermInfo, u32, bool)>,
     key_bytes: u64,
+    #[cfg(test)]
+    visits: Arc<AtomicU64>,
 }
 
 impl Reads {
@@ -363,6 +475,8 @@ impl Reads {
         bits: u32,
         label_only: bool,
     ) -> tantivy::Result<Option<TermInfo>> {
+        #[cfg(test)]
+        self.visits.fetch_add(1, Ordering::Relaxed);
         let info = index.terms().get(&key)?;
         if let Some(info) = &info {
             self.add(on_search, key, info.clone(), bits, label_only);
@@ -402,11 +516,17 @@ impl TagState {
         TagState {
             spec,
             config,
+            prefix_cache: None,
             cells: OnceLock::new(),
             counters: TagCounters::default(),
             charge: Mutex::new(None),
             _slot: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_prefix_cache(mut self, cache: Option<Arc<RankingColumnsCache>>) -> Self {
+        self.prefix_cache = cache;
+        self
     }
 
     pub(crate) fn hold(&self, charge: Option<BudgetCharge>, slot: Option<FanOutSlot>) {
@@ -455,6 +575,7 @@ impl TagState {
             bytes: load(&self.counters.bytes),
             list_map_bytes: load(&self.counters.list_maps),
             position_reads: load(&self.counters.position_reads),
+            ..Default::default()
         }
     }
 
@@ -472,6 +593,18 @@ impl TagState {
                 tantivy::TantivyError::InvalidArgument("tagged word segment was not planned".into())
             })?;
         Ok(Arc::clone(&cell.lock().unwrap().positions))
+    }
+
+    /// The segment's planned lists (on the search field, list, tag bits,
+    /// label only), matching lists first: what its tags are built from.
+    /// `None` once they are built.
+    pub(crate) fn planned_lists(
+        &self,
+        reader: &SegmentReader,
+    ) -> Option<Vec<(bool, TermInfo, u32, bool)>> {
+        let cell = self.cells.get()?.get(&reader.segment_id())?;
+        let cell = cell.lock().unwrap();
+        cell.plan.as_ref().map(|plan| plan.lists.clone())
     }
 
     /// Once planned: some segment holds an exact or prefix list of the word.
@@ -568,10 +701,19 @@ impl TagState {
         let exact = reader.inverted_index(spec.exact_field)?;
         let word = spec.word.as_str();
         let word_chars = word.chars().count();
+        let prefixes = (spec.short && word_chars == 1)
+            .then(|| {
+                self.prefix_cache
+                    .as_ref()
+                    .and_then(|cache| cache.short_prefixes(reader.segment_id()))
+            })
+            .flatten();
         let allowed = max_allowed_typos_for_term_len(word_chars, spec.min1, spec.min2);
         let mut reads = Reads {
             lists: HashMap::new(),
             key_bytes: 0,
+            #[cfg(test)]
+            visits: Arc::clone(&self.counters.dictionary_terms),
         };
         let mut positions = Vec::new();
         for (i, (path, distance)) in spec.paths.iter().enumerate() {
@@ -613,21 +755,40 @@ impl TagState {
                 // the one-letter token plus every two-letter prefix under it.
                 position(true, reads.get(&search, true, key(word), starts, false)?);
                 if word_chars == 1 {
-                    let from = key(word);
-                    let mut to = from.clone();
-                    to.push(0xFF);
-                    let mut stream = search.terms().range().ge(&from).lt(&to).into_stream()?;
-                    while stream.advance() {
-                        let token = &stream.key()[base.len()..];
-                        if std::str::from_utf8(token).is_ok_and(|t| t.chars().count() == 2) {
-                            reads.add(
-                                true,
-                                stream.key().to_vec(),
-                                stream.value().clone(),
-                                starts,
-                                false,
-                            );
-                            position(true, Some(stream.value().clone()));
+                    if let Some(prefixes) = &prefixes {
+                        if let Some(lists) = prefixes.lists.get(&key(word)) {
+                            for (key, info) in lists {
+                                reads.add(true, key.clone(), info.clone(), starts, false);
+                                position(true, Some(info.clone()));
+                            }
+                        }
+                    } else {
+                        // Preparation has not supplied this segment's catalog:
+                        // preserve today's dictionary range, including Unicode.
+                        let from = key(word);
+                        let mut to = from.clone();
+                        to.push(0xFF);
+                        let mut stream = search.terms().range().ge(&from).lt(&to).into_stream()?;
+                        while stream.advance() {
+                            #[cfg(test)]
+                            self.counters
+                                .dictionary_scan_terms
+                                .fetch_add(1, Ordering::Relaxed);
+                            #[cfg(test)]
+                            self.counters
+                                .dictionary_terms
+                                .fetch_add(1, Ordering::Relaxed);
+                            let token = &stream.key()[base.len()..];
+                            if std::str::from_utf8(token).is_ok_and(|t| t.chars().count() == 2) {
+                                reads.add(
+                                    true,
+                                    stream.key().to_vec(),
+                                    stream.value().clone(),
+                                    starts,
+                                    false,
+                                );
+                                position(true, Some(stream.value().clone()));
+                            }
                         }
                     }
                 }
@@ -927,3 +1088,7 @@ impl Scorer for TagScorer {
         1.0
     }
 }
+
+#[cfg(test)]
+#[path = "short_prefix_tests.rs"]
+mod short_prefix_tests;

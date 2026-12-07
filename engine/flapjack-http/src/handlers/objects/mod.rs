@@ -29,16 +29,7 @@ use flapjack::types::{Document, TaskInfo};
 
 use flapjack::types::field_value_to_json_value;
 
-/// Maximum serialized JSON size for a single record, in bytes.
-///
-/// Defaults to Algolia's 100,000-byte record ceiling. Smaller plan-specific
-/// limits remain configurable via `FLAPJACK_MAX_RECORD_BYTES`.
-pub(super) fn max_record_bytes() -> usize {
-    std::env::var("FLAPJACK_MAX_RECORD_BYTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100_000)
-}
+use flapjack::index::record_size::{max_record_bytes, record_size_message};
 
 pub(super) fn check_record_size<T: serde::Serialize>(doc: &T) -> Result<(), FlapjackError> {
     check_record_size_at(doc, None, None)
@@ -50,14 +41,7 @@ fn record_size_error(
     position: Option<usize>,
     object_id: Option<&str>,
 ) -> FlapjackError {
-    let record = match position {
-        Some(position) => match object_id {
-            Some(id) => format!("Record at the position {position} objectID={id}"),
-            None => format!("Record at the position {position}"),
-        },
-        None => "Record".to_string(),
-    };
-    FlapjackError::InvalidQuery(format!("{record} is too big size={size}/{max} bytes. Please have a look at https://www.algolia.com/doc/guides/sending-and-managing-data/prepare-your-data/in-depth/index-and-records-size-and-usage-limitations/#record-size-limits"))
+    FlapjackError::InvalidQuery(record_size_message(size, max, position, object_id))
 }
 
 pub(super) fn check_record_size_at<T: serde::Serialize>(
@@ -134,16 +118,17 @@ fn validate_document_vectors(
     Ok(())
 }
 
-fn check_merged_record_size(document: &Document) -> Result<(), FlapjackError> {
-    let mut record = document.to_json();
-    let body = record.as_object_mut().expect("document JSON is an object");
-    // The URL identifies a single partial-update record; count its content,
-    // not the internal/filter copies of that identifier.
-    if !document.fields.contains_key("_id") {
-        body.remove("_id");
+/// A patch task the write thread refused answers 400 with no taskID, as a
+/// check before admission would. A merged record that failed the size,
+/// budget or vector check applied nothing from its operation; one that failed
+/// conversion is rejected alone, as a save is, and the rest of the operation
+/// commits (and is not copied to standard replicas). Any other failure keeps
+/// the accepted task's ID.
+fn patch_task_error(task_id: i64, source: FlapjackError) -> AddDocumentsError {
+    match source {
+        FlapjackError::InvalidDocument(_) => AddDocumentsError::Rejected(source),
+        source => AddDocumentsError::durable_commit_failed(task_id, source),
     }
-    body.remove("objectID");
-    check_record_size(body)
 }
 
 /// Derive a deterministic 32-character hex object ID from a document body.
@@ -187,9 +172,9 @@ where
     hex
 }
 
-pub(super) use flapjack::index::partial_update::merge_partial_update;
 #[cfg(test)]
-use flapjack::index::partial_update::{apply_operation, is_operation};
+use flapjack::index::partial_update::{apply_operation, is_operation, merge_partial_update};
+use flapjack::index::partial_update::{PartialPatch, RecordPatches};
 
 /// Add or update documents in batch
 #[utoipa::path(
@@ -550,6 +535,7 @@ pub(super) async fn sync_delete_documents_to_standard_replicas_task_aware(
 pub async fn get_object(
     State(state): State<Arc<AppState>>,
     Path((index_name, object_id)): Path<(String, String)>,
+    key: crate::auth::RequestKey,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
@@ -561,7 +547,9 @@ pub async fn get_object(
     if state.manager.ha_log().is_none() && is_virtual_settings_only_index(&state, &index_name) {
         return Err(FlapjackError::ObjectNotFound);
     }
-    let doc = state.manager.get_document(&index_name, &object_id)?;
+    let mut keyed = crate::dto::SearchRequest::default();
+    key.apply_to_record_read(&mut keyed)?;
+    let doc = get_document_for_key(&state, &index_name, &object_id, keyed.key_filter.as_ref())?;
 
     match doc {
         None => Err(FlapjackError::ObjectNotFound),
@@ -573,6 +561,13 @@ pub async fn get_object(
             );
 
             for (key, value) in document.fields {
+                if keyed
+                    .attributes_to_retrieve
+                    .as_ref()
+                    .is_some_and(|attrs| !super::restrictions::retrieves(attrs, &key))
+                {
+                    continue;
+                }
                 obj.insert(key, field_value_to_json_value(&value));
             }
 
@@ -758,6 +753,25 @@ pub async fn put_object(
     .into_response())
 }
 
+/// Reads one record as the request's key may see it. With a key filter the
+/// record is looked up by ID through that filter in one query, with no rules
+/// and no ranking (getObject never applies rules), so a record outside the
+/// filter is absent, exactly as if it did not exist.
+fn get_document_for_key(
+    state: &AppState,
+    index_name: &str,
+    object_id: &str,
+    key_filter: Option<&flapjack::types::Filter>,
+) -> Result<Option<Document>, FlapjackError> {
+    let Some(key_filter) = key_filter else {
+        return state.manager.get_document(index_name, object_id);
+    };
+    Ok(state
+        .manager
+        .get_documents_matching_filter(index_name, &[object_id], key_filter)?
+        .remove(object_id))
+}
+
 /// Get multiple objects by ID in batch
 #[utoipa::path(
     post,
@@ -776,22 +790,31 @@ pub async fn put_object(
 )]
 pub async fn get_objects(
     State(state): State<Arc<AppState>>,
+    key: crate::auth::RequestKey,
     headers: axum::http::HeaderMap,
     Json(req): Json<GetObjectsRequest>,
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
+    let mut keyed = crate::dto::SearchRequest::default();
+    key.apply_to_record_read(&mut keyed)?;
     let mut results = Vec::new();
 
     for request in req.requests {
+        // The body names the indexes, so the middleware cannot check them.
+        if !key.allows_index(&request.index_name) {
+            return Err(crate::auth::invalid_api_credentials_flapjack_error());
+        }
         let privacy_settings = if restrictions.hide {
             super::restrictions::settings_for_read_async(&state, &request.index_name).await?
         } else {
             None
         };
-        match state
-            .manager
-            .get_document(&request.index_name, &request.object_id)
-        {
+        match get_document_for_key(
+            &state,
+            &request.index_name,
+            &request.object_id,
+            keyed.key_filter.as_ref(),
+        ) {
             Ok(Some(document)) => {
                 let mut obj = serde_json::Map::new();
                 obj.insert(
@@ -800,8 +823,10 @@ pub async fn get_objects(
                 );
 
                 for (key, value) in document.fields {
-                    if let Some(attrs) = &request.attributes_to_retrieve {
-                        if !attrs.contains(&key) {
+                    // A list the key forces replaces the request's.
+                    let attrs = keyed.attributes_to_retrieve.as_ref();
+                    if let Some(attrs) = attrs.or(request.attributes_to_retrieve.as_ref()) {
+                        if !super::restrictions::retrieves(attrs, &key) {
                             continue;
                         }
                     }
@@ -1144,68 +1169,34 @@ pub async fn partial_update_object(
         flapjack::index::manager::CreateCause::WriteTarget,
     )?;
 
-    let create_if_not_exists = params.create_if_not_exists.unwrap_or(true);
-    let existing = state.manager.get_document(&index_name, &object_id)?;
-    if existing.is_none() && !create_if_not_exists {
-        return Err(FlapjackError::ObjectNotFound);
-    }
-    let document = merge_partial_update(existing, &object_id, &body, create_if_not_exists)?;
-    if let Some(document) = &document {
-        check_merged_record_size(document)?;
-        validate_prepared_document(&state, &index_name, document, None)?;
-    }
-
+    // The index's write thread merges the patch onto the newest state of the
+    // record, so two overlapping patches both apply; this handler reads
+    // nothing. An absent record with creation off is ignored (200, no row).
+    let record = RecordPatches::new(
+        object_id.clone(),
+        vec![PartialPatch {
+            body,
+            create_if_not_exists: params.create_if_not_exists.unwrap_or(true),
+            position: None,
+        }],
+    );
+    let merged = record.merged.clone();
     let pre_seq = state
         .manager
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
-    if state.manager.ha_log().is_some() {
-        // Resolve the patch once, then admit one whole replacement upsert. A
-        // deadline can drop this waiter, never split delete from replacement.
-        let task = match document {
-            Some(document) => {
-                state
-                    .manager
-                    .admit_ha_document_actions(
-                        &index_name,
-                        vec![flapjack::index::write_queue::WriteAction::Upsert(document)],
-                    )
-                    .await?
-            }
-            None => state.manager.make_noop_task(&index_name)?,
-        };
-        crate::retry_adoption::track(&task);
-        if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
-            return Ok(
-                AddDocumentsError::durable_commit_failed(task.numeric_id, source).into_response(),
-            );
-        }
-        return Ok(Json(PartialUpdateObjectResponse {
-            task_id: task.numeric_id,
-            object_id,
-            updated_at: chrono::Utc::now().to_rfc3339(),
-        })
-        .into_response());
+    let task = (state.manager)
+        .apply_document_changes_wait(&index_name, Vec::new(), Vec::new(), vec![record])
+        .await?;
+    crate::retry_adoption::track(&task);
+    if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
+        return Ok(patch_task_error(task.numeric_id, source).into_response());
     }
-    // The upsert alone replaces the record: no delete step, so a request that
-    // ends between steps never leaves a copy without the record.
-    // A write answers with its own id; only a request that wrote nothing
-    // gets a no-op id.
-    let task = match document {
-        Some(doc) => {
-            let task = state
-                .manager
-                .add_documents_durable(&index_name, vec![doc.clone()])
-                .await?;
-            sync_add_documents_to_standard_replicas(&state, &index_name, &[doc]).await?;
-            task
-        }
-        None => state.manager.make_noop_task(&index_name)?,
-    };
-
+    if let Some(document) = merged.take() {
+        sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
+    }
     batch::trigger_replication(&state, &index_name, pre_seq, false);
-
     Ok(Json(PartialUpdateObjectResponse {
         task_id: task.numeric_id,
         object_id,

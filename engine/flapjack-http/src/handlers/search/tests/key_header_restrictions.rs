@@ -363,12 +363,19 @@ async fn key_header_forced_facets_and_cache_use_the_effective_filter() {
     );
     // A different cached count proves this route reads the cache, rather than
     // producing the same answer by scanning the records again.
-    for mut entry in cache_state.manager.facet_cache.iter_mut() {
-        let cached = Arc::make_mut(entry.value_mut());
+    let entries: Vec<_> = cache_state
+        .manager
+        .facet_cache
+        .iter()
+        .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+        .collect();
+    for (key, mut entry) in entries {
+        let cached = Arc::make_mut(&mut entry);
         cached.0 = std::time::Instant::now();
         for count in cached.2.values_mut().flatten() {
             count.count = 73;
         }
+        cache_state.manager.facet_cache.insert(key, entry);
     }
     let cached_again = body_json(
         call(

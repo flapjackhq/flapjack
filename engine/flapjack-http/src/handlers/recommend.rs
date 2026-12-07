@@ -494,6 +494,11 @@ fn prepare_recommendations<'a>(
     api_key: Option<&ApiKey>,
     secured_restrictions: Option<&SecuredKeyRestrictions>,
 ) -> Result<Vec<(&'a RecommendRequest, String)>, FlapjackError> {
+    // Recommend applies no key filter or forced parameter yet (flapjack-sush),
+    // so a key carrying either is refused rather than read open.
+    if crate::auth::key_carries_restrictions(api_key, secured_restrictions) {
+        return Err(invalid_api_credentials_flapjack_error());
+    }
     // Authorize the complete batch before resolving any target so a later
     // forbidden request cannot cause earlier index or analytics work.
     for request in requests {

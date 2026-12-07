@@ -7,6 +7,21 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.34] - 2026-12-07
+
+### Security
+- Enforce secured-key restrictions on search, browse, object reads and facet-value searches, including cached results.
+
+### Fixed
+- Apply partial-update operations through the admitted write path.
+- Retain written geo coordinates for geo searches.
+- Refuse the batch action `delete` before applying any operation; use `deleteObject` for record deletion.
+- Keep facet-value preparation and execution off the asynchronous request worker, with dictionary and key restrictions preserved in cached results.
+
+### Changed
+- Bound first-keystroke search work and count eligible matches before ranking them.
+- HA logging and the optional pipeline remain off by default. This release preparation activates neither.
+
 
 ## [1.0.33] - 2026-12-06
 

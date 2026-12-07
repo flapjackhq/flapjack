@@ -160,6 +160,20 @@ fn union_hidden_settings(
     Some(Arc::new(combined))
 }
 
+/// Whether an `attributesToRetrieve` list returns `attribute`, in Algolia's
+/// form: with `*` in the list, every attribute except those named `-attr`;
+/// without `*`, only the attributes named (a `-attr` entry then names nothing).
+/// Every place a retrieve list is applied, from a request or a key, uses this.
+pub(crate) fn retrieves(list: &[String], attribute: &str) -> bool {
+    if list.iter().any(|entry| entry == "*") {
+        !list
+            .iter()
+            .any(|entry| entry.strip_prefix('-') == Some(attribute))
+    } else {
+        list.iter().any(|entry| entry == attribute)
+    }
+}
+
 pub(crate) fn and_forced(filter: Option<Filter>, forced: Option<&Filter>) -> Option<Filter> {
     match (filter, forced) {
         (Some(filter), Some(forced)) => Some(Filter::And(vec![filter, forced.clone()])),

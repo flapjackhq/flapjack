@@ -151,7 +151,10 @@ fn assert_group_not_applied(
 }
 
 /// Apply the log on `follower` until it has nothing new; return the last result.
-async fn follow_until_idle(follower: &Arc<IndexManager>, context: &HaIndexContext) -> Result<()> {
+pub(super) async fn follow_until_idle(
+    follower: &Arc<IndexManager>,
+    context: &HaIndexContext,
+) -> Result<()> {
     for _ in 0..20 {
         match tokio::time::timeout(
             Duration::from_secs(30),

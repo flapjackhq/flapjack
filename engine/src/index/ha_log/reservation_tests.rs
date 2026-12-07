@@ -397,3 +397,66 @@ async fn pipeline5_review2_accepted_settings_retries_keep_one_deadline() {
 async fn pipeline5_review2_accepted_replace_retries_keep_one_deadline() {
     accepted_metadata_capacity("replace", true).await;
 }
+
+/// With the pipeline on, a partial update waits for queue space beside the
+/// other waiting HA writes (here it takes the fourth waiter place) instead of
+/// answering 429 while they hold every freed slot, then applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline5_partial_update_waits_for_capacity_beside_other_waiters() {
+    use crate::index::partial_update::{PartialPatch, RecordPatches};
+    let _credentials = super::super::tests::Credentials::local();
+    let _pipeline = PipelineOn::new();
+    let root = tempfile::tempdir().unwrap();
+    let (_server, manager, _log) = super::super::tests::capture_writer_fixture(root.path()).await;
+    let seed = serde_json::json!({"objectID": "counted", "count": 1});
+    manager
+        .add_documents_durable("docs", vec![Document::from_json(&seed).unwrap()])
+        .await
+        .unwrap();
+    let (restore, mut receiver) = full_queue(&manager);
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        let mut waiter = Box::pin(manager.admit_ha_document_actions("docs", Vec::new()));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        others.push(waiter);
+    }
+    let increment = serde_json::json!({"count": {"_operation": "Increment", "value": 1}});
+    let patch = RecordPatches::new(
+        "counted",
+        vec![PartialPatch {
+            body: increment.as_object().unwrap().clone(),
+            create_if_not_exists: true,
+            position: None,
+        }],
+    );
+    let mut patching =
+        Box::pin(manager.apply_document_changes_wait("docs", vec![], vec![], vec![patch]));
+    let first_poll = futures::poll!(patching.as_mut());
+    assert!(
+        first_poll.is_pending(),
+        "a partial update must wait for capacity, got {first_poll:?}"
+    );
+    drop(others);
+    receiver.recv().await.unwrap();
+    let (admitted, ()) = tokio::join!(patching, async move {
+        let queued = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            queued.actions.as_slice(),
+            [crate::index::write_queue::WriteAction::PartialUpdate(_)]
+        ));
+        let original = restore.original.clone();
+        drop(restore);
+        original.send(queued).await.unwrap();
+    });
+    let task = admitted.unwrap();
+    manager.wait_for_write_durable(&task.id).await.unwrap();
+    let record = manager.get_document("docs", "counted").unwrap().unwrap();
+    assert_eq!(record.to_json()["count"], serde_json::json!(2));
+    tokio::time::timeout(Duration::from_secs(10), manager.graceful_shutdown())
+        .await
+        .expect("owned queue did not drain after test senders were dropped");
+}

@@ -147,6 +147,7 @@ pub(super) async fn assert_preexisting_target_resources_exactly_absent(
             PREEXISTING_DOCUMENT_ID.to_string(),
         )),
         Default::default(),
+        Default::default(),
     )
     .await
     .into_response();
@@ -239,6 +240,7 @@ pub(super) async fn assert_object_fields(
     let object = get_object(
         State(Arc::clone(state)),
         AxumPath((target_index.to_string(), object_id.to_string())),
+        Default::default(),
         Default::default(),
     )
     .await

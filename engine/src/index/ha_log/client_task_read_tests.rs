@@ -598,3 +598,37 @@ async fn pipeline6_review_startup_does_not_reread_the_catchup_suffix() {
         "startup read locally what catch-up had just applied"
     );
 }
+
+/// A snapshot carries certificates even though its old log rows were retired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn ha_snapshot_task_table_raises_the_issuer_floor_without_certifying_future_rows() {
+    let _credentials = Credentials::local();
+    let server = MockServer::start().await;
+    mock_persistent_log(&server).await;
+    let root = tempfile::tempdir().unwrap();
+    let initial = IndexManager::new(root.path());
+    initial.create_tenant("docs").unwrap();
+    initial.graceful_shutdown().await;
+    drop(initial);
+    let number = chrono::Utc::now().timestamp_millis() + 600_000;
+    crate::index::version_store::VersionStore::record_client_tasks(
+        &root.path().join("docs"),
+        &[crate::index::version_store::ClientTaskRow {
+            number,
+            last_seq: 1,
+        }],
+    )
+    .unwrap();
+    let follower = ha_engine(root.path(), &server, None).await;
+    assert!(
+        follower.ha_task_number_floor() >= number,
+        "restored task ID can be issued again"
+    );
+    assert_eq!(
+        read(&follower, number).await,
+        HaTaskRead::NotPublished,
+        "the certificate alone must never bypass applied and confirmed coverage"
+    );
+    follower.graceful_shutdown().await;
+}

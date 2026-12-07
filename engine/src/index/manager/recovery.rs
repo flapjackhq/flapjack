@@ -74,7 +74,8 @@ impl RecoveryOriginProofs {
             WriteAction::UpsertNoLwwUpdate(_)
             | WriteAction::DeleteNoLwwUpdate(_)
             | WriteAction::Compact
-            | WriteAction::RebuildFacets(_) => None,
+            | WriteAction::RebuildFacets(_)
+            | WriteAction::PartialUpdate(_) => None,
             #[cfg(feature = "s3-snapshots")]
             WriteAction::HaMetadata(_)
             | WriteAction::HaSettle
@@ -109,7 +110,10 @@ fn recovery_action_matches(
                 && effect_digest
                     == Some(crate::index::oplog::delete_effect_digest(action_object_id))
         }
-        WriteAction::Compact | WriteAction::RebuildFacets(_) => false,
+        // Never in an admission record (always admitted live).
+        WriteAction::Compact | WriteAction::RebuildFacets(_) | WriteAction::PartialUpdate(_) => {
+            false
+        }
         #[cfg(feature = "s3-snapshots")]
         WriteAction::HaMetadata(_) | WriteAction::HaSettle | WriteAction::DeleteByQuery { .. } => {
             false

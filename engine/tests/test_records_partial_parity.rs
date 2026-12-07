@@ -6,7 +6,7 @@ mod common;
 const ADMIN_KEY: &str = "test-admin-key-parity";
 
 #[tokio::test]
-async fn partial_update_put_create_if_not_exists_false_returns_404_json_error() {
+async fn partial_update_put_create_if_not_exists_false_on_missing_record_is_ignored() {
     let (app, _tmp) = common::build_test_app_for_local_requests(Some(ADMIN_KEY));
 
     let (status, body) = common::send_json(
@@ -17,9 +17,17 @@ async fn partial_update_put_create_if_not_exists_false_returns_404_json_error() 
         Some(json!({"title": "Ghost"})),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["status"], json!(404));
-    assert_eq!(body["message"], json!("ObjectID does not exist"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["taskID"].is_i64(), "{body}");
+    let (get_status, _) = common::send_json(
+        &app,
+        Method::GET,
+        "/1/indexes/products/missing",
+        ADMIN_KEY,
+        None,
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::NOT_FOUND, "nothing was created");
 }
 
 #[tokio::test]

@@ -59,6 +59,9 @@ struct CacheState {
 type Built<T> = Result<Arc<T>, CollectorReason>;
 
 struct SegmentRanks {
+    short_prefixes: Option<Arc<super::tagged_word::ShortPrefixes>>,
+    // Claimed once: building, ready or unavailable until this segment is merged.
+    prefixes_attempted: bool,
     /// An error: the whole segment takes the exact ranker.
     ids: Built<Vec<u32>>,
     /// An error: this attribute takes the exact ranker on this segment.
@@ -70,6 +73,8 @@ impl Default for SegmentRanks {
     // Every new entry gets its ids from the build that creates it.
     fn default() -> Self {
         Self {
+            short_prefixes: None,
+            prefixes_attempted: false,
             ids: Err(CollectorReason::RanksUnbuilt),
             columns: HashMap::new(),
             ordered: Arc::default(),
@@ -84,6 +89,95 @@ struct SegmentBuild {
 }
 
 impl RankingColumnsCache {
+    pub(super) fn short_prefixes(
+        &self,
+        id: SegmentId,
+    ) -> Option<Arc<super::tagged_word::ShortPrefixes>> {
+        self.state
+            .lock()
+            .ok()?
+            .segments
+            .get(&id)?
+            .short_prefixes
+            .clone()
+    }
+
+    fn prefixes_pending(&self, reader: &IndexReader) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            let searcher = reader.searcher();
+            let segments = searcher.segment_readers();
+            // No catalog-only job while missing/failed ids prevent routing.
+            // A needed rank build already queues its own background pass.
+            let usable = segments.iter().all(|segment| {
+                state
+                    .segments
+                    .get(&segment.segment_id())
+                    .is_some_and(|entry| entry.ids.is_ok())
+            });
+            usable
+                && segments.iter().any(|segment| {
+                    state
+                        .segments
+                        .get(&segment.segment_id())
+                        .is_some_and(|entry| entry.ids.is_ok() && !entry.prefixes_attempted)
+                })
+        })
+    }
+
+    // Rank arrays are already published. This neither holds their claim nor
+    // makes a writer wait: inline preparation only queues this existing job.
+    fn build_prefixes(
+        weak: &std::sync::Weak<Self>,
+        reader: &IndexReader,
+        index: &str,
+        budget: &MemoryObserver,
+    ) {
+        for segment in reader.searcher().segment_readers() {
+            let Some(cache) = weak.upgrade() else {
+                return;
+            };
+            let id = segment.segment_id();
+            let Ok(mut state) = cache.state.lock() else {
+                return;
+            };
+            let Some(entry) = state.segments.get_mut(&id) else {
+                continue;
+            };
+            if entry.ids.is_err() || entry.prefixes_attempted {
+                continue;
+            }
+            entry.prefixes_attempted = true;
+            drop(state);
+            // A queued or running catalog does not keep a closed index's
+            // array job alive. Upgrade again only to publish its result.
+            drop(cache);
+            #[cfg(test)]
+            test_hooks::checkpoint(&format!("short-prefix:{index}"), segment.max_doc());
+            let start = std::time::Instant::now();
+            let catalog = match super::tagged_word::ShortPrefixes::build(segment, budget) {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    tracing::warn!(index, segment = %id.uuid_string(), %error,
+                        "short-prefix catalog unavailable; keeping dictionary scan");
+                    None
+                }
+            };
+            if let Some(catalog) = &catalog {
+                tracing::debug!(index, segment = %id.uuid_string(), terms = catalog.visited,
+                    bytes = catalog.bytes, elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
+                    "short-prefix catalog built");
+            }
+            let Some(cache) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(mut state) = cache.state.lock() {
+                if let Some(entry) = state.segments.get_mut(&id) {
+                    entry.short_prefixes = catalog.map(Arc::new);
+                }
+            };
+        }
+    }
+
     /// Segments whose rank arrays were built, by any caller.
     #[cfg(test)]
     pub(crate) fn built_segment_count(&self) -> usize {
@@ -420,7 +514,14 @@ impl UnbuiltRanks {
     /// arrays, and also for any segment another build holds: right after a
     /// cold open or settings change, that can be most of a whole-index build.
     pub fn build(self) {
-        self.run(None);
+        self.run_arrays(None);
+        let index = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        RankingColumnsCache::build_prefixes(
+            &Arc::downgrade(&self.cache),
+            &self.reader,
+            &index,
+            MemoryObserver::global(),
+        );
     }
 
     /// On a writer thread after its own commit, which wrote `records`
@@ -430,12 +531,14 @@ impl UnbuiltRanks {
     /// change's segments) without waiting for it. Searches take the exact
     /// ranker on those segments until it ends.
     pub fn build_own(self, records: u32) {
-        if self.run(Some(records)) {
+        if self.run_arrays(Some(records)) {
             self.spawn();
+        } else {
+            self.spawn_catalog();
         }
     }
 
-    fn run(&self, inline_limit: Option<u32>) -> bool {
+    fn run_arrays(&self, inline_limit: Option<u32>) -> bool {
         let index = self
             .dir
             .file_name()

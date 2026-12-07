@@ -1,4 +1,8 @@
 //! Stub summary for batch.rs.
+#[cfg(test)]
+#[path = "batch_delete_tests.rs"]
+mod batch_delete_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,19 +13,23 @@ use super::super::indices::clear_index_impl;
 use super::super::replicas::sync_add_documents_to_standard_replicas;
 use super::super::AppState;
 use super::{
-    check_record_size_at, delete_documents_durable_task_aware, merge_partial_update,
+    check_record_size_at, delete_documents_durable_task_aware, patch_task_error,
     sync_delete_documents_to_standard_replicas_task_aware, validate_prepared_document,
     AddDocumentsError,
 };
 use crate::dto::{AddDocumentsRequest, AddDocumentsResponse, BatchOperation};
 use crate::pause_registry::check_not_paused;
 use flapjack::error::FlapjackError;
+use flapjack::index::partial_update::{PartialPatch, RecordPatches};
 use flapjack::types::Document;
 
+/// A request's writes folded per record: at most one save or delete, then the
+/// record's later patches in request order (merged on the write thread).
 #[derive(Default)]
 struct PendingBatchOperations {
     documents: HashMap<String, Document>,
     deletes: HashSet<String>,
+    patches: HashMap<String, RecordPatches>,
     explicit_delete_count: u64,
     operation_count: u64,
 }
@@ -29,6 +37,7 @@ struct PendingBatchOperations {
 struct DrainedBatchOperations {
     documents: Vec<Document>,
     deletes: Vec<String>,
+    patches: Vec<RecordPatches>,
     explicit_delete_count: u64,
     operation_count: u64,
 }
@@ -38,15 +47,26 @@ impl PendingBatchOperations {
         self.operation_count == 0
     }
 
+    /// A save replaces the record: earlier patches of it in this request go.
     fn push_document(&mut self, document: Document) {
         self.deletes.remove(&document.id);
+        self.patches.remove(&document.id);
         self.documents.insert(document.id.clone(), document);
     }
 
     fn push_explicit_delete(&mut self, object_id: String) {
         self.documents.remove(&object_id);
+        self.patches.remove(&object_id);
         self.deletes.insert(object_id);
         self.explicit_delete_count += 1;
+    }
+
+    fn push_patch(&mut self, object_id: String, patch: PartialPatch) {
+        self.patches
+            .entry(object_id.clone())
+            .or_insert_with(|| RecordPatches::new(object_id, Vec::new()))
+            .patches
+            .push(patch);
     }
 
     fn record_operation(&mut self) {
@@ -57,6 +77,7 @@ impl PendingBatchOperations {
         let drained = DrainedBatchOperations {
             documents: std::mem::take(&mut self.documents).into_values().collect(),
             deletes: std::mem::take(&mut self.deletes).into_iter().collect(),
+            patches: std::mem::take(&mut self.patches).into_values().collect(),
             explicit_delete_count: self.explicit_delete_count,
             operation_count: self.operation_count,
         };
@@ -91,11 +112,11 @@ impl BatchExecutionState {
         Ok(())
     }
 
-    /// Queues a partial update by merging new fields into the existing document.
+    /// Queue a partial update. The index's write thread merges the record's
+    /// patches, in order, onto the newest state of the record, including a
+    /// save or delete of it earlier in this request.
     fn queue_partial_update(
         &mut self,
-        state: &Arc<AppState>,
-        index_name: &str,
         body: HashMap<String, serde_json::Value>,
         create_if_not_exists: bool,
         position: usize,
@@ -103,24 +124,14 @@ impl BatchExecutionState {
         let object_id = required_object_id(&body, "partialUpdateObject")?;
         self.push_object_id(object_id.clone());
         self.pending.record_operation();
-
-        // A prior operation in this request owns the current view of this ID.
-        let existing = if let Some(document) = self.pending.documents.get(&object_id) {
-            Some(document.clone())
-        } else if self.pending.deletes.contains(&object_id) {
-            None
-        } else {
-            state.manager.get_document(index_name, &object_id)?
-        };
-
-        let body_map: serde_json::Map<String, serde_json::Value> = body.into_iter().collect();
-        if let Some(doc) =
-            merge_partial_update(existing, &object_id, &body_map, create_if_not_exists)?
-        {
-            validate_prepared_document(state, index_name, &doc, Some(position))?;
-            self.pending.push_document(doc);
-        }
-
+        self.pending.push_patch(
+            object_id,
+            PartialPatch {
+                body: body.into_iter().collect(),
+                create_if_not_exists,
+                position: Some(position),
+            },
+        );
         Ok(())
     }
 
@@ -169,18 +180,12 @@ impl BatchExecutionState {
         let body = operation_body(&action, body)?;
 
         match action.as_str() {
-            "deleteObject" | "delete" => self.queue_delete(&action, body).map_err(Into::into),
+            "deleteObject" => self.queue_delete(&action, body).map_err(Into::into),
             "partialUpdateObject" => self
-                .queue_partial_update(
-                    state,
-                    index_name,
-                    body,
-                    create_if_not_exists.unwrap_or(true),
-                    position,
-                )
+                .queue_partial_update(body, create_if_not_exists.unwrap_or(true), position)
                 .map_err(Into::into),
             "partialUpdateObjectNoCreate" => self
-                .queue_partial_update(state, index_name, body, false, position)
+                .queue_partial_update(body, false, position)
                 .map_err(Into::into),
             "updateObject" | "addObject" => self
                 .queue_upsert(state, index_name, &action, body, position)
@@ -278,13 +283,17 @@ pub(super) fn operation_body(
 fn validate_operations(operations: &[(usize, BatchOperation)]) -> Result<(), FlapjackError> {
     for (position, operation) in operations {
         let action = operation.action.as_str();
+        // Algolia's `delete` deletes the index, not the objectID in its body.
+        // Refuse it before any group can write, rather than route a catalog
+        // operation through the record queue or the HA document pipeline.
+        if action == "delete" {
+            return Err(FlapjackError::InvalidQuery(
+                "Batch action 'delete' deletes an index and is not supported; use DELETE /1/indexes/{indexName}".into(),
+            ));
+        }
         let names_record = matches!(
             action,
-            "updateObject"
-                | "partialUpdateObject"
-                | "partialUpdateObjectNoCreate"
-                | "deleteObject"
-                | "delete"
+            "updateObject" | "partialUpdateObject" | "partialUpdateObjectNoCreate" | "deleteObject"
         );
         let body = match &operation.body {
             Some(body) if action != "clear" => body,
@@ -300,7 +309,7 @@ fn validate_operations(operations: &[(usize, BatchOperation)]) -> Result<(), Fla
         } else {
             Document::object_id_value(body.get("objectID"))?.map(std::borrow::Cow::into_owned)
         };
-        if !matches!(action, "deleteObject" | "delete") {
+        if !matches!(action, "deleteObject") {
             check_record_size_at(body, Some(*position), object_id.as_deref())?;
         }
     }
@@ -333,6 +342,7 @@ async fn flush_pending_batch_operations(
     let DrainedBatchOperations {
         documents,
         deletes,
+        patches,
         explicit_delete_count,
         operation_count,
     } = pending.drain();
@@ -346,7 +356,38 @@ async fn flush_pending_batch_operations(
 
     // Final saves and deletes have disjoint IDs, so grouped admission preserves
     // each ID's folded effect. Counts still describe the original operations.
-    let task_id = if documents.is_empty() && deletes.is_empty() {
+    let task_id = if !patches.is_empty() {
+        // One operation for the whole flush, so a merged record the write
+        // thread refuses applies nothing from this request.
+        let merged: Vec<_> = patches.iter().map(|record| record.merged.clone()).collect();
+        // A save followed by a patch of the same record writes the merged
+        // record: the replicas get that, not the save.
+        let patched: HashSet<String> = patches.iter().map(|r| r.object_id.clone()).collect();
+        let task = (state.manager)
+            .apply_document_changes_wait(index_name, deletes.clone(), documents.clone(), patches)
+            .await?;
+        crate::retry_adoption::track(&task);
+        if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
+            return Err(patch_task_error(task.numeric_id, source));
+        }
+        sync_delete_documents_to_standard_replicas_task_aware(
+            state,
+            index_name,
+            &deletes,
+            task.numeric_id,
+        )
+        .await?;
+        let mut copies: Vec<Document> = documents
+            .into_iter()
+            .filter(|document| !patched.contains(&document.id))
+            .collect();
+        copies.extend(merged.iter().filter_map(|record| record.take()));
+        sync_add_documents_to_standard_replicas(state, index_name, &copies)
+            .await
+            .map_err(|source| AddDocumentsError::durable_commit_failed(task.numeric_id, source))?;
+        trigger_replication(state, index_name, pre_seq, false);
+        task.numeric_id
+    } else if documents.is_empty() && deletes.is_empty() {
         state
             .manager
             .make_noop_task_durable(index_name)
@@ -481,7 +522,6 @@ async fn execute_batch_operations(
                 "addObject"
                     | "updateObject"
                     | "deleteObject"
-                    | "delete"
                     | "partialUpdateObject"
                     | "partialUpdateObjectNoCreate"
             )
@@ -662,14 +702,14 @@ pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u
                 indexed += 1;
                 required_object_id(&body, &op.action).ok()?
             }
-            "deleteObject" | "delete" => {
+            "deleteObject" => {
                 deleted += 1;
                 required_object_id(&body, &op.action).ok()?
             }
             _ => return None,
         };
         match op.action.as_str() {
-            "deleteObject" | "delete" => {
+            "deleteObject" => {
                 final_deletes.insert(id.clone());
             }
             "partialUpdateObjectNoCreate" => {}
