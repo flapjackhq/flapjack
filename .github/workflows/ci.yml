@@ -606,11 +606,19 @@ jobs:
         with:
           name: flapjack-server
           path: /tmp/flapjack
+      - name: Ensure engine stack capture tool
+        run: |
+          if ! command -v gdb >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gdb
+          fi
       - name: Start Flapjack server
         run: |
           chmod +x /tmp/flapjack/flapjack
           mkdir -p /tmp/flapjack-data
-          SERVER_LOG=/tmp/flapjack-data/server.log
+          CAPTURE_DIR="$RUNNER_TEMP/dashboard-engine"
+          mkdir -p "$CAPTURE_DIR"
+          SERVER_LOG="$CAPTURE_DIR/server.log"
           # Backend capability environment is owned by
           # engine/dashboard/tests/e2e_backend_contract.json and enforced by
           # engine/tests/test_dashboard_e2e_backend_contract.py. It must be set HERE and
@@ -627,6 +635,10 @@ jobs:
             /tmp/flapjack/flapjack --data-dir /tmp/flapjack-data >"$SERVER_LOG" 2>&1 &
           SERVER_PID=$!
           bash engine/tests/common/wait_for_flapjack.sh --pid "$SERVER_PID" --host localhost --port 7700 --log-path "$SERVER_LOG"
+          FLAPJACK_ADMIN_KEY=fj_devtestadminkey000000 \
+            python3 .github/scripts/capture_engine_stall.py watch \
+              --pid "$SERVER_PID" --server-log "$SERVER_LOG" --output "$CAPTURE_DIR" \
+              >"$CAPTURE_DIR/watchdog.log" 2>&1 &
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
@@ -656,6 +668,24 @@ jobs:
         env:
           ALGOLIA_APP_ID: ${{ secrets.ALGOLIA_APP_ID }}
           ALGOLIA_ADMIN_KEY: ${{ secrets.ALGOLIA_ADMIN_KEY }}
+      - name: Finish engine stall watchdog
+        if: always()
+        run: python3 .github/scripts/capture_engine_stall.py finish --output "$RUNNER_TEMP/dashboard-engine"
+      - name: Sanitize engine stall evidence
+        id: sanitize-engine
+        if: always()
+        working-directory: engine/dashboard
+        run: node scripts/redact_playwright_evidence.mjs --artifact-root "$RUNNER_TEMP/dashboard-engine"
+        env:
+          ALGOLIA_APP_ID: ${{ secrets.ALGOLIA_APP_ID }}
+          ALGOLIA_ADMIN_KEY: ${{ secrets.ALGOLIA_ADMIN_KEY }}
+      - name: Upload engine log and stall capture
+        if: always() && steps.sanitize-engine.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dashboard-engine-stall-evidence
+          path: ${{ runner.temp }}/dashboard-engine/
+          retention-days: 7
       - name: Sanitize test report
         id: sanitize-report
         if: always()

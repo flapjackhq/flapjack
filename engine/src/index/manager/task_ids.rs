@@ -80,22 +80,14 @@ impl IndexManager {
     /// accepted view and authority before HTTP may return success.
     pub async fn make_noop_task_durable(&self, index_name: &str) -> Result<TaskInfo> {
         #[cfg(feature = "s3-snapshots")]
-        if self
-            .ha_log()
-            .is_some_and(|log| log.config.pipeline_enabled())
-        {
+        if self.ha_log().is_some() {
             let task = self
                 .admit_ha_document_actions(index_name, Vec::new())
                 .await?;
             self.wait_for_write_durable(&task.id).await?;
             return Ok(task);
         }
-        let task = self.make_noop_task(index_name)?;
-        #[cfg(feature = "s3-snapshots")]
-        if self.ha_log().is_some() {
-            self.wait_for_write_durable(&task.id).await?;
-        }
-        Ok(task)
+        self.make_noop_task(index_name)
     }
 
     pub(crate) fn commit_reserved_noop_task(&self, index_name: &str, task: TaskInfo) -> TaskInfo {

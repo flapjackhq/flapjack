@@ -141,7 +141,10 @@ class MutationCases:
                 with self.subTest(retired=retired,method=method,suffix=suffix,body=body):
                     before=tree()
                     code,raw,_=request(follower.base+'/1/indexes/docs/'+suffix,method,body)
-                    self.assertEqual(code,403 if retired else 503,raw)
+                    index_delete=suffix=='batch' and body['requests'][0]['action']=='delete'
+                    self.assertEqual(code,400 if index_delete else 403 if retired else 503,raw)
+                    if index_delete:
+                        self.assertEqual(json.loads(raw)['message'],"Batch action 'delete' deletes an index and is not supported; use DELETE /1/indexes/{indexName}")
                     self.assertNotIn('taskID',json.loads(raw))
                     self.assertEqual(tree(),before)
             if retired:self.assertFalse((self.root/'data/docs').exists())
@@ -218,20 +221,25 @@ class MutationCases:
 
     def test_ha_batch_generated_action_closed_list(self):
         engine=self.engine();statuses={}
-        logged={'addObject','updateObject','deleteObject','delete','partialUpdateObject','partialUpdateObjectNoCreate'}
-        for action in [*batch_action_inventory(ENGINE),'unknown-future-action']:
+        logged={'addObject','updateObject','deleteObject','partialUpdateObject','partialUpdateObjectNoCreate'}
+        for action in [*batch_action_inventory(ENGINE),'delete','unknown-future-action']:
             with self.subTest(action=action):
-                self.assertEqual(self.batch(engine,[{'objectID':'one','counter':1}])[0],200)
+                seeded=self.batch(engine,[{'objectID':'one','counter':1}])
+                self.assertEqual(seeded[0],200)
+                self.wait_settings_published(engine,json.loads(seeded[1])['taskID'])
                 body={'objectID':'one','counter':2}
                 if action.startswith('partialUpdate'):body['counter']={'_operation':'Increment','value':1}
                 code,raw,_=request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[{'action':action,'body':body}]})
                 statuses[action]=code
-                self.assertEqual(code,200 if action in logged else 409,raw)
+                self.assertEqual(code,400 if action=='delete' else 200 if action in logged else 409,raw)
+                if action in logged:self.wait_settings_published(engine,json.loads(raw)['taskID'])
                 actual=self.contents(engine)
                 if action not in logged:
-                    self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
+                    expected="Batch action 'delete' deletes an index and is not supported; use DELETE /1/indexes/{indexName}" if action=='delete' else 'This operation is not available on a high-availability index'
+                    self.assertEqual(json.loads(raw)['message'],expected)
+                    self.assertNotIn('taskID',json.loads(raw))
                     self.assertEqual(actual['one']['counter'],1)
-                elif action in ['deleteObject','delete']:self.assertNotIn('one',actual)
+                elif action=='deleteObject':self.assertNotIn('one',actual)
                 else:self.assert_acknowledged_documents(engine,{'one':{'counter':2}})
         self.measurements['batch_closed_list']={'statuses':statuses,'actions':len(statuses)}
         self.restore_equals_primary(engine)

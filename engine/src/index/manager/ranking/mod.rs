@@ -1,6 +1,9 @@
 mod collector;
 mod comparison;
 mod complex_text;
+pub(crate) mod count_rank;
+#[cfg(test)]
+mod count_rank_tests;
 mod criteria;
 mod fast;
 mod fast_filters;
@@ -32,6 +35,9 @@ pub(crate) mod tagged_word;
 mod tagged_words_tests;
 #[cfg(test)]
 mod text_rank_bench;
+mod walk;
+#[cfg(test)]
+mod walk_tests;
 pub(crate) use collector::{GlobalRankingCollector, RankingCollectionMode};
 
 pub(super) use comparison::*;

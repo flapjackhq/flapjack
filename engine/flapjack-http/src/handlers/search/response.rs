@@ -554,7 +554,7 @@ fn build_hit_object(
             }
         }
         if let Some(ref attrs) = req.attributes_to_retrieve {
-            if !attrs.contains(key) && !attrs.iter().any(|a| a == "*") {
+            if !crate::handlers::restrictions::retrieves(attrs, key) {
                 continue;
             }
         }
@@ -589,10 +589,14 @@ fn build_hit_object(
     );
 
     if req.get_ranking_info == Some(true) {
-        doc_map.insert(
-            "_rankingInfo".to_string(),
-            build_ranking_info(scored_doc, params, ctx.geo_distances),
-        );
+        let mut ranking_info = build_ranking_info(scored_doc, params, ctx.geo_distances);
+        // `matchedGeoLocation` is copied from the record's `_geoloc`.
+        if !key_allows_attribute(req, "_geoloc") {
+            if let Some(info) = ranking_info.as_object_mut() {
+                info.remove("matchedGeoLocation");
+            }
+        }
+        doc_map.insert("_rankingInfo".to_string(), ranking_info);
     }
 
     let mut hit = serde_json::Value::Object(doc_map);
@@ -602,6 +606,14 @@ fn build_hit_object(
         }
     }
     hit
+}
+
+/// A field the request's key keeps out of the record stays out of its
+/// highlights and snippets too.
+fn key_allows_attribute(req: &SearchRequest, attribute: &str) -> bool {
+    req.key_attributes_to_retrieve
+        .as_ref()
+        .is_none_or(|allowed| crate::handlers::restrictions::retrieves(allowed, attribute))
 }
 
 /// Builds the `_highlightResult` map for a document's matched attributes.
@@ -659,6 +671,7 @@ fn build_highlight_result(
             settings.should_retrieve_with_acl(attr, can_see_unretrievable_attributes)
         });
     }
+    highlight_map.retain(|attr, _| key_allows_attribute(req, attr));
 
     if restrict_arrays {
         highlight_map = highlight_map
@@ -707,6 +720,7 @@ fn build_snippet_result(
             settings.should_retrieve_with_acl(attr, can_see_unretrievable_attributes)
         });
     }
+    snippet_map.retain(|attr, _| key_allows_attribute(req, attr));
     if restrict_arrays {
         snippet_map = snippet_map
             .into_iter()

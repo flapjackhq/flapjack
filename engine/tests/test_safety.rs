@@ -155,6 +155,7 @@ mod cold_start_cache_bounds {
                     HashMap::new(),
                     HashMap::new(),
                     true,
+                    1024, // Conservative weight for this small synthetic entry.
                 )),
             );
         }

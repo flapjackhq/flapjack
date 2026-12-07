@@ -287,7 +287,15 @@ impl HaLog {
                     deadline,
                 );
                 drop(guards);
-                (result, hold_started.elapsed().as_secs_f64() * 1000.0)
+                let hold_ms = hold_started.elapsed().as_secs_f64() * 1000.0;
+                // Task proof at/below contents is immutable. A concurrent trim
+                // may omit older proof, never certify a row outside this tree.
+                // SQLite scan/serialization run without the write/apply hold.
+                let result = result.and_then(|mut stage| {
+                    stage.capture_tasks(index.path(), contents)?;
+                    Ok(stage)
+                });
+                (result, hold_ms)
             })
             .await;
             // A normal capture reports the blocking owner's actual release,

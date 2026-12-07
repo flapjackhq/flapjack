@@ -1,5 +1,7 @@
 //! Stub summary for mod.rs.
 pub mod document;
+mod facet_cache;
+pub use facet_cache::FacetCache;
 pub mod facet_translation;
 #[cfg(feature = "s3-snapshots")]
 pub mod ha_log;
@@ -10,6 +12,7 @@ pub mod memory_observer;
 mod node_id;
 pub mod oplog;
 pub mod partial_update;
+pub mod record_size;
 pub mod relevance;
 pub mod replica;
 pub mod rules;
@@ -103,13 +106,14 @@ pub fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
 // keeps long-token fallback aligned without changing tokenizer/schema behavior.
 pub(crate) const MAX_INDEXED_PREFIX_CHARS: usize = 20;
 
-/// Cached facet query results per tenant index: `(timestamp, hit_count, facet_values, facet_stats, exhaustive)`.
+/// Cached facets: `(timestamp, hit_count, values, stats, exhaustive, estimated_bytes)`.
 pub(crate) type FacetCacheEntry = Arc<(
     std::time::Instant,
     usize,
     HashMap<String, Vec<crate::types::FacetCount>>,
     HashMap<String, crate::types::FacetStats>,
     bool,
+    usize,
 )>;
 
 /// Collision-free identity for a cached facet result.
@@ -123,6 +127,8 @@ pub struct FacetCacheKey {
     reader_generation: Option<tantivy::SearcherGeneration>,
     /// Counts from a search ranked from tags (D1, D3 can change them).
     tagged: bool,
+    // Count-only execution currently omits ranked split/join alternatives.
+    zero_limit: bool,
 }
 
 impl FacetCacheKey {
@@ -141,12 +147,18 @@ impl FacetCacheKey {
             max_values_per_facet: None,
             reader_generation: None,
             tagged: false,
+            zero_limit: false,
         }
     }
 
     /// The same identity for a search served by the one-word route.
     pub(crate) fn tagged(mut self) -> Self {
         self.tagged = true;
+        self
+    }
+
+    pub(crate) fn with_zero_limit(mut self, zero_limit: bool) -> Self {
+        self.zero_limit = zero_limit;
         self
     }
 
@@ -175,7 +187,7 @@ impl FacetCacheKey {
 }
 
 /// Shared facet cache keyed by the complete structured search identity.
-pub(crate) type FacetCacheMap = Arc<dashmap::DashMap<FacetCacheKey, FacetCacheEntry>>;
+pub(crate) type FacetCacheMap = Arc<FacetCache>;
 
 /// Optional filter specs for search: each outer element is an OR-group of `(attr, op, score)` tuples.
 pub(crate) type OptionalFilterSpecs<'a> = Option<&'a [Vec<(String, String, f32)>]>;
@@ -375,6 +387,8 @@ pub fn reset_global_budget_for_test() {
 /// # }
 /// ```
 pub struct Index {
+    #[cfg(test)]
+    pub(crate) reload_count_for_test: std::sync::atomic::AtomicUsize,
     inner: TantivyIndex,
     path: PathBuf,
     reader: tantivy::IndexReader,
@@ -716,6 +730,8 @@ impl Index {
 
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         Ok(Index {
+            #[cfg(test)]
+            reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
@@ -750,6 +766,8 @@ impl Index {
 
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         Ok(Index {
+            #[cfg(test)]
+            reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
@@ -832,6 +850,8 @@ impl Index {
         let schema = Schema::from_tantivy(tantivy_schema.clone())?;
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         Ok(Index {
+            #[cfg(test)]
+            reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
@@ -864,6 +884,8 @@ impl Index {
         let schema = Schema::from_tantivy(tantivy_schema.clone())?;
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         Ok(Index {
+            #[cfg(test)]
+            reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
@@ -915,6 +937,9 @@ impl Index {
     /// through here: the result holds the static rank arrays the reload's new
     /// segments still need, and the caller decides where they are built.
     pub fn reload(&self) -> Result<UnbuiltRanks> {
+        #[cfg(test)]
+        self.reload_count_for_test
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.reader.reload()?;
         Ok(self.unbuilt_ranks())
     }
@@ -1013,6 +1038,10 @@ impl Index {
         let json_filter_field = schema.get_field("_json_filter").unwrap();
         let json_exact_field = schema.get_field("_json_exact").unwrap();
         let facets_field = schema.get_field("_facets").unwrap();
+        let geo_fields = schema
+            .get_field(schema::GEO_POINTS_FIELD)
+            .ok()
+            .zip(schema.get_field(schema::GEO_CELLS_FIELD).ok());
 
         for json_doc in docs {
             let tantivy_doc = json_to_tantivy_doc(
@@ -1022,6 +1051,7 @@ impl Index {
                 json_filter_field,
                 json_exact_field,
                 facets_field,
+                geo_fields,
             )?;
             writer.add_document(tantivy_doc)?;
         }

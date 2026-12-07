@@ -92,8 +92,58 @@ thread_local! {
     pub(crate) static ROUTED_FACET_CACHE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Cache facet results for reuse across expanded queries. Evicts the oldest entry
-/// when the cache is at capacity. No-ops when no cache key is provided.
+const FACET_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Estimate the retained clone once, including strings, vector/map storage,
+/// the key and allocation overhead. Spare buckets and B-tree nodes are charged
+/// conservatively; this is an admission estimate, not allocator accounting.
+fn facet_entry_bytes(
+    key: &FacetCacheKey,
+    values: &HashMap<String, Vec<crate::types::FacetCount>>,
+    stats: &HashMap<String, crate::types::FacetStats>,
+) -> usize {
+    use std::mem::size_of;
+    let key_bytes = size_of::<FacetCacheKey>()
+        + key.tenant_id.capacity()
+        + key.filter_identity.capacity()
+        + key.normalized_query.capacity()
+        + key.facet_fields.capacity() * size_of::<String>()
+        + key.facet_fields.iter().map(String::capacity).sum::<usize>()
+        + key
+            .reader_generation
+            .as_ref()
+            .map_or(0, |g| g.segments().len() * 512);
+    let values_bytes =
+        values.capacity() * 2 * (size_of::<(String, Vec<crate::types::FacetCount>)>() + 1)
+            + values
+                .iter()
+                .map(|(field, counts)| {
+                    field.capacity()
+                        + counts.capacity() * size_of::<crate::types::FacetCount>()
+                        + counts
+                            .iter()
+                            .map(|count| count.path.capacity())
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+    let stats_bytes = stats.capacity() * 2 * (size_of::<(String, crate::types::FacetStats)>() + 1)
+        + stats.keys().map(String::capacity).sum::<usize>();
+    key_bytes
+        + values_bytes
+        + stats_bytes
+        + size_of::<(
+            std::time::Instant,
+            usize,
+            HashMap<String, Vec<crate::types::FacetCount>>,
+            HashMap<String, crate::types::FacetStats>,
+            bool,
+            usize,
+        )>()
+        + size_of::<[usize; 8]>()
+}
+
+/// Admit within the engine's entry and estimated-byte bounds, oldest first.
+/// No key means neither reading nor storing this search's counts is allowed.
 pub(super) fn maybe_cache_facets(
     manager: &super::super::IndexManager,
     facet_cache_key: Option<&FacetCacheKey>,
@@ -106,31 +156,25 @@ pub(super) fn maybe_cache_facets(
         return;
     };
 
-    if manager.facet_cache.len()
-        >= manager
-            .facet_cache_cap
-            .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        // Capture the key in a separate scope so iterator/entry guards are
-        // dropped before we take a write lock via `remove`.
-        let evict_key = {
-            let mut iter = manager.facet_cache.iter();
-            iter.next().map(|entry| entry.key().clone())
-        };
-        if let Some(evict_key) = evict_key {
-            manager.facet_cache.remove(&evict_key);
-        }
+    let bytes = facet_entry_bytes(cache_key, facets_map, facets_stats);
+    let cap = manager
+        .facet_cache_cap
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if bytes > FACET_CACHE_BYTES || cap == 0 {
+        return;
     }
-    manager.facet_cache.insert(
-        cache_key.clone(),
-        Arc::new((
-            std::time::Instant::now(),
-            total,
-            facets_map.clone(),
-            facets_stats.clone(),
-            exhaustive_facet_values,
-        )),
-    );
+    // Build the retained value and key before serializing map admission.
+    let value = Arc::new((
+        std::time::Instant::now(),
+        total,
+        facets_map.clone(),
+        facets_stats.clone(),
+        exhaustive_facet_values,
+        bytes,
+    ));
+    manager
+        .facet_cache
+        .admit(cache_key.clone(), value, cap, FACET_CACHE_BYTES);
 }
 
 /// Execute each expanded query variant in sequence, deduplicating results by document
@@ -536,6 +580,182 @@ pub(super) fn resolve_total_hits(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn facet_cache_admission_does_not_clone_payloads_or_sort_all_keys_under_lock() {
+        let source = include_str!("query_execution.rs");
+        let admission = source
+            .split("pub(super) fn maybe_cache_facets(")
+            .nth(1)
+            .unwrap()
+            .split("/// Execute each expanded")
+            .next()
+            .unwrap();
+        let locked_work = admission.split(".lock()").nth(1).unwrap_or("");
+        assert!(
+            !locked_work.contains("facets_map.clone()"),
+            "payload copied under admission lock"
+        );
+        assert!(
+            !locked_work.contains("sort_unstable"),
+            "every cache key sorted under admission lock"
+        );
+        assert!(
+            !locked_work.contains(".sum()"),
+            "byte total recomputed under admission lock"
+        );
+        let map_admission = include_str!("../../facet_cache.rs")
+            .split("pub(crate) fn admit(")
+            .nth(1)
+            .unwrap()
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(!map_admission.contains("sort_unstable"));
+        assert!(!map_admission.contains(".collect"));
+        assert!(!map_admission.contains(".sum()"));
+        assert!(!map_admission.contains("value.2.clone()"));
+        assert!(!map_admission.contains("value.3.clone()"));
+    }
+
+    #[tokio::test]
+    async fn facet_cache_running_bytes_follow_overwrite_eviction_and_all_invalidations() {
+        let tmp = TempDir::new().unwrap();
+        let manager = super::super::IndexManager::new(tmp.path());
+        manager
+            .facet_cache_cap
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        let values = HashMap::from([(
+            "brand".into(),
+            vec![crate::types::FacetCount {
+                path: "one".into(),
+                count: 1,
+            }],
+        )]);
+        let check = || {
+            let total: usize = manager.facet_cache.iter().map(|entry| entry.5).sum();
+            assert_eq!(manager.facet_cache.estimated_bytes(), total);
+        };
+        let a = FacetCacheKey::new("a", "", "first", vec![]);
+        let b = FacetCacheKey::new("b", "", "second", vec![]);
+        let c = FacetCacheKey::new("b", "", "third", vec![]);
+        for key in [&a, &b, &a, &c] {
+            maybe_cache_facets(&manager, Some(key), 1, &values, &HashMap::new(), true);
+            check();
+        }
+        assert!(
+            !manager.facet_cache.contains_key(&b),
+            "overwrite is a fresh admission"
+        );
+        manager.invalidate_facet_cache("a");
+        check();
+        assert_eq!(manager.facet_cache.len(), 1);
+        manager.facet_cache.remove(&c);
+        check();
+        assert_eq!(manager.facet_cache.estimated_bytes(), 0);
+        maybe_cache_facets(&manager, Some(&a), 1, &values, &HashMap::new(), true);
+        manager.facet_cache.clear();
+        check();
+        assert_eq!(manager.facet_cache.estimated_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn facet_cache_concurrent_admissions_and_invalidations_keep_one_byte_total() {
+        let tmp = TempDir::new().unwrap();
+        let manager = super::super::IndexManager::new(tmp.path());
+        manager
+            .facet_cache_cap
+            .store(32, std::sync::atomic::Ordering::Relaxed);
+        let values = HashMap::from([(
+            "brand".into(),
+            vec![crate::types::FacetCount {
+                path: "v".repeat(1024),
+                count: 1,
+            }],
+        )]);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let manager = &manager;
+                let values = &values;
+                scope.spawn(move || {
+                    for n in 0..50 {
+                        let key = FacetCacheKey::new(worker.to_string(), "", n.to_string(), vec![]);
+                        maybe_cache_facets(manager, Some(&key), 1, values, &HashMap::new(), true);
+                        if n % 7 == 0 {
+                            manager.invalidate_facet_cache(&worker.to_string());
+                        }
+                    }
+                });
+            }
+        });
+        let total: usize = manager.facet_cache.iter().map(|entry| entry.5).sum();
+        assert_eq!(manager.facet_cache.estimated_bytes(), total);
+        assert!(total <= FACET_CACHE_BYTES);
+        assert!(manager.facet_cache.len() <= 32);
+        manager.facet_cache.clear();
+        assert_eq!(manager.facet_cache.estimated_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn facet_cache_estimated_bytes_are_bounded_and_oldest_is_evicted_first() {
+        let temp = TempDir::new().unwrap();
+        let manager = super::super::IndexManager::new(temp.path());
+        let values = HashMap::from([(
+            "brand".into(),
+            vec![crate::types::FacetCount {
+                path: "v".repeat(20 * 1024 * 1024),
+                count: 1,
+            }],
+        )]);
+        let keys: Vec<_> = (0..4)
+            .map(|i| FacetCacheKey::new("bytes", "", i.to_string(), vec!["brand".into()]))
+            .collect();
+        for key in &keys {
+            maybe_cache_facets(&manager, Some(key), 1, &values, &HashMap::new(), true);
+        }
+        let retained_string_bytes: usize = manager
+            .facet_cache
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .2
+                    .values()
+                    .flatten()
+                    .map(|value| value.path.len())
+                    .collect::<Vec<_>>()
+            })
+            .sum();
+        assert!(
+            retained_string_bytes <= 64 * 1024 * 1024,
+            "cached strings alone use {retained_string_bytes} bytes"
+        );
+        assert!(
+            !manager.facet_cache.contains_key(&keys[0]),
+            "the oldest entry must be evicted first"
+        );
+        for key in &keys[1..] {
+            assert!(manager.facet_cache.contains_key(key));
+        }
+    }
+
+    #[tokio::test]
+    async fn facet_cache_oversized_entry_is_not_stored() {
+        let temp = TempDir::new().unwrap();
+        let manager = super::super::IndexManager::new(temp.path());
+        let values = HashMap::from([(
+            "brand".into(),
+            vec![crate::types::FacetCount {
+                path: "v".repeat(65 * 1024 * 1024),
+                count: 1,
+            }],
+        )]);
+        let key = FacetCacheKey::new("oversized", "", "", vec!["brand".into()]);
+        maybe_cache_facets(&manager, Some(&key), 1, &values, &HashMap::new(), true);
+        assert!(
+            manager.facet_cache.is_empty(),
+            "one entry larger than the engine budget cannot be admitted"
+        );
+    }
 
     /// TODO: Document sample_facet_data.
     fn sample_facet_data() -> (

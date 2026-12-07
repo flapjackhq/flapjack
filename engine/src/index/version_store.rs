@@ -55,7 +55,8 @@ pub(crate) enum ClientTaskFloor {
 }
 
 /// One finished eligible write: its client number and its last oplog row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ClientTaskRow {
     pub number: i64,
     pub last_seq: u64,
@@ -130,6 +131,47 @@ impl VersionStore {
 }
 
 impl VersionStore {
+    /// Snapshot only bounded task certificates, never object-version history.
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn snapshot_client_tasks(
+        tenant_path: &Path,
+        contents: u64,
+    ) -> Result<Vec<ClientTaskRow>> {
+        Self::snapshot_client_tasks_limited(tenant_path, contents, CLIENT_TASK_KEEP)
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    pub(crate) fn snapshot_client_tasks_limited(
+        tenant_path: &Path,
+        contents: u64,
+        keep: usize,
+    ) -> Result<Vec<ClientTaskRow>> {
+        let path = Self::database_path(tenant_path);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(path, flags)?;
+        connection.busy_timeout(CLIENT_TASK_READ_BUSY)?;
+        let mut statement = connection.prepare(
+            "SELECT number, last_seq FROM client_tasks WHERE last_seq > 0 AND last_seq <= ?1 ORDER BY number DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![
+                i64::try_from(contents).unwrap_or(i64::MAX),
+                keep.min(CLIENT_TASK_KEEP) as i64
+            ],
+            |row| {
+                Ok(ClientTaskRow {
+                    number: row.get(0)?,
+                    last_seq: row.get::<_, i64>(1)? as u64,
+                })
+            },
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// Record finished client tasks of an HA engine (rows a native APPLY
     /// commit finished) in one synced transaction, trimmed as an
     /// ordinary commit is.

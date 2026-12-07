@@ -459,7 +459,13 @@ fn lookup_cached_facets(
         return (None, None);
     };
 
-    if opts.geo.is_some_and(|geo| geo.has_geo_filter()) || !facet_cache_supports_options(opts) {
+    if prepared
+        .rule_effects
+        .as_ref()
+        .is_some_and(|effects| !effects.applied_rules.is_empty())
+        || opts.geo.is_some_and(|geo| geo.has_geo_filter())
+        || !facet_cache_supports_options(opts)
+    {
         return (None, None);
     };
 
@@ -473,14 +479,22 @@ fn lookup_cached_facets(
     }
 
     let facet_fields = facet_reqs.iter().map(|req| req.field.clone()).collect();
-    let filter_identity = facet_cache_filter_identity(&prepared.effective_params);
+    let filter_identity = serde_json::json!({
+        "request": facet_cache_filter_identity(&prepared.effective_params),
+        "dictionaryApplication": opts.dictionary_application_id
+            .unwrap_or(crate::dictionaries::DEFAULT_DICTIONARY_APPLICATION_ID),
+        "dictionaryContentSha256": opts.dictionary_snapshot
+            .map(|snapshot| snapshot.content_sha256.as_str()),
+    })
+    .to_string();
     let cache_key = FacetCacheKey::new(
         tenant_id,
         filter_identity,
         prepared.query_text_rewritten.clone(),
         facet_fields,
     )
-    .with_max_values_per_facet(opts.max_values_per_facet);
+    .with_max_values_per_facet(opts.max_values_per_facet)
+    .with_zero_limit(prepared.effective_params.limit == 0);
     #[cfg(feature = "s3-snapshots")]
     let cache_key = if manager.ha_log().is_some() {
         cache_key.with_reader_generation(resolved.searcher.generation().clone())
@@ -512,8 +526,13 @@ fn cached_facet_entry(
     opts: &SearchOptions<'_>,
 ) -> Option<FacetResultCache> {
     let facet_reqs = opts.facets?;
-    manager.facet_cache.get(cache_key).and_then(|cached| {
-        let (timestamp, count, facets_map, facets_stats, cached_exhaustive_facets) =
+    // Keep a payload copy from blocking admission on this map shard.
+    let cached = manager
+        .facet_cache
+        .get(cache_key)
+        .map(|entry| Arc::clone(entry.value()));
+    cached.and_then(|cached| {
+        let (timestamp, count, facets_map, facets_stats, cached_exhaustive_facets, _) =
             cached.as_ref();
         if timestamp.elapsed() >= std::time::Duration::from_secs(5) {
             tracing::debug!(
@@ -597,7 +616,7 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         secured_hits_per_page_cap: _,
         decompound_query,
         settings_override,
-        dictionary_application_id,
+        dictionary_application_id: _,
         dictionary_snapshot: _,
         all_query_words_optional,
         relevancy_strictness: _,
@@ -627,7 +646,6 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         && restrict_searchable_attrs.is_none()
         && decompound_query.is_none()
         && settings_override.is_none()
-        && dictionary_application_id.is_none()
         && !all_query_words_optional
 }
 
@@ -966,8 +984,9 @@ mod tests {
         )
         .unwrap();
 
+        let identity = serde_json::json!({"request":"", "dictionaryApplication":"_default", "dictionaryContentSha256":null}).to_string();
         let expected_cache_key =
-            FacetCacheKey::new(tenant_id, "", query_text, vec!["brand".to_string()]);
+            FacetCacheKey::new(tenant_id, identity, query_text, vec!["brand".to_string()]);
         let cached_facets = HashMap::from([(
             "brand".to_string(),
             vec![crate::types::FacetCount {
@@ -984,6 +1003,7 @@ mod tests {
                 cached_facets.clone(),
                 cached_stats.clone(),
                 true,
+                1024, // Conservative weight for this small synthetic entry.
             )),
         );
 
@@ -1042,7 +1062,7 @@ mod tests {
 
         let cached_key = FacetCacheKey::new(
             tenant_id,
-            facet_cache_filter_identity(&cached_prepared.effective_params),
+            serde_json::json!({"request":facet_cache_filter_identity(&cached_prepared.effective_params), "dictionaryApplication":"_default", "dictionaryContentSha256":null}).to_string(),
             query_text,
             vec!["brand".to_string()],
         );
@@ -1060,6 +1080,7 @@ mod tests {
                 )]),
                 HashMap::new(),
                 true,
+                1024, // Conservative weight for this small synthetic entry.
             )),
         );
 

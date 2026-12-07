@@ -15,6 +15,8 @@ use tar::{Archive, Builder};
 mod ha_copy;
 mod ha_stage;
 #[cfg(feature = "s3-snapshots")]
+mod ha_tasks;
+#[cfg(feature = "s3-snapshots")]
 pub(crate) use ha_copy::gate_for as ha_copy_gate;
 #[cfg(any(test, feature = "test-support", feature = "fault-injection"))]
 pub use ha_copy::ha_snapshot_checkpoint_for_test;
@@ -454,6 +456,8 @@ fn import_ha_from_reader<R: Read>(source: R, destination: &Path) -> Result<()> {
     // Consume any buffered compressed remainder once; the HTTP caller has
     // already checked the digest over the complete downloaded object.
     std::io::copy(&mut decoder.into_inner(), &mut std::io::sink())?;
+    #[cfg(feature = "s3-snapshots")]
+    ha_tasks::install(staged.path())?;
     sync_ha_tree(staged.path())?;
     if destination.exists() {
         std::fs::remove_dir(destination)?;

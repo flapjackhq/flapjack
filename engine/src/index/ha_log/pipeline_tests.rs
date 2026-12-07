@@ -2173,3 +2173,76 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
 
 #[path = "reservation_tests.rs"]
 mod reservation_tests;
+
+#[path = "pipeline_no_effect_follower_tests.rs"]
+mod no_effect_follower_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn no_effect_writer_tasks_never_commit_or_reload_in_either_pipeline_mode() {
+    use std::sync::atomic::AtomicUsize;
+    let _credentials = super::tests::Credentials::local();
+    for pipeline in [false, true] {
+        let _pipeline = pipeline.then(PipelineOn::new);
+        let root = tempfile::tempdir().unwrap();
+        let tenant = "no_effect_writer_counts";
+        let (_server, manager, log) =
+            super::tests::capture_named_writer_fixture(root.path(), tenant).await;
+        assert_eq!(
+            log.index_context(tenant)
+                .unwrap()
+                .config()
+                .pipeline_enabled(),
+            pipeline
+        );
+        let index = manager.get_or_load(tenant).unwrap();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&commits);
+        let _hook = crate::index::write_queue::set_before_tantivy_commit_hook_for_test(
+            tenant,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let reloads = index.reload_count_for_test.load(Ordering::Relaxed);
+        let before = manager
+            .get_existing_oplog(tenant)
+            .unwrap()
+            .unwrap()
+            .current_seq();
+        for _ in 0..4 {
+            manager.make_noop_task_durable(tenant).await.unwrap();
+        }
+        let no_effect_commits = commits.load(Ordering::Relaxed);
+        let no_effect_reloads = index.reload_count_for_test.load(Ordering::Relaxed) - reloads;
+        let rows = manager
+            .get_existing_oplog(tenant)
+            .unwrap()
+            .unwrap()
+            .read_since(before)
+            .unwrap();
+        manager
+            .add_documents_durable(
+                tenant,
+                vec![
+                    Document::from_json(&serde_json::json!({"objectID":"after-markers"})).unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        manager.graceful_shutdown().await;
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.op_type == "task_complete"));
+        assert_eq!(no_effect_commits, 0, "pipeline={pipeline}");
+        assert_eq!(no_effect_reloads, 0, "pipeline={pipeline}");
+        assert_eq!(
+            commits.load(Ordering::Relaxed),
+            1,
+            "only the following record needs a commit"
+        );
+        assert_eq!(
+            index.reload_count_for_test.load(Ordering::Relaxed) - reloads,
+            1
+        );
+    }
+}

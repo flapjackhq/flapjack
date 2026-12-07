@@ -154,6 +154,7 @@ class LanguageCases:
         journal_path=path/'ha-log-state.json';journal=json.loads(journal_path.read_text())
         journal['max_task_number']=future-1;journal_path.write_text(json.dumps(journal))
         hold.write_text('hold before journal or upload')
+        issued = {future}
         for restart in (1,2):
             engine=self.engine(extra_env={'FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE':str(hold)})
             self.assert_language_view(engine,True)
@@ -161,19 +162,24 @@ class LanguageCases:
             current=json.loads(journal_path.read_text())
             self.assertEqual(current['max_task_number'],future-1)
             self.assertIsNone(current.get('pending'),'uploader must be held before journal creation')
+            before = max(row['seq'] for row in self.committed_rows())
             code,raw,_=request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[]})
             # The uploader is deliberately held below this no-op's acceptance
             # position. It must time out, not acknowledge that unconfirmed view.
             self.assertEqual(code,503,raw)
-            # Preserve the allocator proof without uploading or adding a row:
-            # inspect the issuer-only task allocated by this ambiguous request.
-            allocated=[]
-            for candidate in range(future+1,future+17):
-                status,reply,_=request(engine.base+f'/1/indexes/docs/task/{candidate}')
-                self.assertIn(status,(200,404),reply)
-                if status==200:allocated.append(candidate)
-            self.assertEqual(len(allocated),1,f'restart {restart} did not allocate exactly one fresh no-row task above the recovered floor')
-            self.assertGreater(allocated[0],future,f'restart {restart} reused a recovered client task number')
+            # Recovered no-effect tasks now remain visible too. Identify this
+            # admission by its new canonical row, never by counting old reads.
+            added = [row for row in self.committed_rows() if row['seq'] > before]
+            self.assertEqual(len(added), 1, f'restart {restart} did not append exactly one no-effect certificate')
+            self.assertEqual(added[0]['op_type'], 'task_complete')
+            frame = added[0]['payload']['_flapjack_ha_task']
+            self.assertEqual((frame['ordinal'], frame['total'], frame['eligible']), (0, 1, True))
+            allocated = frame['number']
+            self.assertGreater(allocated, max(issued), f'restart {restart} reused a recovered task number')
+            issued.add(allocated)
+            status, reply, _ = request(engine.base+f'/1/indexes/docs/task/{allocated}')
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(json.loads(reply)['status'], 'notPublished')
             code, raw, _ = request(engine.base+f'/1/indexes/docs/task/{future}')
             self.assertEqual(code, 200, raw)
             recovered = json.loads(raw)

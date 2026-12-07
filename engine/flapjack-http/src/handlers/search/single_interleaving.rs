@@ -2,9 +2,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use flapjack::dictionaries::manager::DictionarySnapshot;
 use flapjack::error::FlapjackError;
 use flapjack::experiments::interleaving::{team_draft_interleave, Team};
-use flapjack::types::SearchResult;
+use flapjack::index::settings::IndexSettings;
+use flapjack::types::{FacetRequest, SearchResult};
 
 use crate::dto::SearchRequest;
 use crate::handlers::replicas::resolve_search_target;
@@ -13,6 +15,7 @@ use crate::handlers::AppState;
 use super::experiments::ExperimentContext;
 use super::hybrid::HybridSearchInputs;
 use super::pipeline::{hybrid_fetch_window, PreparedSearchParams};
+use super::single_execution::prepare_search_params;
 use super::single_support::resolve_effective_relevancy_strictness;
 
 pub(super) struct CoreSearchContext<'a> {
@@ -48,6 +51,11 @@ impl SearchInvocation<'_> {
     ) -> Result<SearchResult, FlapjackError> {
         let resolved_target = resolve_search_target(self.state, tenant_id);
         let dictionary_application_id = self.dictionary_application_id;
+        // Promoted records must match every mandatory filter, the key's included.
+        let mandatory_filter = crate::handlers::restrictions::and_forced(
+            self.req.key_filter.clone(),
+            self.req.forced_filter.as_ref(),
+        );
         let effective_relevancy_strictness = resolve_effective_relevancy_strictness(
             self.req,
             resolved_target.settings_override.as_ref(),
@@ -61,7 +69,7 @@ impl SearchInvocation<'_> {
                 &flapjack::index::SearchOptions {
                     geo: Some(&self.params.geo_params),
                     filter: self.params.filter.as_ref(),
-                    forced_filter: self.req.forced_filter.as_ref(),
+                    forced_filter: mandatory_filter.as_ref(),
                     sort: self.params.sort.as_ref(),
                     limit,
                     offset,
@@ -84,7 +92,8 @@ impl SearchInvocation<'_> {
                     rule_contexts: self.req.rule_contexts.as_deref(),
                     restrict_searchable_attrs: self.req.restrict_searchable_attributes.as_deref(),
                     secured_hits_per_page_cap: self.secured_hits_per_page_cap,
-                    decompound_query: self.req.decompound_query,
+                    // None is the core's enabled default; preserve only an override.
+                    decompound_query: self.req.decompound_query.filter(|enabled| !enabled),
                     settings_override: resolved_target.settings_override.as_ref(),
                     dictionary_application_id: Some(dictionary_application_id),
                     dictionary_snapshot: self.dictionary_snapshot,
@@ -100,6 +109,55 @@ impl SearchInvocation<'_> {
                 },
             )
     }
+}
+
+/// Facet values use the ordinary request preparation and core invocation;
+/// only their requested facet, value cap and empty hit window differ.
+pub(in crate::handlers) fn execute_facet_search(
+    state: &Arc<AppState>,
+    index: &str,
+    request: &SearchRequest,
+    facet: FacetRequest,
+    settings: &IndexSettings,
+    dictionary_application_id: Option<&str>,
+) -> Result<SearchResult, FlapjackError> {
+    let mut req = request.clone();
+    req.validate()?;
+    super::geo::resolve_around_lat_lng_via_ip(&mut req, &state.geoip_reader);
+    req.max_values_per_facet = Some(1000);
+    let settings = Some(Arc::new(settings.clone()));
+    let mut params = prepare_search_params(state, index, &mut req, false, settings)?;
+    params.facet_requests = Some(vec![facet]);
+    let application = dictionary_application_id
+        .unwrap_or(flapjack::dictionaries::DEFAULT_DICTIONARY_APPLICATION_ID);
+    let snapshot = execution_dictionary_snapshot(state, &req, application)?;
+    SearchInvocation {
+        state,
+        req: &req,
+        params: &params,
+        secured_hits_per_page_cap: None,
+        dictionary_application_id: application,
+        dictionary_snapshot: req.dictionary_snapshot.as_deref().or(snapshot.as_ref()),
+    }
+    .run(index, 0, 0)
+}
+
+/// Already admitted snapshots retain their view; otherwise capture the same
+/// application snapshot ordinary search takes at execution.
+fn execution_dictionary_snapshot(
+    state: &AppState,
+    req: &SearchRequest,
+    application: &str,
+) -> Result<Option<DictionarySnapshot>, FlapjackError> {
+    if req.dictionary_snapshot.is_some() {
+        return Ok(None);
+    }
+    state
+        .manager
+        .dictionary_manager()
+        .map(|manager| manager.snapshot(application))
+        .transpose()
+        .map_err(|error| FlapjackError::ApplicationConfigurationUnavailable(error.to_string()))
 }
 
 struct CoreSearchOutcome {
@@ -145,18 +203,7 @@ pub(super) fn execute_core_search(
             .as_ref(),
     );
 
-    let dictionary_snapshot = if req.dictionary_snapshot.is_none() {
-        state
-            .manager
-            .dictionary_manager()
-            .map(|manager| manager.snapshot(dictionary_application_id))
-            .transpose()
-            .map_err(|error| {
-                FlapjackError::ApplicationConfigurationUnavailable(error.to_string())
-            })?
-    } else {
-        None
-    };
+    let dictionary_snapshot = execution_dictionary_snapshot(state, req, dictionary_application_id)?;
     let invocation = SearchInvocation {
         state,
         req,

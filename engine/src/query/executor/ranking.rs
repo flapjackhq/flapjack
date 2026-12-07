@@ -50,6 +50,8 @@ impl QueryExecutor {
         groups: Option<&Arc<DistinctGroups>>,
     ) -> Result<(Vec<ScoredDocument>, usize, PreparedFacetCounts)> {
         let start = std::time::Instant::now();
+        #[cfg(test)]
+        let start_all = start;
         let window = limit.saturating_add(offset);
         let mut route = ranking_route(
             &plan,
@@ -90,6 +92,16 @@ impl QueryExecutor {
                             query.as_ref(),
                             &(Count, collector, facets, counted),
                         )?
+                    } else if let Some((records, selected)) = self
+                        .tagged
+                        .as_ref()
+                        .filter(|_| groups.is_none())
+                        .map(|routed| routed.count_then_rank(searcher, query.as_ref(), window))
+                        .transpose()?
+                        .flatten()
+                    {
+                        // Counted, then every match ranked (`count_rank`).
+                        (records, selected, PreparedFacetCounts::default(), None)
                     } else {
                         let (records, selected, grouped) = self.search_bounded(
                             searcher,
@@ -124,6 +136,12 @@ impl QueryExecutor {
                     let start = std::time::Instant::now();
                     let documents = self.reconstruct_documents(searcher, scored)?;
                     self.observe_phase(QueryPhase::Fetch, start);
+                    #[cfg(test)]
+                    if let Some(routed) = &self.tagged {
+                        routed.note_page(&documents, total);
+                    }
+                    #[cfg(test)]
+                    crate::index::manager::tagged_route::note_time("execution", start_all);
                     return Ok((documents, total, facets));
                 }
             }
@@ -188,6 +206,8 @@ impl QueryExecutor {
             .collect();
         self.observe_phase(QueryPhase::Rank, start);
         self.observe_phase(QueryPhase::Fetch, std::time::Instant::now());
+        #[cfg(test)]
+        crate::index::manager::tagged_route::note_time("execution", start_all);
         Ok((documents, total, facets))
     }
 }

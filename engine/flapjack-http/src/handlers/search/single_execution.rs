@@ -117,7 +117,7 @@ pub(super) async fn search_single_with_secured_hits_per_page_cap(
 
 /// Resolves all search parameters from the request and index settings into a
 /// `PreparedSearchParams` struct: filters, sort, facets, pagination, typo tolerance, and rules.
-fn prepare_search_params(
+pub(super) fn prepare_search_params(
     state: &AppState,
     effective_index: &str,
     req: &mut SearchRequest,

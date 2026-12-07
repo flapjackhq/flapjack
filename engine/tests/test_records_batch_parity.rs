@@ -71,7 +71,7 @@ async fn single_index_batch_clear_without_body_clears_records_and_returns_algoli
 }
 
 #[tokio::test]
-async fn single_index_batch_delete_alias_behaves_like_delete_object() {
+async fn single_index_batch_index_delete_is_refused_without_changing_records() {
     let (app, _tmp) = common::build_test_app_for_local_requests(Some(ADMIN_KEY));
 
     common::seed_docs(
@@ -96,20 +96,17 @@ async fn single_index_batch_delete_alias_behaves_like_delete_object() {
         })),
     );
     let resp = app.clone().oneshot(delete_req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let delete_body = common::body_json(resp).await;
-
-    assert!(
-        delete_body["taskID"].is_i64(),
-        "expected numeric taskID: {delete_body}"
+    assert_eq!(
+        delete_body,
+        json!({
+            "message":"Batch action 'delete' deletes an index and is not supported; use DELETE /1/indexes/{indexName}",
+            "status":400
+        })
     );
-    assert_eq!(delete_body["objectIDs"], json!(["delete-me"]));
-    assert!(delete_body.get("task_id").is_none());
-    assert!(delete_body.get("object_ids").is_none());
 
-    common::wait_for_task_local(&app, common::extract_task_id(&delete_body)).await;
-
-    let (deleted_status, _) = common::send_json(
+    let (deleted_status, deleted_body) = common::send_json(
         &app,
         Method::GET,
         "/1/indexes/products/delete-me",
@@ -117,9 +114,13 @@ async fn single_index_batch_delete_alias_behaves_like_delete_object() {
         None,
     )
     .await;
-    assert_eq!(deleted_status, StatusCode::NOT_FOUND);
+    assert_eq!(deleted_status, StatusCode::OK);
+    assert_eq!(
+        deleted_body,
+        json!({"objectID":"delete-me","title":"Delete Me"})
+    );
 
-    let (kept_status, _) = common::send_json(
+    let (kept_status, kept_body) = common::send_json(
         &app,
         Method::GET,
         "/1/indexes/products/keep",
@@ -128,6 +129,7 @@ async fn single_index_batch_delete_alias_behaves_like_delete_object() {
     )
     .await;
     assert_eq!(kept_status, StatusCode::OK);
+    assert_eq!(kept_body, json!({"objectID":"keep","title":"Keep Me"}));
 }
 
 #[tokio::test]

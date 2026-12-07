@@ -13,6 +13,14 @@ pub struct MetadataAction {
     pub client: Option<ClientTask>,
 }
 
+impl MetadataAction {
+    /// A replayed certificate travels with adjacent record rows, not as a
+    /// metadata barrier. Fresh metadata still uses the serial barrier owner.
+    pub(crate) fn replayed_task_complete(&self) -> bool {
+        self.operation == "task_complete" && self.replay.is_some()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientTask {
     pub id: String,
@@ -23,6 +31,7 @@ pub fn is_metadata(operation: &str) -> bool {
     matches!(
         operation,
         "settings"
+            | "task_complete"
             | "replace_stage_vectors"
             | "replace_commit"
             | "clear_index"
@@ -38,6 +47,7 @@ pub fn is_metadata(operation: &str) -> bool {
 }
 
 pub(crate) enum Plan {
+    TaskComplete,
     Clear,
     ReplaceStage(super::replace_stage::Stage),
     ReplaceCommit(super::replace_commit::Commit),
@@ -73,6 +83,14 @@ impl Plan {
                 .ok_or_else(|| invalid("metadata delete has no objectID"))
         };
         Ok(match operation {
+            "task_complete" => {
+                if task_numbers::TaskFrame::read(payload)?
+                    .is_none_or(|frame| frame.ordinal != 0 || frame.total != 1 || !frame.eligible)
+                {
+                    return Err(invalid("invalid no-effect task certificate"));
+                }
+                Self::TaskComplete
+            }
             "replace_stage_vectors" => {
                 let stage: super::replace_stage::Stage = serde_json::from_value(payload.clone())?;
                 stage.validate()?;
@@ -170,6 +188,7 @@ impl Plan {
     pub(crate) fn apply(&self, manager: &IndexManager, tenant: &str) -> Result<()> {
         let path = manager.base_path.join(tenant);
         match self {
+            Self::TaskComplete => {}
             Self::Clear | Self::ReplaceCommit(_) => {
                 return Err(invalid("operation requires the ordered document writer"))
             }

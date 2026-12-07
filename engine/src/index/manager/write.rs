@@ -581,7 +581,9 @@ impl super::IndexManager {
             }
         }
         while start < entries.len() {
-            if crate::index::ha_log::metadata::is_metadata(&entries[start].op_type) {
+            if crate::index::ha_log::metadata::is_metadata(&entries[start].op_type)
+                && entries[start].op_type != "task_complete"
+            {
                 let entry = &entries[start];
                 let action = crate::index::ha_log::metadata::MetadataAction {
                     operation: entry.op_type.clone(),
@@ -608,7 +610,9 @@ impl super::IndexManager {
             let mut actions = Vec::new();
             let mut end = start;
             for entry in &entries[start..] {
-                if crate::index::ha_log::metadata::is_metadata(&entry.op_type) {
+                if crate::index::ha_log::metadata::is_metadata(&entry.op_type)
+                    && entry.op_type != "task_complete"
+                {
                     break;
                 }
                 let mut origin =
@@ -618,6 +622,14 @@ impl super::IndexManager {
                     crate::index::ha_log::task_numbers::TaskFrame::read(&entry.payload)?
                         .map(Box::new);
                 let action = match entry.op_type.as_str() {
+                    "task_complete" => WriteAction::HaMetadata(Box::new(
+                        crate::index::ha_log::metadata::MetadataAction {
+                            operation: entry.op_type.clone(),
+                            payload: entry.payload.clone(),
+                            replay: Some(entry.clone()),
+                            client: None,
+                        },
+                    )),
                     "upsert" => {
                         let body = entry.payload.get("body").ok_or_else(|| {
                             FlapjackError::InvalidDocument("HA upsert has no body".into())
@@ -814,21 +826,50 @@ impl super::IndexManager {
         self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Live)
     }
 
-    /// Admit a request's delete-before-add document work as one queue operation.
-    /// This reuses ordinary admission/finalization; callers wait only afterwards.
-    pub fn apply_document_changes(
+    /// Admit a request's deletes, saves and partial updates as one queue
+    /// operation, applied in that order. Deletes and saves name different
+    /// records; the write thread merges each record's patches onto its newest
+    /// state, including a delete or save of it here. This reuses ordinary
+    /// admission/finalization; callers wait only afterwards. Test-only: the
+    /// HTTP routes must use `apply_document_changes_wait`, or partial updates
+    /// on the HA pipeline get 429 while other HA writes wait for queue space.
+    #[cfg(test)]
+    pub(crate) fn apply_document_changes(
         &self,
         tenant_id: &str,
         deletes: Vec<String>,
         docs: Vec<Document>,
+        patches: Vec<crate::index::partial_update::RecordPatches>,
     ) -> Result<TaskInfo> {
         let index = self.get_or_load(tenant_id)?;
-        let actions = deletes
-            .into_iter()
-            .map(WriteAction::Delete)
-            .chain(docs.into_iter().map(WriteAction::Upsert))
-            .collect();
+        let actions = document_change_actions(deletes, docs, patches);
         self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Live)
+    }
+
+    /// `apply_document_changes` for the HTTP routes. With the HA pipeline on,
+    /// a full queue waits for a slot within the write deadline like the other
+    /// HA writes: freed slots go to queued waiters first, so a nonblocking try
+    /// would be refused while any wait. Otherwise it is the same admission.
+    pub async fn apply_document_changes_wait(
+        &self,
+        tenant_id: &str,
+        deletes: Vec<String>,
+        docs: Vec<Document>,
+        patches: Vec<crate::index::partial_update::RecordPatches>,
+    ) -> Result<TaskInfo> {
+        let index = self.get_or_load(tenant_id)?;
+        // Read the bases here, as a save's caller does, so the write thread
+        // reads only those that changed before it stages the patches.
+        let (index, patches) = tokio::task::spawn_blocking(move || {
+            crate::index::write_queue::patches::read_patch_bases(&index, &patches)
+                .map(|()| (index, patches))
+        })
+        .await
+        .map_err(|error| FlapjackError::Io(format!("patch base read failed: {error}")))??;
+        let actions = document_change_actions(deletes, docs, patches);
+        let mode = WriteAdmissionMode::Live;
+        self.admit_write_actions_wait(tenant_id, &index, actions, mode, None)
+            .await
     }
 
     /// Queue document deletions by object ID. Creates a task and sends `Delete`
@@ -1287,8 +1328,19 @@ impl super::IndexManager {
                     | WriteAction::Delete(_)
                     | WriteAction::DeleteNoLwwUpdate(_)
                     | WriteAction::DeleteWithOrigin { .. }
+                    | WriteAction::PartialUpdate(_)
             )
         });
+        // A patch is merged from what the write thread finds when it runs,
+        // so it is never kept on disk to be merged again by a replay.
+        let admission_mode = if actions
+            .iter()
+            .any(|action| matches!(action, WriteAction::PartialUpdate(_)))
+        {
+            WriteAdmissionMode::Live
+        } else {
+            admission_mode
+        };
         let ticket = WriteAdmissionTicket::new(tenant_id.to_string(), admission_guard.observed());
         let record = WriteAdmissionRecord::new(
             ticket,
@@ -1532,9 +1584,20 @@ impl super::IndexManager {
             TaskStatus::Enqueued | TaskStatus::Processing => {}
         }
 
+        // Only the task's own admission record can replay the write after a
+        // failed cleanup; a task admitted without one, or whose own record
+        // cannot be read, stays a retryable timeout.
+        let replayable = self
+            .get_or_create_admission_store(tenant_id)
+            .and_then(|store| store.holds_readable_record(&task.id))
+            .unwrap_or(false);
         let cleanup_result = self.compensate_stopped_uncommitted_task(tenant_id, &task.id);
         match cleanup_result {
             Ok(()) => Err(FlapjackError::WriteAckTimeout),
+            Err(error) if !replayable => {
+                tracing::error!(tenant_id, task_id = %task.id, %error, "late write compensation failed; no admission record to replay");
+                Err(FlapjackError::WriteAckTimeout)
+            }
             Err(error) => {
                 tracing::error!(
                     tenant_id,
@@ -1963,4 +2026,17 @@ mod ha_replay_restart_tests {
         assert_eq!(sequence, 2, "a committed prefix was applied a second time");
         assert_eq!(document.to_json()["marker"], "second");
     }
+}
+
+/// A request's deletes, then saves, then partial updates: the order the write
+/// thread applies them in.
+fn document_change_actions(
+    deletes: Vec<String>,
+    docs: Vec<Document>,
+    patches: Vec<crate::index::partial_update::RecordPatches>,
+) -> Vec<WriteAction> {
+    let deletes = deletes.into_iter().map(WriteAction::Delete);
+    let saves = docs.into_iter().map(WriteAction::Upsert);
+    let patches = patches.into_iter().map(WriteAction::PartialUpdate);
+    deletes.chain(saves).chain(patches).collect()
 }

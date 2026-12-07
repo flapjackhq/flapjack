@@ -1,9 +1,12 @@
+mod key_filter;
 mod key_store;
 mod middleware;
 mod route_acl;
 pub(crate) mod session;
 pub(crate) mod session_cookie;
 
+pub(crate) use key_filter::{is_filter_param, key_carries_restrictions};
+pub use key_filter::{key_filter, RequestKey};
 pub use key_store::*;
 pub use middleware::authenticate_and_authorize;
 #[cfg(test)]
@@ -506,7 +509,13 @@ fn referer_pattern_matches(pattern: &str, referer_lower: &str, referer_host: Opt
 
 #[derive(Debug, Clone, Default)]
 pub struct SecuredKeyRestrictions {
-    pub filters: Option<String>,
+    /// Every embedded `filters`, `facetFilters`, `numericFilters` and
+    /// `tagFilters`, parsed and ANDed. Read paths use `key_filter`.
+    pub filter: Option<flapjack::types::Filter>,
+    /// Every other embedded search parameter, URL-encoded in the form the
+    /// engine applies. Algolia: "Search parameters that are always applied
+    /// when using this API key."
+    pub forced_params: String,
     pub valid_until: Option<i64>,
     pub restrict_indices: Option<Vec<String>>,
     pub user_token: Option<String>,
@@ -517,19 +526,31 @@ pub struct SecuredKeyRestrictions {
 impl SecuredKeyRestrictions {
     /// Parse a URL-encoded query string into restriction fields.
     ///
-    /// `restrictIndices` accepts both JSON array and comma-separated formats. Unknown parameters are silently ignored.
-    fn from_params(params: &str) -> Self {
-        let mut filters = None;
+    /// `restrictIndices` accepts both JSON array and comma-separated formats.
+    /// A parameter the engine cannot enforce, a value that does not parse, or
+    /// a repeated non-filter parameter (a later value could widen an earlier
+    /// one) is an error, never dropped.
+    fn from_params(params: &str) -> Result<Self, String> {
+        let mut filters = Vec::new();
+        let mut forced_params = url::form_urlencoded::Serializer::new(String::new());
+        let mut seen = std::collections::HashSet::new();
         let mut valid_until = None;
         let mut restrict_indices = None;
         let mut user_token = None;
         let mut hits_per_page = None;
         let mut restrict_sources = None;
 
+        fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
+            value
+                .parse()
+                .map_err(|_| format!("parameter {name} is not a number"))
+        }
         for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
+            if !key_filter::is_filter_param(&key) && !seen.insert(key.clone()) {
+                return Err(format!("parameter {key} is repeated"));
+            }
             match key.as_ref() {
-                "filters" => filters = Some(value.into_owned()),
-                "validUntil" => valid_until = value.parse().ok(),
+                "validUntil" => valid_until = Some(number("validUntil", &value)?),
                 "restrictIndices" => {
                     if let Ok(v) = serde_json::from_str::<Vec<String>>(&value) {
                         restrict_indices = Some(v);
@@ -538,20 +559,27 @@ impl SecuredKeyRestrictions {
                     }
                 }
                 "userToken" => user_token = Some(value.into_owned()),
-                "hitsPerPage" => hits_per_page = value.parse().ok(),
+                "hitsPerPage" => hits_per_page = Some(number("hitsPerPage", &value)?),
                 "restrictSources" => restrict_sources = Some(value.into_owned()),
-                _ => {}
+                name if key_filter::is_filter_param(name) => {
+                    filters.extend(key_filter::parse_filter_param(name, &value)?)
+                }
+                name => {
+                    let (name, value) = key_filter::forced_search_param(name, &value)?;
+                    forced_params.append_pair(&name, &value);
+                }
             }
         }
 
-        SecuredKeyRestrictions {
-            filters,
+        Ok(SecuredKeyRestrictions {
+            filter: key_filter::and_all(filters),
+            forced_params: forced_params.finish(),
             valid_until,
             restrict_indices,
             user_token,
             hits_per_page,
             restrict_sources,
-        }
+        })
     }
 }
 
@@ -602,7 +630,14 @@ pub fn validate_secured_key(
             continue;
         }
 
-        let restrictions = SecuredKeyRestrictions::from_params(params);
+        // A key whose restrictions cannot all be enforced is not a valid key.
+        let restrictions = match SecuredKeyRestrictions::from_params(params) {
+            Ok(restrictions) => restrictions,
+            Err(reason) => {
+                tracing::warn!("refused secured API key: {reason}");
+                return None;
+            }
+        };
         if restrictions
             .valid_until
             .is_some_and(|valid_until| Utc::now().timestamp() > valid_until)

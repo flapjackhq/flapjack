@@ -46,7 +46,7 @@ async fn compensation_ordinary_later_operation_undoes_prior_staged_vectors() {
         base_path: root.path().into(),
         oplog: Some(Arc::clone(&oplog)),
         admission_store: Arc::new(WriteAdmissionStore::open(root.path(), tenant).unwrap()),
-        facet_cache: Arc::new(dashmap::DashMap::new()),
+        facet_cache: Arc::new(crate::index::FacetCache::default()),
         vector_ctx: VectorWriteContext::new(Arc::clone(&indices)),
         queue_metrics_id: 0,
         writer_buffer_size: 15_000_000,

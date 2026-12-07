@@ -649,6 +649,91 @@ async fn alternating_static_formulas_reuse_bounded_complete_orders() {
     }
 }
 
+/// Each segment's arrays for `price` and `tie`.
+fn price_and_tie_columns() -> (
+    tempfile::TempDir,
+    Vec<std::sync::Arc<super::prepared::RankingColumns>>,
+) {
+    let (temp, _manager, index, _settings) = extended_ranking_fixture();
+    let readers = index.reader().searcher();
+    index.build_static_ranks_for_test(&["price", "tie"]);
+    let columns = index
+        .ranking_columns
+        .lookup(
+            &["price".into(), "tie".into()],
+            readers.segment_readers(),
+            None,
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+    (temp, columns)
+}
+
+/// Red: with four orders cached, a fifth order's lookup misses and starts
+/// no background sort, so none of the four is evicted.
+#[tokio::test]
+async fn a_full_order_cache_starts_no_sort() {
+    use std::sync::Arc;
+    let (_temp, columns) = price_and_tie_columns();
+    for data in columns {
+        let four = [
+            vec![(0, true)],
+            vec![(0, false)],
+            vec![(1, true)],
+            vec![(1, false)],
+        ];
+        let kept: Vec<_> = four
+            .iter()
+            .map(|formula| data.complete_order(formula).unwrap())
+            .collect();
+        assert!(data.cached_order(&[]).unwrap().is_none());
+        super::count_rank_tests::settle();
+        assert!(
+            data.cached_order(&[]).unwrap().is_none(),
+            "the fifth was sorted"
+        );
+        for (formula, order) in four.iter().zip(&kept) {
+            let cached = data.cached_order(formula).unwrap().expect("still cached");
+            assert!(Arc::ptr_eq(order, &cached), "{formula:?} was evicted");
+        }
+    }
+}
+
+/// Red: over the process-wide cap of background sorts, a miss starts none.
+#[tokio::test]
+async fn over_the_sort_cap_a_miss_starts_nothing() {
+    use super::prepared::SORT_CAP;
+    let (_temp, columns) = price_and_tie_columns();
+    SORT_CAP.with(|cap| cap.set(0));
+    for data in &columns {
+        assert!(data.cached_order(&[(0, true)]).unwrap().is_none());
+    }
+    SORT_CAP.with(|cap| cap.set(2));
+    super::count_rank_tests::settle();
+    for data in &columns {
+        // Nothing was sorted: still a miss (this lookup starts the sort).
+        assert!(data.cached_order(&[(0, true)]).unwrap().is_none());
+    }
+}
+
+/// Red: a walk-shaped search never waits on the order lock (an empty-query
+/// search sorting under it): the lookup misses at once.
+#[tokio::test]
+async fn a_held_order_lock_is_a_miss() {
+    let (_temp, columns) = price_and_tie_columns();
+    let data = &columns[0];
+    let holder = data.hold_orders_for_test(std::time::Duration::from_secs(2));
+    let started = std::time::Instant::now();
+    assert!(data.cached_order(&[(0, true)]).unwrap().is_none());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "waited {:?} on the lock",
+        started.elapsed()
+    );
+    holder.join().unwrap();
+}
+
 #[tokio::test]
 async fn optional_numeric_boosts_preserve_stored_integer_and_float_coercion() {
     let (_temp, manager, _index, settings) = extended_ranking_fixture();

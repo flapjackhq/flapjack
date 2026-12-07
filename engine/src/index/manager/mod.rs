@@ -279,7 +279,7 @@ impl IndexManager {
                 settings_cache: DashMap::new(),
                 rules_cache: DashMap::new(),
                 synonyms_cache: DashMap::new(),
-                facet_cache: Arc::new(DashMap::new()),
+                facet_cache: Arc::new(super::FacetCache::default()),
                 facet_cache_cap: std::sync::atomic::AtomicUsize::new(DEFAULT_FACET_CACHE_CAP),
                 tag_budget: Arc::new(crate::index::tag_budget::TagBudget::from_environment()),
                 #[cfg(feature = "vector-search")]
@@ -725,35 +725,7 @@ impl IndexManager {
     /// `None` if no document matches.
     pub fn get_document(&self, tenant_id: &str, object_id: &str) -> Result<Option<Document>> {
         let index = self.get_or_load(tenant_id)?;
-        let reader = index.reader();
-        let searcher = reader.searcher();
-        let schema = index.inner().schema();
-
-        let id_field = schema
-            .get_field("_id")
-            .map_err(|_| FlapjackError::FieldNotFound("_id".to_string()))?;
-
-        let term = tantivy::Term::from_field_text(id_field, object_id);
-        let term_query =
-            tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-
-        let top_docs = searcher.search(
-            &term_query,
-            &tantivy::collector::TopDocs::with_limit(1).order_by_score(),
-        )?;
-
-        if top_docs.is_empty() {
-            return Ok(None);
-        }
-
-        let doc_address = top_docs[0].1;
-        let retrieved_doc = searcher.doc(doc_address)?;
-
-        let document =
-            index
-                .converter()
-                .from_tantivy(retrieved_doc, &schema, object_id.to_string())?;
-        Ok(Some(document))
+        crate::index::write_queue::read_record(&index, object_id)
     }
 }
 

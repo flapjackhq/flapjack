@@ -12,7 +12,7 @@ use crate::handlers::AppState;
 
 use super::request::{
     apply_key_restrictions, can_see_unretrievable_attributes, compute_hits_cap,
-    extract_analytics_headers, merge_secured_filters,
+    extract_analytics_headers,
 };
 pub(super) use super::single_execution::search_single_with_secured_hits_per_page_cap;
 
@@ -64,11 +64,12 @@ impl ExtractedRequestContext {
     }
 
     /// Apply auth restrictions and analytics headers to the search request.
-    fn apply_to(&self, req: &mut SearchRequest) {
-        if let Some(ref restrictions) = self.secured_restrictions {
-            merge_secured_filters(req, restrictions);
-        }
-        apply_key_restrictions(req, &self.api_key);
+    fn apply_to(&self, req: &mut SearchRequest) -> Result<(), FlapjackError> {
+        apply_key_restrictions(
+            req,
+            self.api_key.as_ref(),
+            self.secured_restrictions.as_ref(),
+        )?;
         if req.user_token.is_none() {
             req.user_token = self.user_token_header.clone();
         }
@@ -76,6 +77,7 @@ impl ExtractedRequestContext {
             req.session_id = self.session_id_header.clone();
         }
         req.user_ip = self.user_ip.clone();
+        Ok(())
     }
 
     fn hits_cap(&self) -> Option<usize> {
@@ -117,7 +119,7 @@ pub async fn search(
     let mut req: SearchRequest = serde_json::from_slice(&body_bytes)
         .map_err(|e| FlapjackError::InvalidQuery(format!("Invalid JSON: {}", e)))?;
     req.apply_params_string();
-    ctx.apply_to(&mut req);
+    ctx.apply_to(&mut req)?;
     req.hide_unretrievable = restrictions.hide;
     req.forced_filter = restrictions.forced_filter.clone();
     req.dictionary_snapshot = super::capture_required_configuration(
@@ -174,7 +176,7 @@ pub async fn search_get(
         ..Default::default()
     };
     req.apply_params_string();
-    ctx.apply_to(&mut req);
+    ctx.apply_to(&mut req)?;
     req.hide_unretrievable = restrictions.hide;
     req.dictionary_snapshot = super::capture_required_configuration(
         &state,

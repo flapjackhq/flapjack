@@ -342,6 +342,26 @@ pub struct TagExecution {
     pub list_map_bytes: u64,
     /// One record's positions decoded from one list, for proximity.
     pub position_reads: u64,
+    /// Count, then rank: 1 when the execution counted its matches first;
+    /// `ranked_all` 1 when it then ranked every match (no tag built), 0 when
+    /// it fell back to the tags. Entries the count read, and list seeks of
+    /// the ranking.
+    pub counted: u64,
+    pub ranked_all: u64,
+    pub count_entries: u64,
+    /// List cursors and filter scorers the count opened, and its
+    /// per-candidate list membership tests.
+    pub count_opens: u64,
+    pub count_seek_tests: u64,
+    pub probe_seeks: u64,
+    /// When the matches did not fit the work: 1 in the one way it stopped,
+    /// ranking the top bucket only (`stop_top`), a proved walk, or the walk
+    /// budget; the static-order records walked, and the walk's rounds.
+    pub stop_top: u64,
+    pub stop_proved: u64,
+    pub stop_budget: u64,
+    pub walked: u64,
+    pub walk_rounds: u64,
 }
 
 impl TagExecution {
@@ -434,7 +454,7 @@ pub struct TaskInfo {
     pub(crate) committed_oplog_seqs: Option<std::sync::Arc<[u64]>>,
     #[serde(skip)]
     pub(crate) ha_registration_generation: Option<uuid::Uuid>,
-    // The local log tail observed when an issuer-only no-row task was accepted.
+    // The exact no-effect marker sequence, or the captured tail of an internal zero-row barrier.
     #[serde(skip)]
     pub(crate) ha_noop_source_seq: Option<u64>,
     #[serde(skip)]

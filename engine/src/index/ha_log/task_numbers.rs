@@ -42,6 +42,47 @@ impl TaskFrame {
     }
 }
 
+/// A successful public no-effect task still needs a replayable certificate.
+/// Internal settle bypasses record preparation and keeps its zero-row protocol.
+pub(crate) fn frame_client_operations(
+    rows: &mut Vec<crate::index::oplog::OpLogOperation>,
+    number: i64,
+    eligible: bool,
+) -> Result<()> {
+    if rows.is_empty() && eligible {
+        rows.push(crate::index::oplog::OpLogOperation::local(
+            "task_complete",
+            serde_json::json!({}),
+        ));
+    }
+    let total = rows.len();
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        TaskFrame {
+            number,
+            ordinal,
+            total,
+            eligible,
+        }
+        .insert(&mut row.payload)?;
+    }
+    Ok(())
+}
+
+/// A no-effect marker is one certified row and zero received documents.
+/// Its publisher records the same exact sequence in both existing fields;
+/// internal issuer-only barriers still have an empty sequence certificate.
+pub(super) fn expected_rows(task: &crate::types::TaskInfo) -> usize {
+    if task.received_documents == 0
+        && task.committed_oplog_seqs.as_deref().is_some_and(|rows| {
+            rows.len() == 1 && rows[0] > 0 && task.ha_noop_source_seq == Some(rows[0])
+        })
+    {
+        1
+    } else {
+        task.received_documents
+    }
+}
+
 /// At most one unfinished frame: one admitted task's rows are contiguous.
 /// A restart can discard this progress, as it discards the in-memory task map.
 #[derive(Default)]

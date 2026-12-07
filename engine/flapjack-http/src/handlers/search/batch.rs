@@ -7,7 +7,7 @@ use flapjack::error::FlapjackError;
 
 use super::request::{
     apply_key_restrictions, build_params_echo, can_see_unretrievable_attributes, compute_hits_cap,
-    extract_analytics_headers, merge_secured_filters,
+    extract_analytics_headers,
 };
 use super::single::search_single_with_secured_hits_per_page_cap;
 use crate::dto::{BatchSearchRequest, SearchRequest};
@@ -291,7 +291,11 @@ pub async fn batch_search(
         request.forced_filter = restrictions.forced_filter.clone();
         request.hide_unretrievable = restrictions.hide;
         request.dictionary_snapshot = dictionary_snapshot.clone();
-        apply_key_restrictions(&mut request, &api_key);
+        apply_key_restrictions(
+            &mut request,
+            api_key.as_ref(),
+            secured_restrictions.as_ref(),
+        )?;
         if request.user_token.is_none() {
             request.user_token = user_token_header.clone();
         }
@@ -301,9 +305,6 @@ pub async fn batch_search(
         request.user_ip = user_ip.clone();
         // Enforce the shared index-authorization rules per query because the
         // middleware only authorizes the wildcard batch route itself.
-        if let Some(ref restrictions) = secured_restrictions {
-            merge_secured_filters(&mut request, restrictions);
-        }
         if let (Some(key), Some(index_name)) = (api_key.as_ref(), request.index_name.as_ref()) {
             if !crate::auth::key_allows_index(key, secured_restrictions.as_ref(), index_name) {
                 return Err(crate::auth::invalid_api_credentials_flapjack_error());
@@ -378,7 +379,13 @@ async fn execute_single_batch_query(
         .fetch_add(1, Ordering::Relaxed);
 
     if req.query_type.as_deref() == Some("facet") {
-        return crate::handlers::facets::search_facet_values_inline(state, &index_name, &req).await;
+        return crate::handlers::facets::search_facet_values_inline(
+            state,
+            &index_name,
+            &req,
+            dictionary_application_id,
+        )
+        .await;
     }
 
     let result = search_single_with_secured_hits_per_page_cap(

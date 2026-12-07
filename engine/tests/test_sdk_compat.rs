@@ -310,9 +310,10 @@ async fn test_partial_update_creates_when_missing() {
     assert_eq!(obj["name"], "New Widget");
 }
 
-/// POST /1/indexes/{indexName}/{objectID}/partial?createIfNotExists=false — 404 when missing
+/// POST /1/indexes/{indexName}/{objectID}/partial?createIfNotExists=false on a
+/// missing record: ignored, 200 with a task, as the batch call answers.
 #[tokio::test]
-async fn test_partial_update_missing_with_no_create_returns_404() {
+async fn test_partial_update_missing_with_no_create_is_ignored() {
     let (addr, _dir) = spawn_server().await;
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
@@ -330,10 +331,18 @@ async fn test_partial_update_missing_with_no_create_returns_404() {
         .await
         .unwrap();
 
-    assert_eq!(res.status(), 404);
-    let err: serde_json::Value = res.json().await.unwrap();
-    assert_eq!(err["status"], 404);
-    assert_eq!(err["message"], "ObjectID does not exist");
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert!(body["taskID"].is_i64(), "{body}");
+    assert_eq!(body["objectID"], "ghost");
+    let res = client
+        .get(format!("{}/1/indexes/products/ghost", base))
+        .header("x-algolia-application-id", "test-app")
+        .header("x-algolia-api-key", "test-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404, "the ignored update created nothing");
 }
 
 /// Batch addObject without objectID should auto-generate a UUID

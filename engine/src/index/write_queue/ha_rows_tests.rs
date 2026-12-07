@@ -1,6 +1,64 @@
 use super::*;
 use serde_json::{json, Value};
 
+#[tokio::test]
+async fn ha_no_effect_task_row_preserves_records_and_advances_its_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("docs").unwrap();
+    manager
+        .add_documents_durable(
+            "docs",
+            vec![Document::from_json(&json!({"objectID":"kept","value":"unchanged"})).unwrap()],
+        )
+        .await
+        .unwrap();
+    let index = manager.get_or_load("docs").unwrap();
+    manager
+        .drain_target_write_queue(&"docs".to_owned())
+        .await
+        .unwrap();
+    let mut writer = index.writer().unwrap();
+    let row = OpLogEntry {
+        seq: 2,
+        timestamp_ms: 1,
+        node_id: "writer".into(),
+        tenant_id: "docs".into(),
+        op_type: "task_complete".into(),
+        payload: json!({"_flapjack_ha_task":{"number":701,"ordinal":0,"total":1,"eligible":true}}),
+    };
+    let mut advanced = false;
+    apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "docs",
+            path: &root.path().join("docs"),
+            settings: None,
+            ha_context: None,
+        },
+        &[row],
+        || {
+            advanced = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(advanced, "the no-effect row still owns an APPLY boundary");
+    assert_eq!(index.reader().searcher().num_docs(), 1);
+    assert_eq!(
+        manager
+            .get_document("docs", "kept")
+            .unwrap()
+            .unwrap()
+            .to_json()["value"],
+        "unchanged"
+    );
+    drop(writer);
+    manager.graceful_shutdown().await;
+}
+
 /// Every live record of every segment holds the one-word stamp.
 fn assert_stamped(index: &Index, writer: &str) {
     index.reload().unwrap().build();
@@ -627,4 +685,143 @@ async fn applied_rows_build_static_rank_arrays() {
             .ready_for_test(&["pop"], index.reader()),
         "the applied rows' segment has no rank arrays"
     );
+}
+
+#[tokio::test]
+async fn no_effect_rows_do_no_native_commit_reload_or_facet_invalidation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    let tenant = "no_effect_rows_native_counts";
+    manager.create_tenant(tenant).unwrap();
+    let index = manager.get_or_load(tenant).unwrap();
+    manager.drain_all_write_queues().await.unwrap();
+    let key = crate::index::FacetCacheKey::new(tenant, "fixture", "", vec![]);
+    manager.facet_cache.insert(
+        key.clone(),
+        Arc::new((
+            Instant::now(),
+            0,
+            Default::default(),
+            Default::default(),
+            true,
+            1024,
+        )),
+    );
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&commits);
+    let _hook = finalization::set_before_tantivy_commit_hook_for_test(
+        tenant,
+        Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let reloads = index.reload_count_for_test.load(Ordering::Relaxed);
+    let mut writer = index.writer().unwrap();
+    let mut boundaries = 0;
+    for seq in 1..=8 {
+        let row = OpLogEntry {
+            seq,
+            timestamp_ms: 1,
+            node_id: "writer".into(),
+            tenant_id: tenant.into(),
+            op_type: "task_complete".into(),
+            payload: json!({"_flapjack_ha_task":{"number":700+seq,"ordinal":0,"total":1,"eligible":true}}),
+        };
+        apply_rows(
+            ApplyRowsContext {
+                manager: &manager,
+                index: &index,
+                writer: &mut writer,
+                tenant,
+                path: &root.path().join(tenant),
+                settings: None,
+                ha_context: None,
+            },
+            &[row],
+            || {
+                boundaries += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    drop(writer);
+    manager.graceful_shutdown().await;
+    assert_eq!(boundaries, 8);
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        0,
+        "marker-only APPLY committed native state"
+    );
+    assert_eq!(
+        index.reload_count_for_test.load(Ordering::Relaxed),
+        reloads,
+        "marker-only APPLY reloaded readers"
+    );
+    assert!(
+        manager.facet_cache.contains_key(&key),
+        "marker-only APPLY invalidated facets"
+    );
+}
+
+#[tokio::test]
+async fn follower_no_effect_rows_stay_inside_the_surrounding_document_group() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    let tenant = "no_effect_follower_counts";
+    manager.create_tenant(tenant).unwrap();
+    let index = manager.get_or_load(tenant).unwrap();
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&commits);
+    let _hook = finalization::set_before_tantivy_commit_hook_for_test(
+        tenant,
+        Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let reloads = index.reload_count_for_test.load(Ordering::Relaxed);
+    let rows = (1..=10)
+        .map(|seq| {
+            let mut payload = if seq == 1 || seq == 10 {
+                json!({"objectID":seq.to_string(),"body":{"objectID":seq.to_string()}})
+            } else {
+                json!({})
+            };
+            crate::index::ha_log::task_numbers::TaskFrame {
+                number: 700 + seq as i64,
+                ordinal: 0,
+                total: 1,
+                eligible: true,
+            }
+            .insert(&mut payload)
+            .unwrap();
+            OpLogEntry {
+                seq,
+                timestamp_ms: 1,
+                node_id: "source".into(),
+                tenant_id: tenant.into(),
+                op_type: if seq == 1 || seq == 10 {
+                    "upsert"
+                } else {
+                    "task_complete"
+                }
+                .into(),
+                payload,
+            }
+        })
+        .collect::<Vec<_>>();
+    manager.replay_ha_entries(tenant, &rows).await.unwrap();
+    manager.graceful_shutdown().await;
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        1,
+        "markers split one replay group into native commits"
+    );
+    assert_eq!(
+        index.reload_count_for_test.load(Ordering::Relaxed) - reloads,
+        1
+    );
+    assert_eq!(index.reader().searcher().num_docs(), 2);
 }

@@ -13,7 +13,7 @@ impl super::SearchRequest {
     /// instead of being silently dropped into an unfiltered search. Returns
     /// `Ok(None)` when no valid filters are present.
     pub fn build_combined_filter(&self) -> Result<Option<Filter>, FlapjackError> {
-        let mut parts: Vec<Filter> = Vec::new();
+        let mut parts: Vec<Filter> = self.key_filter.iter().cloned().collect();
 
         if let Some(ref filter_str) = self.filters {
             let parsed = crate::filter_parser::parse_filter(filter_str).map_err(|error| {

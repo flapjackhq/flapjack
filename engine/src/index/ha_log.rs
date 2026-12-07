@@ -38,6 +38,9 @@ pub use retirement::{begin_snapshot_upload, finish_snapshot_upload, HaSnapshotLi
 #[cfg(all(test, feature = "vector-search"))]
 #[path = "ha_log/native_phase_test_gate.rs"]
 mod native_phase_test_gate;
+#[cfg(test)]
+#[path = "ha_log/partial_update_tests.rs"]
+mod partial_update_tests;
 mod pipeline;
 #[cfg(test)]
 #[path = "ha_log/pipeline_tests.rs"]
@@ -945,7 +948,7 @@ impl HaLog {
             .committed_oplog_seqs
             .as_ref()
             .ok_or_else(|| invalid("task has no committed row certificate"))?;
-        if sequences.len() != task.received_documents
+        if sequences.len() != task_numbers::expected_rows(&task)
             || sequences.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(invalid("exact committed task rows are missing"));
@@ -991,7 +994,7 @@ impl HaLog {
             return Ok(false);
         };
         Ok(task.status == crate::types::TaskStatus::Succeeded
-            && sequences.len() == task.received_documents
+            && sequences.len() == task_numbers::expected_rows(task)
             && sequences
                 .last()
                 .is_none_or(|seq| *seq <= upload.confirmed.load(Ordering::Acquire)))
