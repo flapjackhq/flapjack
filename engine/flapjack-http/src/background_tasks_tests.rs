@@ -1254,3 +1254,310 @@
             assert_eq!(end_ms, 10 * HOUR_MS);
         }
     }
+
+    /// The scheduled analytics flush and rollup both wait on the per-index
+    /// analytics gate. A live analytics reader holds that gate across work that
+    /// needs a Tokio worker. With two workers, the two scheduled writers must
+    /// not park both workers on the gate: the reader has to be able to run,
+    /// release the gate, and let both writers finish.
+    #[test]
+    fn scheduled_analytics_writers_leave_workers_free_for_a_gate_reader() {
+        assert_analytics_gate_progress(false);
+    }
+
+    // The endpoint uses a process-global collector. Run its real Router in
+    // an isolated test process so no other test can initialise that collector.
+    #[test]
+    fn manual_analytics_flush_leaves_workers_free_for_a_gate_reader() {
+        const CHILD: &str = "FLAPJACK_ANALYTICS_FLUSH_GATE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_analytics_gate_progress(true);
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "background_tasks::tests::manual_analytics_flush_leaves_workers_free_for_a_gate_reader", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&child.stdout).contains("running 1 test"),
+            "the isolated child must actually select the control"
+        );
+        assert!(
+            child.status.success(),
+            "manual flush gate control failed:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    fn assert_analytics_gate_progress(manual: bool) {
+        use flapjack::analytics::schema::SearchEvent;
+        use flapjack::analytics::{
+            hold_index_read_for_test, operation_counts_for_test, AnalyticsCollector,
+            AnalyticsConfig,
+        };
+        use std::sync::mpsc;
+
+        const INDEX: &str = "idx";
+        let temp = tempfile::TempDir::new().unwrap();
+        let data_root = temp.path().join("flapjack/data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let fence = crate::pause_registry::GlobalMutationFence::open(&data_root).unwrap();
+        let config = AnalyticsConfig {
+            enabled: true,
+            data_dir: temp.path().join("analytics"),
+            flush_interval_secs: 60,
+            flush_size: 10_000,
+            retention_days: 90,
+        };
+        let collector = AnalyticsCollector::new(config.clone());
+        // One buffered event makes the flush take the gate for `idx`; the
+        // searches folder makes the rollup discover `idx` and take it too.
+        collector.record_search(SearchEvent {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            query: "q".to_string(),
+            query_id: None,
+            index_name: INDEX.to_string(),
+            nb_hits: 1,
+            processing_time_ms: 1,
+            user_token: None,
+            user_ip: None,
+            filters: None,
+            facets: None,
+            analytics_tags: None,
+            page: 0,
+            hits_per_page: 20,
+            has_results: true,
+            country: None,
+            region: None,
+            experiment_id: None,
+            variant_id: None,
+            assignment_method: None,
+        });
+        if manual {
+            // The first manual flush takes the search buffer before waiting.
+            // The second must have its own work: it takes the insight buffer
+            // and waits on the same index, rather than returning for no work.
+            collector.record_insight(flapjack::analytics::schema::InsightEvent {
+                event_type: "click".into(),
+                event_subtype: None,
+                event_name: "gate fixture".into(),
+                index: INDEX.into(),
+                user_token: "gate-fixture".into(),
+                authenticated_user_token: None,
+                query_id: None,
+                object_ids: vec!["x".into()],
+                object_ids_alt: vec![],
+                positions: Some(vec![1]),
+                timestamp: Some(chrono::Utc::now().timestamp_millis()),
+                value: None,
+                currency: None,
+                interleaving_team: None,
+            });
+        }
+        std::fs::create_dir_all(config.searches_dir(INDEX)).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // The reader: admitted first, then holds the gate until released. It
+        // can only drop the guard once a worker polls it again.
+        let (admitted_tx, admitted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reader_done_tx, reader_done_rx) = mpsc::channel();
+        let reader_config = config.clone();
+        runtime.spawn(async move {
+            let guard = hold_index_read_for_test(&reader_config, INDEX)
+                .await
+                .unwrap();
+            admitted_tx.send(()).unwrap();
+            let _ = release_rx.await;
+            drop(guard);
+            let _ = reader_done_tx.send(());
+        });
+        let admitted = admitted_rx.recv_timeout(Duration::from_secs(5));
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (writers_done_tx, writers_done_rx) = mpsc::channel();
+        if manual {
+            flapjack::analytics::init_global_collector(Arc::clone(&collector));
+            assert!(Arc::ptr_eq(
+                flapjack::analytics::get_global_collector().unwrap(),
+                &collector
+            ));
+            let entered_requests = Arc::clone(&entered);
+            let app = Router::new().route(
+                "/2/analytics/flush",
+                axum::routing::post(move || {
+                    let entered = Arc::clone(&entered_requests);
+                    async move {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        crate::handlers::analytics::flush_analytics().await
+                    }
+                }),
+            );
+            for label in ["manual-a", "manual-b"] {
+                let app = app.clone();
+                let done = writers_done_tx.clone();
+                runtime.spawn(async move {
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/2/analytics/flush")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let _ = done.send((label, response.status() == axum::http::StatusCode::OK));
+                });
+            }
+        } else {
+            let flush_done = writers_done_tx.clone();
+            let flush_fence = fence.clone();
+            let flush_collector = Arc::clone(&collector);
+            runtime.spawn(async move {
+                let admitted =
+                    super::run_analytics_flush_tick(&flush_fence, &flush_collector).await;
+                let _ = flush_done.send(("flush", admitted));
+            });
+            let rollup_config = config.clone();
+            let rollup_collector = Arc::clone(&collector);
+            runtime.spawn(async move {
+                let admitted = super::run_local_rollup_generation_tick(
+                    &fence,
+                    &rollup_config,
+                    &rollup_collector,
+                )
+                .await;
+                let _ = writers_done_tx.send(("rollup", admitted));
+            });
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut counts = operation_counts_for_test(&config, INDEX);
+        while admitted.is_ok()
+            && (counts.1 < 2 || (manual && entered.load(Ordering::SeqCst) < 2))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            counts = operation_counts_for_test(&config, INDEX);
+        }
+
+        // Stands in for `/health`: any new task must still get a worker.
+        let (probe_tx, probe_rx) = mpsc::channel();
+        runtime.spawn(async move {
+            let _ = probe_tx.send(());
+        });
+        let runtime_responsive = probe_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+
+        let _ = release_tx.send(());
+        let reader_finished = reader_done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let mut writers = Vec::new();
+        while writers.len() < 2 {
+            match writers_done_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(writer) => writers.push(writer),
+                Err(_) => break,
+            }
+        }
+        // A deadlocked runtime cannot shut down normally; never wait for it.
+        runtime.shutdown_background();
+
+        admitted.expect("reader must be admitted before the writers queue");
+        assert_eq!(
+            counts,
+            (1, 2, false),
+            "set-up: writers must wait behind the one reader"
+        );
+        if manual {
+            assert_eq!(entered.load(Ordering::SeqCst), 2);
+        }
+        assert!(
+            reader_finished,
+            "the gate reader never ran again after release: runtime deadlocked"
+        );
+        assert!(
+            runtime_responsive,
+            "scheduled analytics writers parked every Tokio worker on the analytics gate"
+        );
+        writers.sort();
+        let expected = if manual {
+            vec![("manual-a", true), ("manual-b", true)]
+        } else {
+            vec![("flush", true), ("rollup", true)]
+        };
+        assert_eq!(writers, expected);
+        assert_eq!(operation_counts_for_test(&config, INDEX), (0, 0, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn analytics_intervals_do_not_burst_after_a_long_pass() {
+        for period in [60, 300] {
+            let mut interval = super::analytics_interval(Duration::from_secs(period));
+            interval.tick().await;
+            tokio::time::advance(Duration::from_secs(period * 4 + 1)).await;
+            interval.tick().await;
+            assert!(
+                timeout(Duration::from_millis(1), interval.tick())
+                    .await
+                    .is_err(),
+                "analytics must not burst through missed periods"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_analytics_tick_keeps_its_release_permit_until_work_finishes() {
+        use flapjack::analytics::{
+            hold_index_read_for_test, operation_counts_for_test, AnalyticsCollector,
+            AnalyticsConfig,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = AnalyticsConfig {
+            enabled: true,
+            data_dir: tmp.path().join("analytics"),
+            flush_interval_secs: 60,
+            flush_size: 10_000,
+            retention_days: 90,
+        };
+        std::fs::create_dir_all(config.searches_dir("idx")).unwrap();
+        let data_root = tmp.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let fence = crate::pause_registry::GlobalMutationFence::open(&data_root).unwrap();
+        let reader = hold_index_read_for_test(&config, "idx").await.unwrap();
+        let collector = AnalyticsCollector::new(config.clone());
+        let tick_fence = fence.clone();
+        let tick_config = config.clone();
+        let tick = tokio::spawn(async move {
+            super::run_local_rollup_generation_tick(&tick_fence, &tick_config, &collector).await
+        });
+        timeout(Duration::from_secs(2), async {
+            while operation_counts_for_test(&config, "idx").1 != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rollup must be waiting behind the reader");
+        tick.abort();
+        assert!(tick.await.unwrap_err().is_cancelled());
+        let acquire_fence = fence.clone();
+        let mut acquire =
+            tokio::spawn(async move { acquire_fence.acquire("gate-cancellation").await });
+        assert!(
+            timeout(Duration::from_millis(20), &mut acquire)
+                .await
+                .is_err(),
+            "release acquired while the detached mutation was still live"
+        );
+        drop(reader);
+        timeout(Duration::from_secs(2), acquire)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }

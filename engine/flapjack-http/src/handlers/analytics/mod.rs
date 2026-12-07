@@ -252,7 +252,14 @@ pub async fn seed_analytics(
 )]
 pub async fn flush_analytics() -> Result<Json<serde_json::Value>, FlapjackError> {
     if let Some(collector) = flapjack::analytics::get_global_collector() {
-        collector.flush_all();
+        let collector = Arc::clone(collector);
+        let permit = crate::pause_registry::request_mutation_permit();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            collector.flush_all();
+        })
+        .await
+        .map_err(|error| FlapjackError::Io(format!("Analytics flush worker failed: {error}")))?;
         Ok(Json(serde_json::json!({ "status": "ok" })))
     } else {
         Ok(Json(

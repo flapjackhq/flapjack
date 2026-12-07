@@ -778,15 +778,20 @@ impl AnalyticsCollector {
     pub async fn run_flush_loop(self: Arc<Self>) {
         let interval = tokio::time::Duration::from_secs(self.config.flush_interval_secs);
         let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await; // skip the first immediate tick
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    self.run_periodic_flush_pass();
+                    let collector = Arc::clone(&self);
+                    tokio::task::spawn_blocking(move || collector.run_periodic_flush_pass())
+                        .await.expect("analytics flush worker panicked");
                 }
                 _ = self.shutdown.notified() => {
-                    self.flush_all();
+                    let collector = Arc::clone(&self);
+                    tokio::task::spawn_blocking(move || collector.flush_all())
+                        .await.expect("analytics shutdown flush worker panicked");
                     tracing::info!("[analytics] Flush loop shutting down");
                     break;
                 }

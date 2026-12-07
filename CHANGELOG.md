@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.35] - 2026-12-07
+
+### Fixed
+- Keep analytics collection, manual flush and cancellation waits off asynchronous runtime workers so analytics gate contention cannot prevent requests from completing.
+
+
 ## [1.0.34] - 2026-12-07
 
 ### Security
