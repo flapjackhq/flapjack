@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.36] - 2026-12-07
+
+### Changed
+- Allow the opt-in HA write-ahead pipeline to acknowledge confirmed log rows before applying documents.
+
+### Fixed
+- Keep Insights ingestion, publication waits and analytics cleanup off asynchronous runtime workers.
+
 ## [1.0.35] - 2026-12-07
 
 ### Fixed

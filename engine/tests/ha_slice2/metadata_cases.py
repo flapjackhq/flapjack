@@ -253,7 +253,9 @@ class MetadataCases:
         gate=self.root/'metadata-flush'
         document_gate=self.root/'document-received'
         completion_gate=self.root/'settings-completion'
-        engine=self.engine(extra_env={'FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS':'2000','FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(completion_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'100000','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_METADATA_FLUSH_GATE':str(gate)})
+        # This pins the one-stage admission journal and pre-flush seam.
+        # The pipeline counterpart is pipeline_settings_after_apply_failure.
+        engine=self.engine(extra_env={'FLAPJACK_HA_PIPELINE':'0','FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS':'2000','FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(completion_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'100000','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_METADATA_FLUSH_GATE':str(gate)})
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -323,19 +325,25 @@ class MetadataCases:
         import fcntl
         gate=self.root/'settings-completion'
         document_gate=self.root/'document-received'
-        engine=self.engine(extra_env={'FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS':'2000','FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(gate)})
+        upload_hold=self.root/'hold-worker-exit-upload'
+        upload_hold.touch()
+        engine=self.engine(extra_env={'FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE':str(upload_hold),'FLAPJACK_WRITE_QUEUE_WRITER_ACQUIRE_TIMEOUT_MS':'2000','FLAPJACK_HA_TEST_DOCUMENT_GATE':str(document_gate),'FLAPJACK_WRITE_QUEUE_BATCH_SIZE':'1','FLAPJACK_HA_ACK_TIMEOUT_MS':'15000','FLAPJACK_HA_TEST_SETTINGS_COMPLETION_GATE':str(gate)})
         with (self.root/'data/docs/.tantivy-writer.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 document=pool.submit(self.batch,engine,[{'objectID':'blocked','marker':'unacknowledged'}])
                 deadline=time.monotonic()+3
-                while not list((self.root/'data/docs/write_admission').glob('*.json')):
-                    self.assertLess(time.monotonic(),deadline,'document was not admitted before settings')
-                    time.sleep(.01)
+                if not engine.ha_pipeline_for_tests:
+                    while not list((self.root/'data/docs/write_admission').glob('*.json')):
+                        self.assertLess(time.monotonic(),deadline,'document was not admitted before settings')
+                        time.sleep(.01)
                 deadline=time.monotonic()+10
                 while not document_gate.with_suffix('.reached').exists():
                     self.assertLess(time.monotonic(),deadline,'worker did not receive document')
                     time.sleep(.01)
+                if engine.ha_pipeline_for_tests:
+                    self.assertEqual(list((self.root/'data/docs/write_admission').glob('*.json')),[],
+                                     'pipeline document admission must not retain a replay request')
                 first=self.metadata_call(engine,'PUT','settings',{'hitsPerPage':7})
                 try:
                     deadline=time.monotonic()+10
@@ -348,20 +356,24 @@ class MetadataCases:
                 finally:
                     document_gate.with_suffix('.release').write_text('continue\n')
                     gate.with_suffix('.release').write_text('continue\n')
+                upload_hold.unlink()  # The failed docs generation cannot upload; let second work.
                 second=self.metadata_call(engine,'PUT','settings',{'hitsPerPage':9},tenant='second')
                 self.wait_settings_published(engine,second['taskID'],'second',timeout=10)
                 self.assertEqual(api(engine.base,'/1/indexes/second/settings')['hitsPerPage'],9)
                 code,raw,_=request(engine.base+f"/1/indexes/docs/task/{first['taskID']}")
                 self.assertEqual(code,500,raw)
                 self.assertEqual(self.logs(),[],'queued failed metadata must not append a row')
-        self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['hitsPerPage'],20)
         if engine.ha_pipeline_for_tests:
+            code,raw,headers=request(engine.base+'/1/indexes/docs/settings')
+            self.assertEqual(code,503,raw)
+            self.assertIn('retry-after',{key.lower():value for key,value in headers.items()})
             self.assertEqual(self.status(engine)['state'],'needs_rebuild')
             self.assertEqual(self.batch(engine,[{'objectID':'held-must-refuse'}])[0],503)
             # Numbered work cannot be retracted or healed in place. Reopen its
             # retained tail before the original retry/publication assertions.
             engine.process.kill();engine.process.wait()
             engine=self.engine()
+        self.assertEqual(api(engine.base,'/1/indexes/docs/settings')['hitsPerPage'],20)
         code,raw,_=self.batch(engine,[{'objectID':'retry','marker':'accepted'}])
         self.assertEqual(code,200,raw)
         self.wait_settings_published(engine,json.loads(raw)['taskID'])

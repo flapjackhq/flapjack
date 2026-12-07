@@ -198,6 +198,8 @@ async fn pipeline4_snapshot_uses_newest_confirmed_boundary_at_or_below_applied()
     let context = log.index_context("docs").unwrap();
     let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
     let baseline = oplog.committed_seq().unwrap().unwrap();
+    // Own the journal before exposing the manually constructed durable tail.
+    let mut journal = context.upload.journal.lock().await;
     let mut payload = serde_json::json!({"objectID":"unapplied","body":{"objectID":"unapplied"}});
     task_numbers::TaskFrame {
         number: task_numbers::max_number(&oplog.read_since(0).unwrap()).unwrap() + 1,
@@ -214,7 +216,6 @@ async fn pipeline4_snapshot_uses_newest_confirmed_boundary_at_or_below_applied()
         )])
         .unwrap();
     oplog.raise_ha_upload_ceiling(baseline + 1).unwrap();
-    let mut journal = context.upload.journal.lock().await;
     let previous_slot = journal.cursor.slot;
     let object = LogObject::new(
         "docs",
@@ -546,6 +547,7 @@ async fn capture_named_vector_writer_fixture(
         )
         .await
         .unwrap();
+    assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
     (server, manager, log, index)
 }
 
@@ -2159,6 +2161,7 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
         .add_documents_durable("docs", vec![doc("after")])
         .await
         .unwrap();
+    assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
     let found = manager.search("docs", "#", None, None, 10).unwrap();
     let mut ids: Vec<_> = found
         .documents
@@ -2245,4 +2248,52 @@ async fn no_effect_writer_tasks_never_commit_or_reload_in_either_pipeline_mode()
             1
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline8_durable_ack_waits_for_exact_rows_not_apply() {
+    let _credentials = super::tests::Credentials::local();
+    let _pipeline = PipelineOn::new();
+    let root = tempfile::tempdir().unwrap();
+    let (_server, manager, log) = super::tests::capture_writer_fixture(root.path()).await;
+    let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
+    let permit = oplog.acquire_snapshot().await.unwrap();
+    let task = manager
+        .add_documents(
+            "docs",
+            vec![
+                Document::from_json(&serde_json::json!({"objectID":"early", "marker":"durable"}))
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+    let acknowledged = tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.wait_for_write_durable(&task.id),
+    )
+    .await;
+    let pending = manager.get_task(&task.id).unwrap();
+    let published_before_apply = log.task_published(&pending).unwrap();
+    drop(permit);
+    let published = tokio::time::timeout(Duration::from_secs(5), async {
+        while !log
+            .task_published(&manager.get_task(&task.id).unwrap())
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    manager.graceful_shutdown().await;
+    assert!(
+        acknowledged.is_ok_and(|result| result.is_ok()),
+        "S3-confirmed row waited for APPLY"
+    );
+    assert_ne!(pending.status, TaskStatus::Succeeded);
+    assert!(
+        !published_before_apply,
+        "confirmation must not publish an unapplied task"
+    );
+    assert!(published.is_ok());
 }

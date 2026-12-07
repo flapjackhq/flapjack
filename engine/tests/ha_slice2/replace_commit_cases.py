@@ -258,7 +258,9 @@ class ReplaceCommitCases:
         self.assertEqual(errors,[])
         self.assertGreater(len(status_times),1)
         self.assertTrue(write_times)
-        self.assertEqual(self.batch(writer,[{'objectID':'after-large','gen':'after'}])[0],200)
+        code,raw,_=self.batch(writer,[{'objectID':'after-large','gen':'after'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         from step1_probe import api
         self.assertEqual(api(writer.base,'/1/indexes/docs/after-large')['gen'],'after')
         result=api(writer.base,'/1/indexes/docs/query','POST',{'query':'','hitsPerPage':0})

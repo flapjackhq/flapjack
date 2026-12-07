@@ -1912,10 +1912,15 @@ impl OpLog {
             .store(segment_max_bytes, Ordering::Relaxed);
     }
 
-    /// The single published bound for both uploader work detection and reads.
-    /// The durable watermark may lead the in-memory publication briefly.
+    /// One bound for uploader work detection and reads. The opt-in pipeline
+    /// uploads only through NUMBERING's fsynced ceiling, independently of APPLY.
+    /// Other paths retain the committed watermark and its publication fence.
     #[cfg(any(feature = "s3-snapshots", test))]
     pub(crate) fn committed_read_ceiling(&self) -> crate::error::Result<u64> {
+        #[cfg(feature = "s3-snapshots")]
+        if self.ha_pipeline_context().is_some() {
+            return Ok(self.ha_upload_ceiling().min(self.current_seq()));
+        }
         let committed = self.committed_seq()?.unwrap_or(0).min(self.current_seq());
         #[cfg(feature = "s3-snapshots")]
         let committed = if self.ha_append_checks_enabled() {
@@ -1926,7 +1931,8 @@ impl OpLog {
         Ok(committed)
     }
 
-    /// HA-only bounded committed suffix. Older segments are skipped by their
+    /// HA-only bounded upload suffix, using the pipeline's numbered ceiling
+    /// or the committed bound above. Older segments are skipped by their
     /// actual maximum sequence, not their filename. The cursor also remembers
     /// a byte offset for successive reads of the active segment. At most one
     /// oversized row is admitted; no backlog-sized allocation is made.

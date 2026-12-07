@@ -59,6 +59,9 @@ async fn acknowledged_write(manager: &IndexManager, id: &str) -> crate::types::T
         .confirm_task(manager, &admitted.id)
         .await
         .unwrap();
+    // These tests deliberately inspect the finished task's persisted history.
+    // S3 acknowledgment alone no longer establishes that fixture boundary.
+    assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
     manager.get_task(&admitted.id).unwrap()
 }
 

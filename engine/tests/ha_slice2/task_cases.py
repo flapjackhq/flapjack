@@ -326,10 +326,13 @@ class TaskCases:
         doc={'objectID':'at-resumed-counter','marker':'new-writer'}
         code,raw,_=self.batch(follower,[doc]);self.assertEqual(code,200,raw)
         written=json.loads(raw)['taskID'];self.assertGreater(written,last)
+        self.wait_settings_published(follower,written)
         expected[doc['objectID']]={'marker':'new-writer'}
         for extra in range(3):
             doc={'objectID':'past-'+str(extra),'marker':'past-N'}
-            self.assertEqual(self.batch(follower,[doc])[0],200);expected[doc['objectID']]={'marker':'past-N'}
+            code,raw,_=self.batch(follower,[doc]);self.assertEqual(code,200,raw)
+            self.wait_settings_published(follower,json.loads(raw)['taskID'])
+            expected[doc['objectID']]={'marker':'past-N'}
         self.measurements['unlogged_counter_'+('older' if older else 'newer')]={'N':number,'first_new_number':first,'last_reserved_number':last,'first_written_number':written,'reservations':turn,'writes_at_or_past_N':4}
         self.assertEqual(request(follower.base+f'/1/indexes/docs/task/{number}')[0],404,'unlogged settings N was attributed to a different write')
         self.assert_acknowledged_documents(follower,expected)

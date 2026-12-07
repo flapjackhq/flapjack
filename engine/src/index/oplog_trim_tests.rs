@@ -2,6 +2,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::Duration;
 
 type ListedHook = Box<dyn Fn(&[fs::DirEntry])>;
 thread_local! {
@@ -216,6 +217,10 @@ async fn stale_document_commit(point: TrimPoint) {
                 .unwrap()],
             )
             .await;
+        if result.is_ok() {
+            // The stale intent races native completion, not the earlier S3 ACK.
+            assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
+        }
         drop(hook);
         let healthy = log.index_context("docs").unwrap().pipeline_check().is_ok();
         let committed = oplog.committed_seq().unwrap().unwrap();

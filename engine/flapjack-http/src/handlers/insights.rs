@@ -5,7 +5,9 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, LazyLock};
 
 use flapjack::analytics::schema::{validate_user_token, InsightEvent};
 use flapjack::analytics::{AnalyticsCollector, DebugEvent};
@@ -16,6 +18,21 @@ use crate::auth::{key_allows_index, ApiKey, AuthenticatedAppId, SecuredKeyRestri
 use crate::idempotency::{
     event_index_set_segment, IdempotencyCache, IdempotencyRecord, IDEMPOTENCY_HEADER,
 };
+
+// Same bounded ownership pattern as Recommend: an owner spans lookup,
+// recording and response storage, including a detached blocking recorder.
+const EVENT_IDEMPOTENCY_LOCK_STRIPES: usize = 64;
+static EVENT_IDEMPOTENCY_LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> = LazyLock::new(|| {
+    (0..EVENT_IDEMPOTENCY_LOCK_STRIPES)
+        .map(|_| tokio::sync::Mutex::new(()))
+        .collect()
+});
+
+fn event_idempotency_lock(app: &str, scope: &str, key: &str) -> &'static tokio::sync::Mutex<()> {
+    let mut hasher = DefaultHasher::new();
+    (app, scope, key).hash(&mut hasher);
+    &EVENT_IDEMPOTENCY_LOCKS[(hasher.finish() as usize) % EVENT_IDEMPOTENCY_LOCK_STRIPES]
+}
 
 const DEBUG_EVENTS_DEFAULT_LIMIT: usize = 100;
 const DEBUG_EVENTS_MAX_LIMIT: usize = 1000;
@@ -86,7 +103,7 @@ pub async fn post_events(
                 .and_then(|value| value.to_str().ok())
         });
     let idempotency_scope = event_idempotency_scope(&body.events);
-    if let Some(key) = idempotency_key {
+    let idempotency_owner = if let Some(key) = idempotency_key {
         let app_id = app_id.ok_or_else(|| {
             FlapjackError::InvalidQuery(
                 "X-Algolia-Application-Id is required with an idempotency key".to_string(),
@@ -95,6 +112,9 @@ pub async fn post_events(
         let cache = idempotency_cache
             .as_ref()
             .ok_or_else(|| FlapjackError::Io("idempotency cache is unavailable".to_string()))?;
+        let owner = event_idempotency_lock(app_id, &idempotency_scope, key)
+            .lock()
+            .await;
         match cache.lookup_scoped(app_id, &idempotency_scope, key) {
             Ok(Some(record)) => return Ok(record.into_response()),
             Ok(None) => {}
@@ -105,51 +125,65 @@ pub async fn post_events(
                 ));
             }
         }
-    }
+        Some(owner)
+    } else {
+        None
+    };
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    for event in body.events {
-        let debug_entry = |http_code: u16, validation_errors: Vec<String>| DebugEvent {
-            timestamp_ms: event.timestamp.unwrap_or(now_ms),
-            index: event.index.clone(),
-            event_type: event.event_type.clone(),
-            event_subtype: event.event_subtype.clone(),
-            event_name: event.event_name.clone(),
-            user_token: event.user_token.clone(),
-            object_ids: event.effective_object_ids().to_vec(),
-            http_code,
-            validation_errors,
-        };
+    let idempotency_key = idempotency_key.map(str::to_owned);
+    let app_id = app_id.map(str::to_owned);
+    let permit = crate::pause_registry::request_mutation_permit();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _idempotency_owner = idempotency_owner;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for event in body.events {
+            let debug_entry = |http_code: u16, validation_errors: Vec<String>| DebugEvent {
+                timestamp_ms: event.timestamp.unwrap_or(now_ms),
+                index: event.index.clone(),
+                event_type: event.event_type.clone(),
+                event_subtype: event.event_subtype.clone(),
+                event_name: event.event_name.clone(),
+                user_token: event.user_token.clone(),
+                object_ids: event.effective_object_ids().to_vec(),
+                http_code,
+                validation_errors,
+            };
 
-        collector.record_debug_event(debug_entry(200, vec![]));
-        collector.record_insight(event);
-    }
-
-    let response_body = serde_json::json!({
-        "status": 200,
-        "message": "OK"
-    });
-
-    if let (Some(key), Some(app_id), Some(Extension(cache))) =
-        (idempotency_key, app_id, idempotency_cache)
-    {
-        let response_bytes = serde_json::to_vec(&response_body).unwrap_or_default();
-        if let Err(err) = cache.store_scoped(
-            app_id,
-            &idempotency_scope,
-            key,
-            IdempotencyRecord::json(axum::http::StatusCode::OK, response_bytes.into()),
-        ) {
-            tracing::error!(
-                error = %err,
-                app_id,
-                idempotency_scope,
-                "event idempotency cache store failed after accepted events; returning success"
-            );
+            collector.record_debug_event(debug_entry(200, vec![]));
+            collector.record_insight(event);
         }
-    }
 
-    Ok(Json(response_body).into_response())
+        let response_body = serde_json::json!({
+            "status": 200,
+            "message": "OK"
+        });
+
+        if let (Some(key), Some(app_id), Some(Extension(cache))) = (
+            idempotency_key.as_deref(),
+            app_id.as_deref(),
+            idempotency_cache,
+        ) {
+            let response_bytes = serde_json::to_vec(&response_body).unwrap_or_default();
+            if let Err(err) = cache.store_scoped(
+                app_id,
+                &idempotency_scope,
+                key,
+                IdempotencyRecord::json(axum::http::StatusCode::OK, response_bytes.into()),
+            ) {
+                tracing::error!(
+                    error = %err,
+                    app_id,
+                    idempotency_scope,
+                    "event idempotency cache store failed after accepted events; returning success"
+                );
+            }
+        }
+
+        Ok(Json(response_body).into_response())
+    })
+    .await
+    .map_err(|error| FlapjackError::Io(format!("Insights recording worker failed: {error}")))?
 }
 
 fn event_idempotency_scope(events: &[InsightEvent]) -> String {
@@ -314,52 +348,63 @@ pub async fn delete_usertoken(
         (Some(store), Some(operation))
     };
 
-    // Restricted keys can purge only their authorized event partitions. The
-    // unscoped profile and notification remain reserved for a full deletion.
-    let purge_result = if index_restricted {
-        state
-            .analytics_collector
-            .purge_user_token_where_index(&user_token, &|index| {
-                api_key.is_some_and(|key| key_allows_index(key, secured_restrictions, index))
-            })
-    } else {
-        state.analytics_collector.purge_user_token(&user_token)
-    };
-    purge_result.map_err(|e| {
-        tracing::warn!(
-            user_token_len = user_token.len(),
-            "user-token deletion: failed to purge analytics events: {e}"
-        );
-        FlapjackError::Io("failed to purge user analytics".to_string())
-    })?;
-
-    if let Some(profile_store) = profile_store {
-        // Delete the global personalization profile only for a full deletion.
-        profile_store.delete_profile(&user_token).map_err(|e| {
+    let api_key = api_key.cloned();
+    let secured_restrictions = secured_restrictions.cloned();
+    let permit = crate::pause_registry::request_mutation_permit();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _profile_operation = _profile_operation;
+        // Restricted keys can purge only their authorized event partitions. The
+        // unscoped profile and notification remain reserved for a full deletion.
+        let purge_result = if index_restricted {
+            state
+                .analytics_collector
+                .purge_user_token_where_index(&user_token, &|index| {
+                    api_key.as_ref().is_some_and(|key| {
+                        key_allows_index(key, secured_restrictions.as_ref(), index)
+                    })
+                })
+        } else {
+            state.analytics_collector.purge_user_token(&user_token)
+        };
+        purge_result.map_err(|e| {
             tracing::warn!(
                 user_token_len = user_token.len(),
-                "GDPR delete: failed to remove personalization profile: {e}"
+                "user-token deletion: failed to purge analytics events: {e}"
             );
-            FlapjackError::Io("failed to delete user profile".to_string())
+            FlapjackError::Io("failed to purge user analytics".to_string())
         })?;
 
-        if let Some(notifier) = &state.gdpr_notifier {
-            notifier.send_gdpr_confirmation(&user_token);
+        if let Some(profile_store) = profile_store {
+            // Delete the global personalization profile only for a full deletion.
+            profile_store.delete_profile(&user_token).map_err(|e| {
+                tracing::warn!(
+                    user_token_len = user_token.len(),
+                    "GDPR delete: failed to remove personalization profile: {e}"
+                );
+                FlapjackError::Io("failed to delete user profile".to_string())
+            })?;
+
+            if let Some(notifier) = &state.gdpr_notifier {
+                notifier.send_gdpr_confirmation(&user_token);
+            }
         }
-    }
 
-    let deleted_at = chrono::Utc::now().to_rfc3339();
+        let deleted_at = chrono::Utc::now().to_rfc3339();
 
-    let mut response = serde_json::json!({
-        "status": 200,
-        "message": "OK",
-        "deletedAt": deleted_at
-    });
-    if index_restricted {
-        response["deletionScope"] = serde_json::json!("authorizedIndexes");
-    }
+        let mut response = serde_json::json!({
+            "status": 200,
+            "message": "OK",
+            "deletedAt": deleted_at
+        });
+        if index_restricted {
+            response["deletionScope"] = serde_json::json!("authorizedIndexes");
+        }
 
-    Ok(Json(response))
+        Ok(Json(response))
+    })
+    .await
+    .map_err(|error| FlapjackError::Io(format!("User-token deletion worker failed: {error}")))?
 }
 
 /// DELETE /1/indexes/{indexName}/usertokens/{userToken} - Delete insight
@@ -382,24 +427,32 @@ pub async fn delete_index_usertoken(
     flapjack::validate_index_name(&index_name)?;
     validate_user_token(&user_token).map_err(FlapjackError::InvalidQuery)?;
 
-    state
-        .analytics_collector
-        .purge_user_token_where_index(&user_token, &|index| index == index_name)
-        .map_err(|error| {
-            tracing::warn!(
-                index_name,
-                user_token_len = user_token.len(),
-                "index user-token deletion: failed to purge analytics events: {error}"
-            );
-            FlapjackError::Io("failed to purge user analytics".to_string())
-        })?;
+    let permit = crate::pause_registry::request_mutation_permit();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        state
+            .analytics_collector
+            .purge_user_token_where_index(&user_token, &|index| index == index_name)
+            .map_err(|error| {
+                tracing::warn!(
+                    index_name,
+                    user_token_len = user_token.len(),
+                    "index user-token deletion: failed to purge analytics events: {error}"
+                );
+                FlapjackError::Io("failed to purge user analytics".to_string())
+            })?;
 
-    Ok(Json(serde_json::json!({
-        "status": 200,
-        "message": "OK",
-        "deletedAt": chrono::Utc::now().to_rfc3339(),
-        "deletionScope": "exactIndex"
-    })))
+        Ok(Json(serde_json::json!({
+            "status": 200,
+            "message": "OK",
+            "deletedAt": chrono::Utc::now().to_rfc3339(),
+            "deletionScope": "exactIndex"
+        })))
+    })
+    .await
+    .map_err(|error| {
+        FlapjackError::Io(format!("Index user-token deletion worker failed: {error}"))
+    })?
 }
 
 /// State for the GDPR delete endpoint, bundling the analytics collector and

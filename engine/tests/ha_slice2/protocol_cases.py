@@ -122,7 +122,9 @@ class ProtocolCases:
     def test_each_role_and_own_writer_identity_survives_restart(self):
         writer=self.engine()
         own=self.status(writer)['own_writer_id']
-        self.assertEqual(self.batch(writer,[{'objectID':'before','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(writer,[{'objectID':'before','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         follower=self.engine('follower',promote=False)
         self.wait_document(follower,'before',{'marker':'accepted'})
         follower_state=self.status(follower)
@@ -137,7 +139,9 @@ class ProtocolCases:
         resumed_writer=self.engine(promote=False)
         state=self.status(resumed_writer)
         self.assertEqual((state['role'],state['promotion_number'],state['own_writer_id']),('writer',1,own))
-        self.assertEqual(self.batch(resumed_writer,[{'objectID':'after','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(resumed_writer,[{'objectID':'after','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(resumed_writer,json.loads(raw)['taskID'])
         self.assert_acknowledged_documents(resumed_writer,{'before':{'marker':'accepted'},'after':{'marker':'accepted'}})
 
     def test_follower_snapshot_is_at_a_whole_applied_object(self):
@@ -247,7 +251,9 @@ class ProtocolCases:
     def test_restore_accepts_positive_floor_and_missing_covered_batch(self):
         writer=self.engine()
         docs=[{'objectID':f'floor-{n}','marker':str(n)} for n in range(4)]
-        self.assertEqual(self.batch(writer,docs)[0],200)
+        code,raw,_=self.batch(writer,docs)
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         snapshot=api(writer.base,'/1/indexes/docs/snapshot','POST',{})
         writer.process.kill();writer.process.wait()
         note=self.publish_positive_floor(snapshot,snapshot['log_number'])
@@ -267,7 +273,9 @@ class ProtocolCases:
         resumed=self.engine('positive-floor',promote=False)
         self.assert_acknowledged_documents(resumed,{d['objectID']:d for d in docs})
         self.assertEqual(self.promote(resumed,2)[0],200)
-        self.assertEqual(self.batch(resumed,[{'objectID':'tail','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(resumed,[{'objectID':'tail','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(resumed,json.loads(raw)['taskID'])
         fresh=self.engine('floor-fresh',promote=False)
         self.assert_acknowledged_documents(fresh,{d['objectID']:d for d in docs}|{'tail':{'marker':'accepted'}})
 
@@ -439,7 +447,9 @@ class ProtocolCases:
         self.assertTrue(all(attempt['body']==wire and attempt['conditional']=='*' and attempt['journal_matches'] for attempt in proxy.takeovers))
         self.assertEqual(len({attempt['path'] for attempt in proxy.takeovers}),1)
         self.assertEqual(self.logs(include_takeovers=True),[pending])
-        self.assertEqual(self.batch(resumed,[{'objectID':'after','marker':'accepted'}])[0],200)
+        code,raw,_=self.batch(resumed,[{'objectID':'after','marker':'accepted'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(resumed,json.loads(raw)['taskID'])
         self.restore_equals_primary(resumed)
 
     def test_takeover_uncertain_replies_settle_own_slot_before_writer_admission(self):
@@ -511,7 +521,9 @@ class ProtocolCases:
             'FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS':'500',
             'FLAPJACK_WRITE_QUEUE_TEST_COMMIT_DELAY_MS':'5000'})
         writer=self.engine()
-        self.assertEqual(self.batch(writer,[{'objectID':'before','marker':'from-log'}])[0],200)
+        code,raw,_=self.batch(writer,[{'objectID':'before','marker':'from-log'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         self.assertEqual(self.promote(candidate,2)[0],408)
         # Retry while the first admitted replay task is still uncommitted.
         self.assertEqual(self.promote(candidate,2)[0],408)
@@ -528,7 +540,9 @@ class ProtocolCases:
         candidate.process.kill();candidate.process.wait()
         resumed=self.engine('cancelled-candidate',promote=False)
         self.assertEqual((self.status(resumed)['role'],self.status(resumed)['promotion_number'],self.status(resumed)['source_seq']),('writer',2,1))
-        self.assertEqual(self.batch(resumed,[{'objectID':'after','marker':'continues'}])[0],200)
+        code,raw,_=self.batch(resumed,[{'objectID':'after','marker':'continues'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(resumed,json.loads(raw)['taskID'])
         self.assertEqual(self.status(resumed)['source_seq'],2)
         entries=[entry for obj in self.logs() for entry in obj['entries']]
         self.assertEqual([entry['seq'] for entry in entries],[1,2])

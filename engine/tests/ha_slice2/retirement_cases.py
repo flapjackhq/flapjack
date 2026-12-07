@@ -186,7 +186,10 @@ class RetirementCases:
             self.assertEqual(code,503,raw);self.assertLess(time.monotonic(),deadline,raw);time.sleep(.02)
 
     def test_ha_retired_identity_is_fenced_after_restart_without_deleting_replacement(self):
-        writer=self.engine();self.assertEqual(self.batch(writer,[{'objectID':'old','marker':'retired'}])[0],200)
+        writer=self.engine()
+        code,raw,_=self.batch(writer,[{'objectID':'old','marker':'retired'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(writer,json.loads(raw)['taskID'])
         old=self.identities['docs'];self.retire_until_done(writer)
         self.assertEqual(self.register(writer,self.registration_body())[0],409)
         writer.process.kill();writer.process.wait()
@@ -197,7 +200,9 @@ class RetirementCases:
         replacement='replacement-'+uuid.uuid4().hex[:12]
         self.assertEqual(self.register(resumed,self.registration_body(identity=replacement))[0],202)
         self.wait_registered(resumed);self.assertEqual(self.promote(resumed,1)[0],200)
-        self.assertEqual(self.batch(resumed,[{'objectID':'new','marker':'replacement'}])[0],200)
+        code,raw,_=self.batch(resumed,[{'objectID':'new','marker':'replacement'}])
+        self.assertEqual(code,200,raw)
+        self.wait_settings_published(resumed,json.loads(raw)['taskID'])
         code,raw,_=request(resumed.base+'/internal/ha/indexes','DELETE',{'tenant_id':'docs','identity':old,'retire':True})
         self.assertEqual(code,409,raw)
         self.assertEqual(self.status(resumed)['identity'],replacement)

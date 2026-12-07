@@ -4,6 +4,7 @@ import json
 import shutil
 import time
 from http_proof import Proof
+from large import wait_for_published
 from step1_probe import api, request
 
 
@@ -39,6 +40,7 @@ class ReviewProof(Proof):
         engine = self.engine()
         status, body, _ = self.batch(engine, [{'objectID': 'same', 'marker': 'first'}, {'objectID': 'same', 'marker': 'last', 'price':0.84551240822557006, 'tags':['one','two'], 'available':True}])
         self.assertEqual(status, 200)
+        wait_for_published(engine.base,json.loads(body)['taskID'],timeout=15)
         self.assertEqual(json.loads(body)['objectIDs'], ['same', 'same'])
         self.assertEqual(api(engine.base, '/1/indexes/docs/query', 'POST', {'query': '', 'hitsPerPage': 10})['nbHits'], 1)
         self.assertEqual(api(engine.base, '/1/indexes/docs/same')['marker'], 'last')
@@ -60,9 +62,11 @@ class ReviewProof(Proof):
 
     def test_review_mixed_batch_preserves_request_order(self):
         engine = self.engine()
-        self.assertEqual(request(engine.base + '/1/indexes/docs/batch', 'POST', {'requests': [
+        status,raw,_=request(engine.base + '/1/indexes/docs/batch', 'POST', {'requests': [
             {'action': 'addObject', 'body': {'objectID': 'same', 'marker': 'present'}},
-            {'action': 'deleteObject', 'body': {'objectID': 'same'}}]})[0], 200)
+            {'action': 'deleteObject', 'body': {'objectID': 'same'}}]})
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         self.assertEqual(request(engine.base + '/1/indexes/docs/same')[0], 404)
         self.restore_equals_primary(engine)
 
@@ -91,7 +95,8 @@ class ReviewProof(Proof):
             for future in futures:
                 self.assertEqual(future.result()[0], 503)
         proxy.mode = 'normal'
-        self.assertEqual(self.batch(engine, [first])[0], 200)
+        status,raw,_=self.batch(engine,[first]);self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         self.assertTrue(any(sum(e['op_type'] == 'upsert' and e['payload'].get('body', {}).get('_id') == 'repeat' for e in obj['entries']) >= 2 for obj in self.logs()))
         for oid, order in [('save-delete',['upsert','delete']),('delete-save',['delete','upsert'])]:
             self.assertTrue(any([e['op_type'] for e in obj['entries'] if e['payload'].get('objectID') == oid] == order for obj in self.logs()), oid)
@@ -103,16 +108,21 @@ class ReviewProof(Proof):
 
     def test_review_concurrent_reused_ids_snapshot_tail_and_loss(self):
         engine = self.engine()
-        self.assertEqual(self.batch(engine, [{'objectID': f'id-{i}', 'marker': 'seed'} for i in range(8)])[0], 200)
+        status,raw,_=self.batch(engine,[{'objectID':f'id-{i}','marker':'seed'} for i in range(8)])
+        self.assertEqual(status,200,raw)
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         for round_number in range(3):
             api(engine.base, '/1/indexes/docs/snapshot', 'POST', {})
             def writer(worker):
                 for turn in range(20):
                     oid = f'id-{(turn + worker) % 8}'
-                    status = self.batch(engine, [{'objectID': oid, 'marker': f'{round_number}-{worker}-{turn}'}])[0] if (turn + worker) % 3 else request(engine.base + '/1/indexes/docs/' + oid, 'DELETE')[0]
+                    status,raw,_ = self.batch(engine, [{'objectID': oid, 'marker': f'{round_number}-{worker}-{turn}'}]) if (turn + worker) % 3 else request(engine.base + '/1/indexes/docs/' + oid, 'DELETE')
                     self.assertEqual(status, 200)
+                return json.loads(raw)['taskID']
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(writer, range(4)))
+                last_tasks=list(pool.map(writer, range(4)))
+            for task in last_tasks:
+                wait_for_published(engine.base,task,timeout=15)
             expected = {}
             for obj in self.logs():
                 for entry in obj['entries']:
@@ -131,11 +141,13 @@ class ReviewProof(Proof):
         engine = self.engine(proxy=proxy, extra_env={'FLAPJACK_WRITE_QUEUE_BATCH_SIZE': '1'})
         before = proxy.connections
         for number in range(300):
-            self.assertEqual(self.batch(engine, [{'objectID': f'pool-{number}', 'marker': 'pool'}])[0], 200)
+            status,raw,_=self.batch(engine,[{'objectID':f'pool-{number}','marker':'pool'}])
+            self.assertEqual(status,200,raw)
         opened = proxy.connections - before
         self.assertLess(opened, 60, f'opened {opened} connections for 300 writes')
         self.assertGreater(proxy.server_closes, 0, 'server-close path was not exercised')
         self.measurements['pool'] = {'writes': 300, 'connections': opened, 'server_close_every_requests': 37, 'server_closes':proxy.server_closes}
+        wait_for_published(engine.base,json.loads(raw)['taskID'],timeout=15)
         self.assertEqual(len(self.contents(engine)),300)
         self.assertEqual(len(self.logs()),300)
 
@@ -201,11 +213,13 @@ class ReviewProof(Proof):
                     self.assertFalse(future.done(),mode+' confirmed before GET reply')
                 finally:
                     proxy.read_release.set()
-                self.assertEqual(future.result()[0],200)
+                response=future.result()
+                self.assertEqual(response[0],200)
                 confirmed_at=time.monotonic()
                 created=proxy.puts[-1]
                 self.assertTrue(any(row['path']==created['path'] and created['time']<=row['time']<confirmed_at for row in proxy.reads[before:]))
         proxy.mode = 'normal'
+        wait_for_published(engine.base,json.loads(response[1])['taskID'],timeout=15)
         self.restore_equals_primary(engine)
 
     def test_review_snapshot_uses_own_timeout_and_reports_bounded_hold(self):

@@ -56,6 +56,7 @@ class ReplaceJobCases:
         for start in range(0, count, 500):
             code, raw, _ = self.batch(engine, records[start:start+500], tenant=tenant)
             self.assertEqual(code, 200, raw)
+            self.wait_settings_published(engine, json.loads(raw)['taskID'], tenant=tenant)
         return {r['objectID']: r for r in records}
 
     def job_writer(self, extra_env=None, source_records=1500, proxy=None):

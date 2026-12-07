@@ -1,6 +1,6 @@
 [package]
 name = "flapjack-ssl"
-version = "1.0.35"
+version = "1.0.36"
 edition = "2021"
 license = "Elastic-2.0"
 

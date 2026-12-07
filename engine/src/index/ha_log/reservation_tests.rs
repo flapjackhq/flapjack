@@ -231,6 +231,7 @@ async fn pipeline5_capacity_wait_allocates_nothing_and_holds_no_publication_guar
     original.send(queued).await.unwrap();
     drop(original);
     let done = waiting.await.unwrap();
+    assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
     assert_eq!(
         manager.get_task(&done.id).unwrap().status,
         TaskStatus::Succeeded
