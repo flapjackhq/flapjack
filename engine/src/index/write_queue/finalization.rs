@@ -325,22 +325,14 @@ pub(super) fn finalize_committed_batch(
     finalization_permit: Option<&crate::index::oplog::OpLogFinalizationPermit>,
     prepared_ops: &[PreparedWriteOperation],
     build_secs: u64,
+    search_already_published: bool,
 ) -> crate::error::Result<()> {
     let phase_start = std::time::Instant::now();
-    let metadata_start = std::time::Instant::now();
-    persist_index_metadata(context.base_path, context.tenant_id, build_secs);
-    super::observe_write_queue_phase(super::PHASE_METADATA_PERSISTENCE, metadata_start);
-    #[cfg(feature = "vector-search")]
-    {
-        save_vector_index(context, prepared_ops)?;
+    if !search_already_published {
+        persist_committed_native(context, prepared_ops, build_secs)?;
     }
     let version_start = std::time::Instant::now();
-    let committed_watermark = apply_version_receipts(
-        context.base_path,
-        context.tenant_id,
-        prepared_ops,
-        context.client_task_rows,
-    )?;
+    let committed_watermark = apply_version_receipts(context, prepared_ops)?;
     super::observe_write_queue_phase(super::PHASE_VERSION_STORE_UPDATE, version_start);
     let oplog_state_start = std::time::Instant::now();
     persist_oplog_commit_state(
@@ -354,6 +346,52 @@ pub(super) fn finalize_committed_batch(
         super::PHASE_OPLOG_COMMIT_STATE_PERSISTENCE,
         oplog_state_start,
     );
+    if !search_already_published {
+        refresh_committed_search(context, prepared_ops)?;
+    }
+    #[cfg(feature = "s3-snapshots")]
+    if let Some(ha) = context.oplog.and_then(|log| log.ha_index_context()) {
+        if let Some(through) = committed_watermark {
+            ha.publish_applied(through);
+        }
+    }
+    super::observe_write_queue_phase(super::PHASE_FINALIZE_COMMITTED_BATCH, phase_start);
+    Ok(())
+}
+
+/// HA keeps record/vector persistence and reader publication under its record
+/// guard, then releases readers before the existing history transaction/trim.
+#[cfg(all(feature = "s3-snapshots", feature = "vector-search"))]
+pub(super) fn publish_ha_search_state(
+    context: &WriteFinalizationContext<'_>,
+    prepared_ops: &[PreparedWriteOperation],
+    build_secs: u64,
+) -> crate::error::Result<()> {
+    persist_committed_native(context, prepared_ops, build_secs)?;
+    refresh_committed_search(context, prepared_ops)
+}
+
+fn persist_committed_native(
+    context: &WriteFinalizationContext<'_>,
+    prepared_ops: &[PreparedWriteOperation],
+    build_secs: u64,
+) -> crate::error::Result<()> {
+    let metadata_start = std::time::Instant::now();
+    persist_index_metadata(context.base_path, context.tenant_id, build_secs);
+    super::observe_write_queue_phase(super::PHASE_METADATA_PERSISTENCE, metadata_start);
+    #[cfg(feature = "vector-search")]
+    {
+        save_vector_index(context, prepared_ops)?;
+    }
+    #[cfg(not(feature = "vector-search"))]
+    let _ = prepared_ops;
+    Ok(())
+}
+
+fn refresh_committed_search(
+    context: &WriteFinalizationContext<'_>,
+    prepared_ops: &[PreparedWriteOperation],
+) -> crate::error::Result<()> {
     let reload_start = std::time::Instant::now();
     let written = prepared_ops
         .iter()
@@ -367,7 +405,6 @@ pub(super) fn finalize_committed_batch(
     )?;
     super::observe_write_queue_phase(super::PHASE_READER_RELOAD, reload_start);
     record_segment_health(context.tenant_id, context.index);
-    super::observe_write_queue_phase(super::PHASE_FINALIZE_COMMITTED_BATCH, phase_start);
     Ok(())
 }
 
@@ -474,16 +511,44 @@ pub(super) fn ha_vector_save_failure(error: &crate::FlapjackError) -> bool {
 }
 
 fn apply_version_receipts(
-    base_path: &std::path::Path,
-    tenant_id: &str,
+    context: &WriteFinalizationContext<'_>,
     prepared_ops: &[PreparedWriteOperation],
-    write_client_rows: bool,
 ) -> crate::error::Result<Option<u64>> {
+    let base_path = context.base_path;
+    let tenant_id = context.tenant_id;
     let receipts: Vec<_> = prepared_ops
         .iter()
         .flat_map(|prepared| prepared.oplog_receipts.iter().cloned())
         .collect();
-    let client_tasks = if write_client_rows {
+    #[cfg(feature = "s3-snapshots")]
+    let ha = context.oplog.and_then(|log| log.ha_index_context());
+    #[cfg(feature = "s3-snapshots")]
+    let ha_tasks = if ha.is_some() {
+        if prepared_ops
+            .iter()
+            .any(|op| op.oplog_ops.len() != op.oplog_receipts.len())
+        {
+            return Err(crate::FlapjackError::Io(
+                "HA task frame/receipt count differs".into(),
+            ));
+        }
+        Some(crate::index::ha_log::task_numbers::applied_client_rows(
+            context.oplog.map(AsRef::as_ref),
+            prepared_ops.iter().flat_map(|op| {
+                op.oplog_receipts
+                    .iter()
+                    .zip(&op.oplog_ops)
+                    .map(|(receipt, operation)| (receipt.seq, &operation.payload))
+            }),
+        )?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "s3-snapshots"))]
+    let ha_tasks: Option<Vec<ClientTaskRow>> = None;
+    let client_tasks = if let Some(tasks) = ha_tasks {
+        tasks
+    } else if context.client_task_rows {
         client_task_rows(prepared_ops)
     } else {
         Vec::new()
@@ -1050,7 +1115,8 @@ mod tests {
             embedder_configs: &[],
         };
 
-        finalize_committed_batch(&context, Some(&finalization_permit), &[prepared], 0).unwrap();
+        finalize_committed_batch(&context, Some(&finalization_permit), &[prepared], 0, false)
+            .unwrap();
         finalization_permit.mark_safe();
 
         let version_store = crate::index::version_store::VersionStore::open(&tenant_path).unwrap();

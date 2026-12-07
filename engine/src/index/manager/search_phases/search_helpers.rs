@@ -251,7 +251,8 @@ pub(super) fn execute_ranked_search(
                 context.opts,
             ))
             .with_geo(context.geo.cloned())
-            .with_column_cache(Arc::clone(&resolved.index.ranking_columns)),
+            .with_column_cache(Arc::clone(&resolved.index.ranking_columns))
+            .rank_wait_from(context.opts.arrived),
         ))
     } else {
         None

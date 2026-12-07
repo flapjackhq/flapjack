@@ -605,7 +605,11 @@ async fn alternating_static_formulas_reuse_bounded_complete_orders() {
     index.build_static_ranks_for_test(&["price", "tie"]);
     let columns = index
         .ranking_columns
-        .lookup(&["price".into(), "tie".into()], readers.segment_readers())
+        .lookup(
+            &["price".into(), "tie".into()],
+            readers.segment_readers(),
+            None,
+        )
         .unwrap()
         .ok()
         .unwrap();

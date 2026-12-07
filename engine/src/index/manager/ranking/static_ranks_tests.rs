@@ -699,7 +699,7 @@ async fn budget_refusal_leaves_the_segment_on_the_exact_ranker() {
     cache.build_unseen(index.reader(), &fields, "tight", &refusing, None);
     assert_eq!(
         cache
-            .lookup(&fields, searcher.segment_readers())
+            .lookup(&fields, searcher.segment_readers(), None)
             .unwrap()
             .err(),
         Some(CollectorReason::RanksRefused)
@@ -711,7 +711,7 @@ async fn budget_refusal_leaves_the_segment_on_the_exact_ranker() {
     assert_eq!(super::prepared::refusal_logs_for_test("tight"), 1);
     assert_eq!(
         cache
-            .lookup(&fields, searcher.segment_readers())
+            .lookup(&fields, searcher.segment_readers(), None)
             .unwrap()
             .err(),
         Some(CollectorReason::RanksRefused)
@@ -719,13 +719,13 @@ async fn budget_refusal_leaves_the_segment_on_the_exact_ranker() {
     let admitting = MemoryObserver::new_with_config(80, 90, 1 << 50);
     cache.build_unseen(index.reader(), &fields, "tight", &admitting, None);
     assert!(cache
-        .lookup(&fields, searcher.segment_readers())
+        .lookup(&fields, searcher.segment_readers(), None)
         .unwrap()
         .is_ok());
     // The index's own cache, built under the real budget, ranks on the key.
     assert!(index
         .ranking_columns
-        .lookup(&fields, searcher.segment_readers())
+        .lookup(&fields, searcher.segment_readers(), None)
         .unwrap()
         .is_ok());
 }
@@ -935,7 +935,7 @@ fn report_build_cost(index: &crate::index::Index, when: &str) {
             )
         });
         assert!(cache
-            .lookup(&fields, searcher.segment_readers())
+            .lookup(&fields, searcher.segment_readers(), None)
             .unwrap()
             .is_ok());
         eprintln!(

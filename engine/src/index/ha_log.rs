@@ -153,9 +153,9 @@ impl HaLogConfig {
         let delete_by_query_max_matches = std::env::var("FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES")
             .map_or(Ok(100_000), |value| value.parse::<usize>())
             .map_err(|_| invalid("FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES must be positive"))?;
-        if delete_by_query_max_matches == 0 {
+        if delete_by_query_max_matches == 0 || delete_by_query_max_matches > 100_000 {
             return Err(invalid(
-                "FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES must be positive",
+                "FLAPJACK_HA_DELETE_BY_QUERY_MAX_MATCHES must be positive and at most 100000",
             ));
         }
         Ok(Some(Self {
@@ -828,6 +828,7 @@ struct IndexUpload {
     verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
     snapshot_archive_size: std::sync::Mutex<Option<(String, u64)>>,
     task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
+    admission_waiters: tokio::sync::Semaphore,
     retired: std::sync::atomic::AtomicBool,
     snapshot_lifetime: Arc<tokio::sync::RwLock<()>>,
     snapshot_capture: Arc<Mutex<()>>,
@@ -1574,6 +1575,10 @@ fn upload_chunks(bytes: Vec<u8>) -> impl futures::Stream<Item = std::io::Result<
         }
     })
 }
+
+#[cfg(test)]
+#[path = "ha_log/restart_frame_tests.rs"]
+mod restart_frame_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2802,6 +2807,7 @@ pub(crate) mod tests {
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
+            admission_waiters: tokio::sync::Semaphore::new(pipeline::MAX_ADMISSION_WAITERS),
             retired: std::sync::atomic::AtomicBool::new(false),
             snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
             snapshot_capture: Arc::new(Mutex::new(())),
@@ -4138,7 +4144,9 @@ pub(crate) mod tests {
                 "docs",
                 "clear_index",
                 serde_json::json!({"index_name":"docs"}),
+                None,
             )
+            .await
             .unwrap();
         manager.wait_for_write_durable(&clear.id).await.unwrap();
         assert!(manager.get_document("docs", "old").unwrap().is_none());

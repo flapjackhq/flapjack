@@ -8,9 +8,29 @@ and this project follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 
+## [1.0.33] - 2026-12-06
+
+### Fixed
+- Use `objectID` as the record identity; retain body `id` and `_id` fields as ordinary attributes, and stringify integer objectIDs consistently across write paths.
+- Recover HA log rows in source order and retain bounded client task history while applying them; follower task reads wait until both application and confirmation cover the task.
+
+### Changed
+- Rank eligible searches of two to 32 words from posting-list tags, with proximity from term positions.
+- Wait up to 1.5 seconds for an active rank build before choosing the search ranker; if it is still building, retain the existing exact-ranker fallback.
+- Add an operator-only HA settle barrier that joins accepted work in the current index registration before its channel barrier.
+- HA logging and the optional pipeline remain off by default. This release preparation activates neither.
+
+### Compatibility
+- Log rows written by this build are not readable by an older engine: a row for a record with its own `_id` names the record by `objectID`, which an older engine ignores in favour of `_id`. No rolling mix of old and new engines on one index, and no rollback past this release once records with `_id` have been written.
+- Replaying an older partial-update or save row that contains equal internal `_id` and `objectID` fields adds `_id` as a record attribute. Records previously stored under a body `_id` keep their stored identity.
+
+
 ## [1.0.32] - 2026-12-06
 
 ### Fixed
+- Browse matching records in objectID order with cursors that remain valid across commits and merges.
+- Omit the cursor from the last browse page so the stock client’s `browseObjects` helper stops.
+- Keep browse queries exact instead of widening matches through `removeWordsIfNoResults`.
 - Keep completed task reads published after a restart or after their in-memory entries are trimmed.
 - Keep an ordinary write worker running after a writer-slot timeout or unreadable settings; a refused, unapplied batch is removed before later writes proceed.
 - Apply request and secured-key filters to hybrid vector hits, and separate cached query vectors by embedder configuration.

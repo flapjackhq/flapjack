@@ -261,6 +261,15 @@ async fn publication_failure_keeps_elapsed_phase() {
             "terminal aliases must release timing"
         );
     }
+    // The slow line is emitted after the failed status is visible, as on the
+    // success path (`completion_visible`), so a waiter can wake before it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while capture.events().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed task must emit its slow-write line");
     let events = capture.events();
     assert_eq!(events.len(), 1);
     assert!(events[0]["publication_ms"].parse::<f64>().unwrap() > 0.0);

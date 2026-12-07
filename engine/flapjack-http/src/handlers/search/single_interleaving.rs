@@ -96,6 +96,7 @@ impl SearchInvocation<'_> {
                     ranking_plural_map: None,
                     requires_todays_ranking: self.params.requires_todays_ranking,
                     tag_fan_out: self.req.tag_fan_out.as_ref(),
+                    arrived: self.req.arrived,
                 },
             )
     }

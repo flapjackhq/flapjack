@@ -338,10 +338,10 @@ impl Plan {
         let mut body = value.as_object()?.clone();
         let id = match kind {
             Kind::Auto => {
-                let explicit = body
-                    .remove("objectID")
-                    .and_then(|v| v.as_str().map(str::to_owned));
-                body.remove("id");
+                let explicit = flapjack::types::Document::object_id_value(body.get("objectID"))
+                    .ok()?
+                    .map(std::borrow::Cow::into_owned);
+                body.remove("objectID");
                 explicit.unwrap_or_else(|| objects::auto_id_from_body(body.iter()))
             }
             Kind::Put | Kind::Partial => object?,
@@ -625,6 +625,50 @@ mod tests {
             ]});
             let plan = Plan::new(Kind::Batch, None, &serde_json::to_vec(&body).unwrap()).unwrap();
             assert_eq!(plan.task_aware, task_aware, "{action}/{create}");
+        }
+    }
+    /// A replayed generated-id save names the record the server stored: the
+    /// plan is checked against the objectID the save handler wrote.
+    #[tokio::test]
+    async fn retry_of_generated_id_save_names_the_stored_record() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_helpers::TestStateBuilder::new(&tmp).build();
+        state.metrics_state = None;
+        let state = Arc::new(state);
+        let app = crate::router::app_id_layer(
+            axum::Router::new()
+                .route(
+                    "/1/indexes/:indexName",
+                    axum::routing::post(objects::add_record_auto_id),
+                )
+                .with_state(Arc::clone(&state)),
+        );
+        for body in [
+            serde_json::json!({"id":"k","t":1}),
+            serde_json::json!({"objectID":12,"t":1}),
+        ] {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/1/indexes/docs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(bytes.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{body}");
+            let saved = crate::test_helpers::body_json(response).await;
+            let stored = saved["objectID"].as_str().unwrap().to_owned();
+            assert!(
+                state
+                    .manager
+                    .get_document("docs", &stored)
+                    .unwrap()
+                    .is_some(),
+                "{body}: `{stored}` must be stored"
+            );
+            let plan = Plan::new(Kind::Auto, None, &bytes).unwrap();
+            assert_eq!(plan.ids, vec![stored], "{body}");
         }
     }
     #[test]

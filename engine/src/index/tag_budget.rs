@@ -1,9 +1,11 @@
-//! Memory budget for one-word tag searches, held by the `IndexManager`.
+//! Memory budget for tag searches, held by the `IndexManager`.
 //!
-//! A routed search charges an upper bound before it reads the word's lists
-//! (4 bytes per record plus a fixed list-map allowance), shrinks the charge to
-//! the planned size, and grows it only with a try that does not wait. Only
-//! the initial charge waits, and nothing is held while it waits.
+//! A routed search charges each word's fixed list-map allowance while its
+//! words plan, then the planned tags: grown at once if there is room, else
+//! released and waited for once more. Each wait is bounded and holds no
+//! budget; a search the plan sends to today's path never waits for tags.
+//! Several words go to today's path when their upper bound (4 bytes per
+//! record plus the allowance, per word) exceeds a quarter of the budget.
 use crate::index::manager::tagged_route::TodaysPath;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,6 +24,10 @@ pub struct TagBudget {
     freed: Condvar,
     /// Executions ranked from tags since start, for `/metrics`.
     routed: AtomicU64,
+    /// Of those, executions of several words, and the record positions they
+    /// read for proximity.
+    routed_several: AtomicU64,
+    position_reads: AtomicU64,
     /// Executions kept on today's path since start, by reason, in
     /// `TodaysPath::ALL` order, for `/metrics`.
     todays_path: [AtomicU64; TodaysPath::ALL.len()],
@@ -56,6 +62,8 @@ impl TagBudget {
             used: Mutex::new(0),
             freed: Condvar::new(),
             routed: AtomicU64::new(0),
+            routed_several: AtomicU64::new(0),
+            position_reads: AtomicU64::new(0),
             todays_path: Default::default(),
             exhausted: AtomicU64::new(0),
             waiting: AtomicU64::new(0),
@@ -80,6 +88,25 @@ impl TagBudget {
 
     pub(crate) fn note_routed(&self) {
         self.routed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Routed executions of several words since start.
+    pub fn routed_several_word_searches(&self) -> u64 {
+        self.routed_several.load(Ordering::Relaxed)
+    }
+
+    /// Record positions read for proximity since start.
+    pub fn position_reads(&self) -> u64 {
+        self.position_reads.load(Ordering::Relaxed)
+    }
+
+    /// A routed execution's report, once it has collected.
+    pub(crate) fn note_execution(&self, execution: &crate::types::TagExecution) {
+        if execution.words > 1 {
+            self.routed_several.fetch_add(1, Ordering::Relaxed);
+        }
+        self.position_reads
+            .fetch_add(execution.position_reads, Ordering::Relaxed);
     }
 
     pub(crate) fn note_todays_path(&self, reason: TodaysPath) {

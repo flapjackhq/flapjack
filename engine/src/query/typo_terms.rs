@@ -8,7 +8,7 @@
 //! every pass of one query (the counted search, the BM25 window score and the
 //! split-word re-run). Matching and scoring are exactly those of
 //! `tantivy::query::FuzzyTermQuery`: the union of the matched terms' postings
-//! with a constant score. The one-word tag planner reads the same cached walk
+//! with a constant score. The tag planner reads the same cached walk
 //! (`TypoWalk`), with each matched term's key, to label every term.
 use levenshtein_automata::{Distance, LevenshteinAutomatonBuilder, DFA};
 use std::collections::{HashMap, VecDeque};

@@ -61,6 +61,9 @@ pub enum FlapjackError {
     #[error("ObjectID does not exist")]
     ObjectNotFound,
 
+    #[error("This operation is not available on a high-availability index")]
+    HaOperationRefused,
+
     #[error("Write queue full")]
     QueueFull,
 
@@ -210,7 +213,9 @@ impl FlapjackError {
         match self {
             FlapjackError::WriteNotAdmitted(error) => error.status_code(),
             FlapjackError::TenantNotFound(_) => StatusCode::NOT_FOUND,
-            FlapjackError::IndexAlreadyExists(_) => StatusCode::CONFLICT,
+            FlapjackError::IndexAlreadyExists(_) | FlapjackError::HaOperationRefused => {
+                StatusCode::CONFLICT
+            }
             FlapjackError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
             FlapjackError::QueryTooComplex(_) => StatusCode::BAD_REQUEST,
             FlapjackError::InvalidSchema(_) => StatusCode::BAD_REQUEST,
@@ -878,6 +883,7 @@ impl FlapjackError {
                 format!("Batch size {} exceeds max {} documents", size, max)
             }
             FlapjackError::TaskNotFound(id) => format!("Task '{}' not found", id),
+            FlapjackError::HaOperationRefused => self.to_string(),
             FlapjackError::ObjectNotFound => "ObjectID does not exist".to_string(),
             FlapjackError::QueueFull => "Write queue full".to_string(),
             FlapjackError::WriteAckTimeout => {

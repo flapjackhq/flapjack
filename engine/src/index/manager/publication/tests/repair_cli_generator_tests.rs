@@ -325,7 +325,6 @@ async fn generator_activation_fixture_reopens_old_new_and_control_indexes() {
         "old-widget",
         serde_json::json!({
             "_id": "old-widget",
-            "objectID": "old-widget",
             "title": "legacy waffle iron",
             "body": "old repair guide",
             "generation": "old"
@@ -339,7 +338,6 @@ async fn generator_activation_fixture_reopens_old_new_and_control_indexes() {
         "new-widget",
         serde_json::json!({
             "_id": "new-widget",
-            "objectID": "new-widget",
             "title": "modern waffle iron",
             "body": "new repair guide",
             "generation": "new"
@@ -353,7 +351,6 @@ async fn generator_activation_fixture_reopens_old_new_and_control_indexes() {
         "control-widget",
         serde_json::json!({
             "_id": "control-widget",
-            "objectID": "control-widget",
             "title": "control waffle iron",
             "body": "unchanged control guide",
             "generation": "control"

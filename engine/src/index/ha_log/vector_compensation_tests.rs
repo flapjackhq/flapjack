@@ -101,7 +101,7 @@ async fn failed_batch_then_good_write(
     if config.is_some() {
         let index = manager.get_or_load("docs").unwrap();
         let task = manager
-            .admit_ha_metadata_action(
+            .admit_ha_metadata_action_wait(
                 "docs",
                 &index,
                 metadata::MetadataAction {
@@ -110,7 +110,9 @@ async fn failed_batch_then_good_write(
                     replay: None,
                     client: None,
                 },
+                None,
             )
+            .await
             .unwrap();
         manager.wait_for_write_durable(&task.id).await.unwrap();
     } else {
@@ -387,7 +389,7 @@ async fn compensation_ha_deferred_add_failure_retracts_both_clients() {
         ..Default::default()
     };
     let task = manager
-        .admit_ha_metadata_action(
+        .admit_ha_metadata_action_wait(
             "docs",
             &index,
             metadata::MetadataAction {
@@ -396,7 +398,9 @@ async fn compensation_ha_deferred_add_failure_retracts_both_clients() {
                 replay: None,
                 client: None,
             },
+            None,
         )
+        .await
         .unwrap();
     manager.wait_for_write_durable(&task.id).await.unwrap();
     manager

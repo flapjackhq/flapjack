@@ -1,17 +1,20 @@
 //! Background rank builds: one at a time per index, and at most
 //! `build_slots()` at once across the process.
 //!
-//! Searches never wait for a build: a segment without arrays sends the
-//! request to the exact ranker, and the reason names whether a build is
-//! running for it or none will make it.
+//! A customer search that meets a segment whose arrays a running build will
+//! make waits for it, up to its request's bound (`lookup`), then takes the
+//! exact ranker; the reason names whether a build was running or none will
+//! come.
 use super::{
     configured_static_fields, poisoned, CacheState, RankingColumns, RankingColumnsCache,
     UnbuiltRanks,
 };
 use crate::index::manager::ranking::route::CollectorReason;
+use crate::query::executor::observe_rank_wait;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tantivy::{IndexReader, SegmentReader};
 
 pub(super) struct Background {
@@ -118,17 +121,51 @@ impl BuildPool {
 
 impl RankingColumnsCache {
     /// The arrays `fields` need on every segment, or why a segment lacks one.
-    /// Never builds and never waits for a build.
+    /// Never builds. Until `until`, waits for a build that will make a
+    /// missing array and is running or about to take a slot; never for a job
+    /// queued behind other indexes' builds. Holds no lock while asleep.
     pub(in crate::index::manager::ranking) fn lookup(
         &self,
         fields: &[String],
         readers: &[SegmentReader],
+        until: Option<Instant>,
     ) -> tantivy::Result<Result<Vec<Arc<RankingColumns>>, CollectorReason>> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| poisoned())?
-            .find(fields, readers))
+        let (started, mut waited) = (Instant::now(), false);
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        loop {
+            let found = state.find(fields, readers);
+            let left = until.map_or(Duration::ZERO, |until| {
+                until.saturating_duration_since(Instant::now())
+            });
+            if !matches!(found, Err(CollectorReason::RanksBuilding))
+                || left.is_zero()
+                || self.queued_for_a_slot()
+            {
+                if waited {
+                    observe_rank_wait(started.elapsed(), found.is_ok());
+                }
+                return Ok(found);
+            }
+            #[cfg(test)]
+            if !waited {
+                self.lookups_slept
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            waited = true;
+            // Releases the lock while asleep; woken by every claim release
+            // and every end of a background build.
+            state = self
+                .released
+                .wait_timeout(state, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
+    }
+
+    /// Lookups that went to sleep waiting for a build on this index.
+    #[cfg(test)]
+    pub(crate) fn lookups_slept(&self) -> usize {
+        self.lookups_slept.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Background builds started for this index.
@@ -159,10 +196,32 @@ impl RankingColumnsCache {
         self.pool.get()
     }
 
+    /// Whether this index's job waits in its pool's queue behind other
+    /// indexes' builds, which can take seconds to reach it.
+    fn queued_for_a_slot(&self) -> bool {
+        let pool = self.pool.get();
+        let queued = pool.state.lock().is_ok_and(|slots| {
+            slots
+                .waiting
+                .iter()
+                .any(|job| std::ptr::eq(&*job.cache, self))
+        });
+        queued
+    }
+
+    /// Wakes searches waiting in `lookup`. Taking the lock first means a
+    /// search between its check and its sleep cannot miss the wake.
+    fn wake_waiters(&self) {
+        drop(self.state.lock());
+        self.released.notify_all();
+    }
+
     fn end_background(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.background = None;
         }
+        // A pass that panicked stored nothing: its waiting searches stop now.
+        self.released.notify_all();
     }
 }
 
@@ -260,7 +319,11 @@ impl UnbuiltRanks {
             return;
         };
         if slots.running >= pool.slots {
+            let cache = Arc::clone(&self.cache);
             slots.waiting.push_back(self);
+            drop(slots);
+            // Queued behind other builds: searches waiting for it stop now.
+            cache.wake_waiters();
             return;
         }
         slots.running += 1;
@@ -308,6 +371,7 @@ impl UnbuiltRanks {
                 // Cleared under the same lock that queues, so no request is
                 // lost.
                 state.background = None;
+                self.cache.released.notify_all();
                 guard.0 = None;
                 #[cfg(test)]
                 if closed {
@@ -336,22 +400,31 @@ impl UnbuiltRanks {
     }
 }
 
+#[cfg(test)]
+#[path = "background_wake_tests.rs"]
+mod wake_tests;
+
 /// A build slot's thread: runs jobs until none wait. A job that panics ends
 /// only its own index's build (its `Running` guard), never the slot.
 fn work(pool: &BuildPool, mut job: UnbuiltRanks) {
     loop {
         let unwound = std::panic::AssertUnwindSafe(|| job.run_background(pool));
         let requeued = std::panic::catch_unwind(unwound).ok().flatten();
+        let woken = requeued.as_ref().map(|job| Arc::clone(&job.cache));
         let Ok(mut slots) = pool.state.lock() else {
             return;
         };
         slots.waiting.extend(requeued);
-        match slots.waiting.pop_front() {
+        let next = slots.waiting.pop_front();
+        slots.running -= usize::from(next.is_none());
+        drop(slots);
+        // A rerun sent to the back of the queue: its waiting searches stop.
+        if let Some(cache) = woken {
+            cache.wake_waiters();
+        }
+        match next {
             Some(next) => job = next,
-            None => {
-                slots.running -= 1;
-                return;
-            }
+            None => return,
         }
     }
 }

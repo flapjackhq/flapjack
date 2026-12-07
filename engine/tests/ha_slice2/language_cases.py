@@ -174,7 +174,12 @@ class LanguageCases:
                 if status==200:allocated.append(candidate)
             self.assertEqual(len(allocated),1,f'restart {restart} did not allocate exactly one fresh no-row task above the recovered floor')
             self.assertGreater(allocated[0],future,f'restart {restart} reused a recovered client task number')
-            self.assertEqual(request(engine.base+f'/1/indexes/docs/task/{future}')[0],404,'restart retains the documented task-map limit')
+            code, raw, _ = request(engine.base+f'/1/indexes/docs/task/{future}')
+            self.assertEqual(code, 200, raw)
+            recovered = json.loads(raw)
+            self.assertEqual(recovered['status'], 'notPublished')
+            self.assertTrue(recovered['pendingTask'])
+            self.assertEqual(recovered['sourceSeq'], seq, 'recovered frame lost its source position')
             engine.process.kill();engine.process.wait()
         self.assertFalse(any(row['payload'].get('_flapjack_ha_task',{}).get('number')==future for obj in self.logs() for row in obj['entries']))
         self.measurements['local_task_floor']={'restarts_before_upload':2,'future_frame':future,'reused_numbers':0}

@@ -402,7 +402,7 @@ See [LIB.md](engine/LIB.md) for the embedding guide.
 
 ## Architecture
 
-Built on [Tantivy](https://github.com/quickwit-oss/tantivy) with a pinned fork for edge-ngram prefix search. The Rust workspace lives under `engine/`.
+Built on [Tantivy](https://github.com/quickwit-oss/tantivy) with a reviewed vendored copy for edge-ngram prefix search. The Rust workspace lives under `engine/`.
 
 ```
 engine/src/                   # Core library (search, indexing, query execution)

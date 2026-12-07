@@ -151,3 +151,68 @@ async fn measure_task_id_floor_check() {
     );
     manager.graceful_shutdown().await;
 }
+
+/// The actual PIPE1 per-group API, including connection/schema/commit, and its
+/// due trim at the retained bound. Laptop-local storage, never an EBS estimate.
+#[cfg(feature = "s3-snapshots")]
+#[test]
+#[ignore]
+fn measure_ha_apply_group_task_store_sync() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("measured-ha");
+    std::fs::create_dir_all(&path).unwrap();
+    let mut times = Vec::new();
+    for number in 1..=100 {
+        let start = Instant::now();
+        VersionStore::record_client_tasks(
+            &path,
+            &[ClientTaskRow {
+                number,
+                last_seq: number as u64,
+            }],
+        )
+        .unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    let store = VersionStore::open(&path).unwrap();
+    let rows: Vec<_> = (1_000_000..1_220_000)
+        .map(|number| ClientTaskRow {
+            number,
+            last_seq: number as u64,
+        })
+        .collect();
+    for rows in rows.chunks(10_000) {
+        store
+            .apply_receipts_and_tasks_with_hook(&[], &[], rows, None, |_| Ok(()))
+            .unwrap();
+    }
+    let connection = rusqlite::Connection::open(VersionStore::database_path(&path)).unwrap();
+    connection
+        .execute(
+            "UPDATE client_task_trim SET since_trim=19999 WHERE id=0",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    drop(store);
+    let start = Instant::now();
+    VersionStore::record_client_tasks(
+        &path,
+        &[ClientTaskRow {
+            number: 2_000_000,
+            last_seq: 2_000_000,
+        }],
+    )
+    .unwrap();
+    let trim_ms = start.elapsed().as_secs_f64() * 1000.;
+    let connection = rusqlite::Connection::open(VersionStore::database_path(&path)).unwrap();
+    let kept: i64 = connection
+        .query_row("SELECT COUNT(*) FROM client_tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, CLIENT_TASK_KEEP as i64);
+    times.sort_by(f64::total_cmp);
+    println!(
+        "HA_APPLY_GROUP_TASK_STORE {}",
+        serde_json::json!({"store":"laptop-local", "groups":times.len(),"tasks_per_group":1,"mean_ms":times.iter().sum::<f64>()/times.len() as f64,"p50_ms":times[49],"p95_ms":times[94],"p99_ms":times[98],"max_ms":times[99],"due_trim_ms":trim_ms,"rows_after_trim":kept})
+    );
+}

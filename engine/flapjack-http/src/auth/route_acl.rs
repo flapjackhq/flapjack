@@ -95,6 +95,9 @@ fn ha_control_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
         return Some(required("admin", RouteEffect::Read));
     }
     // Engine-owned replacement job: start on the destination writer, read its state.
+    if *method == Method::POST && path.starts_with("/internal/ha/settle/") {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
     if *method == Method::POST && path == "/internal/ha/replace/start" {
         return Some(required("admin", RouteEffect::Mutation));
     }

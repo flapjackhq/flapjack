@@ -84,7 +84,7 @@ impl BatchExecutionState {
         action: &str,
         body: HashMap<String, serde_json::Value>,
     ) -> Result<(), FlapjackError> {
-        let object_id = required_object_id(&body, action)?.to_string();
+        let object_id = required_object_id(&body, action)?;
         self.push_object_id(object_id.clone());
         self.pending.push_explicit_delete(object_id);
         self.pending.record_operation();
@@ -100,7 +100,7 @@ impl BatchExecutionState {
         create_if_not_exists: bool,
         position: usize,
     ) -> Result<(), FlapjackError> {
-        let object_id = required_object_id(&body, "partialUpdateObject")?.to_string();
+        let object_id = required_object_id(&body, "partialUpdateObject")?;
         self.push_object_id(object_id.clone());
         self.pending.record_operation();
 
@@ -124,36 +124,18 @@ impl BatchExecutionState {
         Ok(())
     }
 
-    fn queue_update(
+    /// Queues an `addObject` or `updateObject` record.
+    fn queue_upsert(
         &mut self,
         state: &Arc<AppState>,
         index_name: &str,
-        mut body: HashMap<String, serde_json::Value>,
+        action: &str,
+        body: HashMap<String, serde_json::Value>,
         position: usize,
     ) -> Result<(), FlapjackError> {
-        let object_id = required_object_id(&body, "updateObject")?.to_string();
-        self.push_object_id(object_id.clone());
+        let document = upsert_document(action, body, &mut self.anonymous_occurrences)?;
+        self.push_object_id(document.id.clone());
         self.pending.record_operation();
-        body.remove("objectID");
-        body.remove("id");
-        let document = document_from_body(body, object_id)?;
-        validate_prepared_document(state, index_name, &document, Some(position))?;
-        self.pending.push_document(document);
-        Ok(())
-    }
-
-    /// TODO: Document BatchExecutionState.queue_add.
-    fn queue_add(
-        &mut self,
-        state: &Arc<AppState>,
-        index_name: &str,
-        mut body: HashMap<String, serde_json::Value>,
-        position: usize,
-    ) -> Result<(), FlapjackError> {
-        let object_id = added_object_id(&mut body, &mut self.anonymous_occurrences);
-        self.push_object_id(object_id.clone());
-        self.pending.record_operation();
-        let document = document_from_body(body, object_id)?;
         validate_prepared_document(state, index_name, &document, Some(position))?;
         self.pending.push_document(document);
         Ok(())
@@ -200,11 +182,8 @@ impl BatchExecutionState {
             "partialUpdateObjectNoCreate" => self
                 .queue_partial_update(state, index_name, body, false, position)
                 .map_err(Into::into),
-            "updateObject" => self
-                .queue_update(state, index_name, body, position)
-                .map_err(Into::into),
-            "addObject" => self
-                .queue_add(state, index_name, body, position)
+            "updateObject" | "addObject" => self
+                .queue_upsert(state, index_name, &action, body, position)
                 .map_err(Into::into),
             "clear" => self.clear(state, index_name).await,
             _ => Err(Into::into(FlapjackError::InvalidQuery(format!(
@@ -279,7 +258,7 @@ fn validate_batch_size(operation_count: usize) -> Result<(), FlapjackError> {
     Ok(())
 }
 
-fn operation_body(
+pub(super) fn operation_body(
     action: &str,
     body: Option<HashMap<String, serde_json::Value>>,
 ) -> Result<HashMap<String, serde_json::Value>, FlapjackError> {
@@ -293,47 +272,48 @@ fn operation_body(
     }
 }
 
-fn validate_operation_body_sizes(
-    operations: &[(usize, BatchOperation)],
-) -> Result<(), FlapjackError> {
+/// Refuse a bad record before anything is written: a multi-index batch then
+/// commits index by index, so a refusal found later would leave earlier
+/// indexes written. Checks each record action's body, objectID and size.
+fn validate_operations(operations: &[(usize, BatchOperation)]) -> Result<(), FlapjackError> {
     for (position, operation) in operations {
-        if matches!(
-            operation.action.as_str(),
-            "deleteObject" | "delete" | "clear"
-        ) {
-            continue;
-        }
-        if let Some(body) = &operation.body {
-            let object_id = body
-                .get("objectID")
-                .or_else(|| body.get("id"))
-                .and_then(|value| value.as_str());
-            check_record_size_at(body, Some(*position), object_id)?;
+        let action = operation.action.as_str();
+        let names_record = matches!(
+            action,
+            "updateObject"
+                | "partialUpdateObject"
+                | "partialUpdateObjectNoCreate"
+                | "deleteObject"
+                | "delete"
+        );
+        let body = match &operation.body {
+            Some(body) if action != "clear" => body,
+            None if names_record || action == "addObject" => {
+                return Err(FlapjackError::InvalidQuery(format!(
+                    "Missing body in {action}"
+                )))
+            }
+            _ => continue,
+        };
+        let object_id = if names_record {
+            Some(required_object_id(body, action)?)
+        } else {
+            Document::object_id_value(body.get("objectID"))?.map(std::borrow::Cow::into_owned)
+        };
+        if !matches!(action, "deleteObject" | "delete") {
+            check_record_size_at(body, Some(*position), object_id.as_deref())?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn required_object_id<'a>(
-    body: &'a HashMap<String, serde_json::Value>,
+pub(crate) fn required_object_id(
+    body: &HashMap<String, serde_json::Value>,
     action: &str,
-) -> Result<&'a str, FlapjackError> {
-    body.get("objectID")
-        .or_else(|| body.get("id"))
-        .and_then(|value| value.as_str())
+) -> Result<String, FlapjackError> {
+    Document::object_id_value(body.get("objectID"))?
+        .map(std::borrow::Cow::into_owned)
         .ok_or_else(|| FlapjackError::InvalidQuery(format!("Missing objectID in {}", action)))
-}
-
-pub(crate) fn document_from_body(
-    body: HashMap<String, serde_json::Value>,
-    object_id: String,
-) -> Result<Document, FlapjackError> {
-    let mut json_obj = serde_json::Map::new();
-    json_obj.insert("_id".to_string(), serde_json::Value::String(object_id));
-    for (key, value) in body {
-        json_obj.insert(key, value);
-    }
-    Document::from_json(&serde_json::Value::Object(json_obj))
 }
 
 /// Commit accumulated document adds and deletes for a single index, replicate the resulting oplog entries, update usage counters, and reset the pending buffers.
@@ -375,10 +355,23 @@ async fn flush_pending_batch_operations(
     } else if state.manager.ha_log().is_some() && !documents.is_empty() && !deletes.is_empty() {
         // One admission owns all final document changes. Confirmation can time
         // out, but cannot prevent the remainder from reaching the queue.
-        let task =
-            state
-                .manager
-                .apply_document_changes(index_name, deletes.clone(), documents.clone())?;
+        let task = state
+            .manager
+            .admit_ha_document_actions(
+                index_name,
+                deletes
+                    .iter()
+                    .cloned()
+                    .map(flapjack::index::write_queue::WriteAction::Delete)
+                    .chain(
+                        documents
+                            .iter()
+                            .cloned()
+                            .map(flapjack::index::write_queue::WriteAction::Upsert),
+                    )
+                    .collect(),
+            )
+            .await?;
         crate::retry_adoption::track(&task);
         state
             .manager
@@ -480,7 +473,7 @@ async fn execute_batch_operations(
     reject_writes_to_virtual_replica(&state, &index_name)?;
 
     validate_batch_size(operations.len())?;
-    validate_operation_body_sizes(&operations)?;
+    validate_operations(&operations)?;
     if state.manager.ha_log().is_some()
         && operations.iter().any(|(_, op)| {
             !matches!(
@@ -510,6 +503,16 @@ async fn execute_batch_operations(
         "Batch request"
     );
 
+    if state
+        .manager
+        .ha_log()
+        .is_some_and(|log| log.config.pipeline_enabled())
+        && operations
+            .iter()
+            .all(|(_, operation)| !operation.action.starts_with("partialUpdate"))
+    {
+        return super::ha_actions::batch(&state, &index_name, operations).await;
+    }
     let mut execution = BatchExecutionState::default();
     for (position, operation) in operations {
         execution
@@ -533,7 +536,7 @@ pub(super) async fn add_documents_multi_index_impl(
         .collect::<Vec<_>>();
     // Validate the original request before grouping can commit any prefix;
     // error positions refer to the caller's original operation order.
-    validate_operation_body_sizes(&operations)?;
+    validate_operations(&operations)?;
 
     let mut grouped_operations: HashMap<String, Vec<(usize, BatchOperation)>> = HashMap::new();
     let mut index_order: Vec<String> = Vec::new();
@@ -637,12 +640,8 @@ pub(super) fn trigger_replication(
 pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u64, u64, bool)> {
     let request = serde_json::from_value::<AddDocumentsRequest>(value.clone()).ok();
     let Some(request) = request else {
-        let id = value
-            .get("objectID")
-            .or_else(|| value.get("id"))?
-            .as_str()?
-            .to_owned();
-        return Some((vec![id], 0, 0, true));
+        let id = Document::object_id_value(value.get("objectID")).ok()??;
+        return Some((vec![id.into_owned()], 0, 0, true));
     };
     let mut ids = Vec::new();
     let mut indexed = 0;
@@ -657,15 +656,15 @@ pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u
         let id = match op.action.as_str() {
             "addObject" => {
                 indexed += 1;
-                added_object_id(&mut body, &mut anonymous)
+                added_object_id(&mut body, &mut anonymous).ok()?
             }
             "updateObject" | "partialUpdateObject" | "partialUpdateObjectNoCreate" => {
                 indexed += 1;
-                required_object_id(&body, &op.action).ok()?.to_owned()
+                required_object_id(&body, &op.action).ok()?
             }
             "deleteObject" | "delete" => {
                 deleted += 1;
-                required_object_id(&body, &op.action).ok()?.to_owned()
+                required_object_id(&body, &op.action).ok()?
             }
             _ => return None,
         };
@@ -685,24 +684,43 @@ pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u
 }
 
 // Shared with retry responses so anonymous IDs retain the original envelope order.
+/// The one place an `addObject` or `updateObject` body becomes its record,
+/// for the ordinary and the HA pipeline batch alike: `objectID` names it
+/// (generated for an add without one) and every other field, `id` and `_id`
+/// included, is kept as sent.
+pub(super) fn upsert_document(
+    action: &str,
+    mut body: HashMap<String, serde_json::Value>,
+    anonymous: &mut HashMap<String, usize>,
+) -> Result<Document, FlapjackError> {
+    let id = if action == "addObject" {
+        added_object_id(&mut body, anonymous)?
+    } else {
+        let id = required_object_id(&body, action)?;
+        body.remove("objectID");
+        id
+    };
+    Ok(Document::from_body(id, body))
+}
+
 fn added_object_id(
     body: &mut HashMap<String, serde_json::Value>,
     occurrences: &mut HashMap<String, usize>,
-) -> String {
-    body.remove("objectID")
-        .or_else(|| body.remove("id"))
-        .and_then(|value| value.as_str().map(String::from))
-        .unwrap_or_else(|| {
-            let base = super::auto_id_from_body(body.iter());
-            let occurrence = occurrences.entry(base.clone()).or_default();
-            let id = if *occurrence == 0 {
-                base
-            } else {
-                format!("{base}_{occurrence}")
-            };
-            *occurrence += 1;
-            id
-        })
+) -> Result<String, FlapjackError> {
+    let explicit =
+        Document::object_id_value(body.get("objectID"))?.map(std::borrow::Cow::into_owned);
+    body.remove("objectID");
+    Ok(explicit.unwrap_or_else(|| {
+        let base = super::auto_id_from_body(body.iter());
+        let occurrence = occurrences.entry(base.clone()).or_default();
+        let id = if *occurrence == 0 {
+            base
+        } else {
+            format!("{base}_{occurrence}")
+        };
+        *occurrence += 1;
+        id
+    }))
 }
 
 #[cfg(test)]

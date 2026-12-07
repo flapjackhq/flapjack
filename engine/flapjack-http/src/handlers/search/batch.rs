@@ -283,9 +283,11 @@ pub async fn batch_search(
     // One group per multi-query request: its tagged sub-searches queue behind
     // each other once their bounds reach half the tag budget.
     let tag_fan_out = std::sync::Arc::new(flapjack::index::tag_budget::TagFanOut::new());
+    let arrived = std::time::Instant::now();
     for (position, mut request) in batch.requests.into_iter().enumerate() {
         request.apply_params_string();
         request.tag_fan_out = Some(std::sync::Arc::clone(&tag_fan_out));
+        request.arrived = Some(arrived);
         request.forced_filter = restrictions.forced_filter.clone();
         request.hide_unretrievable = restrictions.hide;
         request.dictionary_snapshot = dictionary_snapshot.clone();

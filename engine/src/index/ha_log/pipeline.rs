@@ -1,6 +1,8 @@
 //! Immutable pipeline selection and generation-scoped worker failure state.
 use super::*;
 
+pub(super) const MAX_ADMISSION_WAITERS: usize = 4;
+
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct IdleStages {
@@ -124,6 +126,13 @@ impl IndexUpload {
 }
 
 impl HaIndexContext {
+    pub(crate) fn reserve_admission_waiter(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.upload
+            .admission_waiters
+            .try_acquire()
+            .map_err(|_| FlapjackError::QueueFull)
+    }
+
     /// The durable upload frontier, not an uncommitted append, wakes this
     /// captured registration. Notify keeps a permit across the idle transition.
     pub(crate) fn notify_committed(&self) {

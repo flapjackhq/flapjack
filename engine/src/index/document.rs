@@ -73,18 +73,13 @@ pub fn json_to_tantivy_doc(
         .as_object()
         .ok_or_else(|| FlapjackError::InvalidDocument("Expected JSON object".to_string()))?;
 
-    // Accept both "_id" (internal) and "objectID" (Algolia-compatible, user-facing)
-    let id = obj
-        .get("_id")
-        .or_else(|| obj.get("objectID"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| FlapjackError::MissingField("objectID".to_string()))?;
+    let (id, id_is_internal) = crate::types::Document::json_identity(obj)?;
 
-    tantivy_doc.add_text(id_field, id);
+    tantivy_doc.add_text(id_field, &id);
 
     let mut json_fields = Map::new();
     for (key, val) in obj {
-        if key == "_id" || key == "objectID" {
+        if key == "objectID" || (id_is_internal && key == "_id") {
             continue;
         }
         json_fields.insert(key.clone(), val.clone());
@@ -936,8 +931,11 @@ mod tests {
             value,
             "document payloads must preserve nulls"
         );
-        let (_, stored) = split_by_type(&value);
-        assert_eq!(stored, value, "stored filter JSON must preserve nulls");
+        // Storage keeps the identity in its own field, not in the record JSON.
+        let mut attributes = value.clone();
+        attributes.as_object_mut().unwrap().remove("_id");
+        let (_, stored) = split_by_type(&attributes);
+        assert_eq!(stored, attributes, "stored filter JSON must preserve nulls");
         let owned = json_value_to_owned(&stored).unwrap();
         let decoded = Document {
             id: "nulls".into(),

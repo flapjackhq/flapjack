@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(any(feature = "s3-snapshots", test))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -1517,7 +1519,7 @@ impl OpLog {
             if let (Some(_), Some(origin_seq)) = (effect_digest, origin_seq) {
                 insert_replication_origin_seq(&mut payload, origin_seq)?;
             }
-            let object_id = payload_object_id(&payload).map(str::to_string);
+            let object_id = payload_object_id(&payload).map(std::borrow::Cow::into_owned);
             let is_tombstone = op.op_type == "delete";
             let entry = OpLogEntry {
                 seq: last_seq,
@@ -1912,6 +1914,7 @@ impl OpLog {
 
     /// The single published bound for both uploader work detection and reads.
     /// The durable watermark may lead the in-memory publication briefly.
+    #[cfg(any(feature = "s3-snapshots", test))]
     pub(crate) fn committed_read_ceiling(&self) -> crate::error::Result<u64> {
         let committed = self.committed_seq()?.unwrap_or(0).min(self.current_seq());
         #[cfg(feature = "s3-snapshots")]
@@ -1938,6 +1941,7 @@ impl OpLog {
 
     /// Recovery holds the oplog recovery permit and reads only its uncommitted
     /// suffix, with the same size/segment bounds as the uploader.
+    #[cfg(any(feature = "s3-snapshots", test))]
     pub(crate) fn read_recovery_bounded(
         &self,
         since: u64,
@@ -1946,6 +1950,7 @@ impl OpLog {
         self.read_bounded(since, max_bytes, false)
     }
 
+    #[cfg(any(feature = "s3-snapshots", test))]
     fn read_bounded(
         &self,
         since: u64,
@@ -1976,6 +1981,7 @@ impl OpLog {
         result
     }
 
+    #[cfg(any(feature = "s3-snapshots", test))]
     fn read_bounded_locked(
         &self,
         segment: &mut ActiveSegment,
@@ -2282,15 +2288,16 @@ impl OpLog {
     }
 }
 
-pub(crate) fn payload_object_id(payload: &serde_json::Value) -> Option<&str> {
+pub(crate) fn payload_object_id(payload: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
     payload
         .get("objectID")
         .and_then(|value| value.as_str())
+        .map(Into::into)
         .or_else(|| {
-            payload
-                .get("body")
-                .and_then(|body| body.get("_id"))
-                .and_then(|value| value.as_str())
+            let body = payload.get("body")?.as_object()?;
+            crate::types::Document::json_identity(body)
+                .ok()
+                .map(|(id, _)| id)
         })
         .filter(|object_id| !object_id.is_empty())
 }

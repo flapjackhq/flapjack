@@ -59,6 +59,7 @@ impl IndexUpload {
             stop_wake: tokio::sync::Notify::new(),
             end_check: std::sync::Mutex::new(end_check::EndCheck::default()),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),
+            admission_waiters: tokio::sync::Semaphore::new(pipeline::MAX_ADMISSION_WAITERS),
             retired: std::sync::atomic::AtomicBool::new(false),
             snapshot_lifetime: Arc::new(tokio::sync::RwLock::new(())),
             snapshot_capture: Arc::new(Mutex::new(())),
@@ -199,6 +200,11 @@ impl HaLog {
             }
             return Ok(());
         }
+        // Capture before open_journal or startup catch-up can load and recover
+        // the native tree. Confirmed-but-unapplied tasks may precede the cursor.
+        let committed_at_open =
+            crate::index::oplog::read_checked_committed_seq(&manager.base_path.join(tenant))?
+                .unwrap_or(0);
         let path = manager.base_path.join(tenant).join(STATE_FILE);
         let (journal, legacy) = open_journal(
             manager,
@@ -208,6 +214,7 @@ impl HaLog {
             false,
         )
         .await?;
+        let recovered_after = journal.cursor.source_seq.min(committed_at_open);
         if manager.base_path.join(tenant).is_dir() {
             let oplog = manager.get_or_create_oplog_result(tenant)?;
             oplog.enable_ha_append_checks()?;
@@ -244,6 +251,10 @@ impl HaLog {
         if legacy {
             roles::reconcile_legacy(manager, &upload.config, tenant, upload, &path).await?;
         }
+        // Finish the opening local recovery first. The catch-up helper's load
+        // then hits this cached index; newly downloaded rows are never rescanned.
+        manager.get_or_load(tenant)?;
+        task_numbers::register_recovered(manager, tenant, upload, recovered_after)?;
         roles::catch_up_on_start(manager, &upload.config, tenant, upload).await?;
         let writer_ready = {
             let journal = upload.journal.lock().await;
@@ -253,6 +264,14 @@ impl HaLog {
             fencing::observe_writer(manager, &upload.config, tenant, upload, true).await?;
         }
         context.check_current(self)?;
+        context.pipeline_check()?;
+        let committed = manager
+            .get_existing_oplog(tenant)?
+            .map(|log| log.committed_seq())
+            .transpose()?
+            .flatten()
+            .unwrap_or(0);
+        context.publish_applied(committed);
         upload.ready.store(true, Ordering::Release);
         self.track_index_worker(
             context,

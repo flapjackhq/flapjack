@@ -721,9 +721,12 @@ impl ExpectedIndexProjection {
 
 fn index_manager_document_body(body: &serde_json::Value, object_id: &str) -> serde_json::Value {
     let mut body = body.clone();
-    body.as_object_mut()
-        .expect("live HTTP object body shape is validated before generation")
-        .insert("_id".to_string(), serde_json::Value::String(object_id.to_string()));
+    let fields = body
+        .as_object_mut()
+        .expect("live HTTP object body shape is validated before generation");
+    // `Document::to_json` names a stored record by `_id` alone.
+    fields.remove("objectID");
+    fields.insert("_id".to_string(), serde_json::Value::String(object_id.to_string()));
     body
 }
 

@@ -1,5 +1,6 @@
 //! Stub summary for engine/flapjack-http/src/handlers/objects/mod.rs.
 pub(crate) mod batch;
+mod ha_actions;
 
 use axum::{
     extract::{Path, Query, State},
@@ -138,7 +139,9 @@ fn check_merged_record_size(document: &Document) -> Result<(), FlapjackError> {
     let body = record.as_object_mut().expect("document JSON is an object");
     // The URL identifies a single partial-update record; count its content,
     // not the internal/filter copies of that identifier.
-    body.remove("_id");
+    if !document.fields.contains_key("_id") {
+        body.remove("_id");
+    }
     body.remove("objectID");
     check_record_size(body)
 }
@@ -149,10 +152,9 @@ fn check_merged_record_size(document: &Document) -> Result<(), FlapjackError> {
 /// so client retries of the same body must upsert (not duplicate). Hashing the
 /// canonical body keeps that property without persisting any per-request state.
 ///
-/// Callers must remove the client-supplied `objectID` / `id` fields before
-/// invoking this helper — both the single-record and batch auto-ID paths
-/// already do so, and including them would tie the hash to fields that this
-/// helper is explicitly replacing.
+/// Callers must remove the client-supplied `objectID` before invoking this
+/// helper — both the single-record and batch auto-ID paths already do so. Any
+/// other attribute, `id` included, is ordinary content and part of the hash.
 ///
 /// Canonical form: copy entries into a `BTreeMap` so iteration is sorted by
 /// key, serialize via `serde_json::to_vec`, then take the SHA-256 digest and
@@ -427,33 +429,21 @@ async fn run_add_documents(
         .map(|json| json.0);
     }
 
-    let mut doc_map = req
+    let doc_map = req
         .as_object()
         .ok_or_else(|| FlapjackError::InvalidQuery("Expected object".to_string()))?
         .clone();
 
     check_record_size(&doc_map)?;
 
-    let id = doc_map
-        .remove("objectID")
-        .or_else(|| doc_map.remove("id"))
-        .and_then(|v| v.as_str().map(String::from))
-        .ok_or_else(|| FlapjackError::InvalidQuery("Missing objectID or id field".to_string()))?;
+    let id = Document::object_id_value(doc_map.get("objectID"))?
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| FlapjackError::InvalidQuery("Missing objectID".to_string()))?;
 
     #[cfg(feature = "vector-search")]
     validate_document_vectors(state, index_name, &req)?;
 
-    let fields = doc_map
-        .into_iter()
-        .filter_map(|(key, value)| {
-            flapjack::types::json_value_to_field_value(&value).map(|v| (key, v))
-        })
-        .collect();
-
-    let document = Document {
-        id: id.clone(),
-        fields,
-    };
+    let document = Document::from_body(id.clone(), doc_map);
     crate::ha_log::admit_document_index(&state.manager, index_name)?;
     validate_prepared_document(state, index_name, &document, None)?;
     // Enqueue, then wait for the durable commit while still holding the task so a
@@ -461,7 +451,13 @@ async fn run_add_documents(
     // no task id, matching the pre-enqueue backpressure contract.
     let task = state
         .manager
-        .add_documents(index_name, vec![document.clone()])?;
+        .admit_ha_document_actions(
+            index_name,
+            vec![flapjack::index::write_queue::WriteAction::Upsert(
+                document.clone(),
+            )],
+        )
+        .await?;
     crate::retry_adoption::track(&task);
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
@@ -482,7 +478,10 @@ pub(super) async fn add_documents_tracked(
     index: &str,
     docs: Vec<Document>,
 ) -> Result<TaskInfo, FlapjackError> {
-    let task = state.manager.admit_documents_durable(index, docs)?;
+    let task = state
+        .manager
+        .admit_documents_durable_wait(index, docs)
+        .await?;
     crate::retry_adoption::track(&task);
     state.manager.wait_for_write_durable(&task.id).await?;
     Ok(task)
@@ -498,7 +497,16 @@ pub(super) async fn delete_documents_durable_task_aware(
     object_ids: Vec<String>,
 ) -> Result<TaskInfo, AddDocumentsError> {
     crate::ha_log::admit_document_index(&state.manager, index_name)?;
-    let task = state.manager.delete_documents(index_name, object_ids)?;
+    let task = state
+        .manager
+        .admit_ha_document_actions(
+            index_name,
+            object_ids
+                .into_iter()
+                .map(flapjack::index::write_queue::WriteAction::Delete)
+                .collect(),
+        )
+        .await?;
     crate::retry_adoption::track(&task);
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
@@ -599,6 +607,7 @@ pub async fn delete_object(
     Path((index_name, object_id)): Path<(String, String)>,
 ) -> Result<axum::response::Response, FlapjackError> {
     check_not_paused(&state.paused_indexes, &index_name)?;
+    check_path_object_id(&object_id)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     let delete_ids = vec![object_id];
     let pre_seq = state
@@ -665,6 +674,7 @@ pub async fn put_object(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<axum::response::Response, FlapjackError> {
     check_not_paused(&state.paused_indexes, &index_name)?;
+    check_path_object_id(&object_id)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant_with_cause(
@@ -674,18 +684,8 @@ pub async fn put_object(
     check_record_size(&body)?;
 
     body.remove("objectID");
-    body.remove("id");
 
-    let mut json_obj = serde_json::Map::new();
-    json_obj.insert(
-        "_id".to_string(),
-        serde_json::Value::String(object_id.clone()),
-    );
-    for (k, v) in body {
-        json_obj.insert(k, v);
-    }
-
-    let document = Document::from_json(&serde_json::Value::Object(json_obj))?;
+    let document = Document::from_body(object_id.clone(), body);
     validate_prepared_document(&state, &index_name, &document, None)?;
 
     let pre_seq = state
@@ -699,7 +699,13 @@ pub async fn put_object(
             // an absent value if a log-object cut separated it from this upsert.
             let task = state
                 .manager
-                .add_documents(&index_name, vec![document.clone()])?;
+                .admit_ha_document_actions(
+                    &index_name,
+                    vec![flapjack::index::write_queue::WriteAction::Upsert(
+                        document.clone(),
+                    )],
+                )
+                .await?;
             crate::retry_adoption::track(&task);
             if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
                 return Ok(
@@ -882,6 +888,58 @@ pub async fn delete_by_query(
         .manager
         .ha_log()
         .map(|log| log.delete_by_query_max_matches());
+    if state
+        .manager
+        .ha_log()
+        .is_some_and(|log| log.config.pipeline_enabled())
+    {
+        #[cfg(feature = "fault-injection")]
+        delete_by_query_admission_checkpoint().await?;
+        // Recheck immediately before enqueueing: a refusal after the earlier
+        // filter preflight still certifies that this request created no task.
+        crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+        let task = state
+            .manager
+            .admit_ha_document_actions(
+                &index_name,
+                vec![flapjack::index::write_queue::WriteAction::DeleteByQuery {
+                    filter: req.filters.clone().expect("validated above"),
+                    max_matches: max_matches.expect("HA configured above"),
+                }],
+            )
+            .await?;
+        crate::retry_adoption::track(&task);
+        if let Err(error) = state.manager.wait_for_write_durable(&task.id).await {
+            if matches!(error, FlapjackError::HaOperationRefused) {
+                return Ok(crate::ha_log::fixed_refusal().into_response());
+            }
+            // Task storage retains rendered failures. Preserve the filter's
+            // pre-append validation status rather than returning a commit500.
+            if let Ok(task) = state.manager.get_task(&task.id) {
+                if let flapjack::types::TaskStatus::Failed(message) = task.status {
+                    if let Some(message) = message.strip_prefix("Invalid query: ") {
+                        return Err(FlapjackError::InvalidQuery(message.to_owned()));
+                    }
+                }
+            }
+            return Ok(
+                AddDocumentsError::durable_commit_failed(task.numeric_id, error).into_response(),
+            );
+        }
+        let completed = state.manager.get_task(&task.id)?;
+        state
+            .usage_counters
+            .entry(index_name)
+            .or_default()
+            .documents_deleted_total
+            .fetch_add(
+                completed.received_documents as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        return Ok(Json(serde_json::json!({"taskID": task.numeric_id,
+            "updatedAt": chrono::Utc::now().to_rfc3339()}))
+        .into_response());
+    }
     // Every match of one reader snapshot, never a search total. The deletes
     // are logged by objectID, so an HA follower replays the same set.
     let Some(all_ids) = state
@@ -998,24 +1056,14 @@ pub async fn add_record_auto_id(
     )?;
     check_record_size(&body)?;
 
-    let explicit_id = body
-        .remove("objectID")
-        .and_then(|value| value.as_str().map(String::from));
-    body.remove("id");
+    let explicit_id =
+        Document::object_id_value(body.get("objectID"))?.map(std::borrow::Cow::into_owned);
+    body.remove("objectID");
 
     // Preserve the supplied ID; content hashing keeps ID-less retries safe.
     let generated_id = explicit_id.unwrap_or_else(|| auto_id_from_body(body.iter()));
 
-    let mut json_obj = serde_json::Map::new();
-    json_obj.insert(
-        "_id".to_string(),
-        serde_json::Value::String(generated_id.clone()),
-    );
-    for (k, v) in body {
-        json_obj.insert(k, v);
-    }
-
-    let document = Document::from_json(&serde_json::Value::Object(json_obj))?;
+    let document = Document::from_body(generated_id.clone(), body);
     validate_prepared_document(&state, &index_name, &document, None)?;
     let pre_seq = state
         .manager
@@ -1088,6 +1136,7 @@ pub async fn partial_update_object(
     Json(body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<axum::response::Response, FlapjackError> {
     check_not_paused(&state.paused_indexes, &index_name)?;
+    check_path_object_id(&object_id)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant_with_cause(
@@ -1115,7 +1164,15 @@ pub async fn partial_update_object(
         // Resolve the patch once, then admit one whole replacement upsert. A
         // deadline can drop this waiter, never split delete from replacement.
         let task = match document {
-            Some(document) => state.manager.add_documents(&index_name, vec![document])?,
+            Some(document) => {
+                state
+                    .manager
+                    .admit_ha_document_actions(
+                        &index_name,
+                        vec![flapjack::index::write_queue::WriteAction::Upsert(document)],
+                    )
+                    .await?
+            }
             None => state.manager.make_noop_task(&index_name)?,
         };
         crate::retry_adoption::track(&task);
@@ -1165,6 +1222,13 @@ pub struct PartialUpdateParams {
 
 pub(crate) fn retry_task_error(task: i64, error: FlapjackError) -> axum::response::Response {
     AddDocumentsError::durable_commit_failed(task, error).into_response()
+}
+
+/// A URL objectID follows the body objectID rule; the router passes an empty
+/// path segment (`/1/indexes/i//partial`) through as "".
+fn check_path_object_id(object_id: &str) -> Result<(), FlapjackError> {
+    Document::object_id_value(Some(&serde_json::Value::String(object_id.to_owned())))?;
+    Ok(())
 }
 
 #[cfg(test)]

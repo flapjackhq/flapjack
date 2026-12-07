@@ -391,15 +391,20 @@ class RevisionProof(ReviewProof):
         bodies=[row['payload']['body'] for row in rows if row['op_type']=='upsert']
         self.assertEqual(bodies,[{'_id':'new','x':'saved','y':'partial'}])
 
-    def test_revision_flag_off_partial_id_alias_merges_staged_add(self):
+    def test_revision_flag_off_partial_by_body_id_is_refused_before_any_write(self):
+        # `id` is an ordinary attribute, never an identity: a partial update
+        # naming its record only by `id` refuses the whole batch before any
+        # write, so the staged add is not stored and no op row exists.
         engine=self.engine(enabled=False)
-        api(engine.base,'/1/indexes/docs/batch','POST',{'requests':[
+        status,raw,_=request(engine.base+'/1/indexes/docs/batch','POST',{'requests':[
             {'action':'addObject','body':{'objectID':'alias','x':'saved'}},
             {'action':'partialUpdateObject','body':{'id':'alias','y':'partial'}}]})
-        self.assertEqual({k:api(engine.base,'/1/indexes/docs/alias')[k] for k in ('x','y')},
-                         {'x':'saved','y':'partial'})
-        rows=api(engine.base,'/internal/ops?tenant_id=docs&since_seq=0')['ops']
-        self.assertEqual(len(rows),1)
+        self.assertEqual(status,400,raw)
+        self.assertEqual(request(engine.base+'/1/indexes/docs/alias')[0],404)
+        status,raw,_=request(engine.base+'/internal/ops?tenant_id=docs&since_seq=0')
+        self.assertIn(status,(200,404),raw)
+        rows=json.loads(raw)['ops'] if status==200 else []
+        self.assertEqual(rows,[])
 
     def test_revision_put_timeout_admits_replacement_before_wait(self):
         proxy=self.proxy();engine=self.engine(proxy=proxy)

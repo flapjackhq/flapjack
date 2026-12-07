@@ -12,6 +12,8 @@ from step1_probe import request
 from test_engine_startup import EngineStartupTests
 from test_startup_replay_fixtures import StartupReplayFixtureTest
 
+from test_isolation_budgets import IsolationBudgetTests
+from test_held_vector_waiter import HeldVectorWaiterTests
 
 class BatchBoundaryTests(unittest.TestCase):
     def ack_timeout_fixture(self, publication_failure=False, recovery_status=503, recovery_publication_failure=False):

@@ -151,7 +151,7 @@ async fn stale_document_commit(point: TrimPoint) {
         let (_server, manager, log) = capture_writer_fixture(root.path()).await;
         let index = manager.get_or_load("docs").unwrap();
         let settings = manager
-            .admit_ha_metadata_action(
+            .admit_ha_metadata_action_wait(
                 "docs",
                 &index,
                 MetadataAction {
@@ -160,7 +160,9 @@ async fn stale_document_commit(point: TrimPoint) {
                     replay: None,
                     client: None,
                 },
+                None,
             )
+            .await
             .unwrap();
         manager.wait_for_write_durable(&settings.id).await.unwrap();
         let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();

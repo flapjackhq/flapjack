@@ -49,23 +49,26 @@ pub async fn replace(
     let context = log
         .index_context(&tenant)
         .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
-    let _pin = context.pin(&state.manager, log)?;
-    let (operation, payload) = match request {
-        ReplaceRequest::Stage(request) => (
-            "replace_stage_vectors",
-            prepare_stage(&state, &tenant, request)?,
-        ),
-        ReplaceRequest::Commit(request) => (
-            "replace_commit",
-            serde_json::to_value(Commit {
-                id: request.id,
-                parts: request.parts,
-            })?,
-        ),
+    let (operation, payload) = {
+        let _pin = context.pin(&state.manager, log)?;
+        match request {
+            ReplaceRequest::Stage(request) => (
+                "replace_stage_vectors",
+                prepare_stage(&state, &tenant, request)?,
+            ),
+            ReplaceRequest::Commit(request) => (
+                "replace_commit",
+                serde_json::to_value(Commit {
+                    id: request.id,
+                    parts: request.parts,
+                })?,
+            ),
+        }
     };
     let task = state
         .manager
-        .enqueue_ha_metadata(&tenant, operation, payload)?;
+        .enqueue_ha_metadata(&tenant, operation, payload, Some(context.generation()))
+        .await?;
     if let Err(error) = state.manager.wait_for_write_durable(&task.id).await {
         if flapjack::index::ha_log::replace_stage::is_conflict(&error) {
             return Err((
@@ -117,14 +120,44 @@ fn prepare_stage(
     for (position, record) in stage.records.into_iter().enumerate() {
         let mut body: HashMap<String, Value> = serde_json::from_value(record)
             .map_err(|_| HandlerError::bad_request("Replacement records must be objects"))?;
-        let id = objects::batch::required_object_id(&body, "replace_stage")?.to_owned();
+        let id = objects::batch::required_object_id(&body, "replace_stage")?;
         objects::check_record_size_at(&body, Some(position), Some(&id))?;
         body.remove("objectID");
-        body.remove("id");
-        let document = objects::batch::document_from_body(body, id)?;
+        let document = flapjack::types::Document::from_body(id, body);
         objects::validate_prepared_document(state, tenant, &document, Some(position))?;
         prepared.push(document.to_json());
     }
     stage.records = prepared;
     Ok(serde_json::to_value(stage)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replacement record keeps a body `id` as an ordinary attribute; only
+    /// `objectID` names it.
+    #[tokio::test]
+    async fn staged_record_keeps_body_id_as_an_attribute() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&tmp).build();
+        state.manager.create_tenant("docs").unwrap();
+        let request = StageRequest {
+            tenant_id: "docs".into(),
+            id: "stage".into(),
+            part: 0,
+            records: vec![serde_json::json!({"objectID":"r","id":"old","t":1})],
+        };
+        let stage = match prepare_stage(&state, "docs", request) {
+            Ok(stage) => stage,
+            Err(error) => panic!(
+                "the record must stage: {}",
+                axum::response::IntoResponse::into_response(error).status()
+            ),
+        };
+        assert_eq!(
+            stage["records"],
+            serde_json::json!([{"_id":"r","id":"old","t":1}])
+        );
+    }
 }

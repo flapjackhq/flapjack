@@ -19,7 +19,7 @@ async fn c3_replica_freshness_requires_all_peer_coverage_per_tenant_round() {
         .post(format!("http://{}/1/indexes/c3-peer-only/batch", addr_a))
         .json(&serde_json::json!({
             "requests": [
-                {"action": "addObject", "body": {"_id": "a-dummy", "title": "OnlyOnPeerA"}}
+                {"action": "addObject", "body": {"objectID": "a-dummy", "title": "OnlyOnPeerA"}}
             ]
         }))
         .send()
@@ -37,9 +37,9 @@ async fn c3_replica_freshness_requires_all_peer_coverage_per_tenant_round() {
         .post(format!("http://{}/1/indexes/c3-peer-only/batch", addr_c))
         .json(&serde_json::json!({
             "requests": [
-                {"action": "addObject", "body": {"_id": "c-dummy", "title": "CSeqAdvance"}},
+                {"action": "addObject", "body": {"objectID": "c-dummy", "title": "CSeqAdvance"}},
                 {"action": "deleteObject", "body": {"objectID": "c-dummy"}},
-                {"action": "addObject", "body": {"_id": "c3-doc", "title": "OnlyOnPeerC"}}
+                {"action": "addObject", "body": {"objectID": "c3-doc", "title": "OnlyOnPeerC"}}
             ]
         }))
         .send()

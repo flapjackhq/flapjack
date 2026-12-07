@@ -436,7 +436,7 @@ class TaskCases:
         self.assertEqual(len(holds),1,'the task uploader, not just startup recovery, must measure its lock hold')
         self.measurements['write_phase_timers']={'phases':sorted(phases),'remote_delay_ms':250,'remote_observed_ms':max(event['elapsed_ms'] for event in remote)}
 
-    def test_ha_completed_task_history_is_memory_only_after_same_disk_restart(self):
+    def test_ha_completed_record_task_reads_published_on_its_index_after_same_disk_restart(self):
         writer=self.engine()
         kept={'objectID':'before-restart','marker':'acknowledged'}
         code,raw,_=self.batch(writer,[kept]);self.assertEqual(code,200,raw)
@@ -444,14 +444,43 @@ class TaskCases:
         self.wait_settings_published(writer,old_number)
         writer.process.kill();writer.process.wait()
         resumed=self.engine(promote=False)
-        # Publication was observed before shutdown. Records are durable even
-        # though the documented bounded, in-memory task map is not recovered.
+        # Publication was observed before shutdown. The in-memory task map is
+        # not recovered; the index task route answers from the client task row
+        # the final native APPLY commit recorded, covered by both applied and confirmed. The engine-wide
+        # route stays memory only.
         self.assert_acknowledged_documents(resumed,{kept['objectID']:kept})
-        for path in (f'/1/indexes/docs/task/{old_number}',f'/1/task/{old_number}'):
-            code,raw,_=request(resumed.base+path)
-            self.assertEqual(code,404,raw)
+        code,raw,_=request(resumed.base+f'/1/indexes/docs/task/{old_number}')
+        self.assertEqual(code,200,raw)
+        body=json.loads(raw)
+        self.assertEqual((body['status'],body['pendingTask']),('published',False),raw)
+        code,raw,_=request(resumed.base+f'/1/task/{old_number}')
+        self.assertEqual(code,404,raw)
         after={'objectID':'after-restart','marker':'new-publication'}
         code,raw,_=self.batch(resumed,[after]);self.assertEqual(code,200,raw)
         new_number=json.loads(raw)['taskID'];self.assertGreater(new_number,old_number)
         self.wait_settings_published(resumed,new_number)
         self.assert_acknowledged_documents(resumed,{doc['objectID']:doc for doc in (kept,after)})
+
+    def test_pipeline6_metadata_task_history_survives_same_disk_restart(self):
+        writer=self.engine()
+        calls=[
+            ('PUT','settings',{'hitsPerPage':7}),
+            ('PUT','rules/history',{'objectID':'history','consequence':{}}),
+            ('PUT','synonyms/history',{'objectID':'history','type':'synonym','synonyms':['oak','tree']}),
+        ]
+        numbers=[]
+        for method,suffix,body in calls:
+            result=self.metadata_call(writer,method,suffix,body)
+            self.wait_settings_published(writer,result['taskID'])
+            numbers.append(result['taskID'])
+        expected=self.metadata_view(writer)
+        writer.process.kill();writer.process.wait()
+        resumed=self.engine(promote=False)
+        self.assertEqual(self.metadata_view(resumed),expected)
+        for number in numbers:
+            code,raw,_=request(resumed.base+f'/1/indexes/docs/task/{number}')
+            self.assertEqual(code,200,(number,raw))
+            body=json.loads(raw)
+            self.assertEqual((body['status'],body['pendingTask']),('published',False),raw)
+            self.assertGreater(body['sourceSeq'],0,raw)
+            self.assertEqual(request(resumed.base+f'/1/task/{number}')[0],404)

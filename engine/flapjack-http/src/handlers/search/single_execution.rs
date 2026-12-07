@@ -43,6 +43,7 @@ pub(super) async fn search_single_with_secured_hits_per_page_cap(
     resolve_around_lat_lng_via_ip(&mut req, &state.geoip_reader);
 
     let enqueue_time = Instant::now();
+    req.arrived.get_or_insert(enqueue_time);
 
     let query_id = if req.click_analytics == Some(true) {
         Some(hex::encode(uuid::Uuid::new_v4().as_bytes()))

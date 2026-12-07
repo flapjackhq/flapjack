@@ -253,6 +253,15 @@ pub(super) async fn apply(
         } else {
             plan.apply_entry(&manager, &ctx.tenant_id, entry.seq)?;
         }
+        let context = ctx
+            .oplog
+            .as_ref()
+            .and_then(|oplog| oplog.ha_index_context());
+        crate::index::ha_log::task_numbers::record_applied_tasks(
+            ctx.oplog.as_deref(),
+            &ctx.base_path.join(&ctx.tenant_id),
+            std::slice::from_ref(&entry),
+        )?;
         receipt.commit_effect()?;
         if matches!(&plan, Plan::ReplaceCommit(_)) {
             #[cfg(any(test, feature = "fault-injection"))]
@@ -292,6 +301,9 @@ pub(super) async fn apply(
                 task.indexed_documents = 1;
                 task
             });
+        }
+        if let Some(context) = context {
+            context.publish_applied(entry.seq);
         }
         Ok(())
     })();

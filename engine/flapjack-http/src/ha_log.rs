@@ -45,6 +45,7 @@ pub(crate) async fn scope_guard(
                 | "/internal/ha/indexes"
                 | "/internal/ha/replace"
                 | "/internal/ha/replace/start"
+                | "/internal/ha/settle/:index"
         ) | ("PUT" | "DELETE", "/1/indexes/:indexName/:objectID")
             | ("POST" | "PUT", "/1/indexes/:indexName/:objectID/partial")
             | (
@@ -83,6 +84,7 @@ pub(crate) async fn scope_guard(
             "/1/indexes/:indexName/snapshot"
                 | "/internal/ha/promote"
                 | "/internal/ha/replace/start"
+                | "/internal/ha/settle/:index"
                 | "/internal/ha/indexes"
                 | "/internal/application-configuration"
                 | "/1/indexes/:indexName/settings"
@@ -679,7 +681,8 @@ pub(crate) async fn metadata_write(
     admit_document_index(&state.manager, tenant)?;
     let task = state
         .manager
-        .enqueue_ha_metadata(tenant, operation, payload)?;
+        .enqueue_ha_metadata(tenant, operation, payload, None)
+        .await?;
     state.manager.wait_for_write_durable(&task.id).await?;
     let timestamp = if operation == "delete_synonym" {
         "deletedAt"
@@ -693,11 +696,7 @@ pub(crate) async fn metadata_write(
 }
 
 pub(crate) fn fixed_refusal() -> crate::error_response::HandlerError {
-    (
-        axum::http::StatusCode::CONFLICT,
-        "This operation is not available on a high-availability index".to_owned(),
-    )
-        .into()
+    FlapjackError::HaOperationRefused.into()
 }
 
 async fn settings_payload_guard(
@@ -732,6 +731,46 @@ async fn settings_payload_guard(
         parts,
         axum::body::Body::from(bytes),
     ))
+}
+
+/// A writer barrier for control-plane reads. This route deliberately owns its
+/// deadline rather than entering the document request/adoption middleware.
+pub(crate) async fn settle(
+    axum::extract::State(state): axum::extract::State<Arc<crate::handlers::AppState>>,
+    axum::extract::Path(index): axum::extract::Path<String>,
+) -> std::result::Result<axum::response::Response, crate::error_response::HandlerError> {
+    use axum::response::IntoResponse;
+    admit_document_index(&state.manager, &index)?;
+    let log = state
+        .manager
+        .ha_log()
+        .ok_or(FlapjackError::WriteAckTimeout)?;
+    let operation = async {
+        state.manager.settle_ha_accepted_tasks(&index).await?;
+        let task = state
+            .manager
+            .admit_ha_document_actions(
+                &index,
+                vec![flapjack::index::write_queue::WriteAction::HaSettle],
+            )
+            .await?;
+        state.manager.wait_for_write_durable(&task.id).await?;
+        Ok::<_, FlapjackError>(task)
+    };
+    match tokio::time::timeout_at(log.write_deadline(), operation).await {
+        Ok(result) => {
+            let task = result?;
+            Ok(axum::Json(serde_json::json!({"taskID": task.numeric_id})).into_response())
+        }
+        Err(_) => {
+            let mut response = FlapjackError::WriteAckTimeout.into_response();
+            response.headers_mut().insert(
+                "x-flapjack-write-ambiguous",
+                axum::http::HeaderValue::from_static("true"),
+            );
+            Ok(response)
+        }
+    }
 }
 
 #[cfg(test)]

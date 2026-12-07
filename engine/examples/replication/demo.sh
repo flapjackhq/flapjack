@@ -30,8 +30,8 @@ curl -sf -X POST "$NODE_A/1/indexes/$INDEX_A/batch" \
   -H 'Content-Type: application/json' \
   -d '{
     "requests": [
-      {"action":"addObject","body":{"_id":"a-1","title":"Saffron Pancakes"}},
-      {"action":"addObject","body":{"_id":"a-2","title":"Matcha Waffles"}}
+      {"action":"addObject","body":{"objectID":"a-1","title":"Saffron Pancakes"}},
+      {"action":"addObject","body":{"objectID":"a-2","title":"Matcha Waffles"}}
     ]
   }' >/dev/null
 sleep 3
@@ -54,7 +54,7 @@ curl -sf -X POST "$NODE_B/1/indexes/$INDEX_B/batch" \
   -H 'Content-Type: application/json' \
   -d '{
     "requests": [
-      {"action":"addObject","body":{"_id":"b-1","title":"Cardamom Croissant"}}
+      {"action":"addObject","body":{"objectID":"b-1","title":"Cardamom Croissant"}}
     ]
   }' >/dev/null
 sleep 3

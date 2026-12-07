@@ -23,10 +23,13 @@ mod route_matrix_tests;
 mod static_ranks_tests;
 #[cfg(test)]
 mod tagged_parity_tests;
+mod tagged_proximity;
 pub(crate) mod tagged_route;
 #[cfg(test)]
 mod tagged_route_tests;
 pub(crate) mod tagged_word;
+#[cfg(test)]
+mod tagged_words_tests;
 #[cfg(test)]
 mod text_rank_bench;
 pub(crate) use collector::{GlobalRankingCollector, RankingCollectionMode};
@@ -200,7 +203,15 @@ pub(crate) struct GlobalRankingPlan {
     all_query_words_optional: bool,
     strictness: u32,
     column_cache: Option<Arc<RankingColumnsCache>>,
+    /// Until when this search waits for a running rank build of a segment
+    /// it needs (`RankingColumnsCache::lookup`); `None` never waits.
+    rank_wait_until: Option<std::time::Instant>,
 }
+
+/// How long a search waits for a running rank build before it
+/// takes the exact ranker. Algolia's Node client gives up on a host after 2 s
+/// without response headers; the fast search and its reply fit in the rest.
+pub(crate) const RANK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl GlobalRankingPlan {
     pub(crate) fn enabled(settings: Option<&IndexSettings>) -> bool {
@@ -288,6 +299,7 @@ impl GlobalRankingPlan {
         Self {
             geo: None,
             column_cache: None,
+            rank_wait_until: None,
             query_terms,
             ranking_criteria,
             attribute_criterion_enabled,
@@ -315,6 +327,14 @@ impl GlobalRankingPlan {
 
     pub(crate) fn with_column_cache(mut self, cache: Arc<RankingColumnsCache>) -> Self {
         self.column_cache = Some(cache);
+        self
+    }
+
+    /// One deadline per customer request, counted from its arrival: every
+    /// search it runs (word-removal retries, batch queries, interleaving)
+    /// shares it, so together they wait at most `RANK_WAIT`.
+    pub(crate) fn rank_wait_from(mut self, arrived: Option<std::time::Instant>) -> Self {
+        self.rank_wait_until = arrived.map(|arrived| arrived + RANK_WAIT);
         self
     }
 

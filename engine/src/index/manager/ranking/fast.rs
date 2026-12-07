@@ -4,7 +4,8 @@ use super::fast_filters::{descending_score_rank, OptionalColumns};
 use super::fast_text::{BasicRanks, TextColumn};
 use super::prepared::{RankingColumns, SegmentIds, StaticValues};
 use super::route::{ranking_route, CollectorReason, Route, RouteRequest};
-use super::tagged_word::{text_from_tag, SegmentTags, TagState};
+use super::tagged_proximity::TagPositions;
+use super::tagged_word::{text_from_tag, text_from_tags, SegmentTags, TagState};
 use super::*;
 use crate::index::document::DocumentConverter;
 use crate::query::executor::distinct::{DistinctGroups, GroupTop, HitKeys, LocalKey};
@@ -69,8 +70,9 @@ pub(crate) struct FastRankingComputer {
     converter: Arc<DocumentConverter>,
     schema: Schema,
     errors: Arc<std::sync::Mutex<Option<String>>>,
-    /// Set on the one-word route: text values come from posting-list tags.
-    tag_state: Option<Arc<TagState>>,
+    /// Set on the tag route, one state per query word: text values come
+    /// from posting-list tags, proximity from index positions.
+    tag_states: Arc<Vec<Arc<TagState>>>,
 }
 
 impl FastRankingComputer {
@@ -87,8 +89,8 @@ impl FastRankingComputer {
         Self::prepare_inner(plan, searcher, converter, schema, false)
     }
 
-    /// The one-word route's ranker: no text column is opened, so array or
-    /// nested text does not send the search to the stored-record collector.
+    /// The tag route's ranker: no text column is opened, so array or nested
+    /// text does not send the search to the stored-record collector.
     /// `with_tags` supplies the text values before it collects. The plan
     /// checks of `ranking_route` apply here too, since this runs before it.
     pub(crate) fn prepare_tagged(
@@ -110,8 +112,8 @@ impl FastRankingComputer {
         Self::prepare_inner(plan, searcher, converter, schema, true)
     }
 
-    pub(crate) fn with_tags(mut self, state: Arc<TagState>) -> Self {
-        self.tag_state = Some(state);
+    pub(crate) fn with_tags(mut self, states: Vec<Arc<TagState>>) -> Self {
+        self.tag_states = Arc::new(states);
         self
     }
 
@@ -172,10 +174,11 @@ impl FastRankingComputer {
         }
         // Built when a reload first showed each segment; a segment without
         // them sends this request to the exact ranker.
-        let columns = match cache.lookup(&fields, searcher.segment_readers())? {
-            Ok(columns) => columns,
-            Err(reason) => return Ok(Err(reason)),
-        };
+        let columns =
+            match cache.lookup(&fields, searcher.segment_readers(), plan.rank_wait_until)? {
+                Ok(columns) => columns,
+                Err(reason) => return Ok(Err(reason)),
+            };
         let segments = searcher
             .segment_readers()
             .iter()
@@ -200,7 +203,7 @@ impl FastRankingComputer {
             converter: Arc::clone(converter),
             schema: schema.clone(),
             errors: Arc::new(std::sync::Mutex::new(None)),
-            tag_state: None,
+            tag_states: Arc::new(Vec::new()),
         }))
     }
 
@@ -410,8 +413,14 @@ pub(crate) struct FastRankingSegment {
     // Batched collection bounds the value memo between batches. One record
     // at a time (`TopDocs::order_by`), it is bounded before each record.
     batched: bool,
-    tag_state: Option<Arc<TagState>>,
-    tags: Option<Arc<SegmentTags>>,
+    tag_states: Arc<Vec<Arc<TagState>>>,
+    /// Each word's tags in this segment, built on the first record.
+    tags: Vec<Arc<SegmentTags>>,
+    /// One word has no aggregation or position work on the record path.
+    single_tag: Option<Arc<SegmentTags>>,
+    tag_proximity: bool,
+    /// Opened on the first record when the key holds proximity.
+    positions: Option<TagPositions>,
 }
 
 impl FastRankingSegment {
@@ -425,7 +434,7 @@ impl FastRankingSegment {
 
     /// Ranks, in one ordered pass per column, the values `docs` hold.
     fn rank_values_of(&mut self, docs: &[DocId]) -> tantivy::Result<()> {
-        if self.tag_state.is_some() {
+        if !self.tag_states.is_empty() {
             return Ok(());
         }
         match &mut self.text {
@@ -443,47 +452,39 @@ impl FastRankingSegment {
         if !self.batched {
             self.bound_memo();
         }
-        let tag = match &self.tag_state {
-            Some(state) if self.text.is_some() => {
-                if self.tags.is_none() {
-                    self.tags = Some(state.segment(&self.reader)?);
+        let metrics = if let Some(tag) = &self.single_tag {
+            let text = text_from_tag(&self.plan, tag.get(doc));
+            TextMetrics {
+                typo: text.typo,
+                attribute: text.attribute,
+                exact: text.exact,
+                nonempty: true,
+                ..Default::default()
+            }
+        } else if !self.tag_states.is_empty() && self.text.is_some() {
+            self.tagged_metrics(doc)?
+        } else {
+            match &mut self.text {
+                None => TextMetrics::default(),
+                Some(SegmentText::Complex(text, ranks)) => {
+                    text.rank(ranks, doc, &self.plan, &self.converter)?
                 }
-                // The tag query yields only records whose tag is not zero.
-                Some(self.tags.as_ref().expect("built above").get(doc))
-            }
-            _ => None,
-        };
-        let metrics = match &mut self.text {
-            Some(_) if tag.is_some() => {
-                let text = text_from_tag(&self.plan, tag.expect("matched"));
-                TextMetrics {
-                    typo: text.typo,
-                    attribute: text.attribute,
-                    exact: text.exact,
-                    words: text.words,
-                    nonempty: true,
-                    ..Default::default()
-                }
-            }
-            None => TextMetrics::default(),
-            Some(SegmentText::Complex(text, ranks)) => {
-                text.rank(ranks, doc, &self.plan, &self.converter)?
-            }
-            Some(SegmentText::Basic(columns, ranks)) => {
-                let text = ranks.rank(&self.plan, columns, doc, &self.converter)?;
-                TextMetrics {
-                    typo: text.typo,
-                    attribute: self
-                        .plan
-                        .attribute_configs
-                        .get(text.attribute)
-                        .copied()
-                        .flatten()
-                        .map(|(rank, _)| rank as u32)
-                        .unwrap_or(u32::MAX),
-                    exact: u8::from(!text.exact && text.fallback),
-                    nonempty: text.non_empty,
-                    ..Default::default()
+                Some(SegmentText::Basic(columns, ranks)) => {
+                    let text = ranks.rank(&self.plan, columns, doc, &self.converter)?;
+                    TextMetrics {
+                        typo: text.typo,
+                        attribute: self
+                            .plan
+                            .attribute_configs
+                            .get(text.attribute)
+                            .copied()
+                            .flatten()
+                            .map(|(rank, _)| rank as u32)
+                            .unwrap_or(u32::MAX),
+                        exact: u8::from(!text.exact && text.fallback),
+                        nonempty: text.non_empty,
+                        ..Default::default()
+                    }
                 }
             }
         };
@@ -521,6 +522,51 @@ impl FastRankingSegment {
                 .map(|filters| filters.score(doc))
                 .unwrap_or(0.0),
         ))
+    }
+}
+
+impl FastRankingSegment {
+    /// A routed record's text values: every word's tag, and proximity from
+    /// the words' positions when the key holds it.
+    fn tagged_metrics(&mut self, doc: DocId) -> tantivy::Result<TextMetrics> {
+        if self.tags.is_empty() {
+            for state in self.tag_states.iter() {
+                self.tags.push(state.segment(&self.reader)?);
+            }
+        }
+        // The tag query yields only records whose every tag is not zero.
+        #[cfg(test)]
+        self.tag_states[0].note_multiword_record();
+        let mut tags = [0u32; super::complex_text::MAX_TERMS];
+        for (tag, word) in tags.iter_mut().zip(&self.tags) {
+            *tag = word.get(doc);
+        }
+        let text = text_from_tags(&self.plan, &tags[..self.tags.len()]);
+        let proximity = if self.tag_proximity {
+            if self.positions.is_none() {
+                self.positions = Some(TagPositions::open(
+                    &self.tag_states,
+                    &self.reader,
+                    self.plan.effective_min_proximity,
+                )?);
+            }
+            self.positions
+                .as_mut()
+                .expect("opened above")
+                .proximity(doc)?
+        } else {
+            0
+        };
+        Ok(TextMetrics {
+            typo: text.typo,
+            proximity,
+            attribute: text.attribute,
+            exact: text.exact,
+            // The words criterion counts only when every word is optional,
+            // which keeps today's path (R8).
+            words: 0,
+            nonempty: true,
+        })
     }
 }
 
@@ -629,8 +675,18 @@ impl SortKeyComputer for FastRankingComputer {
             }),
             errors: Arc::clone(&self.errors),
             batched: false,
-            tag_state: self.tag_state.clone(),
-            tags: None,
+            tag_states: Arc::clone(&self.tag_states),
+            tags: Vec::new(),
+            single_tag: match self.tag_states.as_slice() {
+                [word] if prepared.text.is_some() => Some(word.segment(reader)?),
+                _ => None,
+            },
+            tag_proximity: self.tag_states.len() > 1
+                && self
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, Part::Proximity)),
+            positions: None,
         })
     }
 }

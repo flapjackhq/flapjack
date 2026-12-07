@@ -93,6 +93,18 @@ fn register_tagged_word_gauges(registry: &Registry, state: &AppState) {
         "Search executions ranked from posting-list tags since start",
         budget.routed_searches() as f64,
     );
+    register_gauge(
+        registry,
+        "flapjack_tagged_several_word_searches",
+        "Search executions of several words ranked from posting-list tags since start",
+        budget.routed_several_word_searches() as f64,
+    );
+    register_gauge(
+        registry,
+        "flapjack_tagged_position_reads",
+        "Record positions read for proximity by tag searches since start",
+        budget.position_reads() as f64,
+    );
     let todays_path = GaugeVec::new(
         Opts::new(
             "flapjack_tagged_word_todays_path_searches",
@@ -110,13 +122,13 @@ fn register_tagged_word_gauges(registry: &Registry, state: &AppState) {
     register_gauge(
         registry,
         "flapjack_tagged_search_budget_bytes_used",
-        "Bytes held by one-word tag searches",
+        "Bytes held by tag searches",
         budget.used() as f64,
     );
     register_gauge(
         registry,
         "flapjack_tagged_search_budget_503s",
-        "One-word searches answered 503 since start: no tag budget in time",
+        "Tag searches answered 503 since start: no tag budget in time",
         budget.exhausted_searches() as f64,
     );
 }
@@ -742,17 +754,21 @@ mod tests {
         }
     }
 
-    /// The one-word route's gauges: today's-path executions by reason, every
-    /// reason listed, and the budget's 503 count.
+    /// The tag route's gauges: today's-path executions by reason, every
+    /// reason listed, the budget's 503 count, and several-word routed
+    /// executions with their position reads.
     #[tokio::test]
     async fn metrics_counts_todays_path_searches_by_reason() {
         let tmp = TempDir::new().unwrap();
         let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
         state.manager.create_tenant("words").unwrap();
-        let docs = vec![flapjack::types::Document::from_json(
-            &serde_json::json!({"objectID": "1", "title": "lamp"}),
-        )
-        .unwrap()];
+        let docs = [
+            serde_json::json!({"objectID": "1", "title": "lamp"}),
+            serde_json::json!({"objectID": "2", "title": "reading lamp"}),
+        ]
+        .iter()
+        .map(|doc| flapjack::types::Document::from_json(doc).unwrap())
+        .collect();
         state
             .manager
             .add_documents_sync("words", docs)
@@ -769,7 +785,23 @@ mod tests {
                 .search_with_options("words", "lamp", &today)
                 .unwrap();
         }
+        let routed = flapjack::index::SearchOptions {
+            limit: 5,
+            ..Default::default()
+        };
+        state
+            .manager
+            .search_with_options("words", "reading lamp", &routed)
+            .unwrap();
         let text = fetch_metrics_text(state).await;
+        assert_eq!(
+            extract_unlabeled_metric_value(&text, "flapjack_tagged_several_word_searches"),
+            1.0
+        );
+        assert_eq!(
+            extract_unlabeled_metric_value(&text, "flapjack_tagged_position_reads"),
+            2.0
+        );
         let reason = |name: &str| -> f64 {
             let sample = format!("flapjack_tagged_word_todays_path_searches{{reason=\"{name}\"}}");
             text.lines()

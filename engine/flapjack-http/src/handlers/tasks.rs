@@ -112,7 +112,13 @@ pub async fn get_task_for_index(
     // index names themselves may contain underscores.
     let expected_prefix = format!("task_{}_", index_name);
     let task = if state.manager.ha_log().is_some() {
-        state.manager.ha_client_task(Some(&index_name), &task_id)?
+        match state.manager.ha_client_task(Some(&index_name), &task_id) {
+            Ok(task) => task,
+            Err(FlapjackError::TaskNotFound(_)) => {
+                return ha_client_task_after_restart(&state, &index_name, task_id).await;
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         // The name becomes a folder path in the fallback below: refuse it first.
         if flapjack::validate_index_name(&index_name).is_err() {
@@ -138,11 +144,20 @@ pub async fn get_task_for_index(
     }
 
     trace_delete_term_observation(&task);
-    let published = state
+    let published = match state
         .manager
         .ha_log()
         .map(|log| log.task_published(&task))
-        .transpose()?;
+        .transpose()
+    {
+        Ok(published) => published,
+        // Memory holds it under another registration generation (an earlier
+        // writer's task, or this one's before a takeover): read the table.
+        Err(FlapjackError::TaskNotFound(_)) => {
+            return ha_client_task_after_restart(&state, &index_name, task_id).await;
+        }
+        Err(error) => return Err(error),
+    };
     let mut result = map_task_status_to_algolia(&task.status)?;
     if let Some(published) = published {
         result.source_seq = task.ha_source_seq();
@@ -171,7 +186,7 @@ async fn client_task_after_restart(
             .await
             .unwrap_or(ClientTaskRead::Busy);
     let (status, pending_task) = match read {
-        ClientTaskRead::Published => ("published", false),
+        ClientTaskRead::Published(_) => ("published", false),
         ClientTaskRead::Busy => ("notPublished", true),
         ClientTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id)),
     };
@@ -179,6 +194,38 @@ async fn client_task_after_restart(
         status: status.into(),
         pending_task,
         source_seq: None,
+    }))
+}
+
+/// An HA engine's task read for an id memory does not hold for this index:
+/// its `client_tasks` row if native applied and remote confirmed both cover it,
+/// otherwise 404 only from the admitted writer after a log-end probe.
+async fn ha_client_task_after_restart(
+    state: &AppState,
+    index_name: &str,
+    task_id: String,
+) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+    use flapjack::index::ha_log::task_numbers::HaTaskRead;
+    // The name becomes a folder path in the table read: refuse it first.
+    let Some(log) = state
+        .manager
+        .ha_log()
+        .filter(|_| flapjack::validate_index_name(index_name).is_ok())
+    else {
+        return Err(FlapjackError::TaskNotFound(task_id));
+    };
+    let (status, pending_task, source_seq) = match log
+        .client_task_after_restart(&state.manager, index_name, &task_id)
+        .await
+    {
+        HaTaskRead::Published(last_seq) => ("published", false, Some(last_seq)),
+        HaTaskRead::NotPublished => ("notPublished", true, None),
+        HaTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id)),
+    };
+    Ok(Json(AlgoliaTaskResponse {
+        status: status.into(),
+        pending_task,
+        source_seq,
     }))
 }
 

@@ -1014,7 +1014,7 @@ def _expect_fenced_write(
                 {
                     "action": "addObject",
                     "body": {
-                        "_id": object_id,
+                        "objectID": object_id,
                         "title": "this write must be rejected by the release fence",
                     },
                 }
@@ -1280,7 +1280,7 @@ def run_pair(
                     tenant,
                     [
                         {
-                            "_id": f"seed-{tenant_index}-{document_index}",
+                            "objectID": f"seed-{tenant_index}-{document_index}",
                             "title": f"sentinel seed {tenant} {document_index}",
                             "ordinal": document_index,
                         }
@@ -1304,7 +1304,7 @@ def run_pair(
                     tenant,
                     [
                         {
-                            "_id": f"forward-{tenant_index}",
+                            "objectID": f"forward-{tenant_index}",
                             "title": f"sentinel forward {tenant}",
                             "phase": "forward",
                         }
@@ -1336,7 +1336,7 @@ def run_pair(
                     tenant,
                     [
                         {
-                            "_id": f"reverse-{tenant_index}",
+                            "objectID": f"reverse-{tenant_index}",
                             "title": f"sentinel reverse {tenant}",
                             "phase": "reverse",
                         }

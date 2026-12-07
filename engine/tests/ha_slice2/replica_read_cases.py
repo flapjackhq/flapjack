@@ -30,13 +30,18 @@ class ReplicaReadCases:
             self.assertLess(time.monotonic(), deadline, (engine.base, code, raw))
             time.sleep(.02)
 
-    def assert_restored_replica_task_matches_primary(self, engine, number):
+    def assert_restored_replica_task_matches_primary(self, engine, number, expected_status):
         primary = request(engine.base + f'/1/indexes/docs/task/{number}')
         alias = request(engine.base + f'/1/indexes/price-a/task/{number}')
         self.assertEqual(alias[:2], primary[:2])
-        self.assertIn(primary[0], (200, 404), primary[1])
-        if primary[0] == 200:
-            self.assertEqual(json.loads(primary[1])['status'], 'published')
+        self.assertEqual(primary[0], 200, primary[1])
+        response = json.loads(primary[1])
+        self.assertEqual(response['status'], expected_status)
+        self.assertEqual(response['pendingTask'], expected_status != 'published')
+        if expected_status == 'published':
+            self.assertGreater(response['sourceSeq'], 0)
+        else:
+            self.assertNotIn('sourceSeq', response)
 
     def test_ha_replica_settings_one_primary_row_task_alias_and_promotion(self):
         writer = self.engine()
@@ -61,7 +66,7 @@ class ReplicaReadCases:
             self.wait_replica_ranking(engine, 'price-a', ['asc(price)'], ['low', 'mid', 'high'])
             self.wait_replica_ranking(engine, 'price-b', ['desc(price)'], ['high', 'mid', 'low'])
             if engine is restored:
-                self.assert_restored_replica_task_matches_primary(engine, task)
+                self.assert_restored_replica_task_matches_primary(engine, task, 'notPublished')
             else:
                 self.wait_replica_task_published(engine, task)
         self.assertEqual(self.promote(follower, 2)[0], 200)
@@ -75,10 +80,15 @@ class ReplicaReadCases:
         for engine in [follower, restored, after]:
             self.wait_replica_ranking(engine, 'price-a', ['desc(price)'], ['high', 'mid', 'low'])
             if engine is after:
-                self.assert_restored_replica_task_matches_primary(engine, latest)
+                self.assert_restored_replica_task_matches_primary(engine, latest, 'published')
             else:
                 self.wait_replica_task_published(engine, latest)
-        self.assertEqual(request(after.base + f'/1/indexes/second/task/{latest}')[0], 404)
+        code, raw, _ = request(after.base + f'/1/indexes/second/task/{latest}')
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw), {'status': 'notPublished', 'pendingTask': True})
+        # The actual second-index writer can prove this other index's number
+        # was never issued there; the restored follower cannot.
+        self.assertEqual(request(writer.base + f'/1/indexes/second/task/{latest}')[0], 404)
 
     def test_ha_replica_forward_changes_all_views_in_one_primary_settings_row(self):
         writer = self.engine()

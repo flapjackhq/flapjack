@@ -7,9 +7,9 @@
 
 use axum::http::Method;
 
-pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 39;
+pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 40;
 pub(crate) const PEER_ALLOWED_ROUTE_COUNT: usize = 8;
-pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 31;
+pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InternalRouteTier {
@@ -33,6 +33,14 @@ pub(crate) struct InternalRouteRow {
 }
 
 pub(crate) const INTERNAL_ROUTE_CONTRACT: &[InternalRouteRow] = &[
+    InternalRouteRow {
+        method: Method::POST,
+        mounted_pattern: "/internal/ha/settle/:index",
+        specimen_path: "/internal/ha/settle/products",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: false,
+        rationale: "orders a writer settle barrier for control-plane reads",
+    },
     InternalRouteRow {
         method: Method::GET,
         mounted_pattern: "/internal/application-configuration",

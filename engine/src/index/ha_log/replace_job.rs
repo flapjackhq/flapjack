@@ -451,10 +451,11 @@ impl SourceVectors {
     /// One hash lookup and one copy of the vector's floats per record.
     pub fn attach(&self, record: &mut serde_json::Value) -> std::result::Result<(), String> {
         let id = record
-            .get("_id")
-            .and_then(|id| id.as_str())
+            .as_object()
+            .and_then(|record| crate::types::Document::json_identity(record).ok())
             .ok_or("source record has no id")?
-            .to_owned();
+            .0
+            .into_owned();
         let vector = self
             .index
             .read()

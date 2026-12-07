@@ -26,7 +26,7 @@ fn poisoned() -> tantivy::TantivyError {
 #[derive(Default)]
 pub(crate) struct RankingColumnsCache {
     state: Mutex<CacheState>,
-    // Signalled when a build releases its claim on a segment.
+    // Signalled when a build releases a segment claim, or a background job ends or queues.
     released: std::sync::Condvar,
     #[cfg(test)]
     built_segments: std::sync::atomic::AtomicUsize,
@@ -36,6 +36,9 @@ pub(crate) struct RankingColumnsCache {
     // Background build threads started.
     #[cfg(test)]
     background_threads: std::sync::atomic::AtomicUsize,
+    // Lookups that went to sleep waiting for a build, counted just before.
+    #[cfg(test)]
+    lookups_slept: std::sync::atomic::AtomicUsize,
     // Where this index's background builds take a slot.
     pool: background::PoolRef,
 }
@@ -92,7 +95,7 @@ impl RankingColumnsCache {
     #[cfg(test)]
     pub(crate) fn ready_for_test(&self, fields: &[&str], reader: &IndexReader) -> bool {
         let fields: Vec<String> = fields.iter().map(|field| field.to_string()).collect();
-        self.lookup(&fields, reader.searcher().segment_readers())
+        self.lookup(&fields, reader.searcher().segment_readers(), None)
             .unwrap()
             .is_ok()
     }
@@ -287,7 +290,7 @@ fn build_segment(
         ),
         );
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_hooks::checkpoint(index, segment.max_doc());
     let result = (|| -> tantivy::Result<SegmentBuild> {
         #[cfg(test)]
@@ -810,5 +813,5 @@ pub(crate) use test_hooks::{
     refusal_logs_for_test, refuse_static_rank_builds_for_test, HoldGuard,
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod test_hooks;

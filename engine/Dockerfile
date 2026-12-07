@@ -40,7 +40,7 @@ ENV FLAPJACK_REQUIRE_DASHBOARD=1
 # rust:1 is based on Debian trixie (GLIBC 2.41, GCC 14). usearch/simsimd requires
 # GLIBC_2.39+ and CXXABI_1.3.15 (GCC 14) at runtime, so the runtime image must
 # match trixie. vector-search is enabled here (unlike the musl release builds).
-RUN cargo build --release --features vector-search -p flapjack-server
+RUN cargo build --locked --release --features vector-search -p flapjack-server
 
 # ── Stage 3: Runtime ─────────────────────────────────────────────────────────
 # Must match the builder (rust:1 = trixie) to satisfy GLIBC_2.39 and CXXABI_1.3.15.

@@ -61,7 +61,7 @@ pub(crate) struct IngestArgs {
     #[arg(long)]
     api_key_stdin: bool,
 
-    /// Source field to use as objectID before falling back to objectID/id
+    /// Source field to use as objectID before falling back to objectID
     #[arg(long)]
     object_id_field: Option<String>,
 
@@ -134,7 +134,8 @@ enum IngestAction {
 
 struct RecordOperation {
     action: IngestAction,
-    object_id: String,
+    /// `None` only for an upsert the server names (no objectID in the source).
+    object_id: Option<String>,
     body: Map<String, Value>,
 }
 
@@ -487,8 +488,12 @@ fn record_from_raw(record: RawRecord, args: &IngestArgs) -> Result<RecordOperati
     let RawRecord(mut body) = record;
     let action = parse_action(body.remove(&args.action_field).as_ref())?;
     let object_id = resolve_object_id(&body, args)?;
-    if action == IngestAction::Upsert {
-        body.insert("objectID".to_string(), Value::String(object_id.clone()));
+    match (&object_id, action) {
+        (Some(id), IngestAction::Upsert) => {
+            body.insert("objectID".to_string(), Value::String(id.clone()));
+        }
+        (None, IngestAction::Delete) => return Err("missing objectID for delete".to_string()),
+        _ => {}
     }
     Ok(RecordOperation {
         action,
@@ -509,19 +514,21 @@ fn parse_action(value: Option<&Value>) -> Result<IngestAction, String> {
     }
 }
 
-fn resolve_object_id(body: &Map<String, Value>, args: &IngestArgs) -> Result<String, String> {
-    let candidate = args
+/// The server's objectID rule, read from the configured field when the record
+/// has it, else from `objectID`. `id` is an ordinary attribute; a record with
+/// neither is added under the objectID the server generates.
+fn resolve_object_id(
+    body: &Map<String, Value>,
+    args: &IngestArgs,
+) -> Result<Option<String>, String> {
+    let field = args
         .object_id_field
-        .as_ref()
-        .and_then(|field| body.get(field))
-        .or_else(|| body.get("objectID"))
-        .or_else(|| body.get("id"));
-    candidate
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            "missing object identity: expected objectID, id, or configured field".to_string()
-        })
+        .as_deref()
+        .filter(|field| body.contains_key(*field))
+        .unwrap_or("objectID");
+    flapjack::types::Document::object_id_value(body.get(field))
+        .map(|id| id.map(std::borrow::Cow::into_owned))
+        .map_err(|error| format!("invalid {field}: {error}"))
 }
 
 fn flush_operations<S: OperationSink>(

@@ -264,6 +264,9 @@ use axum::Router;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "objects_id_identity_tests.rs"]
+mod id_identity;
+
 mod batch_request_order {
     use super::*;
     use serde_json::{json, Value};

@@ -166,9 +166,9 @@ curl -sf -X POST "$NODE_A/1/indexes/$INDEX/batch" \
   -H 'Content-Type: application/json' \
   -d '{
     "requests": [
-      {"action":"addObject","body":{"_id":"doc-1","title":"Saffron Pancakes","category":"breakfast"}},
-      {"action":"addObject","body":{"_id":"doc-2","title":"Matcha Waffles","category":"breakfast"}},
-      {"action":"addObject","body":{"_id":"doc-3","title":"Lavender Coffee","category":"drinks"}}
+      {"action":"addObject","body":{"objectID":"doc-1","title":"Saffron Pancakes","category":"breakfast"}},
+      {"action":"addObject","body":{"objectID":"doc-2","title":"Matcha Waffles","category":"breakfast"}},
+      {"action":"addObject","body":{"objectID":"doc-3","title":"Lavender Coffee","category":"drinks"}}
     ]
   }' >/dev/null
 echo "  Indexed 3 docs on node-a"
@@ -216,8 +216,8 @@ curl -sf -X POST "$NODE_B/1/indexes/$INDEX2/batch" \
   -H 'Content-Type: application/json' \
   -d '{
     "requests": [
-      {"action":"addObject","body":{"_id":"b-1","title":"Cardamom Croissant","source":"node-b"}},
-      {"action":"addObject","body":{"_id":"b-2","title":"Turmeric Toast","source":"node-b"}}
+      {"action":"addObject","body":{"objectID":"b-1","title":"Cardamom Croissant","source":"node-b"}},
+      {"action":"addObject","body":{"objectID":"b-2","title":"Turmeric Toast","source":"node-b"}}
     ]
   }' >/dev/null
 echo "  Indexed 2 docs on node-b"

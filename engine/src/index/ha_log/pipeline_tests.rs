@@ -273,7 +273,7 @@ async fn pipeline4_metadata_append_parks_numbering_until_its_effect_is_committed
     let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
     let baseline = oplog.committed_seq().unwrap().unwrap();
     let task = manager
-        .admit_ha_metadata_action(
+        .admit_ha_metadata_action_wait(
             "docs",
             &index,
             metadata::MetadataAction {
@@ -282,7 +282,9 @@ async fn pipeline4_metadata_append_parks_numbering_until_its_effect_is_committed
                 replay: None,
                 client: None,
             },
+            None,
         )
+        .await
         .unwrap();
     let reached = tokio::time::timeout(Duration::from_secs(5), async {
         while !gate.with_extension("reached").exists() {
@@ -527,9 +529,9 @@ async fn capture_named_vector_writer_fixture(
 ) {
     let (server, manager, log) = super::tests::capture_named_writer_fixture(path, tenant).await;
     let index = manager.get_or_load(tenant).unwrap();
-    let configured = manager.admit_ha_metadata_action(tenant, &index, metadata::MetadataAction {
+    let configured = manager.admit_ha_metadata_action_wait(tenant, &index, metadata::MetadataAction {
         operation:"settings".into(), payload:serde_json::json!({"embedders":{"default":{"source":"userProvided","dimensions":3}}}), replay:None, client:None,
-    }).unwrap();
+    }, None).await.unwrap();
     manager
         .wait_for_write_durable(&configured.id)
         .await
@@ -1027,9 +1029,9 @@ async fn pipeline4_review_off_follower_vector_failure_holds_returns_and_removes(
     let (_server, writer, source_log) =
         super::tests::capture_writer_fixture(source_root.path()).await;
     let index = writer.get_or_load("docs").unwrap();
-    let configured = writer.admit_ha_metadata_action("docs", &index, metadata::MetadataAction {
+    let configured = writer.admit_ha_metadata_action_wait("docs", &index, metadata::MetadataAction {
         operation:"settings".into(), payload:serde_json::json!({"embedders":{"default":{"source":"userProvided","dimensions":3}}}), replay:None, client:None,
-    }).unwrap();
+    }, None).await.unwrap();
     writer.wait_for_write_durable(&configured.id).await.unwrap();
     writer
         .add_documents_durable(
@@ -1398,9 +1400,9 @@ async fn pipeline4_review_off_final_flush_vector_failure_certifies_close_and_rem
     let root = tempfile::tempdir().unwrap();
     let (_server, manager, log) = super::tests::capture_writer_fixture(root.path()).await;
     let index = manager.get_or_load("docs").unwrap();
-    let configured = manager.admit_ha_metadata_action("docs", &index, metadata::MetadataAction {
+    let configured = manager.admit_ha_metadata_action_wait("docs", &index, metadata::MetadataAction {
         operation:"settings".into(), payload:serde_json::json!({"embedders":{"default":{"source":"userProvided","dimensions":3}}}), replay:None, client:None,
-    }).unwrap();
+    }, None).await.unwrap();
     manager
         .wait_for_write_durable(&configured.id)
         .await
@@ -1569,7 +1571,7 @@ async fn pipeline4_review3_delete_saves_vectors_after_embedders_removed() {
         serde_json::json!({}),
     ] {
         let configured = manager
-            .admit_ha_metadata_action(
+            .admit_ha_metadata_action_wait(
                 "docs",
                 &index,
                 metadata::MetadataAction {
@@ -1578,7 +1580,9 @@ async fn pipeline4_review3_delete_saves_vectors_after_embedders_removed() {
                     replay: None,
                     client: None,
                 },
+                None,
             )
+            .await
             .unwrap();
         manager
             .wait_for_write_durable(&configured.id)
@@ -1692,7 +1696,7 @@ async fn cancellation_during_snapshot_finalization(metadata: bool) {
     let (task, phase) = if metadata {
         let index = manager.get_or_load("docs").unwrap();
         let task = manager
-            .admit_ha_metadata_action(
+            .admit_ha_metadata_action_wait(
                 "docs",
                 &index,
                 metadata::MetadataAction {
@@ -1701,7 +1705,9 @@ async fn cancellation_during_snapshot_finalization(metadata: bool) {
                     replay: None,
                     client: None,
                 },
+                None,
             )
+            .await
             .unwrap();
         (task, "ha_metadata_append_wait")
     } else {
@@ -1855,7 +1861,7 @@ async fn replacement_vector_cache_failure(pipeline: bool) {
         vectors: vec![None],
     };
     let staged = manager
-        .admit_ha_metadata_action(
+        .admit_ha_metadata_action_wait(
             "docs",
             &index,
             metadata::MetadataAction {
@@ -1864,7 +1870,9 @@ async fn replacement_vector_cache_failure(pipeline: bool) {
                 replay: None,
                 client: None,
             },
+            None,
         )
+        .await
         .unwrap();
     manager.wait_for_write_durable(&staged.id).await.unwrap();
     let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
@@ -1878,7 +1886,7 @@ async fn replacement_vector_cache_failure(pipeline: bool) {
     let gate_env = QueueEnvironment::set("FLAPJACK_HA_TEST_REPLACE_COMMIT_GATE", &gate);
     let phase_env = QueueEnvironment::set("FLAPJACK_HA_TEST_REPLACE_COMMIT_PHASE", "never-wait");
     let committed = manager
-        .admit_ha_metadata_action(
+        .admit_ha_metadata_action_wait(
             "docs",
             &index,
             metadata::MetadataAction {
@@ -1887,7 +1895,9 @@ async fn replacement_vector_cache_failure(pipeline: bool) {
                 replay: None,
                 client: None,
             },
+            None,
         )
+        .await
         .unwrap();
     let held = tokio::time::timeout(Duration::from_secs(2), async {
         while context.pipeline_check().is_ok() {
@@ -2122,7 +2132,7 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
     let index = manager.get_or_load("docs").unwrap();
     let payload = serde_json::json!({"searchableAttributes": ["title"], "separatorsToIndex": "#"});
     let task = manager
-        .admit_ha_metadata_action(
+        .admit_ha_metadata_action_wait(
             "docs",
             &index,
             metadata::MetadataAction {
@@ -2131,7 +2141,9 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
                 replay: None,
                 client: None,
             },
+            None,
         )
+        .await
         .unwrap();
     let applied = tokio::time::timeout(Duration::from_secs(10), async {
         while !manager
@@ -2158,3 +2170,6 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
     assert!(applied, "the settings row was not applied");
     assert_eq!(ids, ["after", "before"]);
 }
+
+#[path = "reservation_tests.rs"]
+mod reservation_tests;
