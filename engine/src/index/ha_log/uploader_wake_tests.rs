@@ -230,7 +230,10 @@ async fn retry_store(server: &MockServer, upload: &IndexUpload) -> RetryCalls {
             let mut reads = reads.lock().unwrap();
             reads.push(std::time::Instant::now());
             if reads.len() == 1 {
-                return ResponseTemplate::new(503); // uncertain: retry due in100ms
+                // A forbidden read leaves the PUT uncertain but is terminal to
+                // the transport policy. This tests the uploader's own100ms
+                // schedule, not a recoverable read inside one settlement.
+                return ResponseTemplate::new(403);
             }
             object.lock().unwrap().as_ref().map_or_else(
                 || ResponseTemplate::new(404),

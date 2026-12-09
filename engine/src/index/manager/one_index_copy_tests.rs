@@ -237,7 +237,7 @@ async fn scoped_settings_copy_then_concurrent_write_and_search_keep_writes_reada
         // the source, as in the observed failure.
         let destination = format!("copy_race_destination_{i}");
         manager
-            .copy_index_from_request(source, &destination, Some(&["settings".to_string()]))
+            .copy_index_from_request(source, &destination, Some(&["settings".to_string()]), None)
             .await
             .unwrap();
         assert!(!manager.loaded.contains_key(source));

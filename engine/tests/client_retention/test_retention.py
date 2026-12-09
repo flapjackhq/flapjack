@@ -19,7 +19,10 @@ class Retention(unittest.TestCase):
   from pathlib import Path
   sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
   from nightly_verdict import evaluate
-  known=Path(__file__).resolve().parents[1]/'nightly_known_red.json'
-  self.assertTrue(evaluate('client_retention',{'import-1000':[],'import-1001':['first task 404','different failure']},known)['failures'])
-  self.assertTrue(evaluate('client_retention',{'import-1000':[],'import-1001':[]},known)['failures'])
+  import json,tempfile
+  with tempfile.TemporaryDirectory() as folder:
+   known=Path(folder)/'known.json'
+   known.write_text(json.dumps({'client_retention':{'import-1001':{'owner':'retention fixture','reference':'fixture','failure_kinds':['first task 404']}}}))
+   self.assertTrue(evaluate('client_retention',{'import-1000':[],'import-1001':['first task 404','different failure']},known)['failures'])
+   self.assertTrue(evaluate('client_retention',{'import-1000':[],'import-1001':[]},known)['failures'])
 if __name__=='__main__':unittest.main()

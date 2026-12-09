@@ -170,6 +170,41 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !inputs.workspace && inputs.lane == 'vector' }}
+        with:
+          node-version: 20
+      - name: Stock client task contract
+        if: ${{ !inputs.workspace && inputs.lane == 'vector' }}
+        timeout-minutes: 5
+        env:
+          TEST_BINARY_METADATA: ${{ runner.temp }}/vector-binaries.json
+        run: |
+          npm ci --prefix tests/large_ha_nightly/sdk --ignore-scripts --no-audit --no-fund
+          python3 - <<'PYSDK'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          metadata = json.loads(Path(os.environ["TEST_BINARY_METADATA"]).read_text())
+          matches = [item for item in metadata["rust-binaries"].values()
+                     if item["binary-id"] == "flapjack-http" and item["kind"] == "lib"]
+          if len(matches) != 1:
+              raise SystemExit("expected exactly one HTTP library test binary")
+          binary = Path(matches[0]["binary-path"]).resolve(strict=True)
+          target = Path(metadata["rust-build-meta"]["target-directory"]).resolve(strict=True)
+          if not binary.is_relative_to(target) or not os.access(binary, os.X_OK):
+              raise SystemExit("HTTP test binary is not executable inside the build target")
+          case = "handlers::tasks_owner_tests::task_owner_stock_sdk_wait_rejects_failed_without_host_retry"
+          env = dict(os.environ, CARGO_MANIFEST_DIR=str(Path("flapjack-http").resolve()))
+          listed = subprocess.run([str(binary), "--list", "--ignored", "--exact", case],
+                                  env=env, check=True, text=True, capture_output=True, timeout=60)
+          if listed.stdout.splitlines().count(case + ": test") != 1:
+              raise SystemExit("stock-client contract must enumerate exactly one ignored test")
+          subprocess.run([str(binary), "--exact", case, "--ignored", "--nocapture", "--test-threads=1"],
+                         env=env, check=True, timeout=180)
+          PYSDK
       - name: Upload vector compilation timings
         if: always() && !inputs.workspace && inputs.lane == 'vector'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

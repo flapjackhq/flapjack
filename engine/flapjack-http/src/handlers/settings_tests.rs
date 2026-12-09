@@ -3948,7 +3948,11 @@ async fn queued_settings_compose_and_cannot_resurrect_an_erased_generation() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        crate::test_helpers::body_json(response).await,
+        serde_json::json!({"message":"The task failed.","status":400,"code":"task_failed"})
+    );
 }
 
 #[tokio::test]

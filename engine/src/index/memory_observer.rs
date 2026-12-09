@@ -1,6 +1,6 @@
 use std::env;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Pressure levels for load shedding decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,27 @@ pub struct MemoryStats {
     pub critical_pct: usize,
 }
 
+/// A rebuildable cache's reservation, released with its last owner.
+pub(crate) struct CacheMemoryCharge {
+    reserved: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl CacheMemoryCharge {
+    pub(crate) fn shrink_to(&mut self, bytes: usize) {
+        assert!(bytes <= self.bytes, "a cache charge can only shrink");
+        self.reserved
+            .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for CacheMemoryCharge {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Observes heap usage and system memory limits.
 pub struct MemoryObserver {
     high_watermark_pct: usize,
@@ -43,6 +64,9 @@ pub struct MemoryObserver {
     limit_source: String,
     /// Override pressure level for testing: 0=no override, 1=Normal, 2=Elevated, 3=Critical
     pressure_override: AtomicU8,
+    cache_reserved: Arc<AtomicUsize>,
+    #[cfg(test)]
+    cache_peak: AtomicUsize,
 }
 
 static GLOBAL_OBSERVER: OnceLock<MemoryObserver> = OnceLock::new();
@@ -74,6 +98,9 @@ impl MemoryObserver {
             limit_bytes,
             limit_source,
             pressure_override: AtomicU8::new(0),
+            cache_reserved: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            cache_peak: AtomicUsize::new(0),
         }
     }
 
@@ -148,8 +175,45 @@ impl MemoryObserver {
         if limit == 0 {
             return true;
         }
-        let projected = self.heap_allocated_bytes().saturating_add(extra);
+        let projected = self
+            .heap_allocated_bytes()
+            .saturating_add(self.cache_reserved.load(Ordering::Acquire))
+            .saturating_add(extra);
         projected.saturating_mul(100) / limit < self.high_watermark_pct
+    }
+
+    /// Reserve a cache's peak before allocating it. Cache admission includes
+    /// outstanding reservations conservatively; write pressure still measures
+    /// actual heap only. Shrink to retained bytes when preparation finishes.
+    pub(crate) fn reserve_cache(&self, bytes: usize) -> Option<CacheMemoryCharge> {
+        let previous = self
+            .cache_reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                old.checked_add(bytes)
+            })
+            .ok()?;
+        if !self.admits(0) {
+            self.cache_reserved.fetch_sub(bytes, Ordering::AcqRel);
+            return None;
+        }
+        #[cfg(test)]
+        self.cache_peak
+            .fetch_max(previous + bytes, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let _ = previous;
+        Some(CacheMemoryCharge {
+            reserved: Arc::clone(&self.cache_reserved),
+            bytes,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_cache_bytes(&self) -> usize {
+        self.cache_reserved.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(crate) fn peak_reserved_cache_bytes(&self) -> usize {
+        self.cache_peak.load(Ordering::Acquire)
     }
 
     /// Override the pressure level (for testing). Pass `None` to clear.
@@ -240,6 +304,9 @@ impl MemoryObserver {
             limit_bytes,
             limit_source: "test".to_string(),
             pressure_override: AtomicU8::new(0),
+            cache_reserved: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            cache_peak: AtomicUsize::new(0),
         }
     }
 
@@ -284,6 +351,25 @@ impl MemoryObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_reservation_releases_on_refusal_shrink_and_drop() {
+        let observer = MemoryObserver::new_with_config(80, 90, 0);
+        observer.set_pressure_override(Some(PressureLevel::Elevated));
+        assert!(observer.reserve_cache(2048).is_none());
+        assert_eq!(observer.reserved_cache_bytes(), 0);
+        observer.set_pressure_override(Some(PressureLevel::Normal));
+        let mut first = observer.reserve_cache(2048).unwrap();
+        let second = observer.reserve_cache(1024).unwrap();
+        assert_eq!(observer.reserved_cache_bytes(), 3072);
+        assert_eq!(observer.peak_reserved_cache_bytes(), 3072);
+        first.shrink_to(512);
+        assert_eq!(observer.reserved_cache_bytes(), 1536);
+        drop(second);
+        assert_eq!(observer.reserved_cache_bytes(), 512);
+        drop(first);
+        assert_eq!(observer.reserved_cache_bytes(), 0);
+    }
 
     #[test]
     fn admits_refuses_allocations_past_the_high_watermark() {

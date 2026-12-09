@@ -26,6 +26,23 @@ async fn send(
         .bucket()?
         .with_extra_headers(headers)
         .map_err(|e| invalid(e.to_string()))?;
+    // Replacing an existing numbered part with the same bytes and aborting
+    // the same upload are idempotent. Initiation/completion keep their owner.
+    let safe_to_repeat = matches!(
+        &command,
+        Command::PutObject {
+            multipart: Some(_),
+            ..
+        } | Command::AbortMultipartUpload { .. }
+    );
+    let operation = match &command {
+        Command::PutObject { .. } => "multipart part PUT",
+        Command::AbortMultipartUpload { .. } => "multipart abort DELETE",
+        Command::InitiateMultipartUpload { .. } => "multipart initiation POST",
+        Command::CompleteMultipartUpload { .. } => "multipart completion POST",
+        _ => return Err(invalid("unsupported multipart command")),
+    };
+    let deadline = transport::deadline(config.snapshot_timeout);
     let meter = match &command {
         Command::PutObject { .. } => &config.traffic.put,
         Command::InitiateMultipartUpload { .. } | Command::CompleteMultipartUpload { .. } => {
@@ -38,22 +55,42 @@ async fn send(
         .content_length()
         .map_err(|error| invalid(error.to_string()))? as u64;
     let scoped = config.scoped_key(key);
-    let request = ReqwestRequest::new(&bucket, &scoped, command)
-        .await
-        .map_err(|e| invalid(e.to_string()))?;
-    meter.fetch_add(1, Ordering::Relaxed);
-    config
-        .traffic
-        .attempted_send
-        .fetch_add(request_bytes, Ordering::Relaxed);
-    let response = request
-        .response()
-        .await
-        .map_err(|e| invalid(format!("multipart request: {e}")))?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let body = config.measured_body(response).await?;
-    Ok((status, headers, body.to_vec()))
+    transport::run(
+        operation,
+        transport::identity(config),
+        deadline,
+        safe_to_repeat,
+        || async {
+            use transport::AttemptError;
+            let request = ReqwestRequest::new(&bucket, &scoped, command.clone())
+                .await
+                .map_err(AttemptError::Wire)?;
+            meter.fetch_add(1, Ordering::Relaxed);
+            config
+                .traffic
+                .attempted_send
+                .fetch_add(request_bytes, Ordering::Relaxed);
+            let response = request.response().await.map_err(AttemptError::Wire)?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            if safe_to_repeat && transport::transient_status(status) {
+                let _ = config.measured_wire_body(response).await;
+                return Err(AttemptError::Status(status));
+            }
+            let body = config.measured_wire_body(response).await.map_err(|error| {
+                if (400..500).contains(&status) {
+                    AttemptError::Terminal(storage_error(format!(
+                        "{operation} HTTP {status}; {}",
+                        traffic::request_error(error)
+                    )))
+                } else {
+                    AttemptError::Wire(error)
+                }
+            })?;
+            Ok((status, headers, body))
+        },
+    )
+    .await
 }
 
 struct AbortGuard {
@@ -350,8 +387,24 @@ mod tests {
                 .iter()
                 .map(|r| r.method.as_str())
                 .collect::<Vec<_>>(),
-            ["POST", "PUT", "DELETE"]
+            ["POST", "PUT", "PUT", "PUT", "DELETE"]
         );
+        let parts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .collect();
+        assert_eq!(parts.len(), 3);
+        for part in parts {
+            assert_eq!(part.body, b"snapshot bytes");
+            assert!(part
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "uploadId" && value == "owned-upload"));
+            assert!(part
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "partNumber" && value == "1"));
+        }
         assert!(requests
             .last()
             .unwrap()
@@ -413,4 +466,118 @@ mod tests {
         );
         assert!(validate_completion(b"<CompleteMultipartUploadResult><Bucket>test</Bucket><Key>other</Key><ETag>x</ETag></CompleteMultipartUploadResult>", "test", "key").is_err());
     }
+}
+
+#[cfg(test)]
+mod transport_retry_tests {
+    use super::*;
+    use crate::index::ha_log::tests::Credentials;
+    use crate::index::ha_log::transport_tests::{drive, read_config, Failure, RawStore};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipart_part_retries_identical_bytes_at_the_same_upload_part() {
+        drive(async {
+            let _credentials = Credentials::local();
+            let server = RawStore::start(2, Failure::Drop, true).await;
+            let bytes = b"immutable part bytes";
+            let outcome = send(
+                &read_config(&server.endpoint),
+                "snapshots/unique-docs/part.tar.gz",
+                Command::PutObject {
+                    content: bytes,
+                    content_type: "application/gzip",
+                    custom_headers: None,
+                    multipart: Some(s3::command::Multipart::new(1, "owned-test-upload")),
+                },
+                http::HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.0, 200);
+            assert_eq!(server.count(), 3);
+            let fingerprints = server.fingerprints();
+            assert_eq!(fingerprints.len(), 3);
+            assert!(fingerprints.iter().all(|value| value == &fingerprints[0]));
+            assert_eq!(fingerprints[0].1, bytes.len());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipart_abort_retries_only_its_existing_upload_identity() {
+        drive(async {
+            let _credentials = Credentials::local();
+            let server = RawStore::start(2, Failure::Drop, true).await;
+            let outcome = send(
+                &read_config(&server.endpoint),
+                "snapshots/unique-docs/part.tar.gz",
+                Command::AbortMultipartUpload {
+                    upload_id: "owned-test-upload",
+                },
+                http::HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.0, 200);
+            assert_eq!(server.count(), 3);
+            let fingerprints = server.fingerprints();
+            assert_eq!(fingerprints.len(), 3);
+            assert!(fingerprints.iter().all(|value| value == &fingerprints[0]));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn uncertain_multipart_initiation_and_completion_remain_single_attempt() {
+        drive(async {
+            let _credentials = Credentials::local();
+            for command in [
+                Command::InitiateMultipartUpload {
+                    content_type: "application/gzip",
+                },
+                Command::CompleteMultipartUpload {
+                    upload_id: "owned-test-upload",
+                    data: CompleteMultipartUploadData { parts: Vec::new() },
+                },
+            ] {
+                let server = RawStore::start(2, Failure::Drop, true).await;
+                assert!(send(
+                    &read_config(&server.endpoint),
+                    "snapshots/unique-docs/part.tar.gz",
+                    command,
+                    http::HeaderMap::new()
+                )
+                .await
+                .is_err());
+                assert_eq!(
+                    server.count(),
+                    1,
+                    "uncertain POST still belongs to its existing reconciliation/cleanup owner"
+                );
+            }
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn signing_part_for_test(config: &HaLogConfig) -> Vec<u8> {
+    let (status, _, body) = send(
+        config,
+        "snapshots/unique-docs/part.tar.gz",
+        Command::PutObject {
+            content: b"identical part bytes",
+            content_type: "application/gzip",
+            custom_headers: None,
+            multipart: Some(s3::command::Multipart::new(1, "owned-signing-upload")),
+        },
+        http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    body
 }

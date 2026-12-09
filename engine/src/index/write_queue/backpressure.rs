@@ -76,6 +76,7 @@ enum ObservationSample {
     Determinate {
         sampled_at_ms: u64,
         live_segment_count: usize,
+        reader_segment_count: usize,
         effective_segment_count: usize,
         has_merge_candidate: bool,
         live_docs: u64,
@@ -100,6 +101,7 @@ impl ObservationSample {
             Ok(observation) => Self::Determinate {
                 sampled_at_ms: current_time_ms(),
                 live_segment_count: observation.live_segment_count,
+                reader_segment_count: observation.reader_segment_count,
                 effective_segment_count: if observation.live_segment_count
                     <= MAX_LIVE_SEGMENTS_WITH_MERGE_CREDIT
                 {
@@ -703,6 +705,7 @@ pub(crate) fn segment_observation_for_test(
 
     super::segment_observation::SegmentObservation {
         live_segment_count,
+        reader_segment_count: live_segment_count,
         // These declared fixtures have 100-document segments under the
         // selected default policy. Overrides use real-writer controls.
         has_merge_candidate: live_segment_count >= super::SELECTED_MERGE_POLICY_MIN_NUM_SEGMENTS,

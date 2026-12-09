@@ -52,6 +52,7 @@ async fn clean_target_repair_preserves_runtime_state_without_publication_evidenc
             std::collections::HashMap::new(),
             true,
             1024, // Conservative weight for this small synthetic entry.
+            true, // Exact cached counts.
         )),
     );
 
@@ -81,6 +82,7 @@ async fn quarantined_repair_without_live_byte_mutation_preserves_runtime_state()
             std::collections::HashMap::new(),
             true,
             1024, // Conservative weight for this small synthetic entry.
+            true, // Exact cached counts.
         )),
     );
     let target = PublicationTarget::new("products").unwrap();

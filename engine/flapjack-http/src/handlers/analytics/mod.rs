@@ -55,10 +55,7 @@ pub(crate) fn analytics_request_has_index_restrictions(
     api_key: Option<&ApiKey>,
     secured_restrictions: Option<&SecuredKeyRestrictions>,
 ) -> bool {
-    api_key.is_some_and(|key| !key.indexes.is_empty())
-        || secured_restrictions
-            .and_then(|restrictions| restrictions.restrict_indices.as_ref())
-            .is_some_and(|indices| !indices.is_empty())
+    crate::auth::index_scope_is_restricted(api_key, secured_restrictions)
 }
 
 /// Validate that `end_date` is not before `start_date`. Returns 400 for inverted ranges.

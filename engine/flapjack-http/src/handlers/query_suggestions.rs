@@ -12,6 +12,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 use super::AppState;
+use crate::auth::RequestKey;
 use crate::error_response::{json_error, HandlerError};
 
 /// Standard success response for query-suggestions mutation operations.
@@ -65,11 +66,40 @@ fn validate_qs_config(config: &QsConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn store_error_response(error: std::io::Error) -> Response {
+fn store_error(error: std::io::Error) -> HandlerError {
     if error.kind() == std::io::ErrorKind::InvalidInput {
-        return json_error(StatusCode::BAD_REQUEST, error.to_string());
+        return HandlerError::bad_request(error.to_string());
     }
-    HandlerError::from(error.to_string()).into_response()
+    HandlerError::from(error.to_string())
+}
+
+fn authorize_config(key: &RequestKey, config: &QsConfig) -> Result<(), flapjack::FlapjackError> {
+    key.require_indexes(
+        std::iter::once(config.index_name.as_str()).chain(
+            config
+                .source_indices
+                .iter()
+                .map(|source| source.index_name.as_str()),
+        ),
+    )
+}
+
+// Check the path before reading metadata, then every stored source before
+// exposing the config, changing it, or launching a build from its snapshot.
+fn load_authorized_config(
+    state: &AppState,
+    key: &RequestKey,
+    index: &str,
+) -> Result<Option<QsConfig>, HandlerError> {
+    key.require_indexes([index])?;
+    if let Err(message) = validate_qs_index_name(index) {
+        return Err(HandlerError::bad_request(message));
+    }
+    let config = store(state).load_config(index).map_err(store_error)?;
+    if let Some(config) = &config {
+        authorize_config(key, config)?;
+    }
+    Ok(config)
 }
 
 fn mark_build_running(store: &QsConfigStore, index_name: &str) {
@@ -89,9 +119,16 @@ fn mark_build_running(store: &QsConfigStore, index_name: &str) {
     ),
     security(("api_key" = []))
 )]
-pub async fn list_configs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn list_configs(
+    State(state): State<Arc<AppState>>,
+    key: RequestKey,
+) -> impl IntoResponse {
     match store(&state).list_configs() {
-        Ok(configs) => Json(json!(configs)).into_response(),
+        Ok(configs) => Json(json!(configs
+            .into_iter()
+            .filter(|config| authorize_config(&key, config).is_ok())
+            .collect::<Vec<_>>()))
+        .into_response(),
         Err(error) => HandlerError::from(error.to_string()).into_response(),
     }
 }
@@ -105,15 +142,20 @@ pub async fn list_configs(State(state): State<Arc<AppState>>) -> impl IntoRespon
     responses(
         (status = 200, description = "Configuration created and build scheduled", body = QsMutationResponse),
         (status = 400, description = "Invalid query suggestions configuration"),
-        (status = 409, description = "Configuration already exists")
+        (status = 409, description = "Configuration already exists"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = []))
 )]
 pub async fn create_config(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Extension(mutation_permit): Extension<crate::pause_registry::MutationPermit>,
     Json(config): Json<QsConfig>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize_config(&key, &config) {
+        return error.into_response();
+    }
     if let Err(message) = validate_qs_config(&config) {
         return invalid_input_response(message);
     }
@@ -131,7 +173,7 @@ pub async fn create_config(
     }
 
     if let Err(e) = s.save_config(&config) {
-        return store_error_response(e);
+        return store_error(e).into_response();
     }
 
     // Mark as running and fire off async build
@@ -149,21 +191,23 @@ pub async fn create_config(
     responses(
         (status = 200, description = "Query suggestions configuration", body = QsConfig),
         (status = 400, description = "Invalid index name"),
-        (status = 404, description = "Configuration not found")
+        (status = 404, description = "Configuration not found"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = [])))]
 pub async fn get_config(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Path(index_name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(message) = validate_qs_index_name(&index_name) {
-        return invalid_input_response(message);
-    }
+    let stored = match load_authorized_config(&state, &key, &index_name) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
 
-    match store(&state).load_config(&index_name) {
-        Ok(Some(config)) => Json(json!(config)).into_response(),
-        Ok(None) => config_not_found_response(&index_name),
-        Err(e) => store_error_response(e),
+    match stored {
+        Some(config) => Json(json!(config)).into_response(),
+        None => config_not_found_response(&index_name),
     }
 }
 
@@ -175,27 +219,33 @@ pub async fn get_config(
         (status = 200, description = "Configuration updated and build scheduled", body = QsMutationResponse),
         (status = 400, description = "Invalid index name or configuration"),
         (status = 404, description = "Configuration not found"),
-        (status = 409, description = "Build already in progress")
+        (status = 409, description = "Build already in progress"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = [])))]
 pub async fn update_config(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Extension(mutation_permit): Extension<crate::pause_registry::MutationPermit>,
     Path(index_name): Path<String>,
     Json(mut config): Json<QsConfig>,
 ) -> impl IntoResponse {
-    if let Err(message) = validate_qs_index_name(&index_name) {
-        return invalid_input_response(message);
-    }
+    let stored = match load_authorized_config(&state, &key, &index_name) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
 
     let s = store(&state);
 
-    if !s.config_exists(&index_name) {
+    if stored.is_none() {
         return config_not_found_response(&index_name);
     }
 
     // Ensure the indexName in the body matches the path
     config.index_name = index_name;
+    if let Err(error) = authorize_config(&key, &config) {
+        return error.into_response();
+    }
     if let Err(message) = validate_qs_config(&config) {
         return invalid_input_response(message);
     }
@@ -211,7 +261,7 @@ pub async fn update_config(
     }
 
     if let Err(e) = s.save_config(&config) {
-        return store_error_response(e);
+        return store_error(e).into_response();
     }
 
     mark_build_running(&s, &config.index_name);
@@ -228,19 +278,22 @@ pub async fn update_config(
     responses(
         (status = 200, description = "Configuration deleted", body = QsMutationResponse),
         (status = 400, description = "Invalid index name"),
-        (status = 404, description = "Configuration not found")
+        (status = 404, description = "Configuration not found"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = [])))]
 pub async fn delete_config(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Path(index_name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(message) = validate_qs_index_name(&index_name) {
-        return invalid_input_response(message);
-    }
+    let stored = match load_authorized_config(&state, &key, &index_name) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
 
     let s = store(&state);
-    if s.config_exists(&index_name) && s.load_status(&index_name).is_running {
+    if stored.is_some() && s.load_status(&index_name).is_running {
         return json_error(
             StatusCode::CONFLICT,
             "A build is already in progress. Wait for it to finish before deleting.",
@@ -250,7 +303,7 @@ pub async fn delete_config(
     match s.delete_config(&index_name) {
         Ok(true) => mutation_success_response("Configuration was deleted with success."),
         Ok(false) => config_not_found_response(&index_name),
-        Err(e) => store_error_response(e),
+        Err(e) => store_error(e).into_response(),
     }
 }
 
@@ -260,18 +313,21 @@ pub async fn delete_config(
     responses(
         (status = 200, description = "Current build status", body = flapjack::query_suggestions::BuildStatus),
         (status = 400, description = "Invalid index name"),
-        (status = 404, description = "Configuration not found")
+        (status = 404, description = "Configuration not found"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = [])))]
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Path(index_name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(message) = validate_qs_index_name(&index_name) {
-        return invalid_input_response(message);
-    }
+    let stored = match load_authorized_config(&state, &key, &index_name) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
 
-    if !store(&state).config_exists(&index_name) {
+    if stored.is_none() {
         return config_not_found_response(&index_name);
     }
     let status = store(&state).load_status(&index_name);
@@ -283,17 +339,22 @@ pub async fn get_status(
     params(("indexName" = String, Path, description = "Index name")),
     responses(
         (status = 200, description = "Build logs", body = [flapjack::query_suggestions::LogEntry]),
-        (status = 400, description = "Invalid index name")
+        (status = 400, description = "Invalid index name"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = [])))]
 pub async fn get_logs(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Path(index_name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(message) = validate_qs_index_name(&index_name) {
-        return invalid_input_response(message);
-    }
+    let stored = match load_authorized_config(&state, &key, &index_name) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
 
+    // A permitted name without a config retains the existing empty-log answer.
+    let _ = stored;
     let logs = store(&state).read_logs(&index_name);
     Json(json!(logs)).into_response()
 }
@@ -305,26 +366,26 @@ pub async fn get_logs(
         (status = 200, description = "Build triggered", body = QsMutationResponse),
         (status = 400, description = "Invalid index name"),
         (status = 404, description = "Configuration not found"),
-        (status = 409, description = "Build already in progress")
+        (status = 409, description = "Build already in progress"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(("api_key" = [])))]
 pub async fn trigger_build(
     State(state): State<Arc<AppState>>,
+    key: RequestKey,
     Extension(mutation_permit): Extension<crate::pause_registry::MutationPermit>,
     Path(index_name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(message) = validate_qs_index_name(&index_name) {
-        return invalid_input_response(message);
-    }
+    let stored = match load_authorized_config(&state, &key, &index_name) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
 
     let s = store(&state);
 
-    let config = match s.load_config(&index_name) {
-        Ok(Some(c)) => c,
-        Ok(None) => return config_not_found_response(&index_name),
-        Err(e) => {
-            return store_error_response(e);
-        }
+    let config = match stored {
+        Some(config) => config,
+        None => return config_not_found_response(&index_name),
     };
 
     let status = s.load_status(&index_name);

@@ -64,8 +64,18 @@ fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn fixture_state(index: &str) -> (TempDir, Arc<AppState>) {
+    facet_fixture(index, false).await
+}
+
+async fn facet_fixture(index: &str, analytics: bool) -> (TempDir, Arc<AppState>) {
     let tmp = TempDir::new().unwrap();
-    let state = TestStateBuilder::new(&tmp).build_shared();
+    let builder = TestStateBuilder::new(&tmp);
+    let state = if analytics {
+        builder.with_analytics()
+    } else {
+        builder
+    }
+    .build_shared();
     state.manager.create_tenant(index).unwrap();
     IndexSettings {
         searchable_attributes: Some(vec!["title".into()]),
@@ -218,7 +228,8 @@ fn runtime_progress(inline: bool, settings_read: bool) {
             .unwrap();
         answer.send((response.status(), start.elapsed())).unwrap();
     });
-    let health = answered.recv_timeout(Duration::from_millis(100));
+    let health = answered.recv_timeout(Duration::from_secs(20));
+    let answered_while_held = health.is_ok() && !*gate.released.lock().unwrap();
     // Always release and join before asserting, including on the old blocked route.
     *gate.released.lock().unwrap() = true;
     gate.release.notify_all();
@@ -231,11 +242,16 @@ fn runtime_progress(inline: bool, settings_read: bool) {
         both_entered,
         "both real facet handlers must reach the held search"
     );
-    let (status, elapsed) = health.expect("facet searches blocked the health request for 100 ms");
+    let (status, elapsed) =
+        health.expect("facet searches blocked the health request until release");
     assert_eq!(status, StatusCode::OK);
     assert!(
-        elapsed < Duration::from_millis(100),
-        "health took {elapsed:?}"
+        answered_while_held,
+        "health must answer before either facet gate is released"
+    );
+    eprintln!(
+        "facet health before both releases: {:.6}s",
+        elapsed.as_secs_f64()
     );
 }
 
@@ -576,6 +592,26 @@ async fn save_resource(app: &Router, state: &AppState, index: &str, kind: &str, 
     );
 }
 
+// Keep the cache entries under test live without a wall-clock assertion.
+// Clone out of the map before replacing timestamps through its accounted API.
+fn refresh_facet_cache_entries(state: &AppState, expected_entries: usize) {
+    let entries: Vec<_> = state
+        .manager
+        .facet_cache
+        .iter()
+        .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        expected_entries,
+        "expected live cache identities"
+    );
+    for (key, mut entry) in entries {
+        Arc::make_mut(&mut entry).0 = Instant::now();
+        state.manager.facet_cache.insert(key, entry);
+    }
+}
+
 #[tokio::test]
 async fn facet_cache_rule_rewrite_never_contaminates_a_plain_query() {
     let index = "facet-rule-cache-collision";
@@ -599,24 +635,25 @@ async fn facet_cache_rule_rewrite_never_contaminates_a_plain_query() {
         .unwrap();
     let app = router(Arc::clone(&state));
     save_resource(&app, &state, index, "rules", json!({"objectID":"rewrite", "conditions":[{"anchoring":"is","pattern":"phone"}], "consequence":{"params":{"query":"mobile","restrictSearchableAttributes":["title"]}}})).await;
-    let cache_window_started = std::time::Instant::now();
     assert_eq!(
         ordinary_facets(app.clone(), index, json!({"query":"phone"})).await,
         json!({"Title":1})
+    );
+    assert!(
+        state.manager.facet_cache.is_empty(),
+        "rule results must not be cached"
     );
     assert_eq!(
         ordinary_facets(app.clone(), index, json!({"query":"mobile"})).await,
         json!({"Body":1,"Title":1}),
         "plain matching must not reuse the rule's title-only counts"
     );
-    // Now the plain query is cached: the rule must also refuse to read it.
+    // Only the plain query could have populated this entry. Keep it live
+    // for the rule read check, without a five-second timing requirement.
+    refresh_facet_cache_entries(&state, 1);
     assert_eq!(
         ordinary_facets(app, index, json!({"query":"phone"})).await,
         json!({"Title":1})
-    );
-    assert!(
-        cache_window_started.elapsed() < Duration::from_secs(5),
-        "rule-cache regression was not exercised within its live TTL"
     );
 }
 
@@ -667,8 +704,7 @@ async fn facet_cache_split_counts_do_not_depend_on_ranked_or_zero_limit_fill_ord
     }
     for limits in [[20, 0], [0, 20]] {
         state.manager.invalidate_facet_cache(index);
-        let began = std::time::Instant::now();
-        for limit in limits.into_iter().cycle().take(4) {
+        for (step, limit) in limits.into_iter().cycle().take(4).enumerate() {
             let actual = search_facets(
                 app.clone(),
                 index,
@@ -684,11 +720,10 @@ async fn facet_cache_split_counts_do_not_depend_on_ranked_or_zero_limit_fill_ord
                 },
                 "limit {limit}"
             );
+            // The first request installs one identity, the second installs
+            // the other, and both must remain present for later reuse.
+            refresh_facet_cache_entries(&state, if step == 0 { 1 } else { 2 });
         }
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "fill-order control exceeded cache TTL"
-        );
     }
 }
 
@@ -821,4 +856,317 @@ async fn direct_facet_cache_preserves_key_filters_and_forced_parameters() {
 #[tokio::test]
 async fn inline_facet_cache_preserves_key_filters_and_forced_parameters() {
     key_cache_case(true).await;
+}
+
+#[tokio::test]
+async fn forced_facet_limit_and_sort_have_independent_oracles() {
+    for inline in [false, true] {
+        let index = if inline {
+            "inline-force-oracles"
+        } else {
+            "direct-force-oracles"
+        };
+        let (_tmp, state) = fixture_state(index).await;
+        state
+            .manager
+            .add_documents_sync(
+                index,
+                vec![Document::from_json(&json!({
+                    "objectID":"alpha-brand", "title":"phone", "brand":"Acacia", "category":"mobile"
+                }))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        let app = router(Arc::clone(&state)).layer(axum::Extension(
+            crate::auth::SecuredKeyRestrictions {
+                forced_params: "facetQuery=Ac&maxFacetHits=1&sortFacetValuesBy=alpha".into(),
+                ..Default::default()
+            },
+        ));
+        let body = call(
+            app,
+            index,
+            inline,
+            json!({"facetQuery":"Z", "maxFacetHits":10,"sortFacetValuesBy":"count"}),
+        )
+        .await;
+        assert_eq!(body["facetHits"], json!([{"value":"Acacia","highlighted":"<em>Ac</em>acia","count":1}]),
+            "ignoring the forced limit returns2 values; ignoring forced alpha order returns Acme(2), not Acacia(1)");
+        state.manager.graceful_shutdown().await;
+    }
+}
+
+async fn authenticated_facet(
+    app: &Router,
+    index: &str,
+    inline: bool,
+    key: &str,
+    params: Value,
+) -> Value {
+    let (path, body) = if inline {
+        let mut request = params;
+        request["indexName"] = json!(index);
+        request["type"] = json!("facet");
+        request["facet"] = json!("brand");
+        (
+            "/1/indexes/*/queries".to_owned(),
+            json!({"requests":[request]}),
+        )
+    } else {
+        (format!("/1/indexes/{index}/facets/brand/query"), params)
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-algolia-application-id", "facet-review")
+                .header("x-algolia-api-key", key)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let answer = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    if inline {
+        answer["results"][0].clone()
+    } else {
+        answer
+    }
+}
+
+#[tokio::test]
+async fn signed_keys_and_parent_filters_read_only_their_own_facet_cache() {
+    for inline in [false, true] {
+        let index = if inline {
+            "inline-signed-cache"
+        } else {
+            "direct-signed-cache"
+        };
+        let (tmp, state) = facet_fixture(index, true).await;
+        let store = Arc::new(crate::auth::KeyStore::load_or_create(
+            tmp.path(),
+            "facet-review-ephemeral-admin",
+        ));
+        let template = store
+            .list_all()
+            .into_iter()
+            .find(|key| key.description == "Default Search API Key")
+            .unwrap();
+        let unrestricted = template.hmac_key.clone().unwrap();
+        let mut mobile = template.clone();
+        mobile.query_parameters = "filters=category%3Amobile".into();
+        mobile.indexes = vec![index.into()];
+        let (_, mobile_plain) = store.create_key(mobile);
+        let mut audio = template;
+        audio.query_parameters = "filters=category%3Aaudio".into();
+        audio.indexes = vec![index.into()];
+        let (_, audio_plain) = store.create_key(audio);
+        let sign = |parent: &str| {
+            crate::auth::generate_secured_api_key(
+                parent,
+                "filters=price%3E20&query=phone&validUntil=9999999999",
+            )
+        };
+        let mobile_signed = sign(&mobile_plain);
+        let audio_signed = sign(&audio_plain);
+        let app = crate::test_helpers::build_test_router_for_state(
+            Arc::clone(&state),
+            &tmp,
+            Some(store),
+            tmp.path(),
+        );
+        let ordinary = json!({"query":"phone","filters":"price>0"});
+        let forced = json!({"query":"camera","filters":"price>0"});
+        assert_eq!(
+            facet_map(
+                &authenticated_facet(&app, index, inline, &unrestricted, ordinary.clone()).await
+            ),
+            json!({"Acme":2,"Zen":1})
+        );
+        refresh_facet_cache_entries(&state, 1);
+        let before: Vec<_> = state
+            .manager
+            .facet_cache
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        assert_eq!(
+            facet_map(
+                &authenticated_facet(&app, index, inline, &mobile_signed, forced.clone()).await
+            ),
+            json!({"Acme":1})
+        );
+        let entries: Vec<_> = state
+            .manager
+            .facet_cache
+            .iter()
+            .filter(|entry| !before.contains(entry.key()))
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "the signed key must populate its own combined-filter identity"
+        );
+        for (key, mut entry) in entries {
+            let cached = Arc::make_mut(&mut entry);
+            cached.0 = Instant::now();
+            for value in cached.2.values_mut().flatten() {
+                value.count = 73;
+            }
+            state.manager.facet_cache.insert(key, entry);
+        }
+        refresh_facet_cache_entries(&state, 2);
+        assert_eq!(
+            facet_map(
+                &authenticated_facet(&app, index, inline, &audio_signed, forced.clone()).await
+            ),
+            json!({"Zen":1})
+        );
+        refresh_facet_cache_entries(&state, 3);
+        assert_eq!(
+            facet_map(&authenticated_facet(&app, index, inline, &mobile_signed, forced).await),
+            json!({"Acme":73}),
+            "73 proves an actual cache read, not another scan"
+        );
+        refresh_facet_cache_entries(&state, 3);
+        assert_eq!(
+            facet_map(
+                &authenticated_facet(&app, index, inline, &mobile_plain, ordinary.clone()).await
+            ),
+            json!({"Acme":2}),
+            "the parent filter still applies without the secured child filter"
+        );
+        refresh_facet_cache_entries(&state, 4);
+        assert_eq!(
+            facet_map(&authenticated_facet(&app, index, inline, &unrestricted, ordinary).await),
+            json!({"Acme":2,"Zen":1})
+        );
+        refresh_facet_cache_entries(&state, 4);
+        state.manager.graceful_shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn direct_facet_geoip_uses_the_same_trusted_client_as_inline_search() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    let tmp = TempDir::new().unwrap();
+    // Pinned MaxMind dummy test data and its license live beside this test.
+    let file = tmp.path().join("city.mmdb");
+    std::fs::write(&file, include_bytes!("fixtures/GeoIP2-City-Test.mmdb")).unwrap();
+    let reader = Arc::new(crate::geoip::GeoIpReader::new(&file).unwrap());
+    let uk = reader.lookup("81.2.69.142".parse().unwrap()).unwrap();
+    let se = reader.lookup("89.160.20.128".parse().unwrap()).unwrap();
+    assert!(
+        (uk.lat - se.lat).abs() > 1.0,
+        "fixture locations must be distinct"
+    );
+    let state = TestStateBuilder::new(&tmp)
+        .with_geoip(reader)
+        .build_shared();
+    let index = "facet-ip";
+    state.manager.create_tenant(index).unwrap();
+    IndexSettings {
+        searchable_attributes: Some(vec!["title".into()]),
+        attributes_for_faceting: vec!["searchable(brand)".into()],
+        ..Default::default()
+    }
+    .save(tmp.path().join(index).join("settings.json"))
+    .unwrap();
+    state.manager.invalidate_settings_cache(index);
+    state.manager.add_documents_sync(index,vec![
+        Document::from_json(&json!({"objectID":"uk","title":"phone","brand":"UK","_geoloc":{"lat":uk.lat,"lng":uk.lng}})).unwrap(),
+        Document::from_json(&json!({"objectID":"se","title":"phone","brand":"SE","_geoloc":{"lat":se.lat,"lng":se.lng}})).unwrap(),
+    ]).await.unwrap();
+    let app = router(Arc::clone(&state));
+    let proxies =
+        Arc::new(crate::middleware::TrustedProxyMatcher::from_csv("127.0.0.0/8").unwrap());
+    for (peer, forwarded, explicit, expected) in [
+        (
+            Some("81.2.69.142:1234"),
+            Some("89.160.20.128"),
+            false,
+            json!({"UK":1}),
+        ),
+        (
+            Some("127.0.0.1:1234"),
+            Some("81.2.69.142"),
+            false,
+            json!({"UK":1}),
+        ),
+        (
+            Some("89.160.20.128:1234"),
+            Some("81.2.69.142"),
+            false,
+            json!({"SE":1}),
+        ),
+        (None, Some("81.2.69.142"), false, json!({"UK":1,"SE":1})),
+        (Some("81.2.69.142:1234"), None, true, json!({"SE":1})),
+    ] {
+        for inline in [true, false] {
+            let mut params = json!({"aroundLatLngViaIP":true,"aroundRadius":1000});
+            if explicit {
+                params["aroundLatLng"] = json!(format!("{},{}", se.lat, se.lng));
+            }
+            let uri = if inline {
+                params["indexName"] = json!(index);
+                params["type"] = json!("facet");
+                params["facet"] = json!("brand");
+                params = json!({"requests":[params]});
+                "/1/indexes/*/queries".into()
+            } else {
+                format!("/1/indexes/{index}/facets/brand/query")
+            };
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json");
+            if let Some(ip) = forwarded {
+                builder = builder.header("x-forwarded-for", ip);
+            }
+            let mut request = builder.body(Body::from(params.to_string())).unwrap();
+            request.extensions_mut().insert(Arc::clone(&proxies));
+            if let Some(peer) = peer {
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            }
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = body_json(response).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body = if inline { &body["results"][0] } else { &body };
+            assert_eq!(
+                facet_map(body),
+                expected,
+                "peer={peer:?} inline={inline} explicit={explicit}"
+            );
+        }
+    }
+    state.manager.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_facet_retains_the_configured_body_limit() {
+    let (_tmp, app) = fixture("facet-body-limit").await;
+    let response = app
+        .layer(axum::extract::DefaultBodyLimit::max(16))
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/1/indexes/facet-body-limit/facets/brand/query")
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(64)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

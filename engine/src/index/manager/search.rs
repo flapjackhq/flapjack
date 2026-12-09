@@ -4,10 +4,23 @@ use super::*;
 static UNDERSTATED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "test-support"))]
+static ESTIMATED_FACETS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
 fn understate_for_test(tenant_id: &str, mut result: SearchResult) -> SearchResult {
     let totals = UNDERSTATED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, total)) = totals.iter().find(|(tenant, _)| tenant == tenant_id) {
         result.total = result.total.min(*total);
+    }
+    result
+}
+
+/// HTTP calls the full search directly, so this hook sits there.
+#[cfg(any(test, feature = "test-support"))]
+fn estimate_facets_for_test(tenant_id: &str, mut result: SearchResult) -> SearchResult {
+    let estimated = ESTIMATED_FACETS.lock().unwrap_or_else(|e| e.into_inner());
+    if estimated.iter().any(|tenant| tenant == tenant_id) {
+        result.exhaustive_facets_count = false;
     }
     result
 }
@@ -119,6 +132,22 @@ impl super::IndexManager {
         Guard(tenant_id.to_string())
     }
 
+    /// Until the guard drops, searches of `tenant_id` report their facet
+    /// counts as estimates, as an estimating search may.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn estimate_facet_counts_for_test(&self, tenant_id: &str) -> impl Drop {
+        struct Guard(String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut estimated = ESTIMATED_FACETS.lock().unwrap_or_else(|e| e.into_inner());
+                estimated.retain(|tenant| *tenant != self.0);
+            }
+        }
+        let mut estimated = ESTIMATED_FACETS.lock().unwrap_or_else(|e| e.into_inner());
+        estimated.push(tenant_id.to_string());
+        Guard(tenant_id.to_string())
+    }
+
     /// Top-level search entry point: resolve tenant settings, apply stop-word-aware
     /// query expansion, enforce `hitsPerPage` cap, and delegate to the query executor.
     pub fn search_full_with_stop_words_with_hits_per_page_cap(
@@ -127,6 +156,8 @@ impl super::IndexManager {
         query_text: &str,
         opts: &SearchOptions<'_>,
     ) -> Result<SearchResult> {
+        let _planning = crate::query::diagnostics::Planning::start();
+        let setup = crate::query::diagnostics::PlanTimer::start("setup");
         let resolved = self.resolve_search_settings(tenant_id, opts.settings_override)?;
         let application_id = opts
             .dictionary_application_id
@@ -194,6 +225,7 @@ impl super::IndexManager {
             &preprocessed,
             opts,
         )?;
+        drop(setup);
         let result = search_phases::execute_search_query(
             self,
             tenant_id,
@@ -228,6 +260,8 @@ impl super::IndexManager {
             }
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        let result = estimate_facets_for_test(tenant_id, result);
         Ok(result)
     }
 }

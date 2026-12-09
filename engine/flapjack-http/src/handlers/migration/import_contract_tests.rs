@@ -2333,9 +2333,13 @@ async fn async_import_precommit_cancel_preserves_preexisting_destination() {
     );
     assert_preexisting_target_resources(&state, TARGET_INDEX).await;
     assert_no_retained_accepted_spool_document_artifacts(&state);
-    let Json(indices) = list_indices(State(Arc::clone(&state)), Query(HashMap::new()))
-        .await
-        .expect("index list should remain readable");
+    let Json(indices) = list_indices(
+        State(Arc::clone(&state)),
+        crate::auth::RequestKey::default(),
+        Query(HashMap::new()),
+    )
+    .await
+    .expect("index list should remain readable");
     assert_eq!(
         indices
             .items
@@ -3083,9 +3087,13 @@ async fn bulk_build_service_owns_migration_staging_generation() {
     assert_eq!(response.objects.imported, 2);
     assert_eq!(response.rules.imported, 1);
     assert_eq!(response.synonyms.imported, 1);
-    let Json(indices) = list_indices(State(Arc::clone(&state)), Query(HashMap::new()))
-        .await
-        .expect("the activated target should be listable");
+    let Json(indices) = list_indices(
+        State(Arc::clone(&state)),
+        crate::auth::RequestKey::default(),
+        Query(HashMap::new()),
+    )
+    .await
+    .expect("the activated target should be listable");
     let targets = indices
         .items
         .iter()
@@ -3560,9 +3568,13 @@ async fn migrate_overwrite_with_acknowledged_pre_activation_write_completes() {
     assert_eq!(response.rules.imported, 0);
     assert_eq!(response.synonyms.imported, 0);
 
-    let Json(indices) = list_indices(State(Arc::clone(&state)), Query(HashMap::new()))
-        .await
-        .expect("replacement target should remain listable");
+    let Json(indices) = list_indices(
+        State(Arc::clone(&state)),
+        crate::auth::RequestKey::default(),
+        Query(HashMap::new()),
+    )
+    .await
+    .expect("replacement target should remain listable");
     let target = indices
         .items
         .iter()
@@ -4713,9 +4725,13 @@ async fn assert_import_reported_equals_target_contents(
     assert_eq!(response.rules.imported, 0);
     assert_eq!(response.task_id, 0);
 
-    let Json(indices) = list_indices(State(Arc::clone(state)), Query(HashMap::new()))
-        .await
-        .expect("target index should be listable after import");
+    let Json(indices) = list_indices(
+        State(Arc::clone(state)),
+        crate::auth::RequestKey::default(),
+        Query(HashMap::new()),
+    )
+    .await
+    .expect("target index should be listable after import");
     let target = indices
         .items
         .iter()

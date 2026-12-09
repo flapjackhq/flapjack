@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       source-ref:
-        description: 'Exact commit SHA at the dispatched ref'
+        description: 'Exact source commit SHA to check out and package'
         type: string
         required: true
       release-target:
@@ -15,6 +15,8 @@ on:
         options:
           - x86_64-apple-darwin
           - x86_64-pc-windows-msvc
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
 
 permissions:
   contents: read
@@ -25,8 +27,8 @@ env:
 jobs:
   build:
     name: Validate release build (${{ inputs.release-target }})
-    if: github.repository == 'flapjackhq/flapjack' && github.event_name == 'workflow_dispatch'
-    runs-on: ${{ inputs.release-target == 'x86_64-pc-windows-msvc' && 'windows-latest' || 'macos-latest' }}
+    if: github.event_name == 'workflow_dispatch' && ((github.repository == 'flapjackhq/flapjack' && !contains(inputs.release-target, '-linux-musl')) || (github.repository == 'gridl-dev/flapjack_dev' && contains(inputs.release-target, '-linux-musl')))
+    runs-on: ${{ contains(inputs.release-target, '-linux-musl') && 'ubuntu-latest' || inputs.release-target == 'x86_64-pc-windows-msvc' && 'windows-latest' || 'macos-latest' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -35,8 +37,15 @@ jobs:
         working-directory: engine
         shell: bash
     steps:
+      - name: Free ephemeral Linux build space
+        if: contains(inputs.release-target, '-linux-musl')
+        working-directory: .
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          sudo apt-get clean
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.source-ref }}
           persist-credentials: false
       - name: Verify the exact validation source
         env:
@@ -65,12 +74,17 @@ jobs:
         run: python3 .github/scripts/pinned_rust_cache.py '${{ steps.rust-toolchain.outputs.toolchain }}'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.repository == 'flapjackhq/flapjack' && github.ref == 'refs/heads/main' }}
           key: release-${{ inputs.release-target }}
           workspaces: engine
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
+      - name: Install the production cross builder
+        if: contains(inputs.release-target, '-linux-musl')
+        uses: taiki-e/install-action@a93b01ec36baa756f8701f3a0a8daa54a46d6339
+        with:
+          tool: cross
       - name: Enable Intel macOS execution under Rosetta
         if: inputs.release-target == 'x86_64-apple-darwin'
         run: |
@@ -104,4 +118,5 @@ jobs:
             engine/flapjack-${{ inputs.release-target }}.build.json
           if-no-files-found: error
           retention-days: 3
+          compression-level: 0
 

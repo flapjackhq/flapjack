@@ -79,11 +79,7 @@ pub(crate) fn extract_index_name(path: &str) -> Option<String> {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if parts.len() >= 3 && parts[0] == "1" && parts[1] == "indexes" {
         let name = parts[2];
-        // Skip wildcard "*" (multi-index batch path), "queries", and "objects"
-        // — these are path markers, not real index names.
-        if name != "queries" && name != "objects" && name != "*" {
-            return Some(name.to_string());
-        }
+        return Some(name.to_string());
     }
     None
 }
@@ -349,13 +345,31 @@ fn ensure_dashboard_session_exchange_rate_limit(request: &Request) -> Option<Res
     }
 }
 
+// These exact requests have no single path index. Each handler authorizes
+// every body target before effects or a cached reply. A new method/subroute
+// must never inherit an exemption from a marker-looking index name.
+const MULTI_INDEX_SCOPE_EXEMPTIONS: &[(&str, &str)] = &[
+    ("POST", "/1/indexes/*/batch"),           // objects::add_documents
+    ("POST", "/1/indexes/*/queries"),         // search::batch_search
+    ("POST", "/1/indexes/*/objects"),         // objects::get_objects
+    ("POST", "/1/indexes/*/recommendations"), // recommend::recommend
+];
+
+fn is_multi_index_request(method: &Method, path: &str) -> bool {
+    MULTI_INDEX_SCOPE_EXEMPTIONS.contains(&(method.as_str(), path))
+}
+
 /// Checks that the API key (and any secured-key index restrictions) permits access
 /// to the index named in the URL path. Returns 403 if the index is not allowed.
 fn ensure_index_access_is_allowed(
+    method: &Method,
     path: &str,
     api_key: &ApiKey,
     secured_restrictions: Option<&SecuredKeyRestrictions>,
 ) -> Option<Response> {
+    if is_multi_index_request(method, path) {
+        return None;
+    }
     let index_name = extract_index_name(path)?;
 
     if !key_allows_index(api_key, secured_restrictions, &index_name) {
@@ -678,9 +692,12 @@ pub async fn authenticate_and_authorize(
     if let Some(response) = ensure_rate_limit_allows_request(&request, &api_key, client_ip) {
         return Err(response);
     }
-    if let Some(response) =
-        ensure_index_access_is_allowed(&path, &api_key, secured_restrictions.as_ref())
-    {
+    if let Some(response) = ensure_index_access_is_allowed(
+        request.method(),
+        &path,
+        &api_key,
+        secured_restrictions.as_ref(),
+    ) {
         return Err(response);
     }
 
@@ -730,3 +747,30 @@ pub async fn authenticate_and_authorize(
 #[cfg(test)]
 #[path = "../auth_tests/peer_boundary_middleware_tests.rs"]
 mod peer_boundary_middleware_tests;
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn multi_index_exemptions_are_exact_method_and_full_path() {
+        for (_, path) in MULTI_INDEX_SCOPE_EXEMPTIONS {
+            assert!(is_multi_index_request(&Method::POST, path));
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                assert!(!is_multi_index_request(&method, path));
+            }
+            assert!(!is_multi_index_request(
+                &Method::POST,
+                &format!("{path}/child")
+            ));
+        }
+        for path in [
+            "/1/indexes/*/new-body-target",
+            "/1/indexes/*/settings",
+            "/1/indexes/queries/query",
+            "/1/indexes/objects/browse",
+        ] {
+            assert!(!is_multi_index_request(&Method::POST, path));
+        }
+    }
+}

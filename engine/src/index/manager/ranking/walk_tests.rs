@@ -473,9 +473,16 @@ async fn the_walk_budget_ignores_the_window() {
 /// answers by the tags (exactly) and sorts nothing on its own thread; the
 /// order is sorted in the background, and the next search walks.
 #[tokio::test]
-async fn a_cold_order_takes_the_tags_and_sorts_in_the_background() {
+async fn an_unconfigured_order_takes_the_tags_and_sorts_in_the_background() {
     let (_t, m) = chunked_fixture().await;
+    // The primary's configured desc(sales) order is now prepared with its
+    // arrays. A request override still has to exercise the lazy-order path.
+    let settings = IndexSettings {
+        custom_ranking: Some(vec!["asc(sales)".into()]),
+        ..custom("sales")
+    };
     let opts = SearchOptions {
+        settings_override: Some(&settings),
         limit: 20,
         ..Default::default()
     };

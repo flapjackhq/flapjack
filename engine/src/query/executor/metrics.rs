@@ -47,6 +47,159 @@ static RANKING_ROUTES: Lazy<IntCounterVec> = Lazy::new(|| {
     counter
 });
 
+/// Second executions, with bounded labels from the reuse admission decision.
+static SECOND_RUNS: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "flapjack_search_second_run_total",
+            "Second-run attempts by path and admission reason",
+        ),
+        &["path", "reason"],
+    )
+    .expect("second-run counter should be constructible")
+});
+
+static SECOND_RUN_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "flapjack_search_second_run_seconds",
+            "Second-run attempt duration including parsing",
+        ),
+        &["path", "reason"],
+    )
+    .expect("second-run duration histogram should be constructible")
+});
+
+#[cfg(test)]
+thread_local! {
+    static SECOND_RUN_CAPTURE: RefCell<Option<Vec<(bool, &'static str)>>> = const { RefCell::new(None) };
+}
+
+#[must_use = "Keep the timer alive until the second execution finishes"]
+pub(crate) fn observe_second_run(reused: bool, reason: &'static str) -> prometheus::HistogramTimer {
+    SECOND_RUNS
+        .with_label_values(&[if reused { "short" } else { "full" }, reason])
+        .inc();
+    #[cfg(test)]
+    SECOND_RUN_CAPTURE.with(|events| {
+        if let Some(events) = events.borrow_mut().as_mut() {
+            events.push((reused, reason));
+        }
+    });
+    SECOND_RUN_SECONDS
+        .with_label_values(&[if reused { "short" } else { "full" }, reason])
+        .start_timer()
+}
+
+#[cfg(test)]
+pub(crate) fn capture_second_runs<T>(run: impl FnOnce() -> T) -> (T, Vec<(bool, &'static str)>) {
+    SECOND_RUN_CAPTURE.with(|events| {
+        assert!(
+            events.borrow_mut().replace(Vec::new()).is_none(),
+            "second-run captures must not nest"
+        )
+    });
+    let result = run();
+    let events = SECOND_RUN_CAPTURE.with(|events| {
+        events
+            .borrow_mut()
+            .take()
+            .expect("active second-run capture")
+    });
+    (result, events)
+}
+
+/// Bounded labels for unsuccessful count/walk attempts and collector bypasses.
+/// These count executor decisions, including second runs, not HTTP requests.
+#[derive(Clone, Copy)]
+pub(crate) enum CollectorFallback {
+    UnsupportedQuery,
+    MissingCoverage,
+    EstimatesDisabled,
+    UnsupportedWalk,
+    InsufficientSample,
+    UnsupportedMembership,
+    StaticOrderUnready,
+    ReserveOverShare,
+    StartupOverShare,
+    AbortedSegmentUnproved,
+    NativeTagsCheaper,
+    FacetBypass,
+    NotTagged,
+    DistinctBypass,
+}
+impl CollectorFallback {
+    const ALL: [Self; 14] = [
+        Self::UnsupportedQuery,
+        Self::MissingCoverage,
+        Self::EstimatesDisabled,
+        Self::UnsupportedWalk,
+        Self::InsufficientSample,
+        Self::UnsupportedMembership,
+        Self::StaticOrderUnready,
+        Self::ReserveOverShare,
+        Self::StartupOverShare,
+        Self::AbortedSegmentUnproved,
+        Self::NativeTagsCheaper,
+        Self::FacetBypass,
+        Self::NotTagged,
+        Self::DistinctBypass,
+    ];
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedQuery => "unsupported_query",
+            Self::MissingCoverage => "missing_coverage",
+            Self::EstimatesDisabled => "estimates_disabled",
+            Self::UnsupportedWalk => "unsupported_walk",
+            Self::InsufficientSample => "insufficient_sample",
+            Self::UnsupportedMembership => "unsupported_membership",
+            Self::StaticOrderUnready => "static_order_unready",
+            Self::ReserveOverShare => "reserve_over_share",
+            Self::StartupOverShare => "startup_over_share",
+            Self::AbortedSegmentUnproved => "aborted_segment_unproved",
+            Self::NativeTagsCheaper => "native_tags_cheaper",
+            Self::FacetBypass => "facet_bypass",
+            Self::NotTagged => "not_tagged",
+            Self::DistinctBypass => "distinct_bypass",
+        }
+    }
+    pub(crate) fn record(self) {
+        COLLECTOR_FALLBACKS
+            .with_label_values(&[self.as_str()])
+            .inc();
+    }
+}
+static COLLECTOR_FALLBACKS: Lazy<IntCounterVec> = Lazy::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "flapjack_search_collector_fallback_total",
+            "Bounded ranking fallbacks and collector bypasses by reason, per executor decision",
+        ),
+        &["reason"],
+    )
+    .expect("collector fallback counter should be constructible");
+    for reason in CollectorFallback::ALL {
+        counter.with_label_values(&[reason.as_str()]);
+    }
+    counter
+});
+
+static SEARCH_STOPS: Lazy<IntCounterVec> = Lazy::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "flapjack_search_stop",
+            "Searches stopped after a spread count",
+        ),
+        &["reason"],
+    )
+    .expect("search-stop counter should be constructible");
+    counter.with_label_values(&["sample"]);
+    counter
+});
+pub(crate) fn observe_search_sample() {
+    SEARCH_STOPS.with_label_values(&["sample"]).inc();
+}
+
 static QUERY_PHASE_CLOCK: Lazy<Instant> = Lazy::new(Instant::now);
 static SEARCHER_GENERATIONS: Lazy<SearcherGenerationTracker<DocumentConverter>> =
     Lazy::new(SearcherGenerationTracker::default);
@@ -406,6 +559,12 @@ pub fn gather_query_phase_metric_families() -> Vec<MetricFamily> {
         .into_iter()
         .chain(RANKING_ROUTES.collect())
         .chain(RANK_WAIT_SECONDS.collect())
+        .chain(SECOND_RUNS.collect())
+        .chain(SECOND_RUN_SECONDS.collect())
+        .chain(crate::query::diagnostics::gather())
+        .chain(crate::query::variant_gate::gather())
+        .chain(SEARCH_STOPS.collect())
+        .chain(COLLECTOR_FALLBACKS.collect())
         .filter(|family| !family.get_metric().is_empty())
         .collect()
 }

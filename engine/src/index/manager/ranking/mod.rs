@@ -17,6 +17,8 @@ pub(crate) use route::{ranking_route, Route, RouteRequest};
 #[cfg(test)]
 mod background_build_tests;
 #[cfg(test)]
+mod facet_table_tests;
+#[cfg(test)]
 mod object_id_tests;
 #[cfg(test)]
 mod performance_tests;
@@ -186,6 +188,7 @@ pub(super) fn compute_proximity_score(
 /// Prepared once per search; shared by every segment's bounded collector.
 pub(crate) struct GlobalRankingPlan {
     geo: Option<crate::query::geo::GeoParams>,
+    pagination_limit: usize,
     query_terms: Vec<String>,
     ranking_criteria: Vec<RankingCriterion>,
     attribute_criterion_enabled: bool,
@@ -213,6 +216,10 @@ pub(crate) struct GlobalRankingPlan {
     /// it needs (`RankingColumnsCache::lookup`); `None` never waits.
     rank_wait_until: Option<std::time::Instant>,
 }
+
+/// The retained window used to decide low-hit expansions. Samples need at
+/// least this many matches even when an index allows fewer paginated hits.
+pub(super) const LOW_HIT_WINDOW: usize = 50;
 
 /// How long a search waits for a running rank build before it
 /// takes the exact ranker. Algolia's Node client gives up on a host after 2 s
@@ -304,6 +311,7 @@ impl GlobalRankingPlan {
 
         Self {
             geo: None,
+            pagination_limit: settings.map_or(1000, |s| s.pagination_limited_to as usize),
             column_cache: None,
             rank_wait_until: None,
             query_terms,

@@ -937,9 +937,42 @@ async fn pipeline4_apply_failure_after_retirement_stop_holds_and_releases_joined
     assert_eq!(rows[0].payload["objectID"], "retirement-tail");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
-async fn pipeline4_replay_failure_after_retirement_stop_releases_waiter_and_apply_gate() {
+struct LateSourceApplyGate {
+    path: std::path::PathBuf,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl LateSourceApplyGate {
+    fn arm(root: &std::path::Path) -> Self {
+        let path = root.join("late-source-apply");
+        std::fs::write(path.with_extension("armed"), b"armed").unwrap();
+        let previous = std::env::var_os("FLAPJACK_HA_TEST_APPLY_GATE");
+        std::env::set_var("FLAPJACK_HA_TEST_APPLY_GATE", &path);
+        Self { path, previous }
+    }
+    async fn release_after_durability_ack(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.path.with_extension("reached").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("source APPLY never reached the held pre-commit boundary");
+        std::fs::write(self.path.with_extension("release"), b"release").unwrap();
+    }
+}
+
+impl Drop for LateSourceApplyGate {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.path.with_extension("release"), b"release");
+        match self.previous.take() {
+            Some(value) => std::env::set_var("FLAPJACK_HA_TEST_APPLY_GATE", value),
+            None => std::env::remove_var("FLAPJACK_HA_TEST_APPLY_GATE"),
+        }
+    }
+}
+
+async fn assert_replay_failure_after_retirement_stop(late_source: bool) {
     let _credentials = super::tests::Credentials::local();
     let _pipeline = PipelineOn::new();
     let source_root = tempfile::tempdir().unwrap();
@@ -954,6 +987,7 @@ async fn pipeline4_replay_failure_after_retirement_stop_releases_waiter_and_appl
     let log = Arc::clone(follower.ha_log().unwrap());
     let context = log.index_context("docs").unwrap();
     let gate = context.upload.apply_gate.lock().await;
+    let late_source_gate = late_source.then(|| LateSourceApplyGate::arm(source_root.path()));
     writer
         .add_documents_durable(
             "docs",
@@ -963,6 +997,21 @@ async fn pipeline4_replay_failure_after_retirement_stop_releases_waiter_and_appl
             .unwrap()],
         )
         .await
+        .unwrap();
+    if let Some(gate) = &late_source_gate {
+        let source_context = source_log.index_context("docs").unwrap();
+        assert!(
+            source_context.upload.applied.load(Ordering::Acquire)
+                < writer.get_oplog("docs").unwrap().current_seq(),
+            "control must receive durability ACK before source APPLY"
+        );
+        gate.release_after_durability_ack().await;
+    }
+    // Durability can precede source APPLY. The fault hook is keyed by docs
+    // on both engines, so join SOURCE before installing the follower fault.
+    tokio::time::timeout(Duration::from_secs(5), writer.drain_all_write_queues())
+        .await
+        .expect("source APPLY did not settle before follower fault")
         .unwrap();
     let _hook = crate::index::write_queue::set_before_tantivy_commit_hook_for_test(
         "docs",
@@ -984,8 +1033,17 @@ async fn pipeline4_replay_failure_after_retirement_stop_releases_waiter_and_appl
         tokio::time::timeout(Duration::from_secs(5), follower.drain_all_write_queues()).await;
     let second =
         tokio::time::timeout(Duration::from_secs(5), follower.drain_all_write_queues()).await;
+    let source_healthy = source_log
+        .index_context("docs")
+        .unwrap()
+        .pipeline_check()
+        .is_ok();
     writer.graceful_shutdown().await;
     follower.graceful_shutdown().await;
+    assert!(
+        source_healthy,
+        "follower fault reached the source APPLY owner"
+    );
     assert!(
         context.stopped(),
         "fault must follow retirement's admission stop"
@@ -1018,6 +1076,18 @@ pub(super) async fn stop_remote_workers(context: &HaIndexContext) {
     for handle in handles {
         let _ = handle.await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline4_replay_failure_after_retirement_stop_releases_waiter_and_apply_gate() {
+    assert_replay_failure_after_retirement_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline4_replay_failure_after_retirement_stop_late_source_cannot_steal_follower_fault() {
+    assert_replay_failure_after_retirement_stop(true).await;
 }
 
 #[cfg(feature = "vector-search")]
@@ -1792,15 +1862,58 @@ async fn cancellation_during_snapshot_finalization(metadata: bool) {
         assert!(retained
             .iter()
             .any(|row| row.payload["objectID"] == "cancelled-before-finalization"));
+        // A process restart ends these workers before another manager can open its journal.
+        stop_remote_workers(&context).await;
         let config = log.config.clone();
+        let old_manager = Arc::downgrade(&manager);
+        let old_log = Arc::downgrade(&log);
+        let old_index = Arc::downgrade(manager.loaded.get("docs").unwrap().value());
         drop(handle);
         drop(context);
         drop(oplog);
         drop(log);
         drop(manager);
+        let old_owners_before_reopen = (
+            old_manager.strong_count(),
+            old_log.strong_count(),
+            old_index.strong_count(),
+        );
         let reopened = IndexManager::new(root.path());
         reopened.enable_ha_log(config).await.unwrap();
-        reopened.get_or_load("docs").unwrap();
+        reopened.get_or_load("docs").unwrap_or_else(|error| {
+            let context = reopened.ha_log().unwrap().index_context("docs").unwrap();
+            let held = context
+                .upload
+                .held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let health = reopened.check_ha_read_health("docs");
+            let loaded = reopened.loaded.contains_key("docs");
+            let policy = reopened.ha_replica_primary_for_catalog("docs");
+            let refusal_path = if health.is_err() {
+                "check_ha_read_health"
+            } else if !loaded && policy.is_err() {
+                "ha_replica_primary/ha_policy_error"
+            } else {
+                "later load path (health and policy currently pass)"
+            };
+            panic!(
+                "cancelled APPLY reopen failed: {error:?}; refusal_path={refusal_path}; \
+                 held={held:?}; stopped={}; retired={}; ready={}; loaded={loaded}; \
+                 health={health:?}; policy={policy:?}; \
+                 old_owners_before_reopen(manager,log,index)={old_owners_before_reopen:?}; \
+                 old_owners_at_failure(manager,log,index)={:?}",
+                context.stopped(),
+                context.upload.retired.load(Ordering::Acquire),
+                context.upload.ready.load(Ordering::Acquire),
+                (
+                    old_manager.strong_count(),
+                    old_log.strong_count(),
+                    old_index.strong_count()
+                ),
+            );
+        });
         let seed = acknowledged.payload["objectID"].as_str().unwrap();
         assert!(
             reopened.get_document("docs", seed).unwrap().is_some(),
@@ -1822,6 +1935,155 @@ async fn cancellation_during_snapshot_finalization(metadata: bool) {
 #[serial_test::serial]
 async fn pipeline_wait_cancel_apply_before_snapshot_permit_release() {
     cancellation_during_snapshot_finalization(false).await;
+}
+
+// Keep the object store alive in the parent while the entire writer process exits.
+// The second child cannot inherit an old uploader or any native writer owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn pipeline_wait_cancel_apply_across_process_restart() {
+    const PHASE: &str = "FLAPJACK_TEST_CANCEL_REOPEN_PHASE";
+    const ROOT: &str = "FLAPJACK_TEST_CANCEL_REOPEN_ROOT";
+    const ENDPOINT: &str = "FLAPJACK_TEST_CANCEL_REOPEN_ENDPOINT";
+    const NAME: &str =
+        "index::ha_log::pipeline_tests::pipeline_wait_cancel_apply_across_process_restart";
+    if let Ok(phase) = std::env::var(PHASE) {
+        let _credentials = super::tests::Credentials::local();
+        let _pipeline = PipelineOn::new();
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let manager = IndexManager::new(&root);
+        let mut config = super::tests::config(&std::env::var(ENDPOINT).unwrap());
+        config.io_timeout = Duration::from_secs(2);
+        config.ack_timeout = Duration::from_secs(5);
+        config.pipeline = true;
+        match phase.as_str() {
+            "cancel" => {
+                manager.create_tenant("docs").unwrap();
+                manager.enable_ha_log(config).await.unwrap();
+                let log = manager.ha_log().unwrap();
+                assert!(log.promote(&manager, "docs", 1).await.unwrap());
+                manager
+                    .add_documents_durable(
+                        "docs",
+                        vec![Document::from_json(
+                            &serde_json::json!({"objectID":"seed","marker":"kept"}),
+                        )
+                        .unwrap()],
+                    )
+                    .await
+                    .unwrap();
+                assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
+                let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
+                let baseline = oplog.committed_seq().unwrap().unwrap();
+                let permit = oplog.acquire_snapshot().await.unwrap();
+                crate::index::write_queue::clear_writer_lifecycle_test_events_for_tenant("docs");
+                manager.add_documents("docs", vec![Document::from_json(
+                    &serde_json::json!({"objectID":"cancelled-before-finalization", "marker":"retained-numbered-row"}),
+                ).unwrap()]).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !crate::index::write_queue::writer_lifecycle_test_events("docs")
+                        .iter()
+                        .any(|event| event.phase == "ha_finalization_wait")
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("APPLY did not reach the held finalization permit");
+                let handle = manager
+                    .write_task_handles
+                    .get("docs")
+                    .unwrap()
+                    .value()
+                    .clone();
+                handle.abort();
+                let drained =
+                    tokio::time::timeout(Duration::from_secs(2), manager.drain_all_write_queues())
+                        .await;
+                assert!(matches!(drained, Ok(Err(_))), "{drained:?}");
+                assert_eq!(
+                    handle.closed_ha_pipeline_generation(),
+                    Some(log.index_context("docs").unwrap().generation())
+                );
+                assert_eq!(oplog.committed_seq().unwrap().unwrap(), baseline);
+                assert!(oplog
+                    .read_since(0)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.payload["objectID"] == "cancelled-before-finalization"));
+                drop(permit);
+                manager.graceful_shutdown().await;
+            }
+            "reopen" => {
+                manager.enable_ha_log(config).await.unwrap();
+                let status = manager.ha_log().unwrap().status("docs").await.unwrap();
+                manager.get_or_load("docs").unwrap_or_else(|error| {
+                    panic!("fresh-process reopen refused: {error:?}; status={status}")
+                });
+                assert_eq!(
+                    manager
+                        .get_document("docs", "seed")
+                        .unwrap()
+                        .unwrap()
+                        .to_json()["marker"],
+                    "kept"
+                );
+                assert_eq!(
+                    manager
+                        .get_document("docs", "cancelled-before-finalization")
+                        .unwrap()
+                        .unwrap()
+                        .to_json()["marker"],
+                    "retained-numbered-row"
+                );
+                manager
+                    .add_documents_durable(
+                        "docs",
+                        vec![Document::from_json(
+                            &serde_json::json!({"objectID":"after-process-restart"}),
+                        )
+                        .unwrap()],
+                    )
+                    .await
+                    .unwrap();
+                // Pipeline acknowledgement certifies the log before local APPLY finishes.
+                assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
+                assert!(manager
+                    .get_document("docs", "after-process-restart")
+                    .unwrap()
+                    .is_some());
+                manager.graceful_shutdown().await;
+            }
+            other => panic!("unknown child phase: {other}"),
+        }
+        return;
+    }
+    let server = wiremock::MockServer::start().await;
+    super::tests::mock_persistent_log(&server).await;
+    let root = tempfile::tempdir().unwrap();
+    for phase in ["cancel", "reopen"] {
+        let executable = std::env::current_exe().unwrap();
+        let path = root.path().to_owned();
+        let endpoint = server.uri();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(executable)
+                .args(["--exact", NAME, "--nocapture"])
+                .env(PHASE, phase)
+                .env(ROOT, path)
+                .env(ENDPOINT, endpoint)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{phase} child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

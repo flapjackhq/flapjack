@@ -36,14 +36,12 @@ impl SettingsTaskRecord {
                 "invalid settings task checkpoint file".into(),
             ));
         }
-        let record: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut record: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         validate_index_name(&record.tenant)?;
         if record.version != 1
             || record.task.numeric_id < 0
-            || !record
-                .task
-                .id
-                .starts_with(&format!("task_{}_", record.tenant))
+            || !record.task.id.starts_with("task_")
+            || record.task.index_name() != Some(record.tenant.as_str())
             || path.file_name()
                 != Some(std::ffi::OsStr::new(&format!(
                     "{}.json",
@@ -56,7 +54,24 @@ impl SettingsTaskRecord {
             publication::PublicationTarget::new(target.as_str())?;
             publication::PublicationTransactionId::new(transaction.as_str())?;
         }
+        record.restore_operation_indexes()?;
         Ok(record)
+    }
+
+    fn restore_operation_indexes(&mut self) -> Result<()> {
+        if self.intent["operation"] == "move" {
+            let source = self.intent["source"]
+                .as_str()
+                .filter(|name| *name == self.tenant)
+                .ok_or_else(|| FlapjackError::Io("invalid durable move owner".into()))?;
+            let destination = self.intent["destination"]
+                .as_str()
+                .ok_or_else(|| FlapjackError::Io("invalid durable move destination".into()))?;
+            validate_index_name(source)?;
+            validate_index_name(destination)?;
+            self.task.set_operation_indexes(source, destination);
+        }
+        Ok(())
     }
 
     pub(crate) fn checkpoint_status(path: &Path, status: TaskStatus) -> Result<TaskInfo> {
@@ -76,6 +91,7 @@ impl SettingsTaskRecord {
                 "source": record.intent["source"],
                 "destination": record.intent["destination"],
                 "requestId": record.intent["requestId"],
+                "linkAuthorizedNames": record.intent.get("linkAuthorizedNames").cloned().unwrap_or_else(|| serde_json::json!([])),
                 "finishedAtMs": std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_millis() as u64),
@@ -91,13 +107,29 @@ impl SettingsTaskRecord {
         Ok(record.task)
     }
 
-    fn cleanup_staging(&self, base: &Path) -> Result<()> {
+    fn cleanup_staging(&mut self, base: &Path) -> Result<()> {
+        let mut retained = Vec::new();
+        let is_move = self.intent["operation"] == "move";
         for (target, transaction) in &self.publications {
             let paths = publication::PublicationPaths::new(base, target, transaction);
-            if !paths.journal.exists() {
+            if !paths.journal.try_exists()? {
+                if is_move && (!paths.staging.is_dir() || paths.backup.try_exists()?) {
+                    // A missing journal is not proof that activation never ran.
+                    // Only an intact, unpromoted staging tree with no backup can
+                    // be aborted here. Leave uncertain evidence to the scanner.
+                    retained.push((target.clone(), transaction.clone()));
+                    continue;
+                }
                 publication::abort_unjournaled_publication(base, target.clone(), transaction)?;
+                if is_move {
+                    // Startup proved there was no activation. A replay may
+                    // stage again; it must not keep a dangling transaction.
+                    continue;
+                }
             }
+            retained.push((target.clone(), transaction.clone()));
         }
+        self.publications = retained;
         let work = base
             .join(".settings_tasks")
             .join(format!("work-{}", self.task.numeric_id));
@@ -106,6 +138,22 @@ impl SettingsTaskRecord {
             std::fs::remove_dir_all(work)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn publication_journals_for_target(
+        &self,
+        base: &Path,
+        expected: &str,
+    ) -> Result<Vec<publication::PublicationJournal>> {
+        self.publications
+            .iter()
+            .map(|(target, transaction)| {
+                if target.as_str() != expected {
+                    return Err(FlapjackError::Io("move publication target mismatch".into()));
+                }
+                publication::read_bound_publication_journal(base, target, transaction)
+            })
+            .collect()
     }
 
     fn trim_terminal_records(&self, base: &Path) -> Result<()> {
@@ -199,7 +247,7 @@ impl IndexManager {
     ) -> Result<SettingsTaskRecord> {
         validate_index_name(tenant)?;
         std::fs::create_dir_all(&self.base_path)?;
-        let record = SettingsTaskRecord {
+        let mut record = SettingsTaskRecord {
             version: 1,
             task: TaskInfo::new(
                 format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
@@ -210,6 +258,7 @@ impl IndexManager {
             intent,
             publications: Vec::new(),
         };
+        record.restore_operation_indexes()?;
         record.save(&self.base_path)?;
         // A new task is listed under its name even before the index exists:
         // the operation it queues may be the one that creates it.
@@ -225,9 +274,13 @@ impl IndexManager {
     /// Remove only task-owned, unjournaled staging before the canonical
     /// publication scanner runs. Journaled transactions belong to that scanner.
     pub fn prepare_settings_task_recovery(&self) -> Result<Vec<SettingsTaskRecord>> {
-        let records = self.settings_task_records()?;
-        for record in &records {
+        let mut records = self.settings_task_records()?;
+        for record in &mut records {
+            let previous = record.publications.len();
             record.cleanup_staging(&self.base_path)?;
+            if record.publications.len() != previous {
+                record.save(&self.base_path)?;
+            }
         }
         Ok(records)
     }

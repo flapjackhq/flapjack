@@ -218,6 +218,8 @@ fn mapping_cache() -> std::sync::MutexGuard<'static, FacetMappingCache> {
 }
 
 pub(crate) struct PreparedFacetSegmentCollector {
+    #[cfg(any(test, feature = "test-support"))]
+    collection_calls: Option<Arc<std::sync::atomic::AtomicU64>>,
     reader: FacetReader,
     mapping: Arc<PreparedFacetMapping>,
     counts: Vec<u64>,
@@ -234,6 +236,10 @@ impl SegmentCollector for PreparedFacetSegmentCollector {
     type Fruit = PreparedFacetCounts;
 
     fn collect(&mut self, doc: DocId, _: Score) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(calls) = &self.collection_calls {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut previous_collapsed_id = NO_COLLAPSED_FACET;
         // Cold facet evidence put more than 99% in collection. Reusing only the
         // immutable segment plan preserves per-document counts; the prepared-mapping
@@ -273,6 +279,8 @@ impl Collector for PreparedFacetCollector {
         let mapping = self.mapping_for_segment(reader, &facet_reader)?;
         let counts = vec![0; mapping.collapsed_facets.len()];
         Ok(PreparedFacetSegmentCollector {
+            #[cfg(any(test, feature = "test-support"))]
+            collection_calls: super::facet_collection_probe::subscribed(reader.segment_id()),
             reader: facet_reader,
             mapping,
             counts,
@@ -300,6 +308,10 @@ pub(crate) struct PreparedFacetCounts {
 }
 
 impl PreparedFacetCounts {
+    pub(crate) fn from_counts(facet_counts: BTreeMap<Facet, u64>) -> Self {
+        Self { facet_counts }
+    }
+
     pub(crate) fn get<T>(&self, facet_from: T) -> impl Iterator<Item = (&Facet, u64)>
     where
         Facet: From<T>,

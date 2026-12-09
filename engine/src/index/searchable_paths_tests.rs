@@ -228,3 +228,69 @@ async fn a_new_attribute_and_a_searchable_attributes_change_take_effect_at_once(
     let index = manager.get_or_load("t").unwrap();
     assert_eq!(index.searchable_paths(), full_recompute(&index));
 }
+
+/// The load/create paths must prepare text dictionaries before publishing the
+/// index. Inspect the existing read counter rather than time a small dictionary.
+async fn stored_path_fixture() -> (tempfile::TempDir, Arc<IndexManager>) {
+    let root = tempfile::TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("warm").unwrap();
+    let settings = IndexSettings {
+        attributes_for_faceting: vec!["category".into(), "brand".into()],
+        ..Default::default()
+    };
+    settings
+        .save(root.path().join("warm/settings.json"))
+        .unwrap();
+    manager.invalidate_settings_cache("warm");
+    manager
+        .add_documents_sync(
+            "warm",
+            (0..50)
+                .map(|i| {
+                    Document::from_json(&json!({"objectID":format!("doc{i}"),
+            "name":format!("product {i}"),"category":format!("cat{}",i%10),
+            "brand":format!("brand{}",i%5)}))
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+    manager.unload(&"warm".into()).unwrap();
+    (root, manager)
+}
+
+fn assert_paths_prepared(index: &Index) {
+    let prepared = reads(index);
+    assert!(
+        prepared.segments > 0,
+        "index was published before its path dictionaries were read"
+    );
+    let paths = index.searchable_paths();
+    assert_eq!(paths, vec!["brand", "category", "name"]);
+    assert_eq!(
+        reads(index),
+        prepared,
+        "first caller had to prepare the dictionaries"
+    );
+}
+
+#[tokio::test]
+async fn test_searchable_paths_warm_on_load() {
+    let (_root, manager) = stored_path_fixture().await;
+    let loaded = manager.get_or_load("warm").unwrap();
+    assert_paths_prepared(&loaded);
+    manager.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn test_searchable_paths_warm_on_create_existing() {
+    let (root, previous) = stored_path_fixture().await;
+    previous.graceful_shutdown().await;
+    let manager = IndexManager::new(root.path());
+    manager.create_tenant("warm").unwrap();
+    let loaded = manager.get_or_load("warm").unwrap();
+    assert_paths_prepared(&loaded);
+    manager.graceful_shutdown().await;
+}

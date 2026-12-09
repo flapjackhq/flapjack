@@ -1221,6 +1221,13 @@ impl super::IndexManager {
             self.drain_target_write_queue(&destination.to_string())
                 .await?;
         }
+        if let Some(pending) = &pending {
+            self.check_copied_tree_links(
+                destination,
+                &src_path,
+                pending.authorized_links.as_deref(),
+            )?;
+        }
         // Both indexes are fenced and drained: a write sent after this point is
         // refused until the move ends, so the HTTP answer may be sent now.
         if let Some(signal) = pending.as_ref().and_then(|pending| pending.signal.as_ref()) {
@@ -1249,6 +1256,14 @@ impl super::IndexManager {
             uuid::Uuid::new_v4().simple()
         ))?;
         let (paths, inventory) = self.stage_publication_tree(source, &target, &transaction)?;
+        if let Some(pending) = &pending {
+            settings_tasks::SettingsTaskRecord::add_publication(
+                &self.base_path,
+                pending.task_id,
+                target.clone(),
+                transaction.clone(),
+            )?;
+        }
         #[cfg(feature = "test-support")]
         if pending.is_some() {
             self.move_test_step(MoveTestStep::Staged).await;
@@ -1309,7 +1324,7 @@ impl super::IndexManager {
         // Reads made before removal can also have populated resource caches.
         self.clear_tenant_runtime_state(&source.to_string());
         drop(destination_publication_fence);
-        let task = self.make_noop_task(destination);
+        let task = self.make_operation_task(source, destination);
         // The old source tree is erased outside the write refusal.
         drop(source_quiesce);
         self.erase_moved_source(source, retired_source);
@@ -1760,7 +1775,7 @@ impl super::IndexManager {
         destination: &str,
         scope: Option<&[String]>,
     ) -> Result<TaskInfo> {
-        self.copy_index_inner(source, destination, scope, false)
+        self.copy_index_inner(source, destination, scope, false, None)
             .await
             .map(|(task, _, _)| task)
     }
@@ -1776,6 +1791,7 @@ impl super::IndexManager {
         source: &str,
         destination: &str,
         scope: Option<&[String]>,
+        authorized_links: Option<&[String]>,
     ) -> Result<TaskInfo> {
         if let Some(scopes) = scope.filter(|scopes| {
             !scopes.is_empty()
@@ -1786,12 +1802,20 @@ impl super::IndexManager {
             validate_index_name(source)?;
             validate_index_name(destination)?;
             if source != destination {
-                if let Some(task) = self.copy_existing_configuration(source, destination, scopes)? {
+                if let Some(task) =
+                    self.copy_existing_configuration(source, destination, scopes, authorized_links)?
+                {
                     return Ok(task);
                 }
             }
         }
-        self.copy_index(source, destination, scope).await
+        #[cfg(any(test, feature = "test-support"))]
+        if authorized_links.is_some() {
+            self.cache_load_checkpoint(destination, "copy-scope-fallback");
+        }
+        self.copy_index_inner(source, destination, scope, false, authorized_links)
+            .await
+            .map(|(task, _, _)| task)
     }
 
     /// Keep source and destination quiesced until the HTTP copy row is durable.
@@ -1799,9 +1823,10 @@ impl super::IndexManager {
         &self,
         source: &str,
         destination: &str,
+        authorized_links: Option<&[String]>,
     ) -> Result<GuardedIndexCopy<'_>> {
         let (task, copied, guards) = self
-            .copy_index_inner(source, destination, None, true)
+            .copy_index_inner(source, destination, None, true, authorized_links)
             .await?;
         Ok(GuardedIndexCopy {
             manager: self,
@@ -1818,6 +1843,7 @@ impl super::IndexManager {
         destination: &str,
         scope: Option<&[String]>,
         require_source: bool,
+        authorized_links: Option<&[String]>,
     ) -> Result<(TaskInfo, bool, Vec<TenantQuiesce>)> {
         validate_index_name(source)?;
         validate_index_name(destination)?;
@@ -1855,7 +1881,7 @@ impl super::IndexManager {
             // Use the physical-index marker, as Tantivy's index existence check does.
             if !self.has_physical_index(source) {
                 return self
-                    .make_noop_task(destination)
+                    .make_operation_task(source, destination)
                     .map(|task| (task, false, Vec::new()));
             }
             for (participant, fence) in fences {
@@ -1907,6 +1933,9 @@ impl super::IndexManager {
                     )?;
                 }
             }
+            if scope.is_none_or(|scopes| scopes.iter().any(|scope| scope == "settings")) {
+                self.check_copied_tree_links(destination, &staging_path, authorized_links)?;
+            }
             Ok(())
         })();
 
@@ -1926,10 +1955,10 @@ impl super::IndexManager {
         if !require_source {
             drop(quiesce_guards);
             return self
-                .make_noop_task(destination)
+                .make_operation_task(source, destination)
                 .map(|task| (task, true, Vec::new()));
         }
-        self.make_noop_task(destination)
+        self.make_operation_task(source, destination)
             .map(|task| (task, true, quiesce_guards))
     }
 

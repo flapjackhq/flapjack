@@ -1498,6 +1498,7 @@ mod tests {
                 std::collections::HashMap::new(),
                 true,
                 1024, // Conservative weight for this small synthetic entry.
+                true, // Exact cached counts.
             )),
         );
         let tenant_path = manager.base_path.join(tenant_id);

@@ -705,15 +705,17 @@ async fn a_full_order_cache_starts_no_sort() {
 async fn over_the_sort_cap_a_miss_starts_nothing() {
     use super::prepared::SORT_CAP;
     let (_temp, columns) = price_and_tie_columns();
+    // The configured price order is prepared with the arrays. Use an
+    // unconfigured tie order to keep testing a real cache miss.
     SORT_CAP.with(|cap| cap.set(0));
     for data in &columns {
-        assert!(data.cached_order(&[(0, true)]).unwrap().is_none());
+        assert!(data.cached_order(&[(1, true)]).unwrap().is_none());
     }
     SORT_CAP.with(|cap| cap.set(2));
     super::count_rank_tests::settle();
     for data in &columns {
         // Nothing was sorted: still a miss (this lookup starts the sort).
-        assert!(data.cached_order(&[(0, true)]).unwrap().is_none());
+        assert!(data.cached_order(&[(1, true)]).unwrap().is_none());
     }
 }
 
@@ -723,14 +725,18 @@ async fn over_the_sort_cap_a_miss_starts_nothing() {
 async fn a_held_order_lock_is_a_miss() {
     let (_temp, columns) = price_and_tie_columns();
     let data = &columns[0];
-    let holder = data.hold_orders_for_test(std::time::Duration::from_secs(2));
+    let (holder, release, waiting) = data.hold_orders_for_test();
     let started = std::time::Instant::now();
     assert!(data.cached_order(&[(0, true)]).unwrap().is_none());
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
-        "waited {:?} on the lock",
-        started.elapsed()
+        waiting.load(std::sync::atomic::Ordering::SeqCst),
+        "lookup must return a miss while the order lock is still held"
     );
+    eprintln!(
+        "order miss before lock release: {:.6}s",
+        started.elapsed().as_secs_f64()
+    );
+    release.send(()).unwrap();
     holder.join().unwrap();
 }
 

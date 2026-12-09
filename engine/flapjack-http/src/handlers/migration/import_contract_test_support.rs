@@ -320,9 +320,13 @@ pub(super) async fn assert_target_absent_from_disk_and_list(
         !state.manager.base_path.join(target_index).exists(),
         "aborted migration must not create the target directory"
     );
-    let axum::Json(indices) = list_indices(State(Arc::clone(state)), Query(HashMap::new()))
-        .await
-        .expect("index list should remain readable after aborted import");
+    let axum::Json(indices) = list_indices(
+        State(Arc::clone(state)),
+        crate::auth::RequestKey::default(),
+        Query(HashMap::new()),
+    )
+    .await
+    .expect("index list should remain readable after aborted import");
     assert!(
         indices.items.iter().all(|item| item.name != target_index),
         "aborted migration target must not be listable"

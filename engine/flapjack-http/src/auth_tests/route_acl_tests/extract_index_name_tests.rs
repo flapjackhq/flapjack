@@ -19,22 +19,30 @@ fn extract_index_name_just_index() {
 }
 
 #[test]
-fn extract_index_name_queries_excluded() {
-    assert_eq!(extract_index_name("/1/indexes/queries"), None);
+fn extract_index_name_queries_is_literal() {
+    assert_eq!(
+        extract_index_name("/1/indexes/queries"),
+        Some("queries".to_string())
+    );
 }
 
 #[test]
-fn extract_index_name_objects_excluded() {
-    assert_eq!(extract_index_name("/1/indexes/objects"), None);
+fn extract_index_name_objects_is_literal() {
+    assert_eq!(
+        extract_index_name("/1/indexes/objects"),
+        Some("objects".to_string())
+    );
 }
 
 #[test]
-fn extract_index_name_wildcard_excluded() {
-    // "*" is the Algolia multi-index path marker (e.g., /1/indexes/*/queries),
-    // not a real index name. The middleware must skip it so batch search
-    // can enforce per-query index restrictions in the handler.
-    assert_eq!(extract_index_name("/1/indexes/*/queries"), None);
-    assert_eq!(extract_index_name("/1/indexes/*"), None);
+fn extract_index_name_star_is_literal() {
+    // Extraction does not decide route exemptions. Only the method/full-path
+    // allowlist can delegate a multi-index request to its body preflight.
+    assert_eq!(
+        extract_index_name("/1/indexes/*/queries"),
+        Some("*".to_string())
+    );
+    assert_eq!(extract_index_name("/1/indexes/*"), Some("*".to_string()));
 }
 
 #[test]

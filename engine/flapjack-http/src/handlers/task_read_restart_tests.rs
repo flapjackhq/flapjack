@@ -305,8 +305,21 @@ async fn busy_store_reads_not_published_within_the_bound_then_published() {
 
     let restarted = Engine::start(tmp.path());
     let store = tmp.path().join("docs/version_store/versions.sqlite3");
-    let holder = rusqlite::Connection::open(&store).unwrap();
-    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let waiting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = std::sync::Arc::clone(&waiting);
+    let (ready, reached) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let path = store;
+    let holder = std::thread::spawn(move || {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        held.store(true, std::sync::atomic::Ordering::SeqCst);
+        ready.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(20));
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+        connection.execute_batch("ROLLBACK").unwrap();
+    });
+    reached.recv_timeout(Duration::from_secs(20)).unwrap();
     let started = Instant::now();
     let answer = restarted.read_task("docs", &written).await;
     let waited = started.elapsed();
@@ -319,10 +332,15 @@ async fn busy_store_reads_not_published_within_the_bound_then_published() {
         "a busy store must answer notPublished, never 404 or 5xx"
     );
     assert!(
-        waited < Duration::from_millis(500),
-        "busy read took {waited:?}"
+        waiting.load(std::sync::atomic::Ordering::SeqCst),
+        "busy read must answer while the SQLite transaction remains held"
     );
-    holder.execute_batch("ROLLBACK").unwrap();
+    eprintln!(
+        "busy read answered before lock release: {:.6}s",
+        waited.as_secs_f64()
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
     assert_eq!(restarted.read_task("docs", &written).await, published());
     restarted.stop().await;
 }

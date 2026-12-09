@@ -4,6 +4,7 @@
 
 use crate::index::settings::IndexSettings;
 use crate::index::SearchOptions;
+use crate::query::executor::capture_query_phase_reports;
 use crate::types::Document;
 use crate::IndexManager;
 use serde_json::json;
@@ -105,12 +106,27 @@ async fn object_id_optional_filter_boosts_the_same_on_both_rankers() {
     };
     // Warm the fast columns so the counts below measure ranking only.
     search_ids(&manager, Ranker::Fast, &boosted);
-    let (fast_ids, fast_decoded) = search_ids(&manager, Ranker::Fast, &boosted);
-    let (stored_ids, stored_decoded) = search_ids(&manager, Ranker::Stored, &boosted);
-    assert!(
-        stored_decoded > fast_decoded,
-        "the long query must rank through stored records \
-         (decoded {stored_decoded} vs {fast_decoded})"
+    let ((fast_ids, fast_decoded), fast_reports) =
+        capture_query_phase_reports(|| search_ids(&manager, Ranker::Fast, &boosted));
+    let ((stored_ids, stored_decoded), stored_reports) =
+        capture_query_phase_reports(|| search_ids(&manager, Ranker::Stored, &boosted));
+    // Decodes also counted the old redundant second execution. Assert the
+    // actual ranker instead, independently of how many executions fetch hits.
+    assert_eq!(
+        fast_reports
+            .iter()
+            .map(|report| report.ranking_route)
+            .collect::<Vec<_>>(),
+        ["fast"],
+        "fast control decoded {fast_decoded}"
+    );
+    assert_eq!(
+        stored_reports
+            .iter()
+            .map(|report| report.ranking_route)
+            .collect::<Vec<_>>(),
+        ["collector:too_many_words"],
+        "stored control decoded {stored_decoded}"
     );
     assert_eq!(fast_ids, ["b", "c"], "fast ranker boosts objectID:b");
     assert_eq!(

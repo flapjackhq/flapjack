@@ -513,7 +513,10 @@ impl IndexManager {
                 entry.op_type.as_str(),
                 "clear" | "clear_index" | "replace_stage_vectors" | "replace_commit"
             ) {
-                if matches!(entry.op_type.as_str(), "clear_index" | "replace_commit") {
+                if matches!(
+                    entry.op_type.as_str(),
+                    "clear" | "clear_index" | "replace_commit"
+                ) {
                     planned_versions.clear();
                 }
                 plans.push(RecoveryDocumentPlan {
@@ -957,10 +960,228 @@ impl IndexManager {
 
 #[cfg(test)]
 mod tests {
+    async fn assert_restart_clear_tail(save_after_clear: bool) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let manager = super::IndexManager::new(temp_dir.path());
+        manager.create_tenant("clear-recovery").unwrap();
+        let path = temp_dir.path().join("clear-recovery");
+        let index = manager.get_or_load("clear-recovery").unwrap();
+        let log = manager
+            .get_or_create_oplog_result("clear-recovery")
+            .unwrap();
+        log.append_operations_for_task("before-clear", vec![crate::index::oplog::OpLogOperation::replicated(
+            "upsert", serde_json::json!({"objectID":"must-be-gone","body":{"objectID":"must-be-gone","title":"old"}}),
+            crate::index::oplog::OpLogOrigin::new(1000, "source").with_origin_seq(1),
+        )]).unwrap();
+        log.append(
+            "clear",
+            serde_json::json!({}),
+            crate::index::oplog::AppendDurability::Synced,
+        )
+        .unwrap();
+        if save_after_clear {
+            log.append_operations_for_task("after-clear", vec![OpLogOperation::replicated(
+                "upsert", serde_json::json!({"objectID":"must-be-gone","body":{"objectID":"must-be-gone","title":"after-clear"}}),
+                OpLogOrigin::new(2000,"source").with_origin_seq(3),
+            )]).unwrap();
+        }
+        drop(log);
+        drop(index);
+        drop(manager);
+        let restarted = super::IndexManager::new(temp_dir.path());
+        let index = restarted.get_or_load("clear-recovery").unwrap();
+        assert_eq!(
+            index.reader().searcher().num_docs(),
+            u64::from(save_after_clear),
+            "clear must discard the preceding uncommitted upsert"
+        );
+        let doc = restarted
+            .get_document("clear-recovery", "must-be-gone")
+            .unwrap();
+        if save_after_clear {
+            assert_eq!(doc.unwrap().to_json()["title"], "after-clear");
+        } else {
+            assert!(doc.is_none());
+        }
+        assert_eq!(
+            crate::index::oplog::read_committed_seq(&path),
+            if save_after_clear { 3 } else { 2 }
+        );
+    }
+    #[tokio::test]
+    async fn ordinary_recovery_clear_discards_uncommitted_tail_adds() {
+        assert_restart_clear_tail(false).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_recovery_clear_then_same_id_save_has_one_record() {
+        assert_restart_clear_tail(true).await;
+    }
+
     use super::*;
     use crate::index::oplog::{OpLogOperation, OpLogOrigin};
     use crate::index::version_store::{VersionRecord, VersionStore};
     use tempfile::TempDir;
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ha_restart_clear_index_discards_prior_adds_and_keeps_later_save() {
+        struct Flag(Option<std::ffi::OsString>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("FLAPJACK_HA_S3_LOG", v),
+                    None => std::env::remove_var("FLAPJACK_HA_S3_LOG"),
+                }
+            }
+        }
+        let _flag = Flag(std::env::var_os("FLAPJACK_HA_S3_LOG"));
+        std::env::set_var("FLAPJACK_HA_S3_LOG", "1");
+        for save_after_clear in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let manager = IndexManager::new(root.path());
+            let tenant = "ha-clear-restart";
+            manager.create_tenant(tenant).unwrap();
+            let path = root.path().join(tenant);
+            std::fs::write(path.join(crate::index::ha_log::STATE_FILE), b"{}").unwrap();
+            let log = manager.get_or_create_oplog_result(tenant).unwrap();
+            let mut rows = vec![
+                OpLogOperation::replicated(
+                    "upsert",
+                    serde_json::json!({"objectID":"same","body":{"objectID":"same","title":"before-clear"}}),
+                    OpLogOrigin::new(1, "source").with_origin_seq(1),
+                ),
+                OpLogOperation::replicated(
+                    "clear_index",
+                    serde_json::json!({"index_name":tenant}),
+                    OpLogOrigin::new(2, "source").with_origin_seq(2),
+                ),
+            ];
+            if save_after_clear {
+                rows.push(OpLogOperation::replicated("upsert",serde_json::json!({"objectID":"same","body":{"objectID":"same","title":"after-clear"}}),OpLogOrigin::new(3,"source").with_origin_seq(3)));
+            }
+            log.append_operations_for_task("ha-restart-clear", rows)
+                .unwrap();
+            drop(log);
+            drop(manager);
+            let restarted = IndexManager::new(root.path());
+            let index = restarted.get_or_load(tenant).unwrap();
+            assert_eq!(
+                index.reader().searcher().num_docs(),
+                u64::from(save_after_clear),
+                "save_after_clear={save_after_clear}"
+            );
+            let doc = restarted.get_document(tenant, "same").unwrap();
+            if save_after_clear {
+                assert_eq!(doc.unwrap().to_json()["title"], "after-clear");
+            } else {
+                assert!(doc.is_none());
+            }
+            assert_eq!(
+                crate::index::oplog::read_committed_seq(&path),
+                if save_after_clear { 3 } else { 2 }
+            );
+            restarted.graceful_shutdown().await;
+        }
+    }
+
+    async fn assert_delete_only_clear_restart(ha: bool, single_legacy_delete: bool) {
+        struct Flag(Option<std::ffi::OsString>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("FLAPJACK_HA_S3_LOG", v),
+                    None => std::env::remove_var("FLAPJACK_HA_S3_LOG"),
+                }
+            }
+        }
+        let _flag = Flag(std::env::var_os("FLAPJACK_HA_S3_LOG"));
+        if ha {
+            std::env::set_var("FLAPJACK_HA_S3_LOG", "1");
+        } else {
+            std::env::remove_var("FLAPJACK_HA_S3_LOG");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        let tenant = "delete-only-clear-restart";
+        manager.create_tenant(tenant).unwrap();
+        let path = root.path().join(tenant);
+        #[cfg(feature = "s3-snapshots")]
+        if ha {
+            std::fs::write(path.join(crate::index::ha_log::STATE_FILE), b"{}").unwrap();
+        }
+        let ids = if single_legacy_delete {
+            vec!["same"]
+        } else {
+            vec!["a", "b", "same"]
+        };
+        let mut rows = Vec::new();
+        for id in ids {
+            let seq = rows.len() as u64 + 1;
+            rows.push(OpLogOperation::replicated(
+                "delete",
+                serde_json::json!({"objectID":id}),
+                OpLogOrigin::new(if single_legacy_delete { 1000 } else { seq }, "source")
+                    .with_origin_seq(seq),
+            ));
+        }
+        let seq = rows.len() as u64 + 1;
+        rows.push(OpLogOperation::replicated(
+            if ha { "clear_index" } else { "clear" },
+            serde_json::json!({"index_name":tenant}),
+            OpLogOrigin::new(seq, "source").with_origin_seq(seq),
+        ));
+        let seq = rows.len() as u64 + 1;
+        // A legacy clear must also discard the planner's pre-clear tombstone.
+        rows.push(OpLogOperation::replicated(
+            "upsert",
+            serde_json::json!({"objectID":"same","body":{"objectID":"same","title":"after-clear"}}),
+            OpLogOrigin::new(if single_legacy_delete { 500 } else { seq }, "source")
+                .with_origin_seq(seq),
+        ));
+        let log = manager.get_or_create_oplog_result(tenant).unwrap();
+        log.append_operations_for_task("delete-only-clear", rows)
+            .unwrap();
+        drop(log);
+        drop(manager);
+        let restarted = IndexManager::new(root.path());
+        let index = restarted.get_or_load(tenant).unwrap();
+        assert_eq!(
+            index.reader().searcher().num_docs(),
+            1,
+            "ha={ha},single_legacy_delete={single_legacy_delete}"
+        );
+        assert_eq!(
+            restarted
+                .get_document(tenant, "same")
+                .unwrap()
+                .unwrap()
+                .to_json()["title"],
+            "after-clear"
+        );
+        assert_eq!(crate::index::oplog::read_committed_seq(&path), seq);
+        restarted.graceful_shutdown().await;
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ha_restart_delete_only_clear_keeps_later_save() {
+        assert_delete_only_clear_restart(true, false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ordinary_restart_delete_only_clear_keeps_later_save() {
+        assert_delete_only_clear_restart(false, false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ordinary_restart_single_delete_clear_discards_preclear_planned_tombstone() {
+        assert_delete_only_clear_restart(false, true).await;
+    }
 
     #[test]
     fn replication_origin_proof_recovery_resolves_source_seq_from_admission() {

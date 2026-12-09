@@ -9,6 +9,67 @@ pub(super) struct SettingsMutationIntent {
     pub payload: SetSettingsRequest,
     pub forward: bool,
     pub epochs: Vec<(String, PublicationEpoch)>,
+    #[serde(default)]
+    pub replica_authorized_names: Vec<String>,
+}
+
+/// Only explicit topology changes require authority over a replica. Existing
+/// mirroring is an effect of writing the primary, not a new client target.
+fn topology_entries(
+    index: &str,
+    previous: &IndexSettings,
+    payload: &SetSettingsRequest,
+) -> Result<(Vec<ReplicaEntry>, Vec<ReplicaEntry>), HandlerError> {
+    let old = validate_replicas(index, previous.replicas.as_deref().unwrap_or_default())?;
+    let new = validate_replicas(
+        index,
+        payload
+            .replicas
+            .as_deref()
+            .unwrap_or_else(|| previous.replicas.as_deref().unwrap_or_default()),
+    )?;
+    Ok((old, new))
+}
+
+pub(super) fn admit_replica_scope(
+    state: &AppState,
+    index: &str,
+    payload: &SetSettingsRequest,
+    key: &crate::auth::RequestKey,
+) -> Result<Vec<String>, HandlerError> {
+    let previous = load_request_settings(state, index)?;
+    let (old, new) = topology_entries(index, &previous, payload)?;
+    key.require_indexes(
+        flapjack::index::replica::changed_replica_entries(&old, &new).map(ReplicaEntry::name),
+    )?;
+    // Capture finite names, never a key or a pattern. The worker checks its
+    // actual topology against this set before changing any setting.
+    let mut admitted = old
+        .iter()
+        .chain(&new)
+        .filter(|entry| key.allows_index(entry.name()))
+        .map(|entry| entry.name().to_owned())
+        .collect::<Vec<_>>();
+    admitted.sort();
+    admitted.dedup();
+    Ok(admitted)
+}
+
+pub(super) fn check_replica_scope(
+    index: &str,
+    previous: &IndexSettings,
+    payload: &SetSettingsRequest,
+    admitted: &[String],
+) -> Result<(), HandlerError> {
+    let (old, new) = topology_entries(index, previous, payload)?;
+    if flapjack::index::replica::changed_replica_entries(&old, &new)
+        .any(|entry| !admitted.iter().any(|name| name == entry.name()))
+    {
+        return Err(HandlerError::bad_request(
+            "Replica topology changed beyond admitted scope",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_standard_replica_ownership(
@@ -53,11 +114,16 @@ pub(super) async fn execute_settings_mutation(
         payload,
         forward,
         epochs,
+        replica_authorized_names,
     } = intent;
     let guards = epochs
         .iter()
         .map(|(name, epoch)| state.manager.guard_index_epoch(name, *epoch))
         .collect::<flapjack::Result<Vec<_>>>()?;
+    let path = settings_file_path(&state.manager.base_path, &index);
+    let previous = load_settings_or_default(&path).map_err(background_settings_error)?;
+    check_replica_scope(&index, &previous, &payload, &replica_authorized_names)
+        .map_err(background_settings_error)?;
     let plan = settings_mutation_plan(state, &index, payload, forward)
         .map_err(background_settings_error)?;
     if settings_mutation_targets(state, &index, &plan.settings)
@@ -69,8 +135,6 @@ pub(super) async fn execute_settings_mutation(
             "replica topology changed while settings task was queued".into(),
         ));
     }
-    let path = settings_file_path(&state.manager.base_path, &index);
-    let previous = load_settings_or_default(&path).map_err(background_settings_error)?;
     log_embedder_changes(&previous.embedders, &plan.settings);
     let previous_standard = flapjack::index::replica::standard_replica_names(
         previous.replicas.as_deref().unwrap_or_default(),

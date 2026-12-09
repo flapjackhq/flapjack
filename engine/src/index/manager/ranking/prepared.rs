@@ -42,6 +42,14 @@ pub(crate) struct RankingColumnsCache {
     lookups_slept: std::sync::atomic::AtomicUsize,
     // Where this index's background builds take a slot.
     pool: background::PoolRef,
+    // The newest facet table built, for whichever segments it was built on.
+    facet_table: Mutex<Option<Arc<facet_table::FacetTable>>>,
+    // Facet tables built and published.
+    #[cfg(test)]
+    facet_tables_built: std::sync::atomic::AtomicUsize,
+    // Requests the facet table answered.
+    #[cfg(any(test, feature = "test-support"))]
+    facet_table_reads: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -515,7 +523,9 @@ impl UnbuiltRanks {
     /// arrays, and also for any segment another build holds: right after a
     /// cold open or settings change, that can be most of a whole-index build.
     pub fn build(self) {
+        self.spawn_facet_table();
         self.run_arrays(None);
+        self.prepare_default_order();
         let index = self.dir.file_name().unwrap_or_default().to_string_lossy();
         RankingColumnsCache::build_prefixes(
             &Arc::downgrade(&self.cache),
@@ -536,6 +546,32 @@ impl UnbuiltRanks {
             self.spawn();
         } else {
             self.spawn_catalog();
+            self.spawn_facet_table();
+        }
+    }
+
+    /// Prepare the primary's known formula with its arrays, off the query
+    /// path. Request overrides and other views retain their existing lazy
+    /// orders. Writer-owned inline builds do not call this or wait for it.
+    fn prepare_default_order(&self) {
+        let settings = IndexSettings::load(self.dir.join("settings.json")).unwrap_or_default();
+        let plan = super::GlobalRankingPlan::basic("", &[], Some(&settings));
+        let (fields, parts) = super::fast::key_parts(&plan);
+        let order: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                super::fast::Part::Static { column, ascending } => Some((*column, *ascending)),
+                _ => None,
+            })
+            .collect();
+        let searcher = self.reader.searcher();
+        let Ok(Ok(columns)) = self.cache.lookup(&fields, searcher.segment_readers(), None) else {
+            return;
+        };
+        for columns in columns {
+            if let Err(error) = columns.complete_order(&order) {
+                tracing::debug!(%error, "configured static order remains unavailable");
+            }
         }
     }
 
@@ -979,21 +1015,30 @@ impl RankingColumns {
         Ok(None)
     }
 
-    /// Holds the order lock on another thread for `held`; returns once held.
+    /// Holds the real order lock until the test releases it. The timeout only
+    /// prevents a broken test from stranding the thread; `waiting` proves order.
     #[cfg(test)]
     pub(super) fn hold_orders_for_test(
         &self,
-        held: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Sender<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let ordered = Arc::clone(&self.ordered);
+        let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = Arc::clone(&waiting);
         let (tx, rx) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _guard = ordered.lock().unwrap();
+            held.store(true, SeqCst);
             tx.send(()).unwrap();
-            std::thread::sleep(held);
+            let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+            held.store(false, SeqCst);
         });
-        rx.recv().unwrap();
-        holder
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        (holder, release, waiting)
     }
 }
 
@@ -1040,6 +1085,7 @@ fn sort_order(
 }
 
 mod background;
+pub(crate) mod facet_table;
 #[cfg(test)]
 pub(crate) use background::{server_pool, BuildPool};
 

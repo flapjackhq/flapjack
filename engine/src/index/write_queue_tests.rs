@@ -3195,6 +3195,252 @@ fn test_write_queue_batch_size_uses_default_when_env_unset() {
 }
 
 #[test]
+fn reader_pieces_gauge_follows_readers_without_a_write_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let tenant = format!("reader_lifetime_{}", uuid::Uuid::new_v4().simple());
+    let path = root.path().join(&tenant);
+    std::fs::create_dir(&path).unwrap();
+    let index = crate::index::Index::create(&path, crate::index::schema::Schema::builder().build())
+        .unwrap();
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        0,
+    );
+    let mut writer = index.writer().unwrap();
+    index
+        .add_documents(&mut writer, vec![text_document("one", "name", "lamp")])
+        .unwrap();
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    index.reload().unwrap().build();
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        1,
+    );
+    let reopened = crate::index::Index::open(&path).unwrap();
+    drop(index);
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        1,
+    );
+    reopened.reload().unwrap().build();
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        1,
+    );
+    drop(reopened);
+    assert!(!write_queue_counter_has_tenant(
+        "flapjack_write_queue_reader_segments",
+        &tenant
+    ));
+}
+
+#[test]
+fn reader_pieces_metric_distinguishes_the_current_reader_from_merged_disk_segments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant = format!("reader_pieces_{}", uuid::Uuid::new_v4().simple());
+    let path = tmp.path().join(&tenant);
+    std::fs::create_dir(&path).unwrap();
+    let index = crate::index::Index::create(&path, crate::index::schema::Schema::builder().build())
+        .unwrap();
+    let metrics_owner = writer_lifecycle::WriteQueueTenantMetrics::for_queue(&tenant);
+    let mut writer = index.writer().unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    for id in ["first", "second"] {
+        index
+            .add_documents(&mut writer, vec![text_document(id, "name", "reading lamp")])
+            .unwrap();
+        writer.commit().unwrap();
+    }
+    index.reload().unwrap().build();
+    let retained = index.reader().searcher();
+    let ids: Vec<_> = retained
+        .segment_readers()
+        .iter()
+        .map(|s| s.segment_id())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    writer.merge(&ids).wait().unwrap();
+    let reloads = index.reload_count_for_test.load(Ordering::Relaxed);
+    let observation = segment_observation::observe_segments(&index).unwrap();
+    assert_eq!(observation.live_segment_count, 1);
+    backpressure::record_observation_result_for_test(tmp.path(), &tenant, Ok(observation.clone()))
+        .unwrap();
+    let artifact: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(path.join(backpressure::WRITE_BACKPRESSURE_PAUSE_FILE_NAME)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(artifact["observations"][0]["live_segment_count"], 1);
+    assert_eq!(artifact["observations"][0]["reader_segment_count"], 2);
+    assert_eq!(index.reader().searcher().segment_readers().len(), 2);
+    observe_write_queue_segment_health(&tenant, &observation);
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_live_segments",
+        &[("tenant", &tenant)],
+        1,
+    );
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        2,
+    );
+    assert_eq!(
+        index.reload_count_for_test.load(Ordering::Relaxed),
+        reloads,
+        "observation must not reload the reader"
+    );
+    index.reload().unwrap().build();
+    observe_write_queue_segment_health(
+        &tenant,
+        &segment_observation::observe_segments(&index).unwrap(),
+    );
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        1,
+    );
+    assert_eq!(
+        retained.segment_readers().len(),
+        2,
+        "an in-flight search keeps its reader"
+    );
+    assert_eq!(retained.num_docs(), 2);
+    drop(metrics_owner);
+    assert_metric_sample(
+        &write_queue_phase_metrics_text(),
+        "flapjack_write_queue_reader_segments",
+        &[("tenant", &tenant)],
+        1,
+    );
+    drop(index);
+    assert!(
+        !write_queue_counter_has_tenant("flapjack_write_queue_reader_segments", &tenant),
+        "only the Index lifetime retires its reader label"
+    );
+}
+
+#[test]
+fn reader_pieces_logs_exact_ids_at_open_and_reload_boundaries() {
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let index =
+        crate::index::Index::create(root.path(), crate::index::schema::Schema::builder().build())
+            .unwrap();
+    let mut writer = index.writer().unwrap();
+    index
+        .add_documents(&mut writer, vec![text_document("one", "name", "lamp")])
+        .unwrap();
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    let expected: Vec<_> = index
+        .inner()
+        .searchable_segment_metas()
+        .unwrap()
+        .iter()
+        .map(|m| m.id().uuid_string())
+        .collect();
+    assert_eq!(expected.len(), 1);
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&bytes);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .json()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || Sink(Arc::clone(&sink)))
+        .finish();
+    let merged_ids = Arc::new(Mutex::new(Vec::new()));
+    let merged = Arc::clone(&merged_ids);
+    tracing::subscriber::with_default(subscriber, || {
+        let opened = crate::index::Index::open(root.path()).unwrap();
+        let mut writer = opened.writer().unwrap();
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        opened
+            .add_documents(&mut writer, vec![text_document("two", "name", "lamp")])
+            .unwrap();
+        writer.commit().unwrap();
+        let ids: Vec<_> = opened
+            .inner()
+            .searchable_segment_metas()
+            .unwrap()
+            .iter()
+            .map(|m| m.id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        writer.merge(&ids).wait().unwrap();
+        let disk: Vec<_> = opened
+            .inner()
+            .searchable_segment_metas()
+            .unwrap()
+            .iter()
+            .map(|m| m.id().uuid_string())
+            .collect();
+        assert_ne!(
+            disk, expected,
+            "the traced reader must differ from disk before reload"
+        );
+        assert_eq!(opened.reader().searcher().num_docs(), 1);
+        crate::index::Index::trace_reader_pieces(
+            opened.reader(),
+            root.path(),
+            &opened.reader_segment_metric,
+            "before_reload",
+        );
+        *merged.lock().unwrap() = disk;
+        opened.reload().unwrap().build();
+        assert_eq!(opened.reader().searcher().num_docs(), 2);
+    });
+    let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &serde_json::Value| event["fields"]["message"] == "index reader pieces")
+        .collect();
+    assert_eq!(
+        events.len(),
+        3,
+        "open, retained pre-reload view and reload: {text}"
+    );
+    let merged = merged_ids.lock().unwrap().clone();
+    for ((event, boundary), expected) in events
+        .iter()
+        .zip(["open", "before_reload", "reload"])
+        .zip([&expected, &expected, &merged])
+    {
+        assert_eq!(event["fields"]["boundary"], boundary);
+        assert_eq!(event["fields"]["reader_segment_count"], 1);
+        assert_eq!(
+            event["fields"]["index_path"],
+            root.path().display().to_string()
+        );
+        let ids: Vec<String> =
+            serde_json::from_str(event["fields"]["reader_segment_ids"].as_str().unwrap()).unwrap();
+        assert_eq!(&ids, expected);
+    }
+}
+
+#[test]
 fn segment_health_reports_live_stale_and_docs_per_segment() {
     let tmp = tempfile::TempDir::new().unwrap();
     let tenant_id = format!("segment_health_{}", uuid::Uuid::new_v4().simple());
@@ -4162,6 +4408,7 @@ fn newest_replacement_drop_keeps_older_queue_metric_labels_registered() {
     let observation = segment_observation::SegmentObservation {
         live_segment_ids: BTreeSet::from(["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()]),
         live_segment_count: 1,
+        reader_segment_count: 1,
         has_merge_candidate: false,
         live_docs: 3,
         per_segment_doc_counts: BTreeMap::from([(

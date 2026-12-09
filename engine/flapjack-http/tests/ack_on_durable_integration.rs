@@ -88,6 +88,7 @@ async fn post_single_doc(
         State(Arc::clone(state)),
         Extension(AuthenticatedAppId("ack-test-app".to_string())),
         Path(index.to_string()),
+        flapjack_http::auth::RequestKey::default(),
         HeaderMap::new(),
         Json(body),
     )
@@ -832,6 +833,7 @@ async fn post_record(state: &Arc<AppState>, index: &str, record: Value) {
         State(Arc::clone(state)),
         Extension(AuthenticatedAppId("ack-test-app".to_string())),
         Path(index.to_string()),
+        flapjack_http::auth::RequestKey::default(),
         HeaderMap::new(),
         Json(record),
     )

@@ -61,6 +61,7 @@ pub(super) async fn set_settings(
     index_name: String,
     query_params: HashMap<String, String>,
     payload: SetSettingsRequest,
+    key: crate::auth::RequestKey,
 ) -> Result<(StatusCode, Json<SetSettingsResponse>), HandlerError> {
     // A registered primary must reach write admission before the serving-read
     // classifier can refuse its held generation. Views still resolve to their
@@ -81,6 +82,8 @@ pub(super) async fn set_settings(
         .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
     // Reserve the original registration through validation and queue admission.
     let _admission = context.pin(&state.manager, log)?;
+    let replica_authorized_names =
+        replica_population::admit_replica_scope(&state, &primary, &payload, &key)?;
     if payload.replicas.as_ref().is_some_and(|entries| {
         entries.iter().any(|entry| {
             matches!(
@@ -126,6 +129,15 @@ pub(super) async fn set_settings(
                 let _admission = context.pin(&owner.manager, log)?;
                 log.task_published(&owner.manager.get_task(&target)?)?;
                 crate::ha_log::check_document_index(&owner.manager, &name)?;
+                let previous =
+                    load_request_settings(&owner, &name).map_err(background_settings_error)?;
+                replica_population::check_replica_scope(
+                    &name,
+                    &previous,
+                    &payload,
+                    &replica_authorized_names,
+                )
+                .map_err(background_settings_error)?;
                 let (planned_primary, plan) = self::plan(&owner, &requested, payload, forward)
                     .map_err(background_settings_error)?;
                 if planned_primary != name {

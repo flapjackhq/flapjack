@@ -262,6 +262,7 @@ pub const DOCUMENTED_INTERNAL_PATHS: [&str; 5] = [
             crate::dto::SearchFacetValuesResponse,
             crate::dto::FacetHit,
             crate::handlers::tasks::AlgoliaTaskResponse,
+            crate::handlers::tasks::TaskErrorResponse,
             crate::auth::KeyApiResponse,
             crate::handlers::keys::CreateKeyRequest,
             crate::handlers::keys::CreateKeyResponse,

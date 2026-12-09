@@ -9,6 +9,7 @@ impl IndexManager {
         source: &str,
         destination: &str,
         scopes: &[String],
+        authorized_links: Option<&[String]>,
     ) -> Result<Option<TaskInfo>> {
         // HA metadata retains its existing publication and replication owner.
         #[cfg(feature = "s3-snapshots")]
@@ -82,7 +83,7 @@ impl IndexManager {
             prepared.push(file);
         }
 
-        if !self.publish_copied_configurations(destination, prepared)? {
+        if !self.publish_copied_configurations(destination, prepared, authorized_links)? {
             return Ok(None);
         }
         drop(fences);
@@ -94,7 +95,7 @@ impl IndexManager {
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "index copy timing"
         );
-        let task = self.make_noop_task(destination)?;
+        let task = self.make_operation_task(source, destination)?;
         #[cfg(any(test, feature = "test-support"))]
         self.cache_load_checkpoint(destination, "configuration-copy-finished");
         Ok(Some(task))

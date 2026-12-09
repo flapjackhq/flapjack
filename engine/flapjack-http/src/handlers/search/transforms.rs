@@ -304,6 +304,7 @@ fn apply_geo_filtering(
         applied_rules: std::mem::take(&mut result.applied_rules),
         parsed_query: result.parsed_query.clone(),
         exhaustive_facet_values: result.exhaustive_facet_values,
+        exhaustive_facets_count: result.exhaustive_facets_count,
         exhaustive_rules_match: result.exhaustive_rules_match,
         query_after_removal: result.query_after_removal.clone(),
         rendering_content: result.rendering_content.clone(),

@@ -198,13 +198,8 @@ impl super::IndexManager {
     ///
     /// Numeric aliases and malformed IDs return `None`.
     pub(crate) fn tenant_id_from_task_key(task_id: &str) -> Option<&str> {
-        let remainder = task_id.strip_prefix("task_")?;
-        let (tenant_id, _) = remainder.rsplit_once('_')?;
-        if tenant_id.is_empty() {
-            None
-        } else {
-            Some(tenant_id)
-        }
+        task_id.strip_prefix("task_")?;
+        TaskInfo::index_name_from_id(task_id)
     }
 
     fn error_from_terminal_task_failure(message: &str) -> FlapjackError {

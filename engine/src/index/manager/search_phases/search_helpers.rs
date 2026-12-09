@@ -1,16 +1,18 @@
 //! Stub summary for engine/src/index/manager/search_phases/search_helpers.rs.
 use super::super::*;
 use super::query_execution::{
-    execute_expanded_queries, maybe_cache_facets, resolve_total_hits,
+    execute_expanded_queries, maybe_cache_facets, resolve_total_hits, route_execution,
     ExpandedQueryExecutionContext, FacetResultCache, PreparedSearchFilters, TagRouteRequest,
 };
 use super::{
     apply_rule_effects, count_ordinary_rule_effects, sort_with_stage2_ranking, PreprocessedQuery,
     ResolvedSearch, RuleCountContext, RuleEffectsContext, RuleEffectsResult,
 };
+use crate::index::manager::ranking::LOW_HIT_WINDOW;
 use crate::index::FacetCacheKey;
 
 pub(super) struct ZeroLimitSearchContext<'a> {
+    pub effective_sort: Option<&'a Sort>,
     pub facets: Option<&'a [crate::types::FacetRequest]>,
     pub max_values_per_facet: Option<usize>,
     pub facet_cache_key: Option<&'a FacetCacheKey>,
@@ -114,6 +116,13 @@ pub(super) fn build_search_parser(
     .with_min_word_size_for_2_typos(min_word_2_typos)
     .with_advanced_syntax(adv_syntax)
     .with_all_optional(all_query_words_optional)
+    .with_variant_optional_words(
+        opts.variant_optional_words
+            || settings
+                .as_ref()
+                .is_some_and(|s| !s.optional_words.is_empty()),
+    )
+    .with_variant_early_stop_disabled(opts.disable_variant_early_stop)
     .with_plural_map(preprocessed.plural_map.clone())
     .with_stemmer_language(stemmer_lang);
     if let Some(features) = advanced_syntax_features_override {
@@ -134,20 +143,31 @@ pub(super) fn execute_zero_limit_search(
     manager: &IndexManager,
     resolved: &ResolvedSearch,
     prepared: &PreparedSearchFilters,
+    preprocessed: &PreprocessedQuery,
+    opts: &SearchOptions<'_>,
     parser: &QueryParser,
     context: ZeroLimitSearchContext<'_>,
 ) -> Result<SearchResult> {
-    let ((total, facets_map, facets_stats, exhaustive_facet_values), exhaustive_nb_hits) =
-        match context.facet_result {
-            // The facet cache is never consulted when distinct is set.
-            Some(cached) => (cached, true),
-            None => {
-                execute_uncached_zero_limit_search(manager, resolved, prepared, parser, &context)?
-            }
-        };
+    let (
+        (total, facets_map, facets_stats, exhaustive_facet_values, exhaustive_facets_count),
+        exhaustive_nb_hits,
+        tag_report,
+    ) = match context.facet_result {
+        // The facet cache is never consulted when distinct is set.
+        Some(cached) => (cached, true, None),
+        None => execute_uncached_zero_limit_search(
+            manager,
+            resolved,
+            prepared,
+            preprocessed,
+            opts,
+            parser,
+            &context,
+        )?,
+    };
 
     Ok(SearchResult {
-        tag_report: None,
+        tag_report,
         documents: Vec::new(),
         total,
         facets: facets_map,
@@ -156,6 +176,7 @@ pub(super) fn execute_zero_limit_search(
         applied_rules: Vec::new(),
         parsed_query: prepared.parsed_query.clone(),
         exhaustive_facet_values,
+        exhaustive_facets_count,
         exhaustive_rules_match: true,
         query_after_removal: None,
         rendering_content: None,
@@ -170,22 +191,79 @@ fn execute_uncached_zero_limit_search(
     manager: &IndexManager,
     resolved: &ResolvedSearch,
     prepared: &PreparedSearchFilters,
+    preprocessed: &PreprocessedQuery,
+    opts: &SearchOptions<'_>,
     parser: &QueryParser,
     context: &ZeroLimitSearchContext<'_>,
-) -> Result<(FacetResultCache, bool)> {
-    // Counting must use the same synonym alternatives as a hit-producing
-    // search. A union counts records matching several alternatives only once.
-    let mut variants = prepared
-        .expanded_queries
-        .iter()
-        .map(|text| parser.parse(&crate::types::Query { text: text.clone() }))
-        .collect::<Result<Vec<_>>>()?;
-    let parsed = if variants.len() == 1 {
-        variants.pop().unwrap()
+) -> Result<(FacetResultCache, bool, Option<crate::types::TagReport>)> {
+    let plan = (matches!(context.effective_sort, None | Some(Sort::ByRelevance))
+        && context.facets.is_none_or(|facets| facets.is_empty())
+        && context.distinct.is_none_or(|count| count == 0))
+    .then(|| {
+        Arc::new(
+            GlobalRankingPlan::new(super::ranking_context(
+                resolved,
+                preprocessed,
+                prepared,
+                opts,
+            ))
+            .with_column_cache(Arc::clone(&resolved.index.ranking_columns))
+            .rank_wait_from(opts.arrived),
+        )
+    });
+    let routed = route_execution(
+        &prepared.expanded_queries,
+        &ExpandedQueryExecutionContext {
+            global_ranking: plan,
+            geo: None,
+            rule_count_ids: &[],
+            manager,
+            index: &resolved.index,
+            searcher: &resolved.searcher,
+            settings: &resolved.settings,
+            schema: &prepared.schema,
+            parser,
+            effective_sort: context.effective_sort,
+            effective_filter: prepared.effective_params.filter.as_ref(),
+            optional_filter_specs: prepared.effective_params.optional_filter_specs.as_deref(),
+            facets: context.facets,
+            distinct: context.distinct,
+            max_values_per_facet: context.max_values_per_facet,
+            effective_limit: 0,
+            facet_cache_key: context.facet_cache_key,
+            tagged_facet_result: None,
+            allow_split_alternatives: false,
+            query_text: &prepared.query_text_rewritten,
+            json_exact_field: prepared.json_exact_field,
+            searchable_paths: &prepared.searchable_paths,
+            tag_route: TagRouteRequest {
+                requires_todays_ranking: opts.requires_todays_ranking,
+                rules_shape_results: prepared
+                    .rule_effects
+                    .as_ref()
+                    .is_some_and(rules_shape_results),
+                tokenization_changed: tokenization_changed(resolved, preprocessed),
+                fan_out: opts.tag_fan_out,
+            },
+        },
+    )?;
+    let parsed = if let Some(routed) = &routed {
+        routed.query()
     } else {
-        Box::new(tantivy::query::BooleanQuery::union(variants))
+        // The exact fallback unions synonym alternatives, counting each record once.
+        let mut variants = prepared
+            .expanded_queries
+            .iter()
+            .map(|text| parser.parse(&crate::types::Query { text: text.clone() }))
+            .collect::<Result<Vec<_>>>()?;
+        if variants.len() == 1 {
+            variants.pop().unwrap()
+        } else {
+            Box::new(tantivy::query::BooleanQuery::union(variants))
+        }
     };
     let executor = QueryExecutor::new(resolved.index.converter(), prepared.schema.clone())
+        .with_tagged(routed.clone())
         .with_settings(resolved.settings.clone())
         .with_query(prepared.query_text_rewritten.clone())
         .with_max_values_per_facet(context.max_values_per_facet);
@@ -211,17 +289,27 @@ fn execute_uncached_zero_limit_search(
             &result.facets,
             &result.facets_stats,
             result.exhaustive_facet_values,
+            result.exhaustive_facets_count,
         );
     }
 
+    let tag_report = routed.map(|routed| {
+        let report = routed.report();
+        manager.tag_budget.note_execution(&report);
+        crate::types::TagReport {
+            executions: vec![report],
+        }
+    });
     Ok((
         (
             result.total,
             result.facets,
             result.facets_stats,
             result.exhaustive_facet_values,
+            result.exhaustive_facets_count,
         ),
         result.exhaustive_nb_hits,
+        tag_report,
     ))
 }
 
@@ -388,7 +476,7 @@ pub(super) fn build_execution_limits(
         .limit
         .saturating_add(prepared.effective_params.offset)
         .saturating_add(hidden_window_padding)
-        .max(50);
+        .max(LOW_HIT_WINDOW);
     #[cfg(feature = "decompound")]
     let allow_split_alternatives =
         preprocessed.decompound_enabled || preprocessed.decompound_langs.is_empty();

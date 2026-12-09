@@ -1643,9 +1643,13 @@ async fn assert_target_not_listed(state: &Arc<AppState>, target_index: &str, rea
         !state.manager.base_path.join(target_index).exists(),
         "{reason}: target directory {target_index:?} exists"
     );
-    let Json(indices) = list_indices(State(Arc::clone(state)), Query(HashMap::new()))
-        .await
-        .expect("index list should remain readable while checking rejected migration residue");
+    let Json(indices) = list_indices(
+        State(Arc::clone(state)),
+        crate::auth::RequestKey::default(),
+        Query(HashMap::new()),
+    )
+    .await
+    .expect("index list should remain readable while checking rejected migration residue");
     assert!(
         indices.items.iter().all(|item| item.name != target_index),
         "{reason}: target index {target_index:?} is listable"

@@ -1,23 +1,19 @@
 //! Count, then rank (piece P1, first slice, of the stop-early design:
 //! handoffs `2026-12-06_search_stop_early_design.md` §1, A and B.1).
 //!
-//! Phase A counts a routed search's matches in record order: per segment,
-//! the intersection of each word's planned matching lists (their union is
-//! the word's match, as its tag is) and the filters, driven from the
-//! smallest clause, into a match bitset M. Segments of at least 4,096
-//! records are cut into at most 64 chunks of at least 4,096 records,
-//! visited in record order round-robin across segments, and A stops after
-//! the round in which it reaches the match or entry cap. List cursors and
-//! filter scorers only move forward: none is reopened or rebuilt. B.1: when A finished and every match fits the work W, each
-//! match is ranked by seeking its K lists directly (`Probe`: membership and
-//! tag bits in one pass, no tag built), positions through `TagPositions`.
-//! A also marks the top bucket T (`SegmentCount::top`); when A finished but
-//! the matches do not fit W, `walk` ranks T, then walks the static order.
-//! Otherwise the search takes the tags' path, unchanged; nothing estimates.
+//! A proven fit counts once in forward order, unchanged. Otherwise A counts
+//! evenly spread levels with fresh forward cursors per level, stopping only
+//! after actual work at a complete level. Each segment retains its own covered
+//! fraction, match bits and top bucket. A small stopped count keeps the exact
+//! path; a large one estimates nbHits and walks the whole static order, testing
+//! unknown records directly. Complete counts still use the existing rank/walk.
+pub(super) mod membership;
+
 use super::fast::GlobalRankKey;
 use super::tagged_route::Routed;
 use super::tagged_word::{merge, TagState, TaggedWordQuery};
 use crate::error::Result;
+use crate::query::executor::CollectorFallback;
 use crate::types::TagExecution;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -59,6 +55,8 @@ const MATCH_UNITS: u64 = 400;
 const TAG_ENTRY_MILLIUNITS: u64 = 235;
 const TAG_KEY_MILLIUNITS: u64 = 750;
 const CHUNKS: u32 = 64;
+/// At least this many spread chunks per segment, or the whole short segment.
+const MIN_SAMPLE_CHUNKS: u32 = 4;
 /// Tantivy's union window: no chunk is smaller.
 const MIN_CHUNK: u32 = 4_096;
 /// A word tests a chunk's candidates by seeking its lists while candidates
@@ -113,6 +111,8 @@ thread_local! {
     pub(crate) static WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Counts on this thread mark no T.
     pub(crate) static NO_TOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Sample-walk work, numeric column reads, and full keys ranked (test seam).
+    pub(crate) static SAMPLE_WORK: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
     /// The last count's tags' path parts: entries, key units.
     pub(crate) static TAG_PARTS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
@@ -131,9 +131,15 @@ pub(crate) struct CountStats {
     pub(super) walk_stop: AtomicU64,
     pub(super) walked: AtomicU64,
     pub(super) rounds: AtomicU64,
+    /// Zero for an exact count; sampled counts are always at least one.
+    estimate: AtomicU64,
 }
 
 impl CountStats {
+    pub(crate) fn estimated_total(&self) -> Option<usize> {
+        let total = self.estimate.load(Ordering::Relaxed);
+        (total > 0).then_some(total as usize)
+    }
     pub(crate) fn report(&self, words: TagExecution) -> TagExecution {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         TagExecution {
@@ -160,8 +166,8 @@ impl Routed {
     /// the best `window` matches, exactly as the tags rank them. When they
     /// do not fit the work, the top bucket, then the walk (`walk`). `None`
     /// keeps the tags' path: the query is not the words and filters alone,
-    /// the count did not finish, or the key has a part the walk cannot
-    /// bound.
+    /// too few sampled matches are held, a filter is unsupported, or the
+    /// key has a part the walk cannot bound.
     pub(crate) fn count_then_rank(
         &self,
         searcher: &Searcher,
@@ -173,11 +179,13 @@ impl Routed {
             return Ok(None);
         }
         let Some(filters) = filters(query) else {
+            CollectorFallback::UnsupportedQuery.record();
             return Ok(None);
         };
         let limits = Limits::current();
-        let filters = filters
-            .into_iter()
+        let filter_queries = filters;
+        let filters = filter_queries
+            .iter()
             .map(|filter| filter.weight(EnableScoring::disabled_from_searcher(searcher)))
             .collect::<tantivy::Result<Vec<_>>>()?;
         self.count.counted.store(1, Ordering::Relaxed);
@@ -193,9 +201,64 @@ impl Routed {
         let seek_tests = &self.count.seek_tests;
         seek_tests.store(counted.seek_tests, Ordering::Relaxed);
         if !counted.finished {
-            return Ok(None);
+            let records: usize = counted.matches.iter().map(|m| m.len()).sum();
+            let fallback = if counted.coverage.is_none() {
+                Some(CollectorFallback::MissingCoverage)
+            } else if !self.estimates {
+                Some(CollectorFallback::EstimatesDisabled)
+            } else if !self.computer.walks() {
+                Some(CollectorFallback::UnsupportedWalk)
+            } else if records
+                < self
+                    .computer
+                    .plan()
+                    .pagination_limit
+                    .max(super::LOW_HIT_WINDOW)
+            {
+                Some(CollectorFallback::InsufficientSample)
+            } else {
+                None
+            };
+            if let Some(reason) = fallback {
+                reason.record();
+                return Ok(None);
+            }
+            // Prepare only supported membership, on this pinned reader. An
+            // unsupported filter keeps the exact path for every page.
+            let members = searcher
+                .segment_readers()
+                .iter()
+                .map(|reader| {
+                    membership::Membership::open(
+                        &self.states,
+                        reader,
+                        &filter_queries,
+                        self.filter.as_ref(),
+                    )
+                })
+                .collect::<tantivy::Result<Option<Vec<_>>>>()?;
+            let Some(members) = members else {
+                CollectorFallback::UnsupportedMembership.record();
+                return Ok(None);
+            };
+            let estimate = counted.estimated_total();
+            self.count
+                .estimate
+                .store(estimate as u64, Ordering::Relaxed);
+            crate::query::executor::observe_search_sample();
+            if window == 0 {
+                return Ok(Some((estimate, Vec::new())));
+            }
+            let budget = limits.work.min(WALK_WORK);
+            let walked = self.sample_then_walk(searcher, window, counted, members, budget)?;
+            // A cold static order still uses today's collector once, but its
+            // response keeps this query's estimate and flags (including hpp0).
+            return Ok(walked.map(|ranked| (estimate, ranked)));
         }
         let records = counted.matches.iter().map(|m| m.len()).sum();
+        if window == 0 {
+            return Ok(Some((records, Vec::new())));
+        }
         if counted.work > limits.work {
             // The walk can spend all of its budget: when the tags' path
             // costs no more, it answers, exactly.
@@ -205,6 +268,7 @@ impl Routed {
             #[cfg(not(test))]
             let forced = false;
             if counted.tags <= budget && !forced {
+                CollectorFallback::NativeTagsCheaper.record();
                 return Ok(None);
             }
             #[cfg(test)]
@@ -422,6 +486,8 @@ struct SegmentCount<'a> {
     /// Lists a ranker opens here: the probe's K and the position lists.
     opens: u64,
     scratch: Vec<u64>,
+    seen: u64,
+    covered: u32,
 }
 
 impl<'a> SegmentCount<'a> {
@@ -537,15 +603,44 @@ impl<'a> SegmentCount<'a> {
             probe_lists,
             opens: probe_lists + positions,
             scratch: Vec::new(),
+            seen: 0,
+            covered: 0,
         })
+    }
+
+    fn meters(&self) -> (u64, u64) {
+        let opens = self
+            .words
+            .iter()
+            .chain(&self.top)
+            .flat_map(|(lists, _)| lists)
+            .map(|l| l.opens)
+            .sum::<u64>()
+            + self.filters.len() as u64;
+        let seeks = self
+            .words
+            .iter()
+            .flat_map(|(lists, _)| lists)
+            .map(|l| l.seeks)
+            .sum();
+        (opens, seeks)
+    }
+
+    /// The smallest clause bounds the matches; filters drive a proven-fit
+    /// count just as words do. Actual work limits still govern execution.
+    fn most_matches(&self) -> u64 {
+        let words = self.words.iter().map(|(_, entries)| *entries);
+        let filters = self.filters.iter().map(|filter| filter.size);
+        words
+            .chain(filters)
+            .min()
+            .unwrap_or(0)
+            .min(u64::from(self.reader.max_doc()))
     }
 
     /// The work of ranking the most matches the segment can hold.
     fn most_work(&self) -> u64 {
-        let words = self.words.iter().map(|(_, entries)| *entries);
-        let filters = self.filters.iter().map(|filter| filter.size);
-        let most = words.chain(filters).min().unwrap_or(0);
-        self.probe_lists * SEEK_UNITS + most.min(u64::from(self.reader.max_doc())) * self.cost
+        self.probe_lists * SEEK_UNITS + self.most_matches() * self.cost
     }
 
     /// Counts the chunk's matches into M, and marks T among them with T's
@@ -559,6 +654,9 @@ impl<'a> SegmentCount<'a> {
         let max_doc = self.reader.max_doc();
         let lo = chunk * self.chunk;
         let hi = (lo + self.chunk).min(max_doc);
+        debug_assert_eq!(self.seen & (1u64 << chunk), 0);
+        self.seen |= 1u64 << chunk;
+        self.covered += hi - lo;
         let mut candidates = Vec::new();
         for step in 0..self.order.len() {
             match self.order[step] {
@@ -691,7 +789,8 @@ pub(super) struct Counted {
     pub(super) tops: Vec<BitSet>,
     /// Per segment: c_m, and the lists a ranker opens (`SegmentCount`).
     pub(super) costs: Vec<(u64, u64)>,
-    finished: bool,
+    pub(super) finished: bool,
+    pub(super) coverage: Option<Vec<Coverage>>,
     entries: u64,
     /// List cursors and filter scorers opened, and per-candidate list
     /// membership tests.
@@ -703,6 +802,29 @@ pub(super) struct Counted {
     tags: u64,
     #[cfg(test)]
     tag_parts: [u64; 2],
+}
+
+#[derive(Clone)]
+pub(super) struct Coverage {
+    chunk: u32,
+    seen: u64,
+    covered: u32,
+    max_doc: u32,
+}
+impl Coverage {
+    pub(super) fn contains(&self, doc: DocId) -> bool {
+        self.seen & (1u64 << (doc / self.chunk)) != 0
+    }
+}
+impl Counted {
+    fn estimated_total(&self) -> usize {
+        self.matches
+            .iter()
+            .zip(self.coverage.as_ref().expect("unfinished spread count"))
+            .map(|(m, c)| m.len() as f64 * f64::from(c.max_doc) / f64::from(c.covered.max(1)))
+            .sum::<f64>()
+            .round() as usize
+    }
 }
 
 fn count(
@@ -718,36 +840,94 @@ fn count(
         .collect::<tantivy::Result<Vec<_>>>()?;
     let (mut matches, mut entries) = (0u64, 0u64);
     let mut finished = true;
-    // T has its own entries and cap, so marking never stops a count; past
-    // the cap T is absent for this search.
     let mut top_entries = 0u64;
     #[cfg(not(test))]
     let mut marking = true;
     #[cfg(test)]
     let mut marking = !NO_TOP.with(std::cell::Cell::get);
-    // T serves only a walk. Each segment's matches are at most its smallest
-    // clause: when even that fits the work, every match is ranked.
     let most: u64 = segments.iter().map(SegmentCount::most_work).sum();
     marking &= most > limits.work;
-    // Record order: every cursor and scorer only moves forward, and this
-    // slice estimates nothing, so a spread order would buy nothing. The
-    // sampling slice wants an evenly spread sample: it should visit level
-    // by level, ascending within each (0 | 32 | 16, 48 | 8, 24, 40, 56 |
-    // ...), which keeps that spread with 5 backward steps instead of 31.
-    for chunk in 0..CHUNKS {
-        for segment in &mut segments {
-            if chunk < segment.chunks {
-                let top = marking.then_some(&mut top_entries);
-                matches += segment.count_chunk(chunk, &mut entries, top)?;
+    let planned: u64 = segments.iter().map(|s| s.tag_entries).sum();
+    let upper: u64 = segments.iter().map(SegmentCount::most_matches).sum();
+    // Only a proven fit keeps today's single pass and its list opens.
+    let flat = upper <= limits.matches && planned <= limits.entries;
+    let mut stride = if flat { 1 } else { 8 };
+    while !flat && stride < CHUNKS && planned / u64::from(stride) > limits.entries {
+        stride *= 2;
+    }
+    // Do not estimate from less than 1/16 coverage. A plan too large
+    // for four spread chunks keeps the existing capped forward count and
+    // exact fallback rather than multiplying a segment's head slice.
+    let flat = flat || stride > CHUNKS / MIN_SAMPLE_CHUNKS;
+    if flat {
+        stride = 1;
+    }
+    let (mut opens, mut seeks) = (0, 0);
+    'levels: loop {
+        for chunk in 0..CHUNKS {
+            for segment in &mut segments {
+                // A short segment gets at least four spread chunks too (or
+                // all its chunks when fewer than four). Each next level adds
+                // only unseen chunks, so every cursor remains forward-only.
+                let max_stride = 1 << (segment.chunks / MIN_SAMPLE_CHUNKS).max(1).ilog2();
+                let step = stride.min(max_stride);
+                if chunk >= segment.chunks
+                    || !chunk.is_multiple_of(step)
+                    || segment.seen & (1u64 << chunk) != 0
+                {
+                    continue;
+                }
+                matches += segment.count_chunk(
+                    chunk,
+                    &mut entries,
+                    marking.then_some(&mut top_entries),
+                )?;
+            }
+            marking &= top_entries < limits.entries;
+            let left = segments.iter().any(|s| s.covered < s.reader.max_doc());
+            if flat && left && (matches >= limits.matches || entries >= limits.entries) {
+                finished = false;
+                break 'levels;
             }
         }
-        marking &= top_entries < limits.entries;
-        let left = segments.iter().any(|segment| chunk + 1 < segment.chunks);
-        if left && (matches >= limits.matches || entries >= limits.entries) {
+        if segments.iter().all(|s| s.covered == s.reader.max_doc()) {
+            break;
+        }
+        if matches >= limits.matches || entries >= limits.entries {
             finished = false;
             break;
         }
+        // Every level is forward-only. Fresh cursors account for their own
+        // actual opens/decodes; nothing is stopped on a frequency prediction.
+        for segment in &mut segments {
+            let meter = segment.meters();
+            opens += meter.0;
+            seeks += meter.1;
+            let mut next = SegmentCount::open(states, segment.reader, filters, limits.chunk)?;
+            std::mem::swap(&mut next.matches, &mut segment.matches);
+            std::mem::swap(&mut next.tops, &mut segment.tops);
+            next.seen = segment.seen;
+            next.covered = segment.covered;
+            *segment = next;
+        }
+        stride /= 2;
     }
+    for segment in &segments {
+        let meter = segment.meters();
+        opens += meter.0;
+        seeks += meter.1;
+    }
+    let coverage = (!flat && !finished).then(|| {
+        segments
+            .iter()
+            .map(|s| Coverage {
+                chunk: s.chunk,
+                seen: s.seen,
+                covered: s.covered,
+                max_doc: s.reader.max_doc(),
+            })
+            .collect()
+    });
     // Ranking opens each of a segment's K lists once when it has a match
     // (130 units an open, as a seek), then pays c_m per match.
     let work = segments
@@ -765,23 +945,9 @@ fn count(
         ]
     });
     let tags = (tag_parts[0] * TAG_ENTRY_MILLIUNITS + tag_parts[1] * TAG_KEY_MILLIUNITS) / 1_000;
-    let lists = || {
-        segments
-            .iter()
-            .flat_map(|segment| &segment.words)
-            .flat_map(|(lists, _)| lists)
-    };
-    let top_opens: u64 = segments
-        .iter()
-        .flat_map(|segment| &segment.top)
-        .flat_map(|(lists, _)| lists)
-        .map(|list| list.opens)
-        .sum();
-    // Filter scorers are built once per segment, at open.
-    let filter_opens = (segments.len() * filters.len()) as u64;
     Ok(Counted {
-        opens: lists().map(|list| list.opens).sum::<u64>() + top_opens + filter_opens,
-        seek_tests: lists().map(|list| list.seeks).sum(),
+        opens,
+        seek_tests: seeks,
         costs: segments
             .iter()
             .map(|segment| (segment.cost, segment.opens))
@@ -802,6 +968,7 @@ fn count(
             .map(|segment| segment.matches)
             .collect(),
         finished,
+        coverage,
         entries,
         work,
         tags,

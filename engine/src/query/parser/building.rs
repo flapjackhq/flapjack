@@ -1,6 +1,138 @@
 use super::*;
 
 impl QueryParser {
+    /// Map raw join boundaries through the same normalization and tokenization
+    /// as parse_alternative. Normalization is character-local, so normalizing a
+    /// prefix preserves its tokens up to the boundary. A real join extends the
+    /// prefix's last token; punctuation/CJK boundaries that do not merge a token
+    /// are not joins. A whole-query concatenation may join several tokens.
+    pub(crate) fn joined_token_positions(&self, text: &str, boundaries: &[usize]) -> Vec<usize> {
+        let normalize = |text: &str| {
+            normalize_for_search(
+                text,
+                &self.keep_diacritics_on_characters,
+                &self.custom_normalization,
+            )
+        };
+        let normalized = normalize(text);
+        let tokens = split_cjk_aware_with_indexed_separators(
+            normalized.trim_end_matches('*'),
+            &self.indexed_separators,
+        );
+        let mut positions = Vec::new();
+        for boundary in boundaries {
+            let Some(prefix) = text.get(..*boundary) else {
+                continue;
+            };
+            let prefix = normalize(prefix);
+            let before = split_cjk_aware_with_indexed_separators(&prefix, &self.indexed_separators);
+            let Some(last) = before.last() else { continue };
+            let position = before.len() - 1;
+            if tokens
+                .get(position)
+                .is_some_and(|token| token.starts_with(last) && token.len() > last.len())
+            {
+                positions.push(position);
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// Admit every actual joined token using only exact/prefix dictionary seeks.
+    pub(crate) fn joined_positions_in_index(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        searcher: &tantivy::Searcher,
+    ) -> Result<Vec<usize>> {
+        let positions = self.joined_token_positions(text, boundaries);
+        for position in &positions {
+            if !self.joined_token_exists(text, *position, searcher)? {
+                return Ok(Vec::new());
+            }
+        }
+        Ok(positions)
+    }
+
+    /// Dictionary lookups only: no fuzzy automaton or first-letter fallback.
+    pub(crate) fn joined_token_exists(
+        &self,
+        query_text: &str,
+        position: usize,
+        searcher: &tantivy::Searcher,
+    ) -> Result<bool> {
+        let normalized = normalize_for_search(
+            query_text,
+            &self.keep_diacritics_on_characters,
+            &self.custom_normalization,
+        );
+        let tokens = split_cjk_aware_with_indexed_separators(
+            normalized.trim_end_matches('*'),
+            &self.indexed_separators,
+        );
+        let Some(token) = tokens.get(position) else {
+            return Ok(false);
+        };
+        let prefix = position + 1 == tokens.len()
+            && self.is_prefix_token(position, tokens.len() - 1, normalized.ends_with(' '));
+        let field = if prefix {
+            self.fields[0]
+        } else {
+            self.json_exact_field.unwrap_or(self.fields[0])
+        };
+        let forms = std::iter::once(token.clone()).chain(self.plural_forms_for_token(token));
+        let terms: Vec<_> = forms
+            .flat_map(|form| {
+                let form = if prefix {
+                    form
+                } else {
+                    self.stem_token(&form).into_owned()
+                };
+                self.searchable_paths.iter().map(move |path| {
+                    tantivy::Term::from_field_text(field, &format!("{path}\0s{form}"))
+                })
+            })
+            .collect();
+        for segment in searcher.segment_readers() {
+            let inverted = segment.inverted_index(field)?;
+            for term in &terms {
+                if inverted
+                    .read_postings(term, tantivy::schema::IndexRecordOption::Basic)?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        // Longer prefixes are not stored as edge n-grams. Match the same
+        // exact stem or raw dictionary prefix the parser supports, seeking
+        // straight to that prefix rather than walking an edit-distance DFA.
+        if prefix && token.chars().count() > crate::index::MAX_INDEXED_PREFIX_CHARS {
+            let exact_field = self.json_exact_field.unwrap_or(field);
+            for segment in searcher.segment_readers() {
+                let inverted = segment.inverted_index(exact_field)?;
+                for path in &self.searchable_paths {
+                    let stemmed = self.stem_token(token);
+                    let term = Self::json_path_term(exact_field, path, &stemmed);
+                    if inverted
+                        .read_postings(&term, tantivy::schema::IndexRecordOption::Basic)?
+                        .is_some()
+                    {
+                        return Ok(true);
+                    }
+                    let raw = Self::json_path_term(exact_field, path, token);
+                    let bytes = raw.serialized_value_bytes();
+                    let mut stream = inverted.terms().range().ge(bytes).into_stream()?;
+                    if stream.advance() && stream.key().starts_with(bytes) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
     /// If advanced syntax is enabled, attempt to parse the query as a quoted phrase
     /// or field-qualified expression; returns `None` if not applicable.
     pub(super) fn try_parse_advanced_syntax(
@@ -11,6 +143,25 @@ impl QueryParser {
             return None;
         }
 
+        let (effective_phrases, effective_exclusions, effective_remaining) =
+            self.enabled_syntax_parts(normalized_query_text);
+
+        if effective_phrases.is_empty() && effective_exclusions.is_empty() {
+            None
+        } else {
+            Some(self.parse_with_advanced_syntax(
+                &effective_remaining,
+                &effective_phrases,
+                &effective_exclusions,
+                normalized_query_text.ends_with(' '),
+            ))
+        }
+    }
+
+    fn enabled_syntax_parts(
+        &self,
+        normalized_query_text: &str,
+    ) -> (Vec<String>, Vec<String>, String) {
         let (phrases, exclusions, remaining) =
             Self::preprocess_advanced_syntax(normalized_query_text);
         let effective_phrases = if self.is_advanced_feature_enabled("exactPhrase") {
@@ -31,16 +182,168 @@ impl QueryParser {
             remaining
         };
 
-        if effective_phrases.is_empty() && effective_exclusions.is_empty() {
-            None
-        } else {
-            Some(self.parse_with_advanced_syntax(
-                &effective_remaining,
-                &effective_phrases,
-                &effective_exclusions,
-                normalized_query_text.ends_with(' '),
-            ))
+        (effective_phrases, effective_exclusions, effective_remaining)
+    }
+
+    /// Splits are positional queries, never manufactured quote syntax. Several
+    /// source variants may produce the same text with different split pairs.
+    pub(crate) fn parse_split_alternative(
+        &self,
+        query: &Query,
+        pairs: &[crate::query::splitting::SplitPair],
+    ) -> Result<Box<dyn TantivyQuery>> {
+        let queries = pairs
+            .iter()
+            .map(|pair| self.parse_split_pair(&query.text, *pair))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Box::new(tantivy::query::BooleanQuery::union(queries)))
+    }
+
+    fn parse_split_pair(
+        &self,
+        text: &str,
+        pair: crate::query::splitting::SplitPair,
+    ) -> Result<Box<dyn TantivyQuery>> {
+        let invalid =
+            || crate::error::FlapjackError::InvalidQuery("Invalid split boundaries".into());
+        let left = text.get(pair.start..pair.left_end).ok_or_else(invalid)?;
+        let right = text.get(pair.left_end + 1..pair.end).ok_or_else(invalid)?;
+        let normalize = |text: &str| {
+            normalize_for_search(
+                text,
+                &self.keep_diacritics_on_characters,
+                &self.custom_normalization,
+            )
+        };
+        let halves = [left, right].map(|half| {
+            split_cjk_aware_with_indexed_separators(&normalize(half), &self.indexed_separators)
+        });
+        if halves.iter().any(Vec::is_empty) {
+            return Ok(Box::new(tantivy::query::EmptyQuery));
         }
+        let mut phrases = vec![Vec::new()];
+        for token in halves.into_iter().flatten() {
+            let mut forms: Vec<_> = std::iter::once(token.clone())
+                .chain(self.plural_forms_for_token(&token))
+                .map(|form| self.stem_token(&form).into_owned())
+                .collect();
+            forms.sort_unstable();
+            forms.dedup();
+            phrases = phrases
+                .into_iter()
+                .flat_map(|prefix| {
+                    forms.iter().map(move |form| {
+                        let mut phrase = prefix.clone();
+                        phrase.push(form.clone());
+                        phrase
+                    })
+                })
+                .collect();
+        }
+        let field = self.json_exact_field.unwrap_or(self.fields[0]);
+        let mut changed_phrases = Vec::new();
+        let phrase = tantivy::query::BooleanQuery::union(
+            self.searchable_paths
+                .iter()
+                .enumerate()
+                .map(|(position, path)| {
+                    let queries = phrases
+                        .iter()
+                        .map(|tokens| {
+                            let terms = tokens
+                                .iter()
+                                .map(|token| Self::json_path_term(field, path, token))
+                                .collect();
+                            Box::new(tantivy::query::PhraseQuery::new(terms))
+                                as Box<dyn TantivyQuery>
+                        })
+                        .collect();
+                    let clause: Box<dyn TantivyQuery> =
+                        Box::new(tantivy::query::BooleanQuery::union(queries));
+                    if self.variant_profile.is_some() {
+                        changed_phrases.push(clause.box_clone());
+                    }
+                    self.apply_query_weight(position, clause)
+                })
+                .collect(),
+        );
+        let occur = if self.all_optional {
+            tantivy::query::Occur::Should
+        } else {
+            tantivy::query::Occur::Must
+        };
+        if let Some(profile) = &self.variant_profile {
+            profile.changed(occur, &tantivy::query::BooleanQuery::union(changed_phrases));
+        }
+        let changed = Box::new(phrase.clone());
+        let mut normal: Vec<QueryClause> = vec![(occur, Box::new(phrase))];
+        let after = &text[pair.end..];
+        let raw_remaining = format!("{} {}", &text[..pair.start], after);
+        let normalized_remaining = normalize(&raw_remaining);
+        let (phrases, exclusions, remaining) = if self.advanced_syntax {
+            self.enabled_syntax_parts(&normalized_remaining)
+        } else {
+            (Vec::new(), Vec::new(), String::new())
+        };
+        let has_syntax = !phrases.is_empty() || !exclusions.is_empty();
+        let mut parser = self.clone_parser();
+        parser.advanced_syntax = false;
+        // Removing a final pair must not turn the preceding ordinary word
+        // into a prefix. Excluded/quoted tail text is not an ordinary last word.
+        let tail = normalize(after);
+        let tail = if self.advanced_syntax {
+            self.enabled_syntax_parts(&tail).2
+        } else {
+            tail
+        };
+        if self.query_type == "prefixLast"
+            && split_cjk_aware_with_indexed_separators(&tail, &self.indexed_separators).is_empty()
+        {
+            parser.query_type = "prefixNone".into();
+        }
+        // Keep the existing parser's treatment of the other words, including
+        // its advanced-syntax normalization and plural/typo policy.
+        let other_text = if has_syntax { remaining } else { raw_remaining };
+        if !other_text.trim().is_empty() {
+            let other = parser.parse_fragment(&Query { text: other_text })?;
+            if !other.as_any().is::<tantivy::query::AllQuery>() {
+                normal.push((occur, other));
+            }
+        }
+        let mut clauses: Vec<QueryClause> = vec![(
+            tantivy::query::Occur::Must,
+            Box::new(tantivy::query::BooleanQuery::new(normal)),
+        )];
+        // Quoted clauses stay mandatory and exclusions stay outside the
+        // optional word group. Their existing matching is unchanged.
+        if has_syntax {
+            let syntax = self.parse_with_advanced_syntax("", &phrases, &exclusions, false)?;
+            if let Some(boolean) = syntax
+                .as_any()
+                .downcast_ref::<tantivy::query::BooleanQuery>()
+            {
+                clauses.extend(
+                    boolean
+                        .clauses()
+                        .iter()
+                        .map(|(occur, query)| (*occur, query.box_clone())),
+                );
+            }
+        }
+        use crate::query::variant_gate::Reason;
+        let fallback = if self.variant_optional_words || self.all_optional {
+            Some(Reason::OptionalWords)
+        } else if self.advanced_syntax {
+            Some(Reason::AdvancedSyntax)
+        } else {
+            self.disable_variant_early_stop.then_some(Reason::Disabled)
+        };
+        Ok(crate::query::variant_gate::wrap(
+            Box::new(tantivy::query::BooleanQuery::new(clauses)),
+            changed,
+            occur,
+            fallback,
+        ))
     }
 
     /// For single-token queries without a trailing space, emit a `ShortQueryPlaceholder`
@@ -115,6 +418,7 @@ impl QueryParser {
         raw_query_text: &str,
         tokens: &[String],
         has_trailing_space: bool,
+        joined_tokens: Option<&[usize]>,
     ) -> Box<dyn TantivyQuery> {
         tracing::trace!(
             "QueryParser: query='{}', searchable_paths={:?}, weights={:?}, tokens={:?}",
@@ -136,6 +440,7 @@ impl QueryParser {
                     last_idx,
                     has_trailing_space,
                     json_search_field,
+                    joined_tokens.is_some_and(|positions| positions.contains(&token_idx)),
                 )
             })
             .collect();
@@ -157,8 +462,10 @@ impl QueryParser {
         last_idx: usize,
         has_trailing_space: bool,
         json_search_field: tantivy::schema::Field,
+        joined: bool,
     ) -> QueryClause {
-        let is_prefix = self.is_prefix_token(token_idx, last_idx, has_trailing_space);
+        let is_prefix = (!joined || token_idx == last_idx)
+            && self.is_prefix_token(token_idx, last_idx, has_trailing_space);
         tracing::trace!(
             "[PARSER] token='{}' len={} is_last={} is_prefix={} query_type={}",
             token,
@@ -183,23 +490,28 @@ impl QueryParser {
         };
         let token_lc = token.to_lowercase();
         let plural_forms = self.plural_forms_for_token(token);
+        let mut changed_fields = Vec::new();
         let field_queries: Vec<QueryClause> = self
             .searchable_paths
             .iter()
             .enumerate()
             .map(|(path_idx, path)| {
+                let unweighted = self.build_field_query(FieldQueryContext {
+                    token,
+                    token_lc: &token_lc,
+                    path,
+                    is_prefix,
+                    target_field,
+                    json_search_field,
+                    plural_forms: &plural_forms,
+                    joined,
+                });
+                if joined && self.variant_profile.is_some() {
+                    changed_fields.push(unweighted.box_clone());
+                }
                 (
                     tantivy::query::Occur::Should,
-                    self.build_field_query(FieldQueryContext {
-                        token,
-                        token_lc: &token_lc,
-                        path,
-                        path_idx,
-                        is_prefix,
-                        target_field,
-                        json_search_field,
-                        plural_forms: &plural_forms,
-                    }),
+                    self.apply_query_weight(path_idx, unweighted),
                 )
             })
             .collect();
@@ -209,10 +521,13 @@ impl QueryParser {
         } else {
             tantivy::query::Occur::Must
         };
-        (
-            occur,
-            Box::new(tantivy::query::BooleanQuery::new(field_queries)),
-        )
+        let clause = Box::new(tantivy::query::BooleanQuery::new(field_queries));
+        if joined {
+            if let Some(profile) = &self.variant_profile {
+                profile.changed(occur, &tantivy::query::BooleanQuery::union(changed_fields));
+            }
+        }
+        (occur, clause)
     }
 
     fn is_prefix_token(&self, token_idx: usize, last_idx: usize, has_trailing_space: bool) -> bool {
@@ -291,14 +606,14 @@ impl QueryParser {
         } else {
             token_query
         };
-        let plural_query = self.wrap_plural_forms(token_query, &context);
-        self.apply_query_weight(context.path_idx, plural_query)
+        self.wrap_plural_forms(token_query, &context)
     }
 
     /// Compute the allowed Levenshtein distance for a token on a given path,
     /// respecting disabled-typo attributes/words and min-word-size thresholds.
     fn typo_distance_for_path(&self, context: &FieldQueryContext<'_>) -> u8 {
-        if !self.typo_tolerance
+        if context.joined
+            || !self.typo_tolerance
             || self.disabled_typo_attrs.contains(context.path)
             || self.disabled_typo_words.contains(context.token_lc)
         {
@@ -664,8 +979,18 @@ impl QueryParser {
     }
 
     /// Clone parser fields without the Clone trait (for recursion avoidance)
+    pub(crate) fn profiled(
+        &self,
+        profile: std::sync::Arc<crate::query::diagnostics::Variant>,
+    ) -> QueryParser {
+        let mut parser = self.clone_parser();
+        parser.variant_profile = Some(profile);
+        parser
+    }
+
     fn clone_parser(&self) -> QueryParser {
         QueryParser {
+            variant_profile: self.variant_profile.clone(),
             fields: self.fields.clone(),
             json_exact_field: self.json_exact_field,
             weights: self.weights.clone(),
@@ -681,6 +1006,8 @@ impl QueryParser {
             min_word_size_for_1_typo: self.min_word_size_for_1_typo,
             min_word_size_for_2_typos: self.min_word_size_for_2_typos,
             all_optional: self.all_optional,
+            variant_optional_words: self.variant_optional_words,
+            disable_variant_early_stop: self.disable_variant_early_stop,
             advanced_syntax: self.advanced_syntax,
             advanced_syntax_features: self.advanced_syntax_features.clone(),
             stemmer_language: self.stemmer_language,
@@ -759,8 +1086,7 @@ impl QueryParser {
         let paths = self
             .searchable_paths
             .iter()
-            .enumerate()
-            .map(|(path_idx, path)| {
+            .map(|path| {
                 let distance = if short && (prefix || alone) {
                     0
                 } else {
@@ -768,11 +1094,11 @@ impl QueryParser {
                         token,
                         token_lc: &token_lc,
                         path,
-                        path_idx,
                         is_prefix: prefix,
                         target_field: search_field,
                         json_search_field: search_field,
                         plural_forms: &[],
+                        joined: false,
                     })
                 };
                 (path.clone(), distance)

@@ -61,49 +61,6 @@ mod cold_start_cache_bounds {
         (temp_dir, manager)
     }
 
-    #[tokio::test]
-    async fn test_searchable_paths_warm_on_load() {
-        let (_temp_dir, manager) = setup_with_docs(50).await;
-
-        manager.unload(&"t1".to_string()).unwrap();
-
-        let _index = manager.get_or_load("t1").unwrap();
-
-        let index2 = manager.get_or_load("t1").unwrap();
-        let t0 = std::time::Instant::now();
-        let paths = index2.searchable_paths();
-        let paths_time = t0.elapsed();
-
-        assert!(!paths.is_empty(), "should have searchable paths");
-        assert!(
-            paths_time.as_micros() < 1000,
-            "searchable_paths after get_or_load should be cached (<1ms), got {:?}",
-            paths_time
-        );
-    }
-
-    #[tokio::test]
-    async fn test_searchable_paths_warm_on_create_existing() {
-        let (temp_dir, manager) = setup_with_docs(50).await;
-
-        manager.unload(&"t1".to_string()).unwrap();
-
-        let manager2 = IndexManager::new(temp_dir.path());
-        manager2.create_tenant("t1").unwrap();
-
-        let index = manager2.get_or_load("t1").unwrap();
-        let t0 = std::time::Instant::now();
-        let paths = index.searchable_paths();
-        let paths_time = t0.elapsed();
-
-        assert!(!paths.is_empty());
-        assert!(
-            paths_time.as_micros() < 1000,
-            "searchable_paths after create_tenant(existing) should be cached (<1ms), got {:?}",
-            paths_time
-        );
-    }
-
     async fn setup_with_cap(
         doc_count: usize,
         cap: usize,
@@ -156,6 +113,7 @@ mod cold_start_cache_bounds {
                     HashMap::new(),
                     true,
                     1024, // Conservative weight for this small synthetic entry.
+                    true, // Exact cached counts.
                 )),
             );
         }

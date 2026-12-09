@@ -24,7 +24,7 @@ async fn complete_guarded_copy(
     destination: &str,
 ) -> crate::error::Result<(crate::types::TaskInfo, bool)> {
     let held = manager
-        .copy_index_requiring_source_held(source, destination)
+        .copy_index_requiring_source_held(source, destination, None)
         .await?;
     let task = held.task().clone();
     let copied = held.copied();

@@ -981,7 +981,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let manager = crate::IndexManager::new(root.path());
         let accepted = manager
-            .accept_pending_move("missing_src", "dest", true, None)
+            .accept_pending_move("missing_src", "dest", true, None, None)
             .unwrap();
         let job = accepted.job.unwrap();
         assert!(manager

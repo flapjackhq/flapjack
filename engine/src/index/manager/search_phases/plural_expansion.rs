@@ -181,9 +181,15 @@ fn build_plural_expansion_map(
     let mut plural_expansion_map = HashMap::new();
     for query_word in query_text_stopped.split_whitespace() {
         let lower_word = query_word.to_lowercase();
-        let forms = plural_forms_for_word(&lower_word, plural_specs);
-        if forms.len() > 1 {
-            plural_expansion_map.insert(lower_word, forms);
+        // Generated split halves use the same effective language and dictionary
+        // as original words; the parser must not invent its own plural policy.
+        let candidates = crate::query::splitting::split_candidates(&lower_word)
+            .flat_map(|(left, right)| [left, right]);
+        for word in std::iter::once(lower_word).chain(candidates) {
+            let forms = plural_forms_for_word(&word, plural_specs);
+            if forms.len() > 1 {
+                plural_expansion_map.insert(word, forms);
+            }
         }
     }
     if plural_expansion_map.is_empty() {
@@ -377,6 +383,26 @@ fn append_unique_terms_for_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_half_plural_map_respects_custom_only_language_policy() {
+        let specs = [PluralLanguageSpec {
+            language: "en".into(),
+            include_builtin: false,
+            custom_sets: vec![
+                vec!["mice".into(), "mouse".into()],
+                vec!["status".into(), "statuses".into()],
+            ],
+        }];
+        let map = build_plural_expansion_map("micestatus", &specs).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["mice"], ["mice", "mouse"]);
+        assert_eq!(map["status"], ["status", "statuses"]);
+        assert!(
+            build_plural_expansion_map("hotdogs", &specs).is_none(),
+            "disabled builtin rules must stay disabled for halves too"
+        );
+    }
+
     /// TODO: Document plural_forms_for_word_merges_builtin_and_custom_without_duplicates.
     #[test]
     fn plural_forms_for_word_merges_builtin_and_custom_without_duplicates() {

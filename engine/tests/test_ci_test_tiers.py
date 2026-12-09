@@ -319,11 +319,20 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
         raise ContractError("release build measurement must remain manual validation only")
     measurement_jobs = _jobs_from_workflow(measurement_workflow)
     measurement = measurement_jobs.get("build", "")
-    if set(measurement_jobs) != {"build"} or not re.search(
-        r"^    if: github.repository == 'flapjackhq/flapjack' && github.event_name == 'workflow_dispatch'\s*$",
-        measurement, re.MULTILINE,
+    allowed_measurement_if = (
+        "    if: github.event_name == 'workflow_dispatch' && "
+        "((github.repository == 'flapjackhq/flapjack' && !contains(inputs.release-target, '-linux-musl')) "
+        "|| (github.repository == 'gridl-dev/flapjack_dev' && contains(inputs.release-target, '-linux-musl')))"
+    )
+    if set(measurement_jobs) != {"build"} or allowed_measurement_if not in measurement.splitlines():
+        raise ContractError("release build measurement must remain manual public-desktop/private-Linux validation only")
+    for required in (
+        "          ref: ${{ inputs.source-ref }}",
+        '          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"',
+        "          save-if: ${{ github.repository == 'flapjackhq/flapjack' && github.ref == 'refs/heads/main' }}",
     ):
-        raise ContractError("release build measurement must remain public manual validation only")
+        if required not in measurement:
+            raise ContractError("release build measurement must bind exact source and forbid private cache publication")
     if (not re.search(r"^permissions:\s*\n  contents:\s*read\s*$", measurement_workflow, re.MULTILINE)
             or "      contents: read" not in measurement
             or re.search(r"\bwrite\b|secrets\.|action-gh-release|docker/|gh release create|name: (?:Public|Private) candidate gate", measurement_workflow)):
@@ -866,6 +875,20 @@ class TestTierContract(unittest.TestCase):
         )
         with self.assertRaisesRegex(ContractError, "repository identity"):
             verify_public_candidate_topology(texts=texts)
+
+    def test_release_measurement_accepts_only_the_ruled_private_linux_scope(self):
+        verify_public_candidate_topology()
+        relative = ".github/workflows/release-build-validation.yml"
+        mutations = (
+            ("&& contains(inputs.release-target, '-linux-musl')", ""),
+            ("ref: ${{ inputs.source-ref }}", "ref: main"),
+            ("github.repository == 'flapjackhq/flapjack' && github.ref == 'refs/heads/main'", "github.ref == 'refs/heads/main'"),
+        )
+        for before, after in mutations:
+            with self.subTest(mutation=before):
+                texts = self.topology_mutation(relative, before, after)
+                with self.assertRaises(ContractError):
+                    verify_public_candidate_topology(texts=texts)
 
     def test_release_measurement_cannot_gain_an_automatic_trigger(self):
         texts = self.topology_mutation(

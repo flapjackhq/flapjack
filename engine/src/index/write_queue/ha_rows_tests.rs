@@ -706,6 +706,7 @@ async fn no_effect_rows_do_no_native_commit_reload_or_facet_invalidation() {
             Default::default(),
             true,
             1024,
+            true, // Exact cached counts.
         )),
     );
     let commits = Arc::new(AtomicUsize::new(0));
@@ -824,4 +825,86 @@ async fn follower_no_effect_rows_stay_inside_the_surrounding_document_group() {
         1
     );
     assert_eq!(index.reader().searcher().num_docs(), 2);
+}
+
+async fn assert_follower_clear_tail(save_after_clear: bool, delete_only: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("clear-follower").unwrap();
+    let index = manager.get_or_load("clear-follower").unwrap();
+    let mut writer = index.writer().unwrap();
+    let mut operations = vec![
+        (
+            "upsert",
+            json!({"objectID":"must-be-gone","body":{"objectID":"must-be-gone","title":"old"}}),
+        ),
+        ("clear_index", json!({"index_name":"clear-follower"})),
+    ];
+    if delete_only {
+        operations.splice(
+            0..1,
+            [
+                ("delete", json!({"objectID":"a"})),
+                ("delete", json!({"objectID":"b"})),
+                ("delete", json!({"objectID":"must-be-gone"})),
+            ],
+        );
+    }
+    if save_after_clear {
+        operations.push(("upsert", json!({"objectID":"must-be-gone","body":{"objectID":"must-be-gone","title":"after-clear"}})));
+    }
+    let rows: Vec<OpLogEntry> = operations
+        .into_iter()
+        .enumerate()
+        .map(|(i, (op, payload))| OpLogEntry {
+            seq: i as u64 + 1,
+            timestamp_ms: i as u64 + 1,
+            node_id: "source".into(),
+            tenant_id: "clear-follower".into(),
+            op_type: op.into(),
+            payload,
+        })
+        .collect();
+    apply_rows(
+        ApplyRowsContext {
+            manager: &manager,
+            index: &index,
+            writer: &mut writer,
+            tenant: "clear-follower",
+            path: &root.path().join("clear-follower"),
+            settings: None,
+            ha_context: None,
+        },
+        &rows,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        index.reader().searcher().num_docs(),
+        u64::from(save_after_clear),
+        "follower clear must preserve the ordered suffix; delete_only={delete_only}"
+    );
+    let doc = manager
+        .get_document("clear-follower", "must-be-gone")
+        .unwrap();
+    if save_after_clear {
+        assert_eq!(doc.unwrap().to_json()["title"], "after-clear");
+    } else {
+        assert!(doc.is_none());
+    }
+}
+
+#[tokio::test]
+async fn follower_apply_clear_discards_uncommitted_tail_adds() {
+    assert_follower_clear_tail(false, false).await;
+}
+
+#[tokio::test]
+async fn follower_apply_clear_then_same_id_save_has_one_record() {
+    assert_follower_clear_tail(true, false).await;
+}
+
+#[tokio::test]
+async fn follower_apply_delete_only_clear_keeps_later_save() {
+    assert_follower_clear_tail(true, true).await;
 }

@@ -157,3 +157,74 @@ class ReplicaReadCases:
                 {'indexName': 'price-a', 'params': 'query='}, {'indexName': 'other', 'params': 'query='}]})
             self.assertEqual([r['objectID'] for r in result['results'][0]['hits']], ['high', 'mid', 'low'])
             self.assertEqual([r['objectID'] for r in result['results'][1]['hits']], ['b-only'])
+
+    def queued_replica_scope_drift(self, secured):
+        import base64, hashlib, hmac
+        setup = self.engine(enabled=False, promote=False)
+        code, raw, _ = request(setup.base+'/1/keys', 'POST', {
+            'acl': ['search', 'editSettings', 'settings'],
+            'indexes': ['docs', 'price-a'] if secured else ['docs'],
+        })
+        self.assertEqual(code, 200)
+        key = json.loads(raw)['key']
+        if secured:
+            params = 'restrictIndices=docs'
+            signature = hmac.new(key.encode(), params.encode(), hashlib.sha256).hexdigest()
+            key = base64.b64encode((signature+params).encode()).decode()
+        setup.close()
+        gate = self.root/'scope-drift-handoff'
+        gate.with_suffix('.release').write_text('initial setup\n')
+        writer = self.engine(extra_env={'FLAPJACK_HA_TEST_SETTINGS_HANDOFF_GATE':str(gate)})
+        follower = self.engine('scope-follower', promote=False)
+        seed = {'objectID':'kept','marker':'acknowledged'}
+        code, raw, _ = self.batch(writer, [seed])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        linked = self.metadata_call(writer, 'PUT', 'settings', {'replicas':['price-a']})
+        self.wait_settings_published(writer, linked['taskID'])
+        self.wait_document(follower, 'kept', seed)
+        self.wait_metadata_matches(follower, self.metadata_view(writer))
+        gate.with_suffix('.reached').unlink()
+        gate.with_suffix('.release').unlink()
+        try:
+            blocker = self.metadata_call(writer, 'PUT', 'settings', {'hitsPerPage':20})
+            deadline = time.monotonic()+10
+            while not gate.with_suffix('.reached').exists():
+                self.assertLess(time.monotonic(), deadline, 'settings barrier not reached')
+                time.sleep(.01)
+            removed = self.metadata_call(writer, 'PUT', 'settings', {'replicas':[]})
+            code, raw, _ = request(writer.base+'/1/indexes/docs/settings', 'PUT',
+                {'replicas':['price-a'],'hitsPerPage':7}, {'X-Algolia-API-Key':key})
+            self.assertEqual(code, 200, raw)
+            task = json.loads(raw)['taskID']
+        finally:
+            gate.with_suffix('.release').write_text('continue\n')
+        self.wait_settings_published(writer, blocker['taskID'])
+        self.wait_settings_published(writer, removed['taskID'])
+        deadline = time.monotonic()+10
+        while True:
+            code, raw, _ = request(writer.base+f'/1/indexes/docs/task/{task}')
+            if code != 200 or json.loads(raw).get('status') != 'notPublished':
+                break
+            self.assertLess(time.monotonic(), deadline, 'queued task did not finish')
+            time.sleep(.01)
+        self.wait_metadata_matches(follower, self.metadata_view(writer))
+        for engine in [writer, follower]:
+            settings = api(engine.base, '/1/indexes/docs/settings')
+            self.assertEqual(settings['hitsPerPage'], 20, 'whole task must apply nothing')
+            self.assertFalse(settings.get('replicas'), settings)
+            self.assert_acknowledged_documents(engine, {'kept':{'marker':'acknowledged'}})
+        self.assertEqual((code, json.loads(raw)),
+            (400, {'message':'The task failed.','status':400,'code':'task_failed'}))
+        follower_code, follower_raw, _ = request(follower.base+f'/1/indexes/docs/task/{task}')
+        answer = json.loads(follower_raw)
+        self.assertEqual((follower_code, answer.get('status'), answer.get('pendingTask')),
+            (200, 'notPublished', True))
+        self.assertFalse(any(row.get('payload',{}).get('_flapjack_ha_task',{}).get('number') == task
+                             for row in self.committed_rows()), 'failure must not receive a successful certificate')
+
+    def test_ha_queued_replica_scope_drift_parent(self):
+        self.queued_replica_scope_drift(False)
+
+    def test_ha_queued_replica_scope_drift_secured(self):
+        self.queued_replica_scope_drift(True)

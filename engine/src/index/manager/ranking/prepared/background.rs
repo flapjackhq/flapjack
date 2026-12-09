@@ -5,8 +5,9 @@
 //! make waits for it, up to its request's bound (`lookup`), then takes the
 //! exact ranker; the reason names whether a build was running or none will
 //! come.
-//! Prefix catalogs use one separate worker in this same pool owner; they
-//! never consume array slots or make an array lookup give up its wait.
+//! Prefix catalogs and facet tables each use one separate worker in this
+//! same pool owner; they never consume array slots or make an array lookup
+//! give up its wait.
 use super::{
     configured_static_fields, poisoned, CacheState, RankingColumns, RankingColumnsCache,
     UnbuiltRanks,
@@ -48,16 +49,66 @@ pub(crate) struct BuildPool {
 struct PoolState {
     running: usize,
     waiting: VecDeque<UnbuiltRanks>,
-    catalog_running: bool,
-    catalogs: VecDeque<CatalogBuild>,
+    catalogs: SideQueue,
+    facet_tables: SideQueue,
     #[cfg(test)]
     log: PoolLog,
 }
 
-struct CatalogBuild {
+/// One worker thread outside the rank-array slots, and the jobs waiting for
+/// it: at most one per index, superseded by that index's latest reload.
+#[derive(Default)]
+struct SideQueue {
+    running: bool,
+    jobs: VecDeque<SideBuild>,
+}
+
+struct SideBuild {
     cache: Weak<RankingColumnsCache>,
     reader: IndexReader,
     dir: PathBuf,
+}
+
+/// The kinds of work the side workers do, each on its own thread.
+#[derive(Clone, Copy)]
+pub(super) enum Side {
+    /// Short-prefix catalogs, after rank arrays exist.
+    Catalog,
+    /// The facet table of the reader's segments (`facet_table.rs`).
+    FacetTable,
+}
+
+impl Side {
+    fn queue(self, state: &mut PoolState) -> &mut SideQueue {
+        match self {
+            Side::Catalog => &mut state.catalogs,
+            Side::FacetTable => &mut state.facet_tables,
+        }
+    }
+
+    fn thread_name(self) -> &'static str {
+        match self {
+            Side::Catalog => "prefix-catalog",
+            Side::FacetTable => "facet-table",
+        }
+    }
+
+    fn run(self, job: &SideBuild) {
+        let index = job.dir.file_name().unwrap_or_default().to_string_lossy();
+        let budget = crate::MemoryObserver::global();
+        match self {
+            Side::Catalog => {
+                RankingColumnsCache::build_prefixes(&job.cache, &job.reader, &index, budget)
+            }
+            Side::FacetTable => RankingColumnsCache::build_facet_table(
+                &job.cache,
+                &job.reader,
+                &job.dir,
+                &index,
+                budget,
+            ),
+        }
+    }
 }
 
 /// What a pool did, for tests.
@@ -92,8 +143,8 @@ impl BuildPool {
             .is_ok_and(|state| !state.waiting.is_empty())
     }
 
-    fn queue_catalog(self: &Arc<Self>, ranks: &UnbuiltRanks) {
-        let job = CatalogBuild {
+    pub(super) fn queue_side(self: &Arc<Self>, side: Side, ranks: &UnbuiltRanks) {
+        let job = SideBuild {
             cache: Arc::downgrade(&ranks.cache),
             reader: ranks.reader.clone(),
             dir: ranks.dir.clone(),
@@ -101,32 +152,35 @@ impl BuildPool {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.catalog_running {
+        let queue = side.queue(&mut state);
+        if queue.running {
             // At most one waiting reader per index, superseded by its latest
             // commit. Closed indexes are weak and skipped when their turn comes.
-            if let Some(queued) = state
-                .catalogs
+            if let Some(queued) = queue
+                .jobs
                 .iter_mut()
                 .find(|queued| queued.cache.ptr_eq(&job.cache))
             {
                 *queued = job;
             } else {
-                state.catalogs.push_back(job);
+                queue.jobs.push_back(job);
             }
             return;
         }
-        state.catalog_running = true;
+        queue.running = true;
         drop(state);
         let pool = Arc::clone(self);
         if let Err(error) = std::thread::Builder::new()
-            .name("prefix-catalog".into())
-            .spawn(move || catalog_work(&pool, job))
+            .name(side.thread_name().into())
+            .spawn(move || side_work(&pool, side, job))
         {
             if let Ok(mut state) = self.state.lock() {
-                state.catalog_running = false;
-                state.catalogs.clear();
+                let queue = side.queue(&mut state);
+                queue.running = false;
+                queue.jobs.clear();
             }
-            tracing::warn!(%error, "prefix catalog worker unavailable; keeping dictionary scans");
+            tracing::warn!(%error, worker = side.thread_name(),
+                "background worker unavailable; searches keep today's path");
         }
     }
 }
@@ -341,13 +395,19 @@ impl Drop for Running {
 impl UnbuiltRanks {
     pub(super) fn spawn_catalog(&self) {
         if self.cache.prefixes_pending(&self.reader) {
-            self.cache.pool.get().queue_catalog(self);
+            self.cache.pool.get().queue_side(Side::Catalog, self);
         }
+    }
+
+    /// Queues the facet table of this reload's segments; never waits.
+    pub(super) fn spawn_facet_table(&self) {
+        self.cache.pool.get().queue_side(Side::FacetTable, self);
     }
     /// Builds in the background; requests take the exact ranker until it
     /// ends. While this index's build is queued or running, this queues a
     /// rerun on it instead of starting another.
     pub fn spawn(self) {
+        self.spawn_facet_table();
         let fields = configured_static_fields(&self.dir);
         let Ok(mut state) = self.cache.state.lock() else {
             return;
@@ -448,6 +508,7 @@ impl UnbuiltRanks {
                 slots.log.passes.push(name.to_string_lossy().into_owned());
             }
             self.run_arrays(None);
+            self.prepare_default_order();
             self.spawn_catalog();
             ran = true;
         }
@@ -483,28 +544,22 @@ fn work(pool: &Arc<BuildPool>, mut job: UnbuiltRanks) {
     }
 }
 
-/// Catalog work has its own single slot, outside the rank-array count.
-fn catalog_work(pool: &BuildPool, mut job: CatalogBuild) {
+/// A side worker has its own single slot, outside the rank-array count.
+fn side_work(pool: &BuildPool, side: Side, mut job: SideBuild) {
     loop {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let index = job.dir.file_name().unwrap_or_default().to_string_lossy();
-            RankingColumnsCache::build_prefixes(
-                &job.cache,
-                &job.reader,
-                &index,
-                crate::MemoryObserver::global(),
-            );
-        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| side.run(&job)));
         if result.is_err() {
-            tracing::warn!(index = %job.dir.display(), "prefix catalog build panicked; keeping dictionary scans");
+            tracing::warn!(index = %job.dir.display(), worker = side.thread_name(),
+                "background build panicked; searches keep today's path");
         }
         let Ok(mut state) = pool.state.lock() else {
             return;
         };
-        match state.catalogs.pop_front() {
+        let queue = side.queue(&mut state);
+        match queue.jobs.pop_front() {
             Some(next) => job = next,
             None => {
-                state.catalog_running = false;
+                queue.running = false;
                 return;
             }
         }

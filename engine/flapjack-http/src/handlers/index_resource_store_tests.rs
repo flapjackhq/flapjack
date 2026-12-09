@@ -87,6 +87,7 @@ async fn resource_read_modify_write_serializes_with_scoped_copy() {
                         "source",
                         "destination",
                         Some(&["settings".into(), "rules".into(), "synonyms".into()]),
+                        None,
                     )
                     .await
             });
@@ -178,6 +179,7 @@ async fn canceled_scoped_copy_retains_global_mutation_admission_until_finished()
                 operation_index(
                     State(copying),
                     Path("source".into()),
+                    crate::auth::RequestKey::default(),
                     Json(OperationIndexRequest {
                         operation: "copy".into(),
                         destination: "destination".into(),

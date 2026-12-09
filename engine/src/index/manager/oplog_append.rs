@@ -342,7 +342,7 @@ mod tests {
             .await
             .unwrap();
         let held = manager
-            .copy_index_requiring_source_held("source", "destination")
+            .copy_index_requiring_source_held("source", "destination", None)
             .await
             .unwrap();
         assert!(held.copied());

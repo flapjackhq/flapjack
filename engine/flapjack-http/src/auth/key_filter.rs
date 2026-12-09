@@ -307,10 +307,26 @@ impl RequestKey {
         key_carries_restrictions(self.api_key.as_ref(), self.secured.as_ref())
     }
 
+    pub fn has_index_restrictions(&self) -> bool {
+        super::index_scope_is_restricted(self.api_key.as_ref(), self.secured.as_ref())
+    }
+
     pub fn allows_index(&self, index_name: &str) -> bool {
         self.api_key
             .as_ref()
             .is_none_or(|key| super::key_allows_index(key, self.secured.as_ref(), index_name))
+    }
+
+    /// Check every explicit logical target before any effect or cached reply.
+    pub fn require_indexes<'a>(
+        &self,
+        indexes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), FlapjackError> {
+        if indexes.into_iter().all(|name| self.allows_index(name)) {
+            Ok(())
+        } else {
+            Err(super::invalid_api_credentials_flapjack_error())
+        }
     }
 }
 

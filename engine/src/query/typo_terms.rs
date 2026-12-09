@@ -30,6 +30,22 @@ use tantivy_common::BitSet;
 /// entry larger than this is not kept: the walk is repeated next time.
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(test)]
+type ScorerBuilds = Arc<Mutex<HashMap<(SegmentId, Vec<u8>), usize>>>;
+#[cfg(test)]
+thread_local! { static SCORER_BUILDS: std::cell::RefCell<Option<ScorerBuilds>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
+pub(crate) fn capture_scorer_builds<T>(
+    run: impl FnOnce() -> T,
+) -> (T, HashMap<(SegmentId, Vec<u8>), usize>) {
+    let counts = Arc::new(Mutex::new(HashMap::new()));
+    SCORER_BUILDS.with(|c| assert!(c.replace(Some(counts.clone())).is_none()));
+    let result = run();
+    SCORER_BUILDS.with(|c| c.replace(None));
+    let built = counts.lock().unwrap().clone();
+    (result, built)
+}
+
 /// Drop-in replacement for `FuzzyTermQuery` (same constructor arguments).
 #[derive(Clone, Debug)]
 pub struct CachedFuzzyTermQuery {
@@ -213,6 +229,7 @@ impl TypoWalk {
         if let Some(terms) = cache().get(&key) {
             return Ok(terms);
         }
+        let _timer = crate::query::diagnostics::PlanTimer::start("typo_walk");
         let walker = match self.walker.get_or_init(|| self.query.walker()) {
             Ok(walker) => walker,
             Err(error) => return Err(TantivyError::InvalidArgument(error.to_string())),
@@ -233,16 +250,31 @@ impl Query for CachedFuzzyTermQuery {
         }
         Ok(Box::new(CachedFuzzyWeight {
             walk: TypoWalk::new(self.clone()),
+            #[cfg(test)]
+            builds: SCORER_BUILDS.with(|c| c.borrow().clone()),
         }))
     }
 }
 
 struct CachedFuzzyWeight {
     walk: TypoWalk,
+    #[cfg(test)]
+    builds: Option<ScorerBuilds>,
 }
 
 impl Weight for CachedFuzzyWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        #[cfg(test)]
+        if let Some(counts) = &self.builds {
+            *counts
+                .lock()
+                .unwrap()
+                .entry((
+                    reader.segment_id(),
+                    self.walk.query.term.serialized_value_bytes().to_vec(),
+                ))
+                .or_default() += 1;
+        }
         let terms = self.walk.matched_terms(reader)?;
         let field: Field = self.walk.query.term.field();
         let inverted_index = reader.inverted_index(field)?;

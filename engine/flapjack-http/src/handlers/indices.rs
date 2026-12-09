@@ -150,7 +150,8 @@ pub struct ListIndicesResponse {
     responses(
         (status = 200, description = "Index created successfully", body = CreateIndexResponse),
         (status = 400, description = "Invalid request"),
-        (status = 409, description = "Index already exists")
+        (status = 409, description = "Index already exists"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(
         ("api_key" = [])
@@ -158,8 +159,10 @@ pub struct ListIndicesResponse {
 )]
 pub async fn create_index(
     State(state): State<Arc<AppState>>,
+    key: crate::auth::RequestKey,
     Json(req): Json<CreateIndexRequest>,
 ) -> Result<Json<CreateIndexResponse>, FlapjackError> {
+    key.require_indexes([req.uid.as_str()])?;
     state.manager.create_tenant(&req.uid)?;
 
     Ok(Json(CreateIndexResponse {
@@ -258,6 +261,7 @@ pub async fn delete_index(
 )]
 pub async fn list_indices(
     State(state): State<Arc<AppState>>,
+    key: crate::auth::RequestKey,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<ListIndicesResponse>, FlapjackError> {
     let (page, hits_per_page) = parse_pagination_params(&params)?;
@@ -265,6 +269,9 @@ pub async fn list_indices(
     let mut items: Vec<ListIndexItem> = Vec::new();
 
     for name in crate::tenant_dirs::valid_index_tenant_dir_names(&state.manager.base_path)? {
+        if !key.allows_index(&name) {
+            continue;
+        }
         let index_path = state.manager.base_path.join(&name);
         let file_size = dir_size(&index_path);
 
@@ -843,7 +850,7 @@ mod tests {
     }
 }
 
-#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[derive(Clone, serde::Deserialize, utoipa::ToSchema)]
 pub struct OperationIndexRequest {
     pub operation: String,
     pub destination: String,
@@ -867,8 +874,11 @@ pub struct OperationIndexRequest {
     request_body = OperationIndexRequest,
     responses(
         (status = 200, description = "Operation completed successfully", body = serde_json::Value),
-        (status = 400, description = "Invalid operation"),
-        (status = 404, description = "Index not found")
+        (status = 400, description = "Invalid operation or JSON syntax"),
+        (status = 403, description = "API key does not allow the source or destination"),
+        (status = 404, description = "Index not found"),
+        (status = 409, description = "Native copy and move are unavailable on HA indexes"),
+        (status = 422, description = "Invalid or incomplete operation payload")
     ),
     security(
         ("api_key" = [])
@@ -877,9 +887,24 @@ pub struct OperationIndexRequest {
 pub async fn operation_index(
     State(state): State<Arc<AppState>>,
     Path(index_name): Path<String>,
+    key: crate::auth::RequestKey,
     Json(req): Json<OperationIndexRequest>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
-    let pending_move = req.operation == "move" && state.manager.ha_log().is_none();
+    if !key.allows_index(&index_name) || !key.allows_index(&req.destination) {
+        return Err(crate::auth::invalid_api_credentials_flapjack_error());
+    }
+    // HA delegates this typed preflight here, then retains its existing refusal.
+    // No native copy or move may enter the ordinary publication path under HA.
+    if state.manager.ha_log().is_some() {
+        return Err(FlapjackError::HaOperationRefused);
+    }
+    if !matches!(req.operation.as_str(), "copy" | "move") {
+        return Err(FlapjackError::InvalidQuery(format!(
+            "Unknown operation: {}",
+            req.operation
+        )));
+    }
+    let pending_move = req.operation == "move";
     if req.require_source.is_some()
         && (req.scope.is_some() || !(req.operation == "copy" || pending_move))
     {
@@ -887,13 +912,45 @@ pub async fn operation_index(
             "requireSource is only supported for unscoped copy or move".into(),
         ));
     }
-    if pending_move {
-        return start_pending_move(state, index_name, req).await;
-    }
-    if req.request_id.is_some() {
+    if req.request_id.is_some() && !pending_move {
         return Err(FlapjackError::InvalidQuery(
             "requestId is only supported for an ordinary move".into(),
         ));
+    }
+    if req
+        .request_id
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || id.len() > 512)
+    {
+        return Err(FlapjackError::InvalidQuery(
+            "requestId must be 1 to 512 bytes".into(),
+        ));
+    }
+    flapjack::validate_index_name(&index_name)?;
+    flapjack::validate_index_name(&req.destination)?;
+    if index_name == req.destination {
+        return Err(FlapjackError::InvalidQuery(
+            "Source and destination index names must differ".into(),
+        ));
+    }
+    // Full index reach needs no settings authorization read. Restricted callers
+    // capture finite authority, on the blocking pool for rename-window waits.
+    let authorized_links = if key.has_index_restrictions() {
+        let state = Arc::clone(&state);
+        let source = index_name.clone();
+        let request = req.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                admit_operation_links(&state, &source, &request, &key)
+            })
+            .await
+            .map_err(|error| FlapjackError::Io(format!("operation preflight failed: {error}")))??,
+        )
+    } else {
+        None
+    };
+    if pending_move {
+        return start_pending_move(state, index_name, req, authorized_links).await;
     }
     let mut copied = None;
     let task = match req.operation.as_str() {
@@ -920,7 +977,11 @@ pub async fn operation_index(
                 Some(
                     state
                         .manager
-                        .copy_index_requiring_source_held(&index_name, &req.destination)
+                        .copy_index_requiring_source_held(
+                            &index_name,
+                            &req.destination,
+                            authorized_links.as_deref(),
+                        )
                         .await?,
                 )
             } else {
@@ -937,6 +998,7 @@ pub async fn operation_index(
                             &index_name,
                             &req.destination,
                             req.scope.as_deref(),
+                            authorized_links.as_deref(),
                         )
                         .await?,
                     true,
@@ -995,8 +1057,8 @@ pub async fn operation_index(
     Ok(Json(response))
 }
 
-/// A failed pending move's task message starts with this; the task read
-/// answers it 400 so the stock client's `waitForTask` stops at once.
+/// Only a failed move proven to leave both indexes unchanged carries this
+/// marker. Other failures answer the same final 400 with `task_failed`.
 pub(crate) const MOVE_FAILED_PREFIX: &str = "move failed: ";
 
 /// Query of [`read_move_request`].
@@ -1018,7 +1080,8 @@ pub struct MoveRequestQuery {
         MoveRequestQuery
     ),
     responses(
-        (status = 200, description = "The move's task: `taskID`, and `status` (`notPublished`, `published` or `failed` with `message`)", body = serde_json::Value),
+        (status = 200, description = "The move's task: taskID and status (notPublished or published)", body = serde_json::Value),
+        (status = 400, description = "MOVE failed: move_failed proves both indexes unchanged; task_failed gives no outcome guarantee", body = crate::handlers::tasks::TaskErrorResponse),
         (status = 404, description = "No move was accepted under this requestId for this index (`code`: `move_request_unknown`)")
     ),
     security(
@@ -1041,16 +1104,77 @@ pub async fn read_move_request(
         });
     };
     let task = state.manager.get_task(&task_id.to_string())?;
-    // The task read answers a failed move as an error; here it is a status.
-    Ok(Json(match &task.status {
-        flapjack::TaskStatus::Failed(message) => {
-            serde_json::json!({"taskID": task_id, "status": "failed", "message": message})
-        }
-        status => serde_json::json!({
-            "taskID": task_id,
-            "status": super::tasks::map_task_status_to_algolia(status)?.status,
-        }),
-    }))
+    let status = super::tasks::map_task_status_to_algolia(&task.status)?;
+    Ok(Json(
+        serde_json::json!({"taskID": task_id, "status": status.status}),
+    ))
+}
+
+/// Copying a settings file installs its links as surely as a settings request.
+fn admit_operation_links(
+    state: &AppState,
+    source: &str,
+    req: &OperationIndexRequest,
+    key: &crate::auth::RequestKey,
+) -> Result<Vec<String>, FlapjackError> {
+    let read = |name: &str| {
+        let unreadable = || FlapjackError::InvalidQuery("Index settings could not be read".into());
+        state.manager.read_index_files(name, || {
+            match std::fs::read(state.manager.base_path.join(name).join("settings.json")) {
+                Ok(bytes) => {
+                    flapjack::index::settings::IndexSettings::from_reader(bytes.as_slice())
+                        .map_err(|_| unreadable())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(flapjack::index::settings::IndexSettings::default())
+                }
+                Err(_) => Err(unreadable()),
+            }
+        })
+    };
+    let copies_settings = req.operation == "move"
+        || req
+            .scope
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope == "settings"));
+    if !copies_settings {
+        return Ok(Vec::new());
+    }
+    let previous = read(&req.destination)?;
+    let missing_noop = !state.manager.base_path.join(source).is_dir()
+        && (req.operation == "move" || req.require_source == Some(true));
+    let next = if copies_settings && !missing_noop {
+        read(source)?
+    } else {
+        previous.clone()
+    };
+    key.require_indexes(
+        flapjack::index::replica::changed_replica_links(&previous, &next)?
+            .iter()
+            .map(String::as_str),
+    )?;
+    let mut names: Vec<String> = previous
+        .replicas
+        .iter()
+        .flatten()
+        .chain(next.replicas.iter().flatten())
+        .map(|entry| {
+            flapjack::index::replica::parse_replica_entry(entry)
+                .map(|entry| entry.name().to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    names.extend(previous.primary.into_iter().chain(next.primary));
+    // A replay must also authorize the original receipt's admitted targets,
+    // even when the source was removed and those names no longer appear here.
+    if let Some(id) = req.request_id.as_deref() {
+        let original = state.manager.accepted_move_link_names(source, id)?;
+        key.require_indexes(original.iter().map(String::as_str))?;
+        names.extend(original);
+    }
+    names.retain(|name| key.allows_index(name));
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// Ordinary (non-HA) move: durably accept, answer once both indexes are
@@ -1060,19 +1184,11 @@ async fn start_pending_move(
     state: Arc<AppState>,
     source: String,
     req: OperationIndexRequest,
+    authorized_links: Option<Vec<String>>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
     // The job keeps this request's mutation permit until its final record is
     // written, so taking the release write fence waits for a running move and
     // no move is accepted under the fence.
-    if req
-        .request_id
-        .as_ref()
-        .is_some_and(|id| id.is_empty() || id.len() > 512)
-    {
-        return Err(FlapjackError::InvalidQuery(
-            "requestId must be 1 to 512 bytes".into(),
-        ));
-    }
     let permit = crate::pause_registry::request_mutation_permit()
         .or_else(|| state.global_mutation_fence.try_admit_mutation().ok())
         .ok_or_else(|| FlapjackError::IndexPaused(source.clone()))?;
@@ -1081,6 +1197,7 @@ async fn start_pending_move(
         &req.destination,
         req.require_source == Some(true),
         req.request_id.as_deref(),
+        authorized_links.as_deref(),
     )?;
     if let Some(job) = accepted.job {
         spawn_pending_move(Arc::clone(&state), job, permit);
@@ -1178,10 +1295,19 @@ pub(crate) async fn run_pending_move(
                 .show_published_move(record.task.numeric_id)
                 .await
         }
-        Err(error) => state.manager.finish_pending_move(
-            &record,
-            flapjack::TaskStatus::Failed(format!("{MOVE_FAILED_PREFIX}{error}")),
-        ),
+        Err(error) => {
+            let message = if state
+                .manager
+                .pending_move_failure_is_unchanged(record.task.numeric_id)
+            {
+                format!("{MOVE_FAILED_PREFIX}{error}")
+            } else {
+                format!("move outcome unavailable: {error}")
+            };
+            state
+                .manager
+                .finish_pending_move(&record, flapjack::TaskStatus::Failed(message))
+        }
     };
     if let Some(signal) = signal {
         signal.send_replace(flapjack::index::manager::MoveSignal::Ended);

@@ -84,6 +84,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -143,6 +144,7 @@ const WRITE_QUEUE_WRITER_OPENS_METRIC_NAME: &str = "flapjack_write_queue_writer_
 const WRITE_QUEUE_COMMITS_METRIC_NAME: &str = "flapjack_write_queue_commits_total";
 const WRITE_QUEUE_WRITER_CLOSES_METRIC_NAME: &str = "flapjack_write_queue_writer_closes_total";
 const WRITE_QUEUE_LIVE_SEGMENTS_METRIC_NAME: &str = "flapjack_write_queue_live_segments";
+const WRITE_QUEUE_READER_SEGMENTS_METRIC_NAME: &str = "flapjack_write_queue_reader_segments";
 const WRITE_QUEUE_LIVE_DOCS_METRIC_NAME: &str = "flapjack_write_queue_live_docs";
 const WRITE_QUEUE_DOCUMENTS_PER_SEGMENT_METRIC_NAME: &str =
     "flapjack_write_queue_documents_per_segment";
@@ -241,12 +243,77 @@ static WRITE_QUEUE_LIVE_SEGMENTS: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
         Opts::new(
             WRITE_QUEUE_LIVE_SEGMENTS_METRIC_NAME,
-            "Current live searchable segments by tenant",
+            "Last observed searchable segments in committed disk metadata by tenant",
         ),
         &["tenant"],
     )
     .expect("write queue live-segment gauge should be constructible")
 });
+
+static WRITE_QUEUE_READER_SEGMENTS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            WRITE_QUEUE_READER_SEGMENTS_METRIC_NAME,
+            "Segments in the newest live index reader, updated at create, open and reload",
+        ),
+        &["tenant"],
+    )
+    .expect("write queue reader-segment gauge should be constructible")
+});
+
+// Reader labels belong to Index, including read-only HA copies without a queue.
+// Keep only numbers, never a reader or Index. A retired older instance cannot
+// erase a newer opened reader; temporary newer opens restore the older value.
+static READER_METRIC_IDS: AtomicU64 = AtomicU64::new(1);
+static READER_METRIC_OWNERS: Lazy<
+    Mutex<std::collections::HashMap<String, std::collections::BTreeMap<u64, i64>>>,
+> = Lazy::new(Default::default);
+
+pub(super) struct ReaderSegmentMetric {
+    tenant: String,
+    id: u64,
+}
+impl ReaderSegmentMetric {
+    pub(super) fn new(path: &std::path::Path) -> Self {
+        Self {
+            tenant: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            id: READER_METRIC_IDS.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+    pub(super) fn observe(&self, count: usize) {
+        let mut owners = READER_METRIC_OWNERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let readers = owners.entry(self.tenant.clone()).or_default();
+        readers.insert(self.id, count as i64);
+        WRITE_QUEUE_READER_SEGMENTS
+            .with_label_values(&[&self.tenant])
+            .set(*readers.last_key_value().unwrap().1);
+    }
+}
+impl Drop for ReaderSegmentMetric {
+    fn drop(&mut self) {
+        let mut owners = READER_METRIC_OWNERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(readers) = owners.get_mut(&self.tenant) else {
+            return;
+        };
+        readers.remove(&self.id);
+        if let Some((_, count)) = readers.last_key_value() {
+            WRITE_QUEUE_READER_SEGMENTS
+                .with_label_values(&[&self.tenant])
+                .set(*count);
+        } else {
+            owners.remove(&self.tenant);
+            let _ = WRITE_QUEUE_READER_SEGMENTS.remove_label_values(&[&self.tenant]);
+        }
+    }
+}
 
 static WRITE_QUEUE_LIVE_DOCS: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
@@ -729,12 +796,13 @@ fn write_queue_test_commit_delay(tenant_id: &str) -> Option<Duration> {
 }
 
 pub fn gather_write_queue_phase_metric_families() -> Vec<MetricFamily> {
-    let collectors: [&dyn Collector; 14] = [
+    let collectors: [&dyn Collector; 15] = [
         &*WRITE_QUEUE_PHASE_SECONDS,
         &*WRITE_QUEUE_WRITER_OPENS_TOTAL,
         &*WRITE_QUEUE_COMMITS_TOTAL,
         &*WRITE_QUEUE_WRITER_CLOSES_TOTAL,
         &*WRITE_QUEUE_LIVE_SEGMENTS,
+        &*WRITE_QUEUE_READER_SEGMENTS,
         &*WRITE_QUEUE_LIVE_DOCS,
         &*WRITE_QUEUE_DOCUMENTS_PER_SEGMENT,
         &*WRITE_QUEUE_INDEX_FILES,

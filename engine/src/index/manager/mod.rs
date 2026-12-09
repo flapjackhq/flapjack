@@ -488,11 +488,12 @@ impl IndexManager {
 
     /// Count tasks in Enqueued or Processing state for a given tenant.
     pub fn pending_task_count(&self, tenant_id: &str) -> usize {
-        let prefix = format!("task_{}_", tenant_id);
         self.tasks
             .iter()
             .filter(|entry| {
-                entry.key().starts_with(&prefix) && !Self::is_task_terminal(&entry.value().status)
+                entry.key().starts_with("task_")
+                    && entry.value().owns_index(tenant_id)
+                    && !Self::is_task_terminal(&entry.value().status)
             })
             .count()
     }

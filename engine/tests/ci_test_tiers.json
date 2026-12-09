@@ -77,7 +77,14 @@
         "cargo nextest archive --config-file \"$RUNNER_TEMP/nextest.toml\" --locked -p flapjack -p flapjack-http --features vector-search -P ci",
         "cargo nextest archive --config-file \"$RUNNER_TEMP/nextest.toml\" --locked -p flapjack-server -p flapjack-ssl -p flapjack-replication -P ci",
         "cargo nextest archive --config-file \"$RUNNER_TEMP/nextest.toml\" --locked --workspace -P ci",
-        "cargo nextest run --config-file \"$RUNNER_TEMP/nextest.toml\" -P ci --no-fail-fast"
+        "cargo nextest run --config-file \"$RUNNER_TEMP/nextest.toml\" -P ci --no-fail-fast",
+        "name: Stock client task contract",
+        "node-version: 20",
+        "npm ci --prefix tests/large_ha_nightly/sdk --ignore-scripts --no-audit --no-fund",
+        "handlers::tasks_owner_tests::task_owner_stock_sdk_wait_rejects_failed_without_host_retry",
+        "--list",
+        "--ignored",
+        "--exact"
       ],
       "risks": [
         "vector_isolation",
@@ -215,6 +222,7 @@
     {"id": "private_candidate", "minimum_tier": "candidate", "owner_jobs": [".github/workflows/private-ci.yml#candidate", ".github/workflows/private-ci.yml#core"], "required_fragments": ["name: Private candidate tests", "exec python3 tests/extract_candidate_binary.py --build candidate_build.json", "python3 engine/tests/test_extract_candidate_binary.py", "timeout --kill-after=60s 600s", "bash engine/tests/ci_test_timeout_cap_acceptance.sh"], "risks": ["core_search_index", "durability", "test_harness_integrity"]}
   ],
   "ignored_tests": [
+    {"source": "engine/flapjack-http/src/handlers/tasks_owner_tests.rs", "name": "task_owner_stock_sdk_wait_rejects_failed_without_host_retry", "minimum_tier": "public_complete"},
     {"source": "engine/flapjack-http/src/handlers/index_delete_retirement_tests.rs", "name": "delete_retirement_crash_child", "minimum_tier": "public_complete"},
     {"source": "engine/src/index/manager/move_source_retirement_tests.rs", "name": "ordinary_move_retired_source_crash_child", "minimum_tier": "public_complete"},
     {"source": "engine/flapjack-http/src/handlers/search/tests/key_replica_restrictions.rs", "name": "key_header_ha_replica_child", "minimum_tier": "public_complete"},

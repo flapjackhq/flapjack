@@ -175,6 +175,14 @@ pub struct BatchSearchRequest {
 #[derive(Debug, Default, Deserialize, Clone, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
+    /// Retain today's matching but exclude optional-word requests from the split gate.
+    #[serde(default, rename = "optionalWords")]
+    #[schema(ignore)]
+    pub variant_optional_words: Option<serde_json::Value>,
+    /// Trusted comparison control; never accepted from JSON or echoed.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub disable_variant_early_stop: bool,
     /// Request-local privacy requirement; never accepted through JSON or echoed.
     #[serde(skip)]
     #[schema(ignore)]

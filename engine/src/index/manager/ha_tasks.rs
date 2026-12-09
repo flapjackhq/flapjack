@@ -46,12 +46,12 @@ impl IndexManager {
             })
             .or_else(|| self.get_task(id).ok())
             .ok_or_else(|| FlapjackError::TaskNotFound(id.into()))?;
-        let (owner, suffix) = found
+        let (_, suffix) = found
             .id
             .strip_prefix("task_")
             .and_then(|id| id.rsplit_once('_'))
             .ok_or_else(|| FlapjackError::TaskNotFound(id.into()))?;
-        if tenant.is_some_and(|tenant| tenant != owner)
+        if tenant.is_some_and(|tenant| !found.owns_index(tenant))
             || suffix.starts_with("ha-internal-")
             || found.ha_registration_generation.is_none()
         {

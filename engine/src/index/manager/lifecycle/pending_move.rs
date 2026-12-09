@@ -20,6 +20,7 @@ const FINISHED_MOVE_RETENTION: std::time::Duration = std::time::Duration::from_s
 
 pub(super) struct PendingMove {
     pub(super) task_id: i64,
+    pub(super) authorized_links: Option<Vec<String>>,
     pub(super) signal: Option<Arc<tokio::sync::watch::Sender<MoveSignal>>>,
 }
 
@@ -81,6 +82,14 @@ fn move_intent_field<'a>(record: &'a SettingsTaskRecord, name: &str) -> Option<&
         .flatten()
 }
 
+fn move_link_scope(record: &SettingsTaskRecord) -> Option<Vec<String>> {
+    match record.intent.get("linkAuthorizedNames") {
+        Some(serde_json::Value::Null) => None,
+        Some(names) => Some(serde_json::from_value(names.clone()).unwrap_or_default()),
+        None => Some(Vec::new()),
+    }
+}
+
 impl IndexManager {
     /// Durably accept one ordinary move, or return the move an earlier request
     /// with the same `request_id` started. Check and insert happen under one
@@ -91,6 +100,7 @@ impl IndexManager {
         destination: &str,
         require_source: bool,
         request_id: Option<&str>,
+        authorized_links: Option<&[String]>,
     ) -> Result<AcceptedMove> {
         validate_index_name(source)?;
         validate_index_name(destination)?;
@@ -112,6 +122,23 @@ impl IndexManager {
                         "requestId was already used for a different move".into(),
                     ));
                 }
+                // The admission snapshot and receipt insertion can race. Check
+                // the original finite scope again under the same receipt mutex.
+                if let Some(authorized) = authorized_links {
+                    let record = SettingsTaskRecord::read(
+                        &self
+                            .base_path
+                            .join(".settings_tasks")
+                            .join(format!("{}.json", existing.task_id)),
+                    )?;
+                    if move_link_scope(&record).is_none_or(|original| {
+                        original.iter().any(|name| !authorized.contains(name))
+                    }) {
+                        return Err(FlapjackError::Forbidden(
+                            "Invalid Application-ID or API key".into(),
+                        ));
+                    }
+                }
                 return Ok(AcceptedMove {
                     task_id: existing.task_id,
                     signal: existing.signal.clone(),
@@ -127,6 +154,7 @@ impl IndexManager {
                 "destination": destination,
                 "requireSource": require_source,
                 "requestId": request_id,
+                "linkAuthorizedNames": authorized_links,
             }),
         )?;
         let (sender, receiver) = tokio::sync::watch::channel(MoveSignal::Pending);
@@ -163,6 +191,21 @@ impl IndexManager {
             .get(request_id)
             .filter(|accepted| accepted.source == source)
             .map(|accepted| accepted.task_id))
+    }
+
+    /// Finite link scope retained with a MOVE receipt; never the original key.
+    pub fn accepted_move_link_names(&self, source: &str, request_id: &str) -> Result<Vec<String>> {
+        let Some(task_id) = self.accepted_move_task(source, request_id)? else {
+            return Ok(Vec::new());
+        };
+        let record = SettingsTaskRecord::read(
+            &self
+                .base_path
+                .join(".settings_tasks")
+                .join(format!("{task_id}.json")),
+        )?;
+        move_link_scope(&record)
+            .ok_or_else(|| FlapjackError::Forbidden("Invalid Application-ID or API key".into()))
     }
 
     /// Startup, after replay: remove expired finished moves and index the rest
@@ -308,6 +351,30 @@ impl IndexManager {
         requests.finished = kept;
     }
 
+    /// True only when this move never attempted activation, or every recorded
+    /// attempt was fully rolled back. Missing or unreadable evidence proves
+    /// nothing; a committed move must never be reported as unchanged.
+    pub fn pending_move_failure_is_unchanged(&self, task_id: i64) -> bool {
+        let check = || -> Result<bool> {
+            let record = SettingsTaskRecord::read(
+                &self
+                    .base_path
+                    .join(".settings_tasks")
+                    .join(format!("{task_id}.json")),
+            )?;
+            let destination = move_intent_field(&record, "destination")
+                .ok_or_else(|| FlapjackError::Io("missing move destination".into()))?;
+            if record.intent["committed"] == true {
+                return Ok(false);
+            }
+            Ok(record
+                .publication_journals_for_target(&self.base_path, destination)?
+                .iter()
+                .all(|journal| journal.phase == PublicationPhase::RolledBack))
+        };
+        check().unwrap_or(false)
+    }
+
     /// Run (or, after a restart, finish) the move recorded under `task_id`.
     ///
     /// `signal` turns `Fenced` once both indexes are fenced and drained. The
@@ -329,11 +396,35 @@ impl IndexManager {
                 .join(".settings_tasks")
                 .join(format!("{task_id}.json")),
         )?;
+        if record.tenant != source
+            || move_intent_field(&record, "source") != Some(source)
+            || move_intent_field(&record, "destination") != Some(destination)
+        {
+            return Err(FlapjackError::Io("move task endpoint mismatch".into()));
+        }
+        let committed = if record.intent["committed"] == true {
+            true
+        } else {
+            let journals = record.publication_journals_for_target(&self.base_path, destination)?;
+            if journals.iter().any(|journal| {
+                !matches!(
+                    journal.phase,
+                    PublicationPhase::Committed | PublicationPhase::RolledBack
+                )
+            }) {
+                return Err(FlapjackError::Io(
+                    "move publication outcome is unresolved".into(),
+                ));
+            }
+            journals
+                .iter()
+                .any(|journal| journal.phase == PublicationPhase::Committed)
+        };
         let src_path = self.base_path.join(source);
-        if record.intent.get("committed") == Some(&serde_json::Value::Bool(true)) {
+        if committed {
             // Activation committed before a restart: only the source removal
             // can be outstanding. Never copy again over later destination state.
-            // Reachable only from a crash between the mark and the terminal
+            // Reachable from a crash between the commit journal and the terminal
             // record, during which the dead process held both fences: nothing
             // can have recreated the source name since.
             let mut retired_source = None;
@@ -365,7 +456,11 @@ impl IndexManager {
                 PublicationArtifactMode::MoveWithSource,
                 None,
                 None,
-                Some(PendingMove { task_id, signal }),
+                Some(PendingMove {
+                    task_id,
+                    signal,
+                    authorized_links: move_link_scope(&record),
+                }),
             )
             .await
         {
@@ -489,7 +584,7 @@ impl IndexManager {
         // From here a restart finishes by removing the source, never by
         // copying again or by reporting a missing source as a failure. A mark
         // that cannot be written ends the process while the fences are held:
-        // the next start replays the whole move from the intact source.
+        // the next start reads this move's bound committed journal.
         if let Err(error) = SettingsTaskRecord::mark_move_committed(&self.base_path, task_id) {
             tracing::error!(%error, task_id, "move commit mark not written; aborting while fenced");
             std::process::abort();

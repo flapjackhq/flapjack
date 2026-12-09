@@ -18,6 +18,9 @@ impl super::SearchRequest {
             let v = value.as_ref();
             match k {
                 "query" => self.query = v.to_string(),
+                "optionalWords" => {
+                    self.variant_optional_words = Some(serde_json::Value::String(v.to_string()))
+                }
                 _ => {
                     let _ = self.apply_pagination_param(k, v)
                         || self.apply_filter_param(k, v)

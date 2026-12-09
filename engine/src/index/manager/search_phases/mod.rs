@@ -4,6 +4,7 @@ use crate::index::settings::{configured_searchable_attributes, resolve_searchabl
 use crate::index::FacetCacheKey;
 
 mod browse;
+mod facet_table;
 mod plural_expansion;
 mod query_execution;
 mod rule_counts;
@@ -368,8 +369,34 @@ pub(super) fn execute_search_query(
     };
     let effective_sort: Option<&Sort> = sort.or(default_sort_owned.as_ref());
     let parser = build_search_parser(resolved, preprocessed, prepared, opts);
-    let (facet_cache_key, facet_result) =
+    let (facet_cache_key, mut facet_result) =
         lookup_cached_facets(manager, tenant_id, resolved, prepared, opts);
+    let had_cached_facets = facet_result.is_some();
+    // A scoped request-cache hit and a current table both give whole-index
+    // counts for this eligibility class; the page needs no facet collector.
+    let whole_index_facets = facet_table::eligible(resolved, prepared, opts).and_then(|_| {
+        facet_result
+            .take()
+            .or_else(|| facet_table::answer(resolved, prepared, opts))
+    });
+    let facets = if whole_index_facets.is_some() {
+        None
+    } else {
+        facets
+    };
+    if !had_cached_facets {
+        if let Some((total, values, stats, exhaustive, exhaustive_counts)) = &whole_index_facets {
+            query_execution::maybe_cache_facets(
+                manager,
+                facet_cache_key.as_ref(),
+                *total,
+                values,
+                stats,
+                *exhaustive,
+                *exhaustive_counts,
+            );
+        }
+    }
     let tagged_facet_result =
         lookup_tagged_facets(manager, facet_cache_key.as_ref(), resolved, prepared, opts);
 
@@ -383,12 +410,15 @@ pub(super) fn execute_search_query(
             manager,
             resolved,
             prepared,
+            preprocessed,
+            opts,
             &parser,
             ZeroLimitSearchContext {
+                effective_sort,
                 facets,
                 max_values_per_facet,
                 facet_cache_key: facet_cache_key.as_ref(),
-                facet_result,
+                facet_result: whole_index_facets.or(facet_result),
                 effective_around_lat_lng,
                 effective_around_radius,
                 distinct,
@@ -414,6 +444,7 @@ pub(super) fn execute_search_query(
             max_values_per_facet,
             query_text,
             facet_cache_key: facet_cache_key.as_ref(),
+            // Whole-index counts are set below, after the page.
             facet_result,
             tagged_facet_result,
             effective_limit,
@@ -424,7 +455,7 @@ pub(super) fn execute_search_query(
     let mut result = finalize_search_result(
         prepared,
         (ranked_search.ruled_result, ranked_search.exhaustive_nb_hits),
-        ranked_search.facet_result,
+        whole_index_facets.or(ranked_search.facet_result),
         ranked_search.geo,
         effective_around_lat_lng,
         effective_around_radius,
@@ -494,13 +525,8 @@ fn lookup_cached_facets(
         facet_fields,
     )
     .with_max_values_per_facet(opts.max_values_per_facet)
-    .with_zero_limit(prepared.effective_params.limit == 0);
-    #[cfg(feature = "s3-snapshots")]
-    let cache_key = if manager.ha_log().is_some() {
-        cache_key.with_reader_generation(resolved.searcher.generation().clone())
-    } else {
-        cache_key
-    };
+    .with_zero_limit(prepared.effective_params.limit == 0)
+    .with_reader_generation(resolved.searcher.generation().clone());
     let cached_result = cached_facet_entry(manager, &cache_key, resolved, prepared, opts);
     (Some(cache_key), cached_result)
 }
@@ -532,8 +558,15 @@ fn cached_facet_entry(
         .get(cache_key)
         .map(|entry| Arc::clone(entry.value()));
     cached.and_then(|cached| {
-        let (timestamp, count, facets_map, facets_stats, cached_exhaustive_facets, _) =
-            cached.as_ref();
+        let (
+            timestamp,
+            count,
+            facets_map,
+            facets_stats,
+            cached_exhaustive_facets,
+            _,
+            exhaustive_counts,
+        ) = cached.as_ref();
         if timestamp.elapsed() >= std::time::Duration::from_secs(5) {
             tracing::debug!(
                 "[FACET_CACHE] STALE ({}ms old)",
@@ -560,6 +593,7 @@ fn cached_facet_entry(
             trimmed,
             facets_stats.clone(),
             *cached_exhaustive_facets && !trimmed_further,
+            *exhaustive_counts,
         ))
     })
 }
@@ -627,6 +661,8 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         requires_todays_ranking: _,
         tag_fan_out: _,
         arrived: _,
+        variant_optional_words: _,
+        disable_variant_early_stop: _,
     } = opts;
 
     distinct.is_none()
@@ -814,10 +850,13 @@ fn finalize_search_result(
     let start = prepared.effective_params.offset.min(ruled_count);
     let end = (start + prepared.effective_params.limit).min(ruled_count);
     let final_docs = ruled_result.documents[start..end].to_vec();
-    let (facets_map, facets_stats, exhaustive_facet_values) = match facet_result {
-        Some((_, facets, stats, exhaustive_facets)) => (facets, stats, exhaustive_facets),
-        None => (HashMap::new(), HashMap::new(), true),
-    };
+    let (facets_map, facets_stats, exhaustive_facet_values, exhaustive_facets_count) =
+        match facet_result {
+            Some((_, facets, stats, exhaustive_facets, exhaustive_counts)) => {
+                (facets, stats, exhaustive_facets, exhaustive_counts)
+            }
+            None => (HashMap::new(), HashMap::new(), true, true),
+        };
 
     SearchResult {
         tag_report: None,
@@ -829,6 +868,7 @@ fn finalize_search_result(
         applied_rules: ruled_result.applied_rules,
         parsed_query: prepared.parsed_query.clone(),
         exhaustive_facet_values,
+        exhaustive_facets_count,
         exhaustive_rules_match: true,
         query_after_removal: None,
         rendering_content: ruled_result.rendering_content,
@@ -986,7 +1026,8 @@ mod tests {
 
         let identity = serde_json::json!({"request":"", "dictionaryApplication":"_default", "dictionaryContentSha256":null}).to_string();
         let expected_cache_key =
-            FacetCacheKey::new(tenant_id, identity, query_text, vec!["brand".to_string()]);
+            FacetCacheKey::new(tenant_id, identity, query_text, vec!["brand".to_string()])
+                .with_reader_generation(resolved.searcher.generation().clone());
         let cached_facets = HashMap::from([(
             "brand".to_string(),
             vec![crate::types::FacetCount {
@@ -1004,6 +1045,7 @@ mod tests {
                 cached_stats.clone(),
                 true,
                 1024, // Conservative weight for this small synthetic entry.
+                true, // Exact cached counts.
             )),
         );
 
@@ -1011,7 +1053,9 @@ mod tests {
             lookup_cached_facets(&manager, tenant_id, &resolved, &prepared, &opts);
 
         assert_eq!(cache_key, Some(expected_cache_key));
-        let (count, facets, stats, exhaustive) = cache_result.expect("expected cached facets");
+        let (count, facets, stats, exhaustive, counts_exhaustive) =
+            cache_result.expect("expected cached facets");
+        assert!(counts_exhaustive);
         assert_eq!(count, 1);
         assert_eq!(facets["brand"][0].path, "Nike");
         assert_eq!(stats, cached_stats);
@@ -1065,7 +1109,8 @@ mod tests {
             serde_json::json!({"request":facet_cache_filter_identity(&cached_prepared.effective_params), "dictionaryApplication":"_default", "dictionaryContentSha256":null}).to_string(),
             query_text,
             vec!["brand".to_string()],
-        );
+        )
+        .with_reader_generation(resolved.searcher.generation().clone());
         manager.facet_cache.insert(
             cached_key.clone(),
             Arc::new((
@@ -1081,6 +1126,7 @@ mod tests {
                 HashMap::new(),
                 true,
                 1024, // Conservative weight for this small synthetic entry.
+                true, // Exact cached counts.
             )),
         );
 

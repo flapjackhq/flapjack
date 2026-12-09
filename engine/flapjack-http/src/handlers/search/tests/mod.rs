@@ -28,6 +28,7 @@ use tower::ServiceExt;
 mod algolia_ranking;
 mod distinct_groups;
 mod facet_modifiers;
+mod facet_table;
 mod filter_names_and_values;
 mod filter_nesting;
 mod ha_parity_view_gate;
@@ -38,6 +39,7 @@ mod rank_wait;
 mod rule_counts;
 mod secondary_sort;
 mod tagged_route;
+mod variant_early_stop;
 
 #[tokio::test]
 async fn release_fence_keeps_search_available_without_analytics_persistence() {
@@ -5515,3 +5517,5 @@ async fn offset_length_search_uses_exact_window_and_documented_defaults() {
         );
     }
 }
+
+mod facet_table_recount;

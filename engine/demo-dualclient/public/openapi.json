@@ -127,6 +127,9 @@
           "400": {
             "description": "Invalid query suggestions configuration"
           },
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          },
           "409": {
             "description": "Configuration already exists"
           }
@@ -169,6 +172,9 @@
           },
           "400": {
             "description": "Invalid index name"
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           },
           "404": {
             "description": "Configuration not found"
@@ -221,6 +227,9 @@
           "400": {
             "description": "Invalid index name or configuration"
           },
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          },
           "404": {
             "description": "Configuration not found"
           },
@@ -265,6 +274,9 @@
           "400": {
             "description": "Invalid index name"
           },
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          },
           "404": {
             "description": "Configuration not found"
           }
@@ -307,6 +319,9 @@
           },
           "400": {
             "description": "Invalid index name"
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           },
           "404": {
             "description": "Configuration not found"
@@ -353,6 +368,9 @@
           },
           "400": {
             "description": "Invalid index name"
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           },
           "404": {
             "description": "Configuration not found"
@@ -713,6 +731,9 @@
           "400": {
             "description": "Invalid request"
           },
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          },
           "409": {
             "description": "Index already exists"
           }
@@ -926,6 +947,12 @@
           },
           "400": {
             "description": "Invalid request, record size or vectors"
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          },
+          "409": {
+            "description": "The earlier idempotent response is unavailable; the write is not re-executed"
           },
           "413": {
             "description": "Batch exceeds configured operation limit"
@@ -1370,10 +1397,20 @@
         ],
         "responses": {
           "200": {
-            "description": "The move's task: `taskID`, and `status` (`notPublished`, `published` or `failed` with `message`)",
+            "description": "The move's task: taskID and status (notPublished or published)",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "MOVE failed: move_failed proves both indexes unchanged; task_failed gives no outcome guarantee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskErrorResponse"
+                }
               }
             }
           },
@@ -1424,10 +1461,19 @@
             }
           },
           "400": {
-            "description": "Invalid operation"
+            "description": "Invalid operation or JSON syntax"
+          },
+          "403": {
+            "description": "API key does not allow the source or destination"
           },
           "404": {
             "description": "Index not found"
+          },
+          "409": {
+            "description": "Native copy and move are unavailable on HA indexes"
+          },
+          "422": {
+            "description": "Invalid or incomplete operation payload"
           }
         },
         "security": [
@@ -1984,6 +2030,9 @@
           },
           "400": {
             "description": "Invalid settings"
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -2384,6 +2433,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AlgoliaTaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Task failed (task_failed), or MOVE failed with both indexes unchanged (move_failed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskErrorResponse"
                 }
               }
             }
@@ -2954,6 +3013,9 @@
           },
           "400": {
             "description": "Invalid index name"
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -4514,6 +4576,16 @@
               }
             }
           },
+          "400": {
+            "description": "Task failed (task_failed), or MOVE failed with both indexes unchanged (move_failed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Task not found"
           }
@@ -4544,7 +4616,11 @@
             }
           }
         ],
-        "responses": {},
+        "responses": {
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          }
+        },
         "security": [
           {
             "api_key": []
@@ -4580,7 +4656,11 @@
             }
           }
         ],
-        "responses": {},
+        "responses": {
+          "403": {
+            "description": "Invalid Application-ID or API key"
+          }
+        },
         "security": [
           {
             "api_key": []
@@ -5445,6 +5525,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -5471,6 +5554,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -5497,6 +5583,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -5612,6 +5701,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -5649,6 +5741,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -5686,6 +5781,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -5920,6 +6018,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Invalid Application-ID or API key"
           }
         },
         "security": [
@@ -13069,6 +13170,31 @@
           },
           "status": {
             "type": "string"
+          }
+        }
+      },
+      "TaskErrorResponse": {
+        "type": "object",
+        "description": "Standard safe terminal-task error; diagnostics remain internal.",
+        "required": [
+          "message",
+          "status",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "move_failed promises both indexes unchanged; task_failed does not.",
+            "example": "move_failed"
+          },
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "example": 400,
+            "minimum": 0
           }
         }
       },

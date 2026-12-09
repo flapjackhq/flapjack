@@ -745,3 +745,69 @@ async fn recall_default_paths_stay_sorted_after_writes_and_invalidation() {
             .unwrap();
     }
 }
+
+#[test]
+fn joined_boundaries_map_punctuation_cjk_and_custom_expansion() {
+    let schema = tantivy::schema::Schema::builder().build();
+    let parser = QueryParser::new(&schema, vec![]);
+    for (text, boundaries, expected) in [
+        ("red-green bluetooth", vec!["red-green blue".len()], vec![2]),
+        ("foo-barbaz", vec!["foo-bar".len()], vec![1]),
+        (
+            "中文bluetooth",
+            vec!["中".len(), "中文".len(), "中文blue".len()],
+            vec![2],
+        ),
+        (
+            "red-bluetooth-greenhat",
+            vec!["red-blue".len(), "red-bluetooth-green".len()],
+            vec![1, 2],
+        ),
+    ] {
+        assert_eq!(
+            parser.joined_token_positions(text, &boundaries),
+            expected,
+            "{text}"
+        );
+    }
+    let parser = parser.with_custom_normalization(vec![('@', "red-green".into())]);
+    assert_eq!(
+        parser.joined_token_positions("@ bluetooth", &["@ blue".len()]),
+        vec![2]
+    );
+}
+
+#[test]
+fn joined_boundary_clause_is_exact_while_unchanged_word_stays_fuzzy() {
+    let mut builder = tantivy::schema::Schema::builder();
+    let options = tantivy::schema::JsonObjectOptions::default().set_indexing_options(
+        tantivy::schema::TextFieldIndexing::default()
+            .set_tokenizer("default")
+            .set_index_option(tantivy::schema::IndexRecordOption::WithFreqsAndPositions),
+    );
+    let search = builder.add_json_field("_json_search", options.clone());
+    let exact = builder.add_json_field("_json_exact", options);
+    let schema = builder.build();
+    let parser =
+        QueryParser::new_with_weights(&schema, vec![search], vec![1.0], vec!["title".into()])
+            .with_exact_field(exact)
+            .with_query_type("prefixNone");
+    let text = "red-green bluetooth";
+    let positions = parser.joined_token_positions(text, &["red-green blue".len()]);
+    let query = parser
+        .parse_alternative(&Query { text: text.into() }, Some(&positions))
+        .unwrap();
+    let words = query
+        .as_any()
+        .downcast_ref::<tantivy::query::BooleanQuery>()
+        .unwrap();
+    assert_eq!(words.clauses().len(), 3);
+    assert!(
+        format!("{:?}", words.clauses()[1].1).contains("FuzzyTermQuery"),
+        "unchanged green must still match grean"
+    );
+    assert!(
+        !format!("{:?}", words.clauses()[2].1).contains("FuzzyTermQuery"),
+        "the actual joined bluetooth must have no fuzzy clause"
+    );
+}

@@ -8,6 +8,10 @@ from step1_probe import api, request
 
 
 class MetadataCases:
+    def assert_failed_task(self, code, raw):
+        self.assertEqual(code,400,raw)
+        self.assertEqual(json.loads(raw),{'message':'The task failed.','status':400,'code':'task_failed'})
+
     def metadata_call(self, engine, method, suffix, body=None, tenant='docs'):
         code,raw,_=request(engine.base+f'/1/indexes/{tenant}/'+suffix,method,body)
         self.assertEqual(code,200,raw)
@@ -189,7 +193,9 @@ class MetadataCases:
         deadline=time.monotonic()+15
         while True:
             code,raw,_=request(writer.base+f"/1/indexes/docs/task/{pending['taskID']}")
-            if code==500:break
+            if code==400:
+                self.assert_failed_task(code,raw)
+                break
             self.assertEqual(code,200,raw)
             self.assertEqual(json.loads(raw)['status'],'notPublished')
             self.assertLess(time.monotonic(),deadline,'settings task never failed before append')
@@ -289,7 +295,7 @@ class MetadataCases:
                 code,raw,_=document.result(timeout=10)
                 self.assertEqual(code,503,raw)
                 code,raw,_=request(engine.base+f"/1/indexes/docs/task/{first['taskID']}")
-                self.assertEqual(code,500,raw)
+                self.assert_failed_task(code,raw)
                 self.assertEqual(self.logs(),[],'failed local work must not publish rows while the native lock is held')
         self.assertFalse(any(row['op_type']=='settings' for obj in self.logs() for row in obj['entries']),
                          'the failed settings task must not log a row even after the lock is released')
@@ -361,7 +367,7 @@ class MetadataCases:
                 self.wait_settings_published(engine,second['taskID'],'second',timeout=10)
                 self.assertEqual(api(engine.base,'/1/indexes/second/settings')['hitsPerPage'],9)
                 code,raw,_=request(engine.base+f"/1/indexes/docs/task/{first['taskID']}")
-                self.assertEqual(code,500,raw)
+                self.assert_failed_task(code,raw)
                 self.assertEqual(self.logs(),[],'queued failed metadata must not append a row')
         if engine.ha_pipeline_for_tests:
             code,raw,headers=request(engine.base+'/1/indexes/docs/settings')

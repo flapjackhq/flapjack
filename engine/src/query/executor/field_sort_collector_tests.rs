@@ -491,8 +491,8 @@ async fn empty_query_page_and_facets_through_the_request_path() {
         value_query: None,
     }];
     for (offset, limit) in [(0, 20), (40, 20), (want.len() - 5, 20)] {
-        let result = manager
-            .search_with_options(
+        let (result, phases) = super::capture_query_phase_reports(|| {
+            manager.search_with_options(
                 "pages",
                 "",
                 &crate::index::SearchOptions {
@@ -501,7 +501,15 @@ async fn empty_query_page_and_facets_through_the_request_path() {
                     ..crate::index::SearchOptions::with_limit(limit)
                 },
             )
-            .unwrap();
+        });
+        let result = result.unwrap();
+        if offset == 0 {
+            let offered: usize = phases.iter().map(|p| p.candidates_collected).sum();
+            assert!(
+                offered <= segments * 50,
+                "facet page offered {offered}: {phases:?}"
+            );
+        }
         let got: Vec<&String> = result.documents.iter().map(|d| &d.document.id).collect();
         let page: Vec<&String> = want.iter().skip(offset).take(limit).copied().collect();
         assert_eq!(got, page, "offset {offset}");
@@ -512,4 +520,245 @@ async fn empty_query_page_and_facets_through_the_request_path() {
             .collect();
         assert_eq!(got_buckets, want_buckets, "offset {offset}");
     }
+}
+
+/// Default empty-query pages must read a small suffix of each ID dictionary,
+/// rather than offering every live record to the sorting collector. The full
+/// independent string sort pins byte ordering, deletes and offset semantics.
+#[test]
+fn empty_object_id_page_avoids_collecting_every_record() {
+    let corpus = corpus(27, 12_000, 4);
+    let index = &corpus.index;
+    let searcher = index.reader().searcher();
+    let order = crate::types::Sort::ByField {
+        field: "objectID".into(),
+        order: SortOrder::Desc,
+    };
+    let executor = super::QueryExecutor::new(index.converter(), index.inner().schema());
+    for (offset, limit) in [(0, 20), (17, 20), (corpus.live.len() - 5, 20), (0, 0)] {
+        let (result, phases) = super::capture_query_phase_reports(|| {
+            executor.execute_with_facets(
+                &searcher,
+                Box::new(AllQuery),
+                None,
+                &super::FacetSearchParams {
+                    sort: Some(&order),
+                    limit,
+                    offset,
+                    has_text_query: false,
+                    facet_requests: None,
+                    distinct_count: None,
+                },
+            )
+        });
+        let result = result.unwrap();
+        let expected: Vec<_> = reference(
+            &corpus,
+            10,
+            &[("objectID", SortOrder::Desc)],
+            offset + limit,
+        )
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+        let actual: Vec<_> = result
+            .documents
+            .iter()
+            .map(|d| d.document.id.clone())
+            .collect();
+        assert_eq!(actual, expected, "offset {offset}");
+        assert_eq!(result.total, corpus.live.len());
+        assert!(result.exhaustive_nb_hits);
+        assert!(result.documents.iter().all(|d| d.score == 1.0));
+        let offered: usize = phases.iter().map(|p| p.candidates_collected).sum();
+        assert!(
+            offered <= searcher.segment_readers().len() * (offset + limit),
+            "offered {offered} records for a {offset}+{limit} page: {phases:?}",
+        );
+    }
+}
+
+/// A non-all-matches query must retain its filtered page and exact total.
+/// Merely asking for descending IDs never permits skipping the predicate.
+#[test]
+fn filtered_object_id_page_keeps_the_matching_collector() {
+    let corpus = corpus(91, 3_000, 3);
+    let index = &corpus.index;
+    let searcher = index.reader().searcher();
+    let executor = super::QueryExecutor::new(index.converter(), index.inner().schema());
+    let order = crate::types::Sort::ByField {
+        field: "objectID".into(),
+        order: SortOrder::Desc,
+    };
+    let result = executor
+        .execute_with_facets(
+            &searcher,
+            bucket_query(index, 2),
+            None,
+            &super::FacetSearchParams {
+                sort: Some(&order),
+                limit: 20,
+                offset: 7,
+                has_text_query: false,
+                facet_requests: None,
+                distinct_count: None,
+            },
+        )
+        .unwrap();
+    let expected: Vec<_> = reference(&corpus, 2, &[("objectID", SortOrder::Desc)], 27)
+        .into_iter()
+        .skip(7)
+        .collect();
+    let actual: Vec<_> = result
+        .documents
+        .iter()
+        .map(|d| d.document.id.clone())
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        result.total,
+        corpus
+            .live
+            .values()
+            .filter(|(_, bucket)| *bucket < 2)
+            .count()
+    );
+}
+
+#[test]
+fn nonempty_query_keeps_the_existing_object_id_collector() {
+    let corpus = corpus(23, 1_200, 3);
+    let index = &corpus.index;
+    let executor =
+        super::QueryExecutor::new(index.converter(), index.inner().schema()).with_query("*".into());
+    let order = crate::types::Sort::ByField {
+        field: "objectID".into(),
+        order: SortOrder::Desc,
+    };
+    let (result, phases) = super::capture_query_phase_reports(|| {
+        executor.execute_with_sort(
+            &index.reader().searcher(),
+            Box::new(AllQuery),
+            None,
+            Some(&order),
+            20,
+            true,
+        )
+    });
+    let result = result.unwrap();
+    assert_eq!(result.total, corpus.live.len());
+    assert_eq!(
+        phases.iter().map(|p| p.candidates_collected).sum::<usize>(),
+        corpus.live.len()
+    );
+    let actual: Vec<_> = result
+        .documents
+        .iter()
+        .map(|d| d.document.id.clone())
+        .collect();
+    assert_eq!(
+        actual,
+        reference(&corpus, 10, &[("objectID", SortOrder::Desc)], 20)
+    );
+}
+
+#[test]
+fn incomplete_id_column_keeps_the_existing_object_id_collector() {
+    let batches = vec![vec![
+        ("has-id".into(), 0, true),
+        ("missing-id".into(), 1, false),
+    ]];
+    let (_directory, index) = segments(&batches);
+    assert!(
+        super::object_id_page::backward(&index.reader().searcher(), 20)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn constrained_boolean_all_is_not_an_empty_query() {
+    let corpus = corpus(17, 600, 2);
+    let index = &corpus.index;
+    let query = tantivy::query::BooleanQuery::with_minimum_required_clauses(
+        vec![(
+            tantivy::query::Occur::Should,
+            Box::new(AllQuery) as Box<dyn Query>,
+        )],
+        2,
+    );
+    assert_eq!(index.reader().searcher().search(&query, &Count).unwrap(), 0);
+    let sort = crate::types::Sort::ByField {
+        field: "objectID".into(),
+        order: SortOrder::Desc,
+    };
+    let result = super::QueryExecutor::new(index.converter(), index.inner().schema())
+        .execute_with_sort(
+            &index.reader().searcher(),
+            Box::new(query),
+            None,
+            Some(&sort),
+            20,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result.total, 0,
+        "one should clause cannot meet a minimum of two"
+    );
+    assert!(result.documents.is_empty());
+}
+
+#[test]
+fn long_deleted_id_suffix_keeps_the_cheap_live_record_collector() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let index = crate::Index::create_in_dir(temp.path()).unwrap();
+    let mut writer = index
+        .inner()
+        .writer_with_num_threads(1, 31_000_000)
+        .unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    for i in 0..2000 {
+        let document = Document::from_json(&json!({"objectID":format!("r{i:04}")})).unwrap();
+        writer
+            .add_document(index.converter().to_tantivy(&document, None).unwrap())
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    let id = index.inner().schema().get_field("_id").unwrap();
+    for i in 100..2000 {
+        writer.delete_term(Term::from_field_text(id, &format!("r{i:04}")));
+    }
+    writer.commit().unwrap();
+    drop(writer);
+    index.reload().unwrap().build();
+    let searcher = index.reader().searcher();
+    assert_eq!(searcher.num_docs(), 100);
+    assert!(
+        super::object_id_page::backward(&searcher, 20)
+            .unwrap()
+            .is_none(),
+        "a long deleted suffix must stop dictionary probing and retain the existing collector"
+    );
+    let sort = crate::types::Sort::ByField {
+        field: "objectID".into(),
+        order: SortOrder::Desc,
+    };
+    let result = super::QueryExecutor::new(index.converter(), index.inner().schema())
+        .execute_with_sort(&searcher, Box::new(AllQuery), None, Some(&sort), 20, false)
+        .unwrap();
+    assert_eq!(result.total, 100);
+    let ids: Vec<_> = result
+        .documents
+        .iter()
+        .map(|d| d.document.id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        (80..100)
+            .rev()
+            .map(|i| format!("r{i:04}"))
+            .collect::<Vec<_>>()
+    );
 }

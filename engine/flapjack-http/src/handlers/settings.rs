@@ -655,7 +655,8 @@ fn settings_mutation_plan(
     request_body(content = SetSettingsRequest, description = "Settings to update"),
     responses(
         (status = 200, description = "Settings updated successfully", body = SetSettingsResponse),
-        (status = 400, description = "Invalid settings")
+        (status = 400, description = "Invalid settings"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(
         ("api_key" = [])
@@ -663,12 +664,13 @@ fn settings_mutation_plan(
 )]
 pub async fn set_settings(
     State(state): State<Arc<AppState>>,
+    key: crate::auth::RequestKey,
     ValidatedIndexName(index_name): ValidatedIndexName,
     Query(query_params): Query<HashMap<String, String>>,
     Json(payload): Json<SetSettingsRequest>,
 ) -> Result<impl IntoResponse, HandlerError> {
     if state.manager.ha_log().is_some() {
-        return ha_views::set_settings(state, index_name, query_params, payload).await;
+        return ha_views::set_settings(state, index_name, query_params, payload, key).await;
     }
     // Settings answer before their task creates the index, so a write after
     // a DELETE is refused here; the task checks again for one that passed
@@ -678,11 +680,14 @@ pub async fn set_settings(
     let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
     // On the blocking pool: its settings read may wait out a publication's
     // renames on the load lock.
-    let plan = {
+    let (plan, replica_authorized_names) = {
         let (state, index_name, payload) =
             (Arc::clone(&state), index_name.clone(), payload.clone());
         tokio::task::spawn_blocking(move || {
-            settings_mutation_plan(&state, &index_name, payload, forward)
+            let admitted =
+                replica_population::admit_replica_scope(&state, &index_name, &payload, &key)?;
+            let plan = settings_mutation_plan(&state, &index_name, payload, forward)?;
+            Ok::<_, HandlerError>((plan, admitted))
         })
         .await
         .map_err(HandlerError::internal)??
@@ -707,6 +712,7 @@ pub async fn set_settings(
         payload,
         forward,
         epochs,
+        replica_authorized_names,
     };
     let durable_intent = serde_json::to_value(&intent).map_err(HandlerError::internal)?;
     let worker_state = Arc::clone(&state);

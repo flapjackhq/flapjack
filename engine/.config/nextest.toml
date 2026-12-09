@@ -42,8 +42,10 @@ threads-required = "num-test-threads"
 filter = 'test(served_search_persists_only_minimized_client_ip)'
 threads-required = "num-test-threads"
 
-# The same phase budgets run in the archive lanes. Reserve the complete
-# scheduler rather than allowing unrelated library tests to consume their core.
+# Real phase accounting, writer-slot refusal and task reads during a real
+# commit run in the archive lanes; the single-worker liveness specimen keeps
+# the same reservation it already has in the default profile. Keep the
+# original limits on an otherwise idle scheduler.
 [[profile.ci.overrides]]
-filter = 'test(query::executor::metrics_tests::)'
+filter = 'test(query::executor::metrics_tests::) | test(writes_are_refused_after_one_client_wait_while_every_slot_stays_busy) | test(read_during_a_10000_record_commit_answers_in_time_never_404_or_5xx) | test(single_worker_runtime_serves_count_during_injected_two_second_commit)'
 threads-required = "num-test-threads"

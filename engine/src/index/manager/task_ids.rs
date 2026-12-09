@@ -90,6 +90,14 @@ impl IndexManager {
         self.make_noop_task(index_name)
     }
 
+    /// Publish a synchronous operation with both endpoints in its task record.
+    pub(super) fn make_operation_task(&self, source: &str, destination: &str) -> Result<TaskInfo> {
+        validate_index_name(source)?;
+        let mut task = self.reserve_noop_task(destination)?;
+        task.set_operation_indexes(source, destination);
+        Ok(self.commit_reserved_noop_task(destination, task))
+    }
+
     pub(crate) fn commit_reserved_noop_task(&self, index_name: &str, task: TaskInfo) -> TaskInfo {
         // Synchronous metadata operations still publish ordinary task IDs, so
         // they must pass through the same retention owner as queued writes.

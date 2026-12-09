@@ -2,5 +2,8 @@
   "name": "flapjack-large-ha-nightly-sdk",
   "version": "0.0.0",
   "private": true,
-  "dependencies": {"algoliasearch": "5.65.1"}
+  "dependencies": {
+    "algoliasearch": "5.65.1",
+    "algoliasearch-v4": "npm:algoliasearch@4.27.0"
+  }
 }
