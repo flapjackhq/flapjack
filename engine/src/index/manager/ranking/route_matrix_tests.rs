@@ -52,6 +52,7 @@ struct Case {
     rules: &'static [&'static str],
     synonyms: &'static [&'static str],
     run: Run,
+    facet_table_ready: Option<bool>,
     /// One label per query execution, in order.
     expect: &'static [&'static str],
 }
@@ -74,6 +75,23 @@ fn empty(manager: &IndexManager, tenant: &str) -> crate::error::Result<SearchRes
     search(manager, tenant, "")
 }
 
+fn empty_brand_facets(manager: &IndexManager, tenant: &str) -> crate::error::Result<SearchResult> {
+    let facets = [FacetRequest {
+        field: "brand".into(),
+        path: "/brand".into(),
+        value_query: None,
+    }];
+    manager.search_with_options(
+        tenant,
+        "",
+        &SearchOptions {
+            facets: Some(&facets),
+            max_values_per_facet: Some(2),
+            ..SearchOptions::with_limit(20)
+        },
+    )
+}
+
 const BASE: Case = Case {
     feature: "",
     sites: "",
@@ -83,6 +101,7 @@ const BASE: Case = Case {
     rules: &[],
     synonyms: &[],
     run: anchor,
+    facet_table_ready: None,
     expect: &["fast"],
 };
 
@@ -127,6 +146,9 @@ async fn labels(
     case: &Case,
 ) -> Vec<String> {
     let tenant = format!("case{n}");
+    let facet_hold = (case.facet_table_ready == Some(false)).then(|| {
+        super::prepared::hold_static_rank_builds_for_test(&format!("facet-table:{tenant}"))
+    });
     manager.create_tenant(&tenant).unwrap();
     let dir = root.join(&tenant);
     settings(case).save(dir.join("settings.json")).unwrap();
@@ -156,8 +178,12 @@ async fn labels(
     if case.docs == Docs::NoId {
         write_record_without_id(manager, &dir, &tenant).await;
     }
+    if case.facet_table_ready == Some(true) {
+        assert!(manager.wait_for_facet_table_for_test(&tenant));
+    }
     let (result, reports) =
         crate::query::executor::capture_query_phase_reports(|| (case.run)(manager, &tenant));
+    drop(facet_hold);
     let mut labels: Vec<String> = reports
         .iter()
         .map(|report| match report.ranking_route {
@@ -288,7 +314,7 @@ fn cases() -> Vec<Case> {
                     },
                 )
             },
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -334,7 +360,7 @@ expect: &["fast", "fast"],
                     },
                 )
             },
-            expect: &["fast", "fast"],
+            expect: &["fast"],
             ..BASE
         },
         Case {
@@ -351,7 +377,7 @@ expect: &["fast", "fast"],
                     },
                 )
             },
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -370,7 +396,7 @@ expect: &["fast", "fast"],
                     },
                 )
             },
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -386,7 +412,7 @@ expect: &["fast", "fast"],
             note: "the variants run as one query",
             synonyms: &[r#"{"type":"synonym","objectID":"s2","synonyms":["anchor harbor","dock"]}"#],
             run: |m, t| search(m, t, "anchor harbor"),
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -493,7 +519,7 @@ expect: &["fast", "fast"],
                     },
                 )
             },
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -502,7 +528,7 @@ expect: &["fast", "fast"],
             note: "no read in search",
             settings: |s| s.optional_words = vec!["harbor".into()],
             run: |m, t| search(m, t, "anchor harbor"),
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -519,7 +545,7 @@ expect: &["fast", "fast"],
                     },
                 )
             },
-            expect: &["fast", "fast", "fast"],
+            expect: &["fast", "fast"],
             ..BASE
         },
         Case {
@@ -586,7 +612,7 @@ expect: &["fast", "fast"],
             sites: "rk/fast.rs complex text",
             note: "the several-word text key",
             run: |m, t| search(m, t, "anchor harbor"),
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -594,7 +620,7 @@ expect: &["fast", "fast"],
             sites: "rk/route.rs MAX_TERMS",
             note: "the stored-record collector",
             run: |m, t| search(m, t, &["anchor"; 33].join(" ")),
-            expect: &["collector:too_many_words", "collector:too_many_words"],
+            expect: &["collector:too_many_words"],
             ..BASE
         },
         Case {
@@ -609,7 +635,7 @@ expect: &["fast", "fast"],
             sites: "ps/building.rs short placeholder",
             note: "matching only",
             run: |m, t| search(m, t, "harbor an"),
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -618,6 +644,18 @@ expect: &["fast", "fast"],
             note: "fewer hits than the window: alternatives appended, executed again",
             run: |m, t| search(m, t, "anchorword1"),
             expect: &["fast", "fast"],
+            ..BASE
+        },
+        Case {
+            feature: "two-word query whose last word splits",
+            sites: "sp/query_execution.rs structured split; ps/building.rs phrase",
+            note: "the two halves are adjacent exact words; one original and one added execution",
+            run: |m,t| {
+                let result=search(m,t,"harbor anchorword1")?;
+                assert_eq!(result.total,1);
+                Ok(result)
+            },
+            expect: &["fast","fast"],
             ..BASE
         },
         // ---- Text normalisation
@@ -694,10 +732,10 @@ expect: &["fast", "fast"],
         Case {
             feature: "array text attribute, two words",
             sites: "rk/tagged_route.rs decide; rk/fast_text.rs searchable_text_columns (multivalued)",
-            note: "the words rank from tags; under 50 hits the split-and-join second run keeps today's path (R7)",
+            note: "the words rank from tags; no indexed join or split exists, so there is no second run",
             docs: Docs::Array,
             run: |m, t| search(m, t, "anchor harbor"),
-            expect: &["fast", "collector:searchable_columns"],
+            expect: &["fast"],
             ..BASE
         },
         Case {
@@ -710,10 +748,10 @@ expect: &["fast", "fast"],
         Case {
             feature: "nested text attribute, two words",
             sites: "rk/tagged_route.rs decide; rk/fast_text.rs searchable_text_columns (subpaths)",
-            note: "the words rank from tags; under 50 hits the split-and-join second run keeps today's path (R7)",
+            note: "the words rank from tags; no indexed join or split exists, so there is no second run",
             docs: Docs::Nested,
             run: |m, t| search(m, t, "anchor harbor"),
-            expect: &["fast", "collector:searchable_columns"],
+            expect: &["fast"],
             ..BASE
         },
         Case {
@@ -726,10 +764,37 @@ expect: &["fast", "fast"],
         Case {
             feature: "numbers or booleans in a searchable attribute, two words",
             sites: "rk/tagged_route.rs decide; rk/fast_text.rs searchable_text_columns (non-text column)",
-            note: "the words rank from tags; under 50 hits the split-and-join second run keeps today's path (R7)",
+            note: "the words rank from tags; no indexed join or split exists, so there is no second run",
             docs: Docs::Numeric,
             run: |m, t| search(m, t, "anchor harbor"),
-            expect: &["fast", "collector:searchable_columns"],
+            expect: &["fast"],
+            ..BASE
+        },
+        Case {
+            feature: "array attribute, existing joined word",
+            sites: "sp/query_execution.rs explicit second-run refusal; rk/fast_text.rs searchable columns",
+            note: "a nchor joins to indexed anchor; the second run must retain the stored-record collector",
+            docs: Docs::Array,
+            run: |m, t| search(m, t, "a nchor"),
+            expect: &["collector:searchable_columns", "collector:searchable_columns"],
+            ..BASE
+        },
+        Case {
+            feature: "nested attribute, existing joined word",
+            sites: "sp/query_execution.rs explicit second-run refusal; rk/fast_text.rs searchable columns",
+            note: "a nchor joins to indexed anchor; the second run must retain the stored-record collector",
+            docs: Docs::Nested,
+            run: |m, t| search(m, t, "a nchor"),
+            expect: &["collector:searchable_columns", "collector:searchable_columns"],
+            ..BASE
+        },
+        Case {
+            feature: "numeric attribute, existing joined word",
+            sites: "sp/query_execution.rs explicit second-run refusal; rk/fast_text.rs searchable columns",
+            note: "a nchor joins to indexed anchor; the second run must retain the stored-record collector",
+            docs: Docs::Numeric,
+            run: |m, t| search(m, t, "a nchor"),
+            expect: &["collector:searchable_columns", "collector:searchable_columns"],
             ..BASE
         },
         Case {
@@ -748,7 +813,7 @@ expect: &["fast", "fast"],
                 s.min_proximity = Some(2);
             },
             run: |m, t| search(m, t, "anchor harbor"),
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {
@@ -1059,24 +1124,20 @@ expect: &["fast", "fast"],
         Case {
             feature: "facets, maxValuesPerFacet, sortFacetValuesBy",
             sites: "ex/facets.rs facet collector beside the key collector; hs/response.rs",
-            note: "facets cancel the static route",
+            note: "while the table is unready, facets cancel the static route",
             settings: custom,
-            run: |m, t| {
-                let facets = [FacetRequest {
-                    field: "brand".into(),
-                    path: "/brand".into(),
-                    value_query: None,
-                }];
-                m.search_with_options(
-                    t,
-                    "",
-                    &SearchOptions {
-                        facets: Some(&facets),
-                        max_values_per_facet: Some(2),
-                        ..SearchOptions::with_limit(20)
-                    },
-                )
-            },
+            facet_table_ready: Some(false),
+            run: empty_brand_facets,
+            ..BASE
+        },
+        Case {
+            feature: "empty-query facets from a ready table",
+            sites: "sp/facet_table.rs; rk/prepared/facet_table.rs",
+            note: "prepared counts leave the empty-query page on its static route",
+            settings: custom,
+            facet_table_ready: Some(true),
+            run: empty_brand_facets,
+            expect: &["static"],
             ..BASE
         },
         Case {
@@ -1200,7 +1261,7 @@ expect: &["fast", "fast"],
                     },
                 )
             },
-expect: &["fast", "fast"],
+expect: &["fast"],
             ..BASE
         },
         Case {

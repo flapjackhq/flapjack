@@ -257,7 +257,7 @@ class PipelineCases:
             self.wait_settings_published(writer, second['taskID'], 'second', timeout=10)
         self.assertEqual(api(writer.base, '/1/indexes/second/settings')['hitsPerPage'], 9)
         code, raw, _ = request(writer.base+f"/1/indexes/docs/task/{first['taskID']}")
-        self.assertEqual(code, 500, raw)
+        self.assert_failed_task(code,raw)
         # These are intentional probes of the held, unacknowledged operation.
         # Its one numbered document remains local; no metadata row was numbered.
         rows = []

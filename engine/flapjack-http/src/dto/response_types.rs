@@ -67,7 +67,7 @@ pub struct BatchWriteResponse {
 /// - `Algolia` — single-index batch with a scalar `taskID`.
 /// - `MultiIndexAlgolia` — multi-index batch with per-index `taskID` map.
 /// - `Legacy` — Meilisearch-style response with `task_uid` and `status`.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(untagged)]
 pub enum AddDocumentsResponse {
     Algolia {

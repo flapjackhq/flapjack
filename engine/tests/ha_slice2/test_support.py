@@ -777,5 +777,53 @@ class RouterMountCensusTests(unittest.TestCase):
                     router_inventory(root)
 
 
+class RequestScopeCensusTests(unittest.TestCase):
+    """Classifications force route review; HTTP tests prove actual enforcement."""
+    def test_current_router_has_no_unclassified_scope(self):
+        from route_inventory import router_inventory, scope_inventory
+        engine = Path(__file__).resolve().parents[2]
+        classified = scope_inventory(engine)
+        self.assertEqual({(row['method'], row['path']) for row in classified},
+                         set(router_inventory(engine)))
+        for row in classified:
+            self.assertTrue(row['names'], row)
+            self.assertTrue(row['check'], row)
+
+    def test_runtime_exemptions_are_explicit_and_new_ones_need_review(self):
+        from route_inventory import scope_inventory
+        engine = Path(__file__).resolve().parents[2]
+        rows = scope_inventory(engine)
+        self.assertEqual({value for row in rows for value in row['exemptions']}, {
+            'POST /1/indexes/*/batch', 'POST /1/indexes/*/queries',
+            'POST /1/indexes/*/objects', 'POST /1/indexes/*/recommendations'})
+        for entry in [('POST', '/1/indexes/*/clear'), ('PUT', '/1/indexes/*/batch')]:
+            with self.subTest(entry=entry), patch('route_inventory._multi_index_scope_exemptions', return_value=[entry]):
+                with self.assertRaisesRegex(ValueError, 'unclassified multi-index scope exemption'):
+                    scope_inventory(engine)
+
+
+    def test_new_route_or_method_needs_explicit_scope_classification(self):
+        import tempfile
+        from route_inventory import scope_inventory
+        engine = Path(__file__).resolve().parents[2]
+        source = (engine/'flapjack-http/src/router.rs').read_text()
+        migration = (engine/'flapjack-http/src/handlers/migration/mod.rs').read_text()
+        additions = [
+            '.route("/1/indexes/:indexName/new-body-target", post(new_write))',
+            '.route("/1/configs/:indexName/status", put(new_write))',
+        ]
+        for addition in additions:
+            with self.subTest(addition=addition), tempfile.TemporaryDirectory(prefix='scope-census-') as folder:
+                root = Path(folder)
+                router = root/'flapjack-http/src/router.rs'
+                router.parent.mkdir(parents=True)
+                router.write_text(source+'\nfn new_routes() -> Router { Router::new()'+addition+' }\n')
+                providers = root/'flapjack-http/src/handlers/migration/mod.rs'
+                providers.parent.mkdir(parents=True)
+                providers.write_text(migration)
+                with self.assertRaisesRegex(ValueError, 'unclassified request scope'):
+                    scope_inventory(root)
+
+
 if __name__ == '__main__':
     unittest.main()

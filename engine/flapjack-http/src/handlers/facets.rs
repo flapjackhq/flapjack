@@ -2,7 +2,8 @@
 use super::AppState;
 use crate::dto::{FacetHit, SearchFacetValuesRequest, SearchFacetValuesResponse};
 use axum::{
-    extract::{Path, State},
+    extract::{FromRequest, Path, State},
+    response::IntoResponse,
     Json,
 };
 use flapjack::error::FlapjackError;
@@ -252,16 +253,23 @@ pub async fn search_facet_values(
     State(state): State<Arc<AppState>>,
     Path((index_name, facet_name)): Path<(String, String)>,
     key: crate::auth::RequestKey,
-    headers: axum::http::HeaderMap,
     application: Option<axum::Extension<crate::auth::AuthenticatedAppId>>,
     configuration: Option<axum::Extension<crate::auth::RequiredApplicationConfiguration>>,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Result<axum::response::Response, FlapjackError> {
     let start = Instant::now();
+    let user_ip = crate::middleware::extract_client_ip_opt(&request).map(|ip| ip.to_string());
+    let headers = request.headers().clone();
+    // Preserve Bytes' configured body limit and its native rejection response.
+    let body = match axum::body::Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     let scope = (
         key,
         application.map(|axum::Extension(id)| id.0),
         configuration.map(|axum::Extension(value)| value),
+        user_ip,
     );
     tokio::task::spawn_blocking(move || {
         search_facet_values_sync(state, index_name, facet_name, headers, body, start, scope)
@@ -277,10 +285,11 @@ fn search_facet_values_sync(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
     start: Instant,
-    (key, dictionary_application_id, required_configuration): (
+    (key, dictionary_application_id, required_configuration, user_ip): (
         crate::auth::RequestKey,
         Option<String>,
         Option<crate::auth::RequiredApplicationConfiguration>,
+        Option<String>,
     ),
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
@@ -357,6 +366,7 @@ fn search_facet_values_sync(
         key.api_key.as_ref(),
         key.secured.as_ref(),
     )?;
+    search_request.user_ip = user_ip;
     search_request.validate()?;
     search_request.dictionary_snapshot = super::search::capture_required_configuration(
         &state,

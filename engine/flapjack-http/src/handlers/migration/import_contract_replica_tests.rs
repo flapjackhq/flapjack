@@ -689,6 +689,7 @@ async fn reposting_primary_replicas_recreates_missing_sidecar_as_virtual_only() 
     // The obstruction is gone; replay the documented recovery action.
     let recovery = crate::handlers::settings::set_settings(
         State(Arc::clone(&state)),
+        crate::auth::RequestKey::default(),
         crate::extractors::ValidatedIndexName(TARGET_INDEX.to_string()),
         axum::extract::Query(std::collections::HashMap::new()),
         Json(

@@ -114,6 +114,8 @@ jobs:
     if: github.repository == 'gridl-dev/flapjack_dev' && github.ref == 'refs/heads/main' && inputs.scenario != 'search' && inputs.scenario != 'write' && inputs.scenario != 'natural'
     runs-on: flapjack-archive-8
     timeout-minutes: 240
+    env:
+      FLAPJACK_HA_PIPELINE: '1'
     permissions:
       contents: read
       actions: read

@@ -218,14 +218,9 @@ fn failed_move_answers_its_task_also_after_restart() {
         let (status, _) = wait_task(&app, "source", &body["taskID"]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let read = read_move(&app, "source", "read:failed").await;
-        assert!(
-            read.1["message"]
-                .as_str()
-                .is_some_and(|message| message.starts_with(MOVE_FAILED_PREFIX)),
-            "{}",
-            read.1
-        );
-        assert_known(read, &body["taskID"], "failed", "failed");
+        assert_eq!(read.0, StatusCode::BAD_REQUEST);
+        assert_eq!(read.1, json!({"message":"The move failed.", "status":400, "code":"move_failed"}));
+        assert_eq!(state.manager.get_task(&body["taskID"].to_string()).unwrap().numeric_id, body["taskID"].as_i64().unwrap());
         state.manager.drain_all_write_queues().await.unwrap();
         body["taskID"].clone()
     });
@@ -233,12 +228,21 @@ fn failed_move_answers_its_task_also_after_restart() {
     let second = runtime();
     second.block_on(async {
         let (state, app) = restarted(&tmp).await;
-        assert_known(
-            read_move(&app, "source", "read:failed").await,
-            &task,
-            "failed",
-            "failed, restart",
+        let read = read_move(&app, "source", "read:failed").await;
+        assert_eq!(read.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read.1,
+            json!({"message":"The move failed.", "status":400, "code":"move_failed"})
         );
+        assert_eq!(
+            state
+                .manager
+                .get_task(&task.to_string())
+                .unwrap()
+                .numeric_id,
+            task.as_i64().unwrap()
+        );
+        assert_eq!(ids(&state, "destination"), ["old"]);
         state.manager.drain_all_write_queues().await.unwrap();
     });
     second.shutdown_timeout(Duration::from_secs(1));

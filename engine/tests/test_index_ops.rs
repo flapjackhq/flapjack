@@ -566,7 +566,7 @@ mod operation_index {
         let scopes = vec!["settings".into(), "rules".into(), "synonyms".into()];
 
         manager
-            .copy_index_from_request(&source, &destination, Some(&scopes))
+            .copy_index_from_request(&source, &destination, Some(&scopes), None)
             .await
             .unwrap();
 
@@ -1880,7 +1880,7 @@ async fn scoped_copy_to_cold_destination_survives_its_prior_settings_log() {
     let manager = IndexManager::new(root.path());
     assert_eq!(manager.loaded_count(), 0);
     let task = manager
-        .copy_index_from_request("source", "destination", Some(&["settings".into()]))
+        .copy_index_from_request("source", "destination", Some(&["settings".into()]), None)
         .await
         .unwrap();
     assert!(matches!(

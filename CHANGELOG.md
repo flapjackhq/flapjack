@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.37] - 2026-12-09
+
+### Fixed
+- Keep records saved after a clear during HA restore and replay, and prevent buffered pre-clear records from returning.
+- Respect trusted client location on direct facet searches and preserve scoped-key and MOVE destination permissions.
+- Match split-word queries as phrases and retain task-owner failure diagnostics.
+
+### Changed
+- Improve low-hit, empty-query, facet and repeated-query execution; return bounded count estimates with their exhaustive flags.
+- Add search-path diagnostics.
+
 ## [1.0.36] - 2026-12-07
 
 ### Changed

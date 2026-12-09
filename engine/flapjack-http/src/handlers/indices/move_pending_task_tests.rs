@@ -26,7 +26,10 @@ use tower::ServiceExt;
 fn router(state: Arc<AppState>) -> Router {
     crate::router::app_id_layer(
         Router::new()
-            .route("/1/indexes/:indexName/operation", post(operation_index))
+            .route(
+                "/1/indexes/:indexName/operation",
+                post(operation_index).get(read_move_request),
+            )
             .route("/1/task/:task_id", get(crate::handlers::tasks::get_task))
             .route(
                 "/1/indexes/:indexName/task/:task_id",
@@ -430,7 +433,7 @@ fn pending_move_panic_at_each_stage_aborts_and_startup_replay_finishes_the_move(
         MoveTestStep::Publication(P::AfterPrepareJournal),
         MoveTestStep::Publication(P::AfterStagingPromote),
         MoveTestStep::Publication(P::BeforeCommitJournal),
-        // After the commit journal, before the mark: replay repeats the copy.
+        // After the commit journal, before the mark: replay uses that journal.
         MoveTestStep::BeforeCommitMark,
         MoveTestStep::BeforeSourceRemoval,
         MoveTestStep::BeforeTaskRecord,
@@ -516,15 +519,208 @@ fn replay_of_a_killed_move_that_cannot_stage_fails_the_task() {
         let app = router(state.clone());
         let (status, failed) = read_task(&app, "source", &task).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
-        assert!(failed["message"]
-            .as_str()
-            .unwrap()
-            .starts_with(MOVE_FAILED_PREFIX));
+        assert_eq!(failed["message"], "The move failed.");
+        assert_eq!(failed["code"], "move_failed");
+        assert!(
+            matches!(state.manager.get_task(&task.to_string()).unwrap().status,
+            flapjack::TaskStatus::Failed(message) if message.starts_with(MOVE_FAILED_PREFIX))
+        );
         assert_eq!(ids(&state, "destination"), ["old"]);
         assert_eq!(ids(&state, "source"), ["new1", "new2"]);
         state.manager.drain_all_write_queues().await.unwrap();
     });
     restarted.shutdown_timeout(Duration::from_secs(1));
+}
+
+#[cfg(unix)]
+fn move_publication_journals(base: &FsPath) -> Vec<(PathBuf, Value)> {
+    std::fs::read_dir(base.join(".publication/destination"))
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path().join("journal.json");
+            path.is_file().then(|| {
+                let journal = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                (path, journal)
+            })
+        })
+        .collect()
+}
+
+/// A self-referential link fails to read even as root; mode000 does not.
+#[cfg(unix)]
+fn block_move_source_settings(base: &FsPath) -> Vec<u8> {
+    let path = base.join("source/settings.json");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("settings.json", &path).unwrap();
+    std::fs::read(&path).expect_err("source settings must be unreadable for the effective user");
+    saved
+}
+#[cfg(unix)]
+fn restore_move_source_settings(base: &FsPath, saved: &[u8]) {
+    let path = base.join("source/settings.json");
+    if std::fs::symlink_metadata(&path).is_ok() {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(path, saved).unwrap();
+    }
+}
+
+/// Activation committed before the intent mark: restart must finish that
+/// publication instead of copying the unreadable source again.
+#[cfg(unix)]
+#[test]
+fn move_promise_committed_replay_does_not_recopy_an_unreadable_source() {
+    let tmp = TempDir::new().unwrap();
+    prepare_kill_fixture(&tmp);
+    run_kill_child(tmp.path(), MoveTestStep::BeforeCommitMark);
+    let task = recorded_task(tmp.path());
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(
+            tmp.path()
+                .join(".settings_tasks")
+                .join(format!("{task}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(saved["intent"]["committed"], json!(true));
+    let journals = move_publication_journals(tmp.path());
+    assert_eq!(journals.len(), 1);
+    assert_eq!(journals[0].1["phase"], "committed");
+    let saved_settings = block_move_source_settings(tmp.path());
+    let restarted = runtime();
+    restarted.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        let replay = crate::server::run_pre_serve_barrier(&state).await;
+        restore_move_source_settings(tmp.path(), &saved_settings);
+        replay.unwrap();
+        let app = router(state.clone());
+        let (status, answer) = read_task(&app, "source", &task).await;
+        assert_eq!(
+            (status, answer["status"].clone()),
+            (StatusCode::OK, json!("published")),
+            "{answer}"
+        );
+        assert_eq!(ids(&state, "destination"), ["new1", "new2"]);
+        assert!(!tmp.path().join("source").exists());
+        state.manager.drain_all_write_queues().await.unwrap();
+    });
+    restarted.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// Missing commit evidence must not turn a committed replacement into an
+/// unchanged promise during startup's unjournaled-staging cleanup.
+#[cfg(unix)]
+#[test]
+fn move_promise_missing_journal_on_restart_has_no_unchanged_guarantee() {
+    let tmp = TempDir::new().unwrap();
+    prepare_kill_fixture(&tmp);
+    run_kill_child(tmp.path(), MoveTestStep::BeforeCommitMark);
+    let task = recorded_task(tmp.path());
+    let journals = move_publication_journals(tmp.path());
+    assert_eq!(journals.len(), 1);
+    assert_eq!(journals[0].1["phase"], "committed");
+    assert!(!journals[0].0.parent().unwrap().join("staging").exists());
+    std::fs::remove_file(&journals[0].0).unwrap();
+    let saved_settings = block_move_source_settings(tmp.path());
+    let restarted = runtime();
+    restarted.block_on(async {
+        let state = TestStateBuilder::new(&tmp).build_shared();
+        let replay = crate::server::run_pre_serve_barrier(&state).await;
+        restore_move_source_settings(tmp.path(), &saved_settings);
+        replay.unwrap();
+        let app = router(state.clone());
+        let answer = read_task(&app, "source", &task).await;
+        assert_eq!(
+            answer,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"message":"The task failed.","status":400,"code":"task_failed"})
+            )
+        );
+        assert_eq!(ids(&state, "source"), ["new1", "new2"]);
+        assert_eq!(ids(&state, "destination"), ["new1", "new2"]);
+        state.manager.drain_all_write_queues().await.unwrap();
+    });
+    restarted.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// Failure after promotion plus a failed rollback cannot promise unchanged data.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_promise_failed_rollback_never_claims_both_indexes_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    struct RestorePermissions(Arc<std::sync::Mutex<Vec<(PathBuf, std::fs::Permissions)>>>);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            for (path, permissions) in self.0.lock().unwrap().drain(..) {
+                std::fs::set_permissions(path, permissions).unwrap();
+            }
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let (state, app) = fixture(&tmp).await;
+    let destination_before = tree_bytes(&tmp.path().join("destination"));
+    let modes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let restore = RestorePermissions(modes.clone());
+    let base = tmp.path().to_owned();
+    state.manager.set_move_test_hook(
+        MoveTestStep::Publication(PublicationFaultPoint::BeforeCommitJournal),
+        MoveTestAction::Run(Arc::new(move || {
+            // The live tree has been promoted. Prevent both committing its
+            // journal and renaming the backup back into the live namespace.
+            let mut directories = vec![base.clone()];
+            for target in std::fs::read_dir(base.join(".publication")).unwrap() {
+                for transaction in std::fs::read_dir(target.unwrap().path()).unwrap() {
+                    let path = transaction.unwrap().path();
+                    if path.is_dir() {
+                        directories.push(path);
+                    }
+                }
+            }
+            for directory in directories {
+                let permissions = std::fs::metadata(&directory).unwrap().permissions();
+                modes.lock().unwrap().push((directory.clone(), permissions));
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+            }
+        })),
+    );
+    let (_, body, _) = post_move(&app, move_body(Some("rollback-fails"))).await;
+    let (status, answer) = wait_task(&app, "source", &body["taskID"]).await;
+    drop(restore);
+    let journals = move_publication_journals(tmp.path());
+    assert_eq!(journals.len(), 1);
+    assert_eq!(journals[0].1["phase"], "prepared");
+    assert!(journals[0].0.parent().unwrap().join("backup").is_dir());
+    assert_ne!(
+        tree_bytes(&tmp.path().join("destination")),
+        destination_before,
+        "the injected rollback failure must leave a changed destination"
+    );
+    assert_eq!(
+        (status, answer),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"message":"The task failed.","status":400,"code":"task_failed"})
+        )
+    );
+    let receipt = send(
+        &app,
+        "GET",
+        "/1/indexes/source/operation?requestId=rollback-fails",
+        None,
+    )
+    .await;
+    assert_eq!(
+        receipt,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"message":"The task failed.","status":400,"code":"task_failed"})
+        )
+    );
+    assert_eq!(ids(&state, "source"), ["new"]);
+    state.manager.drain_all_write_queues().await.unwrap();
 }
 
 /// B (copy). What an unscoped copy killed during its staging copy or digest
@@ -881,28 +1077,28 @@ async fn pending_move_require_source_missing_fails_the_task_with_400() {
     let (status, failed) = wait_task(&app, "source", &body["taskID"]).await;
     eprintln!("E missing source: {status} {failed}");
     assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    assert_eq!(failed["message"], "The move failed.");
+    assert_eq!(failed["code"], "move_failed");
     assert!(
-        failed["message"]
-            .as_str()
-            .unwrap()
-            .starts_with(MOVE_FAILED_PREFIX),
-        "{failed}"
+        matches!(state.manager.get_task(&body["taskID"].to_string()).unwrap().status,
+        flapjack::TaskStatus::Failed(message) if message.starts_with(MOVE_FAILED_PREFIX))
     );
     assert_eq!(ids(&state, "destination"), ["old"]);
 }
 
-/// E. A staging failure (unreadable source file): a defined failed task and
-/// both indexes unchanged.
+/// Unrestricted requests retain main's admission: settings need not be read
+/// for scope, so an unreadable source fails the task during staging.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_move_staging_failure_fails_the_task_and_keeps_both_indexes() {
-    use std::os::unix::fs::PermissionsExt;
+async fn pending_move_unrestricted_unreadable_settings_keeps_main_admission() {
     let tmp = TempDir::new().unwrap();
     let state = TestStateBuilder::new(&tmp).build_shared();
     populated(&state, "source", &["new"]).await;
     populated(&state, "destination", &["old"]).await;
-    let unreadable = tmp.path().join("source").join("settings.json");
-    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let settings = tmp.path().join("source/settings.json");
+    let saved = tmp.path().join("saved-settings.json");
+    std::fs::rename(&settings, &saved).unwrap();
+    std::os::unix::fs::symlink("settings.json", &settings).unwrap();
     let app = router(state.clone());
     let (status, body, _) = post_move(
         &app,
@@ -911,9 +1107,38 @@ async fn pending_move_staging_failure_fails_the_task_and_keeps_both_indexes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, failed) = wait_task(&app, "source", &body["taskID"]).await;
-    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
-    eprintln!("E staging failure: {status} {failed}");
     assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    assert_eq!(failed["code"], "move_failed");
+    assert_eq!(move_records(tmp.path()), 1);
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::rename(saved, settings).unwrap();
+    assert_eq!(ids(&state, "destination"), ["old"]);
+    assert_eq!(ids(&state, "source"), ["new"]);
+    state.manager.drain_all_write_queues().await.unwrap();
+}
+
+/// E. A file outside settings can still fail after admission during staging:
+/// retain the defined failed task and both-index no-effect proof.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_move_staging_failure_fails_the_task_and_keeps_both_indexes() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    populated(&state, "source", &["new"]).await;
+    populated(&state, "destination", &["old"]).await;
+    let unreadable = tmp.path().join("source/unreadable-sidecar");
+    std::os::unix::fs::symlink("unreadable-sidecar", &unreadable).unwrap();
+    let app = router(state.clone());
+    let (status, body, _) = post_move(
+        &app,
+        json!({"operation":"move","destination":"destination"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, failed) = wait_task(&app, "source", &body["taskID"]).await;
+    std::fs::remove_file(unreadable).unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    assert_eq!(failed["code"], "move_failed");
     assert_eq!(ids(&state, "destination"), ["old"]);
     assert_eq!(ids(&state, "source"), ["new"]);
     state.manager.drain_all_write_queues().await.unwrap();
@@ -962,11 +1187,10 @@ async fn fixture(tmp: &TempDir) -> (Arc<AppState>, Router) {
     (state, app)
 }
 
-/// E1. A pending move's task is readable under the source name and at
-/// /1/task/<id>; the index-scoped prefix check answers 404 under the
-/// destination name.
+/// E1. A pending MOVE is readable under both recorded endpoints and the
+/// global task route; an unrelated name is never an owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_move_task_is_readable_under_the_source_and_not_the_destination() {
+async fn pending_move_task_is_readable_under_both_recorded_endpoints() {
     let tmp = TempDir::new().unwrap();
     let (state, app) = fixture(&tmp).await;
     let pause = Arc::new(MoveTestPause::default());
@@ -988,15 +1212,25 @@ async fn pending_move_task_is_readable_under_the_source_and_not_the_destination(
         (status, global["status"].clone()),
         (StatusCode::OK, json!("notPublished"))
     );
-    let (status, _) = read_task(&app, "destination", task).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, destination) = read_task(&app, "destination", task).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(destination, pending);
+    assert_eq!(
+        read_task(&app, "source_other", task).await.0,
+        StatusCode::NOT_FOUND
+    );
     pause.resume();
     assert_eq!(
         wait_task(&app, "source", task).await.1["status"],
         "published"
     );
-    let (status, _) = read_task(&app, "destination", task).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, destination) = read_task(&app, "destination", task).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(destination["status"], "published");
+    assert_eq!(
+        read_task(&app, "source_other", task).await.0,
+        StatusCode::NOT_FOUND
+    );
     state.manager.drain_all_write_queues().await.unwrap();
 }
 
@@ -1524,7 +1758,7 @@ fn pending_move_timing() {
         drop(
             state
                 .manager
-                .accept_pending_move("source", "destination", false, None)
+                .accept_pending_move("source", "destination", false, None, None)
                 .unwrap(),
         );
         state.manager.drain_all_write_queues().await.unwrap();
@@ -1933,12 +2167,12 @@ fn start_under_the_fence_skips_an_unreadable_record() {
     fenced_start.shutdown_timeout(Duration::from_secs(1));
 }
 
-/// E1 on an HA host: the pending path is off with the HA log on, so a
-/// `requestId` is refused (400) before any effect.
+/// HA native moves keep the router's fixed refusal, including requestId.
+/// The typed handler now owns that refusal after destination authorization.
 #[tokio::test]
 #[serial_test::serial]
 #[allow(clippy::await_holding_lock)]
-async fn request_id_on_an_ha_host_is_400() {
+async fn request_id_on_an_ha_host_keeps_fixed_refusal() {
     use crate::test_helpers::{EnvVarRestoreGuard, ENV_MUTEX};
     use wiremock::{
         matchers::{method, query_param},
@@ -1980,11 +2214,14 @@ async fn request_id_on_an_ha_host_is_400() {
         Some(json!({"operation":"move","destination":"moved","requestId":"ha:1"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["message"].as_str().unwrap().contains("requestId"),
-        "{body}"
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::CONFLICT,
+            json!({"message":"This operation is not available on a high-availability index","status":409})
+        )
     );
+
     assert_eq!(move_records(tmp.path()), 0);
     assert!(!tmp.path().join("moved").exists());
 }

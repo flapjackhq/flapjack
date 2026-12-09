@@ -47,6 +47,8 @@ class PinnedRustCache(unittest.TestCase):
                     policy = re.search(r'(?m)^          save-if: (.+)$', step)
                     allowed = {"false", "${{ github.ref == 'refs/heads/main' }}",
                                "${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}"}
+                    if workflow.name == 'release-build-validation.yml':
+                        allowed.add("${{ github.repository == 'flapjackhq/flapjack' && github.ref == 'refs/heads/main' }}")
                     if workflow.name == 'release.yml':
                         allowed.add("${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}")
                     self.assertIsNotNone(policy, 'Rust dependency caches require an explicit writer policy')
@@ -56,6 +58,17 @@ class PinnedRustCache(unittest.TestCase):
                         and re.search(r'(?m)^          key:', step),
                         'rust-cache ignores key when shared-key is set; put the recipe in shared-key',
                     )
+
+    def test_release_validation_never_saves_a_private_or_candidate_cache(self):
+        path = Path(__file__).resolve().parents[2] / '.github/workflows/release-build-validation.yml'
+        condition = re.search(r'(?m)^          save-if: (.+)$', path.read_text()).group(1)
+        expression = condition.removeprefix('${{ ').removesuffix(' }}').replace('&&', ' and ')
+        expression = expression.replace('github.repository', 'repository').replace('github.ref', 'ref')
+        for repository in ('gridl-dev/flapjack_dev', 'flapjackhq/flapjack', 'other/repo'):
+            for ref in ('refs/heads/main', 'refs/heads/public-candidate/test', 'refs/pull/457/merge', 'refs/tags/v1.0.37'):
+                with self.subTest(repository=repository, ref=ref):
+                    actual = eval(expression, {'__builtins__': {}}, {'repository':repository, 'ref':ref})
+                    self.assertEqual(actual, repository == 'flapjackhq/flapjack' and ref == 'refs/heads/main')
 
     def test_private_core_builder_keeps_the_public_candidate_cache_environment(self):
         from private_candidate_parity_test import parser, ROOT

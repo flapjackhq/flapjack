@@ -19,15 +19,19 @@ use super::{
     get,
     path = "/2/devices",
     tag = "analytics",
-    responses((status = 200, description = "Device/platform breakdown", body = AnalyticsDeviceBreakdownResponse)),
+    responses((status = 200, description = "Device/platform breakdown", body = AnalyticsDeviceBreakdownResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = []))
 )]
 pub async fn get_device_breakdown(
     headers: HeaderMap,
     State(engine): State<Arc<AnalyticsQueryEngine>>,
     RawQuery(raw_query): RawQuery,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     let result = engine
         .device_breakdown(&params.index, &params.start_date, &params.end_date)
@@ -50,15 +54,19 @@ pub async fn get_device_breakdown(
     get,
     path = "/2/geo",
     tag = "analytics",
-    responses((status = 200, description = "Geographic breakdown", body = AnalyticsGeoBreakdownResponse)),
+    responses((status = 200, description = "Geographic breakdown", body = AnalyticsGeoBreakdownResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = []))
 )]
 pub async fn get_geo_breakdown(
     headers: HeaderMap,
     State(engine): State<Arc<AnalyticsQueryEngine>>,
     RawQuery(raw_query): RawQuery,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     let limit = clamp_limit(params.limit.unwrap_or(50));
     let result = engine
@@ -80,15 +88,19 @@ pub async fn get_geo_breakdown(
 /// GET /2/geo/:country - Top searches for a specific country
 #[utoipa::path(get, path = "/2/geo/{country}", tag = "analytics",
     params(("country" = String, Path, description = "Country code")),
-    responses((status = 200, description = "Top searches for country", body = AnalyticsGeoTopSearchesResponse)),
+    responses((status = 200, description = "Top searches for country", body = AnalyticsGeoTopSearchesResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = [])))]
 pub async fn get_geo_top_searches(
     headers: HeaderMap,
     State(engine): State<Arc<AnalyticsQueryEngine>>,
     axum::extract::Path(country): axum::extract::Path<String>,
     RawQuery(raw_query): RawQuery,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     let limit = clamp_limit(params.limit.unwrap_or(10));
     let result = engine
@@ -118,15 +130,19 @@ pub async fn get_geo_top_searches(
 /// GET /2/geo/:country/regions - Region (state) breakdown for a country
 #[utoipa::path(get, path = "/2/geo/{country}/regions", tag = "analytics",
     params(("country" = String, Path, description = "Country code")),
-    responses((status = 200, description = "Region breakdown for country", body = AnalyticsGeoRegionsResponse)),
+    responses((status = 200, description = "Region breakdown for country", body = AnalyticsGeoRegionsResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = [])))]
 pub async fn get_geo_regions(
     headers: HeaderMap,
     State(engine): State<Arc<AnalyticsQueryEngine>>,
     axum::extract::Path(country): axum::extract::Path<String>,
     RawQuery(raw_query): RawQuery,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     let limit = clamp_limit(params.limit.unwrap_or(50));
     let result = engine
@@ -158,15 +174,19 @@ pub async fn get_geo_regions(
     get,
     path = "/2/conversions/revenue",
     tag = "analytics",
-    responses((status = 200, description = "Revenue by currency with daily breakdown", body = AnalyticsRevenueResponse)),
+    responses((status = 200, description = "Revenue by currency with daily breakdown", body = AnalyticsRevenueResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = []))
 )]
 pub async fn get_revenue(
     headers: HeaderMap,
     State(engine): State<Arc<AnalyticsQueryEngine>>,
     RawQuery(raw_query): RawQuery,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     let result = engine
         .revenue(&params.index, &params.start_date, &params.end_date)
@@ -189,15 +209,19 @@ pub async fn get_revenue(
     get,
     path = "/2/countries",
     tag = "analytics",
-    responses((status = 200, description = "Search counts by country", body = AnalyticsCountriesResponse)),
+    responses((status = 200, description = "Search counts by country", body = AnalyticsCountriesResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = []))
 )]
 pub async fn get_countries(
     headers: HeaderMap,
     State(engine): State<Arc<AnalyticsQueryEngine>>,
     RawQuery(raw_query): RawQuery,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     validate_date_range(&params.start_date, &params.end_date)?;
     let limit = clamp_limit(params.limit.unwrap_or(1000));
@@ -233,13 +257,17 @@ pub async fn get_countries(
     get,
     path = "/2/status",
     tag = "analytics",
-    responses((status = 200, description = "Analytics subsystem status", body = AnalyticsStatusResponse)),
+    responses((status = 200, description = "Analytics subsystem status", body = AnalyticsStatusResponse),
+        (status = 403, description = "Invalid Application-ID or API key")
+    ),
     security(("api_key" = []))
 )]
 pub async fn get_analytics_status(
     State(engine): State<Arc<AnalyticsQueryEngine>>,
+    key: crate::auth::RequestKey,
     Query(params): Query<AnalyticsParams>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
+    key.require_indexes([params.index.as_str()])?;
     validate_analytics_index(&params.index)?;
     let result = engine
         .status(&params.index)

@@ -111,10 +111,13 @@ impl HaLogConfig {
         let Some(key) = keys.last() else {
             return Ok(None);
         };
-        let bytes = self
-            .get(key)
-            .await?
-            .ok_or_else(|| invalid("listed snapshot note disappeared"))?;
+        let bytes =
+            self.get(key)
+                .await?
+                .ok_or_else(|| FlapjackError::HaSnapshotReadUnavailable {
+                    cause: crate::error::SnapshotReadFailure::MissingNote,
+                    message: "listed snapshot note disappeared".into(),
+                })?;
         let note: SnapshotNote = serde_json::from_slice(&bytes)?;
         note.validate_identity(tenant, identity)?;
         if *key != format!("{}.json", note.snapshot_key) {
@@ -548,7 +551,7 @@ pub(super) async fn catch_up_on_start(
             if upload.journal.lock().await.promotion_intent.is_some() {
                 if let Err(error) = super::promotion::drive(manager, config, tenant, upload).await {
                     upload.invalidate_end();
-                    if matches!(error, FlapjackError::HaStorageUnavailable(_)) {
+                    if error.is_ha_storage_unavailable() {
                         return Err(error);
                     }
                     tracing::warn!(tenant,%error,"pending promotion awaits authoritative settlement");
@@ -936,7 +939,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn slice2_end_check_reads_every_list_page_and_counts_single_attempt_errors() {
+    async fn slice2_end_check_reads_every_list_page_and_counts_bounded_error_attempts() {
         use wiremock::{
             matchers::{method, query_param},
             Mock, MockServer, ResponseTemplate,
@@ -978,9 +981,14 @@ mod tests {
         assert!(config.get("failure").await.is_err());
         assert_eq!(
             server.received_requests().await.unwrap().len(),
-            before + 1,
-            "GET automatically retried"
+            before + 3,
+            "one failed logical GET makes exactly three transport attempts"
         );
-        assert_eq!(config.traffic.snapshot()["get_requests"], 2);
+        let after = config.traffic.snapshot();
+        assert_eq!(after["get_requests"], 4);
+        assert_eq!(
+            after["response_payload_bytes"].as_u64().unwrap(),
+            stats["response_payload_bytes"].as_u64().unwrap() + 3 * b"failure".len() as u64
+        );
     }
 }

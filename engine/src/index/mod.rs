@@ -114,6 +114,7 @@ pub(crate) type FacetCacheEntry = Arc<(
     HashMap<String, crate::types::FacetStats>,
     bool,
     usize,
+    bool, // exhaustive counts, independent of value truncation
 )>;
 
 /// Collision-free identity for a cached facet result.
@@ -172,7 +173,6 @@ impl FacetCacheKey {
         self
     }
 
-    #[cfg(feature = "s3-snapshots")]
     pub(crate) fn with_reader_generation(
         mut self,
         generation: tantivy::SearcherGeneration,
@@ -254,6 +254,10 @@ pub struct SearchOptions<'a> {
 
     // Ranking
     pub all_query_words_optional: bool,
+    /// Optional-word marker: keeps split variants on their existing path.
+    pub variant_optional_words: bool,
+    /// Internal full-response comparison control.
+    pub disable_variant_early_stop: bool,
     pub relevancy_strictness: Option<u32>,
     pub min_proximity: Option<u32>,
     pub ranking_synonym_store: Option<&'a SynonymStore>,
@@ -325,6 +329,8 @@ impl<'a> Default for SearchOptions<'a> {
             dictionary_application_id: None,
             dictionary_snapshot: None,
             all_query_words_optional: false,
+            variant_optional_words: false,
+            disable_variant_early_stop: false,
             relevancy_strictness: None,
             min_proximity: None,
             ranking_synonym_store: None,
@@ -392,6 +398,7 @@ pub struct Index {
     inner: TantivyIndex,
     path: PathBuf,
     reader: tantivy::IndexReader,
+    reader_segment_metric: write_queue::ReaderSegmentMetric,
     schema: Schema,
     converter: Arc<DocumentConverter>,
     budget: Arc<MemoryBudget>,
@@ -729,12 +736,15 @@ impl Index {
             .try_into()?;
 
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
+        let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
+        Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "create");
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            reader_segment_metric,
             schema,
             converter,
             budget,
@@ -765,12 +775,15 @@ impl Index {
             .try_into()?;
 
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
+        let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
+        Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "create");
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            reader_segment_metric,
             schema,
             converter,
             budget,
@@ -849,12 +862,15 @@ impl Index {
         let tantivy_schema = inner.schema();
         let schema = Schema::from_tantivy(tantivy_schema.clone())?;
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
+        let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
+        Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "open");
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            reader_segment_metric,
             schema,
             converter,
             budget,
@@ -883,12 +899,15 @@ impl Index {
         let tantivy_schema = inner.schema();
         let schema = Schema::from_tantivy(tantivy_schema.clone())?;
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
+        let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
+        Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "open");
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            reader_segment_metric,
             schema,
             converter,
             budget,
@@ -941,7 +960,35 @@ impl Index {
         self.reload_count_for_test
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.reader.reload()?;
+        Self::trace_reader_pieces(
+            &self.reader,
+            &self.path,
+            &self.reader_segment_metric,
+            "reload",
+        );
         Ok(self.unbuilt_ranks())
+    }
+
+    /// Snapshot the reader at an existing boundary; never reload or inspect disk.
+    fn trace_reader_pieces(
+        reader: &tantivy::IndexReader,
+        path: &Path,
+        metric: &write_queue::ReaderSegmentMetric,
+        boundary: &'static str,
+    ) {
+        let searcher = reader.searcher();
+        metric.observe(searcher.segment_readers().len());
+        if !tracing::enabled!(target: "flapjack_reader", tracing::Level::DEBUG) {
+            return;
+        }
+        let mut ids: Vec<_> = searcher
+            .segment_readers()
+            .iter()
+            .map(|segment| segment.segment_id().uuid_string())
+            .collect();
+        ids.sort();
+        tracing::debug!(target: "flapjack_reader", boundary, index_path = %path.display(),
+            reader_segment_count = ids.len(), reader_segment_ids = ?ids, "index reader pieces");
     }
 
     /// The rank arrays the current reader still needs, without a reload.

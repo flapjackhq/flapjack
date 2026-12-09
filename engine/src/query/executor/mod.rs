@@ -34,6 +34,8 @@ pub fn stored_records_read_on_this_thread() -> u64 {
 #[cfg(test)]
 mod bounded_tests;
 pub(crate) mod distinct;
+#[cfg(any(test, feature = "test-support"))]
+mod facet_collection_probe;
 mod facet_collector;
 mod facets;
 mod field_sort_collector;
@@ -43,6 +45,7 @@ mod geo;
 mod metrics;
 #[cfg(test)]
 mod metrics_tests;
+mod object_id_page;
 #[cfg(test)]
 mod parity_fixtures;
 #[cfg(test)]
@@ -54,11 +57,15 @@ mod rules;
 mod sort_completeness_tests;
 mod sorting;
 
-pub use facets::FacetSearchParams;
+pub(crate) use facet_collector::PreparedFacetCounts;
+pub(crate) use facets::{attribute_counts, facet_value_limit, sort_and_truncate_facet_counts};
+pub use facets::{FacetSearchParams, MAX_FACET_VALUES};
 #[cfg(test)]
-pub(crate) use metrics::capture_query_phase_reports;
-pub(crate) use metrics::observe_rank_wait;
+pub(crate) use metrics::{capture_query_phase_reports, capture_second_runs};
 pub use metrics::{gather_query_phase_metric_families, QueryPhaseReport};
+pub(crate) use metrics::{
+    observe_rank_wait, observe_search_sample, observe_second_run, CollectorFallback,
+};
 use metrics::{QueryExecutionPath, QueryPhase, QueryPhaseCell, QueryPhaseGuard};
 #[cfg(test)]
 pub(crate) use metrics_tests::assert_phase_reconciliation;
@@ -317,6 +324,23 @@ impl QueryExecutor {
         query: Box<dyn TantivyQuery>,
         searcher: &Searcher,
     ) -> Result<Box<dyn TantivyQuery>> {
+        if let Some(profiled) = query
+            .as_any()
+            .downcast_ref::<crate::query::diagnostics::Profiled>()
+        {
+            let expanded = self.expand_short_query(profiled.inner.box_clone(), searcher)?;
+            if profiled.inner.as_any().is::<ShortQueryPlaceholder>() {
+                profiled.profile.fill_changed(expanded.as_ref());
+            }
+            return Ok(profiled.profile.wrap(expanded));
+        }
+        if let Some(gate) = query
+            .as_any()
+            .downcast_ref::<crate::query::variant_gate::Guarded>()
+        {
+            let expanded = self.expand_short_query(gate.full.box_clone(), searcher)?;
+            return Ok(gate.with_full(expanded));
+        }
         let query_any = query.as_any();
 
         if let Some(placeholder) = query_any.downcast_ref::<ShortQueryPlaceholder>() {
@@ -335,6 +359,16 @@ impl QueryExecutor {
                         .downcast_ref::<ShortQueryPlaceholder>()
                         .unwrap();
                     let expanded = self.expand_placeholder(placeholder, searcher)?;
+                    new_clauses.push((*occur, expanded));
+                    changed = true;
+                } else if sub_query
+                    .as_any()
+                    .is::<crate::query::diagnostics::Profiled>()
+                    || sub_query
+                        .as_any()
+                        .is::<crate::query::variant_gate::Guarded>()
+                {
+                    let expanded = self.expand_short_query(sub_query.box_clone(), searcher)?;
                     new_clauses.push((*occur, expanded));
                     changed = true;
                 } else if sub_query.as_any().is::<BooleanQuery>() {
@@ -477,13 +511,17 @@ impl QueryExecutor {
             applied_rules: Vec::new(),
             parsed_query: self.query_text.clone(),
             exhaustive_facet_values: true,
+            exhaustive_facets_count: true,
             exhaustive_rules_match: true,
             query_after_removal: None,
             rendering_content: None,
             geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
-            exhaustive_nb_hits: true,
+            exhaustive_nb_hits: self
+                .tagged
+                .as_ref()
+                .is_none_or(|r| r.count.estimated_total().is_none()),
         }
     }
 }

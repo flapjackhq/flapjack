@@ -183,24 +183,67 @@ impl HaLogConfig {
         }
         let bucket = self.bucket()?;
         let scoped_key = self.scoped_key(key);
-        let request = ReqwestRequest::new(&bucket, &scoped_key, Command::DeleteObject)
-            .await
-            .map_err(|error| invalid(error.to_string()))?;
-        tokio::time::timeout(self.io_timeout, async {
-            self.traffic.delete.fetch_add(1, Ordering::Relaxed);
-            let response = request
-                .response()
-                .await
-                .map_err(|_| invalid("snapshot DELETE transport failed"))?;
-            let status = response.status().as_u16();
-            self.measured_body(response).await?;
-            if matches!(status, 200 | 204 | 404) {
+        let deadline = transport::deadline(self.io_timeout);
+        transport::run(
+            "snapshot DELETE",
+            transport::identity(self),
+            deadline,
+            true,
+            || async {
+                use transport::AttemptError;
+                let request = ReqwestRequest::new(&bucket, &scoped_key, Command::DeleteObject)
+                    .await
+                    .map_err(AttemptError::Wire)?;
+                self.traffic.delete.fetch_add(1, Ordering::Relaxed);
+                let response = request.response().await.map_err(AttemptError::Wire)?;
+                let status = response.status().as_u16();
+                if !matches!(status, 200 | 204 | 404) {
+                    let _ = self.measured_wire_body(response).await;
+                    return Err(AttemptError::Status(status));
+                }
+                self.measured_wire_body(response).await.map_err(|error| {
+                    if status == 404 {
+                        AttemptError::Terminal(storage_error(format!(
+                            "snapshot DELETE body: {}",
+                            traffic::request_error(error)
+                        )))
+                    } else {
+                        AttemptError::Wire(error)
+                    }
+                })?;
                 Ok(())
-            } else {
-                Err(invalid(format!("snapshot DELETE HTTP {status}")))
-            }
-        })
+            },
+        )
         .await
-        .map_err(|_| invalid("snapshot DELETE deadline"))?
+    }
+}
+
+#[cfg(test)]
+mod transport_retry_tests {
+    use crate::index::ha_log::tests::Credentials;
+    use crate::index::ha_log::transport_tests::{drive, read_config, Failure, RawStore};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn snapshot_delete_retries_the_same_owned_immutable_key() {
+        drive(async {
+            let _credentials = Credentials::local();
+            let server = RawStore::start(2, Failure::Drop, true).await;
+            let config = read_config(&server.endpoint);
+            config
+                .delete_snapshot_key("unique-docs", "snapshots/unique-docs/owned.tar.gz")
+                .await
+                .unwrap();
+            assert_eq!(server.count(), 3);
+            let fingerprints = server.fingerprints();
+            assert_eq!(fingerprints.len(), 3);
+            assert!(fingerprints.iter().all(|value| value == &fingerprints[0]));
+            assert!(config
+                .delete_snapshot_key("different", "snapshots/unique-docs/owned.tar.gz")
+                .await
+                .is_err());
+            assert_eq!(server.count(), 3, "namespace refusal must send nothing");
+        })
+        .await;
     }
 }

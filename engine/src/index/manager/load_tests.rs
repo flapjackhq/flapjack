@@ -78,7 +78,7 @@ async fn scoped_copy_preserves_unselected_resources_and_clears_selected_absence(
     let before =
         paths.map(|name| std::fs::read(root.path().join("destination").join(name)).unwrap());
     let task = manager
-        .copy_index_from_request("source", "destination", Some(&["settings".into()]))
+        .copy_index_from_request("source", "destination", Some(&["settings".into()]), None)
         .await
         .unwrap();
     assert!(matches!(task.status, TaskStatus::Succeeded));
@@ -108,6 +108,7 @@ async fn scoped_copy_preserves_unselected_resources_and_clears_selected_absence(
             "source",
             "destination",
             Some(&["settings".into(), "rules".into(), "synonyms".into()]),
+            None,
         )
         .await
         .unwrap();
@@ -156,6 +157,7 @@ async fn scoped_copy_keeps_searches_and_writes_live_between_resources() {
                 "source",
                 "destination",
                 Some(&["settings".into(), "rules".into(), "synonyms".into()]),
+                None,
             )
             .await
     });
@@ -227,7 +229,8 @@ async fn scoped_copy_stops_keep_whole_files_load_and_repeat_to_source() {
             std::panic::AssertUnwindSafe(manager.copy_index_from_request(
                 "source",
                 "destination",
-                Some(&scopes)
+                Some(&scopes),
+                None
             ))
             .catch_unwind()
             .await
@@ -265,7 +268,7 @@ async fn scoped_copy_stops_keep_whole_files_load_and_repeat_to_source() {
         restarted.get_rules("destination").unwrap();
         restarted.get_synonyms("destination").unwrap();
         let task = restarted
-            .copy_index_from_request("source", "destination", Some(&scopes))
+            .copy_index_from_request("source", "destination", Some(&scopes), None)
             .await
             .unwrap();
         assert!(matches!(task.status, TaskStatus::Succeeded));
@@ -608,7 +611,7 @@ async fn scoped_copy_of_a_source_file_it_cannot_load_answers_as_main() {
             std::fs::write(root.path().join("source").join(file), bytes).unwrap();
             let copied = if from_request {
                 manager
-                    .copy_index_from_request("source", "destination", Some(&scopes))
+                    .copy_index_from_request("source", "destination", Some(&scopes), None)
                     .await
             } else {
                 manager
@@ -674,6 +677,7 @@ async fn scoped_copies_serialize_all_selected_resources_on_one_destination() {
                 "source",
                 "destination",
                 Some(&["settings".into(), "rules".into(), "synonyms".into()]),
+                None,
             )
             .await
     });
@@ -685,6 +689,7 @@ async fn scoped_copies_serialize_all_selected_resources_on_one_destination() {
                 "second",
                 "destination",
                 Some(&["settings".into(), "rules".into(), "synonyms".into()]),
+                None,
             )
             .await
     });
@@ -724,7 +729,7 @@ async fn empty_scope_keeps_the_legacy_wait_for_destination_publication() {
     let copying = Arc::clone(&manager);
     let mut copy = tokio::spawn(async move {
         copying
-            .copy_index_from_request("source", "destination", Some(&[]))
+            .copy_index_from_request("source", "destination", Some(&[]), None)
             .await
     });
     let early = tokio::time::timeout(Duration::from_millis(200), &mut copy)
@@ -764,7 +769,7 @@ async fn scoped_copy_during_a_settings_task_ends_in_one_of_the_two_orders() {
     let copying = Arc::clone(&manager);
     let mut copy = tokio::spawn(async move {
         copying
-            .copy_index_from_request("source", "destination", Some(&["settings".into()]))
+            .copy_index_from_request("source", "destination", Some(&["settings".into()]), None)
             .await
     });
     let early = tokio::time::timeout(Duration::from_millis(300), &mut copy)
@@ -843,7 +848,7 @@ async fn scoped_copy_reads_its_source_as_one_state() {
         let copy_scopes = scopes.clone();
         let copy = tokio::spawn(async move {
             copying
-                .copy_index_from_request("source", "destination", Some(&copy_scopes))
+                .copy_index_from_request("source", "destination", Some(&copy_scopes), None)
                 .await
                 .map(|task| task.status)
         });
@@ -853,7 +858,7 @@ async fn scoped_copy_reads_its_source_as_one_state() {
         let mut interference = tokio::spawn(async move {
             if interferer == "copy onto the source" {
                 return interfering
-                    .copy_index_from_request("third", "source", Some(&scopes))
+                    .copy_index_from_request("third", "source", Some(&scopes), None)
                     .await
                     .map(|task| task.status);
             }
@@ -978,6 +983,7 @@ async fn quiesce_after_a_panic_under_the_load_lock_lets_the_next_scoped_copy_suc
             "source",
             "destination",
             Some(&["settings".into(), "synonyms".into()]),
+            None,
         )
         .await
         .map(|task| task.status);
@@ -1019,7 +1025,7 @@ async fn scoped_copy_waits_for_a_cold_settings_load_of_the_destination() {
     let copying = Arc::clone(&manager);
     let mut copy = tokio::spawn(async move {
         copying
-            .copy_index_from_request("source", "destination", Some(&["settings".into()]))
+            .copy_index_from_request("source", "destination", Some(&["settings".into()]), None)
             .await
     });
     let early = tokio::time::timeout(Duration::from_millis(500), &mut copy)

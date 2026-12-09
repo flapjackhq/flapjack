@@ -3,6 +3,16 @@ use http::StatusCode;
 use std::time::Duration;
 use thiserror::Error;
 
+/// Transient snapshot selection failures that require choosing the source again.
+/// Internal only: no persisted value or new public response shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotReadFailure {
+    Deadline,
+    MissingNote,
+    MissingArchive,
+    InterruptedBody,
+}
+
 /// Unified error type for the Flapjack engine.
 ///
 /// Each variant carries a human-readable message and maps to a specific HTTP status code
@@ -98,6 +108,12 @@ pub enum FlapjackError {
     #[error("HA storage unavailable: {0}")]
     HaStorageUnavailable(String),
 
+    #[error("HA snapshot read unavailable ({cause:?}): {message}")]
+    HaSnapshotReadUnavailable {
+        cause: SnapshotReadFailure,
+        message: String,
+    },
+
     #[error("SSL error: {0}")]
     Ssl(String),
 
@@ -180,6 +196,19 @@ impl From<axum::extract::rejection::JsonRejection> for FlapjackError {
 }
 
 impl FlapjackError {
+    /// Shared storage/transport failures must abort startup, rather than be
+    /// mistaken for one index's missing or invalid restore contents.
+    pub fn is_ha_storage_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::HaStorageUnavailable(_)
+                | Self::HaSnapshotReadUnavailable {
+                    cause: SnapshotReadFailure::Deadline | SnapshotReadFailure::InterruptedBody,
+                    ..
+                }
+        )
+    }
+
     // Status-code mapping policy (Algolia parity):
     // Variant(s)                                               | HTTP | Rationale
     // ---------------------------------------------------------|------|--------------------------------------------
@@ -238,9 +267,9 @@ impl FlapjackError {
             FlapjackError::QueryParse(_) => StatusCode::BAD_REQUEST,
             FlapjackError::Json(_) => StatusCode::BAD_REQUEST,
             FlapjackError::InvalidDocument(_) => StatusCode::BAD_REQUEST,
-            FlapjackError::S3(_) | FlapjackError::HaStorageUnavailable(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            FlapjackError::S3(_)
+            | FlapjackError::HaStorageUnavailable(_)
+            | FlapjackError::HaSnapshotReadUnavailable { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::Ssl(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::Acme(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -907,6 +936,7 @@ impl FlapjackError {
             | FlapjackError::Tantivy(_)
             | FlapjackError::S3(_)
             | FlapjackError::HaStorageUnavailable(_)
+            | FlapjackError::HaSnapshotReadUnavailable { .. }
             | FlapjackError::Ssl(_)
             | FlapjackError::Acme(_)
             | FlapjackError::Config(_) => "Internal server error".to_string(),
@@ -953,6 +983,7 @@ impl IntoResponse for FlapjackError {
                 | FlapjackError::Tantivy(_)
                 | FlapjackError::S3(_)
                 | FlapjackError::HaStorageUnavailable(_)
+                | FlapjackError::HaSnapshotReadUnavailable { .. }
                 | FlapjackError::Ssl(_)
                 | FlapjackError::Acme(_)
                 | FlapjackError::Config(_)

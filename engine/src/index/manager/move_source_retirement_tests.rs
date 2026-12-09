@@ -32,7 +32,7 @@ async fn seed(manager: &IndexManager, name: &str, count: usize) {
 
 /// The HTTP move: an accepted pending task, run to its terminal record.
 async fn pending_move(manager: &IndexManager) -> Result<()> {
-    let accepted = manager.accept_pending_move(SOURCE, DESTINATION, true, None)?;
+    let accepted = manager.accept_pending_move(SOURCE, DESTINATION, true, None, None)?;
     let job = accepted.job.expect("first request runs the move");
     manager
         .move_index_for_task(

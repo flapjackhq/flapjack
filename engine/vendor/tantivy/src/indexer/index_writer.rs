@@ -542,6 +542,27 @@ impl<D: Document> IndexWriter<D> {
         Ok(self.committed_opstamp)
     }
 
+    /// Flush pending workers without publishing a commit, then clear every
+    /// registered segment using the same updater and merge inventory.
+    pub fn clear_pending_and_committed_documents(&mut self) -> crate::Result<Opstamp> {
+        if !self.segment_updater.is_alive() || !self.index_writer_status.is_alive() {
+            self.segment_updater.kill();
+            drop(self.index_writer_status.create_bomb());
+            return Err(TantivyError::SystemError("clear writer is unusable".to_string()));
+        }
+        // PreparedCommit has no Drop action: the workers register their segments,
+        // but neither a commit nor a rollback is published by dropping this handle.
+        if let Err(error) = self.prepare_commit().map(drop) {
+            self.segment_updater.kill();
+            drop(self.index_writer_status.create_bomb());
+            return Err(error);
+        }
+        // Keep stamps increasing: existing delete cursors must never apply an
+        // older delete to a document added after this clear.
+        self.segment_updater.remove_all_segments();
+        Ok(self.stamper.stamps(0).start)
+    }
+
     /// Merges a given list of segments.
     ///
     /// If all segments are empty no new segment will be created.
@@ -811,7 +832,10 @@ impl<D: Document> IndexWriter<D> {
     }
 
     fn send_add_documents_batch(&self, add_ops: AddBatch<D>) -> crate::Result<()> {
-        if self.index_writer_status.is_alive() && self.operation_sender.send(add_ops).is_ok() {
+        if self.segment_updater.is_alive()
+            && self.index_writer_status.is_alive()
+            && self.operation_sender.send(add_ops).is_ok()
+        {
             Ok(())
         } else {
             Err(error_in_index_worker_thread("An index writer was killed."))

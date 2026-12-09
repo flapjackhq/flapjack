@@ -41,6 +41,7 @@ pub(crate) async fn scope_guard(
             "/1/indexes/:indexName"
                 | "/1/indexes/:indexName/batch"
                 | "/1/indexes/:indexName/snapshot"
+                | "/1/indexes/:indexName/operation"
                 | "/internal/ha/promote"
                 | "/internal/ha/indexes"
                 | "/internal/ha/replace"
@@ -82,6 +83,7 @@ pub(crate) async fn scope_guard(
         if !matches!(
             route,
             "/1/indexes/:indexName/snapshot"
+                | "/1/indexes/:indexName/operation"
                 | "/internal/ha/promote"
                 | "/internal/ha/replace/start"
                 | "/internal/ha/settle/:index"
@@ -182,7 +184,7 @@ pub(crate) async fn restore_empty_indexes(
         }
         .await;
         match restored {
-            Err(error @ FlapjackError::HaStorageUnavailable(_)) => return Err(error),
+            Err(error) if error.is_ha_storage_unavailable() => return Err(error),
             Err(error) => config.hold_startup_index(&tenant, error),
             Ok(()) => (),
         }
@@ -218,16 +220,17 @@ async fn restore_one_index(
 ) -> Result<()> {
     for attempt in 0..3 {
         match restore_one_attempt(manager, config, tenant, identity, generation.clone()).await {
-            Err(FlapjackError::S3(error) | FlapjackError::HaStorageUnavailable(error))
-                if attempt < 2
-                    && (error.contains("snapshot file GET HTTP 404")
-                        || error.contains("listed snapshot note disappeared")
-                        || error.contains("file GET body:")) =>
-            {
+            Err(FlapjackError::HaSnapshotReadUnavailable {
+                cause:
+                    flapjack::error::SnapshotReadFailure::MissingNote
+                    | flapjack::error::SnapshotReadFailure::MissingArchive
+                    | flapjack::error::SnapshotReadFailure::InterruptedBody,
+                ..
+            }) if attempt < 2 => {
                 tracing::warn!(
                     tenant,
                     attempt,
-                    "snapshot disappeared during restore; selecting newest note again"
+                    "snapshot read failed during restore; selecting newest note again"
                 );
             }
             result => return result,
@@ -259,10 +262,14 @@ async fn restore_one_attempt(
     let snapshot_install_ms;
     let mut snapshot_bytes = 0;
     if let Some(key) = config.snapshot_notes(identity).await?.last() {
-        let bytes = config
-            .get(key)
-            .await?
-            .ok_or_else(|| invalid("listed snapshot note disappeared"))?;
+        let bytes =
+            config
+                .get(key)
+                .await?
+                .ok_or_else(|| FlapjackError::HaSnapshotReadUnavailable {
+                    cause: flapjack::error::SnapshotReadFailure::MissingNote,
+                    message: "listed snapshot note disappeared".into(),
+                })?;
         let note: SnapshotNote = serde_json::from_slice(&bytes)?;
         if note.format != 1
             || note.tenant_id != tenant
@@ -330,7 +337,11 @@ async fn restore_one_attempt(
         if let Some((log, context, _)) = &generation {
             context.check_current(log)?;
         }
-        let bytes = match read_restore_position(config, tenant, identity, &cursor).await? {
+        // Status/socket retries belong to the native transport. Restore may
+        // renew only a stalled read, keeping its unapplied cursor unchanged.
+        let bytes = match restore_read(tenant, || config.next_log_object(tenant, identity, &cursor))
+            .await?
+        {
             NextLogObject::Object(bytes) => bytes,
             NextLogObject::End => break,
             _ => {
@@ -339,10 +350,16 @@ async fn restore_one_attempt(
                 ))
             }
         };
-        let group =
-            read_restore_group(config, tenant, identity, &cursor, &leadership, &bytes).await?;
+        let group = restore_read(tenant, || {
+            config.read_replay_group(tenant, identity, &cursor, &leadership, &bytes)
+        })
+        .await?;
         let complete = if group.reached_missing_slot {
-            match read_restore_position(config, tenant, identity, &group.cursor).await? {
+            match restore_read(tenant, || {
+                config.next_log_object(tenant, identity, &group.cursor)
+            })
+            .await?
+            {
                 NextLogObject::End => true,
                 NextLogObject::Object(_) => false,
                 _ => return Err(invalid("restore reached a hole or a newer snapshot floor")),
@@ -426,62 +443,30 @@ async fn restore_one_attempt(
     Ok(())
 }
 
-async fn read_restore_group(
-    config: &HaLogConfig,
-    tenant: &str,
-    identity: &str,
-    cursor: &Cursor,
-    leadership: &Leadership,
-    first: &[u8],
-) -> Result<flapjack::index::ha_log::ReplayGroup> {
-    let mut retries_left = 2;
-    loop {
-        match config
-            .read_replay_group(tenant, identity, cursor, leadership, first)
-            .await
-        {
-            Err(FlapjackError::S3(_) | FlapjackError::HaStorageUnavailable(_))
-                if retries_left > 0 =>
-            {
-                retries_left -= 1;
-                tracing::warn!(
-                    tenant,
-                    retries_left,
-                    "retrying HA restore group at unchanged cursor"
-                );
+// This is the restore owner's existing same-cursor recovery, separate from
+// transport attempts. A status failure never renews its exhausted IO budget.
+async fn restore_read<T, F, Fut>(tenant: &str, mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    for attempt in 1..=3 {
+        match read().await {
+            Err(
+                error @ FlapjackError::HaSnapshotReadUnavailable {
+                    cause:
+                        flapjack::error::SnapshotReadFailure::Deadline
+                        | flapjack::error::SnapshotReadFailure::MissingNote,
+                    ..
+                },
+            ) if attempt < 3 => {
+                tracing::warn!(tenant,attempt,retrying=true,delay_ms=100u64,%error,"retrying HA restore read at unchanged cursor");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             result => return result,
         }
     }
-}
-
-async fn read_restore_position(
-    config: &HaLogConfig,
-    tenant: &str,
-    identity: &str,
-    cursor: &Cursor,
-) -> Result<NextLogObject> {
-    // Reads alone are safe to repeat. Keep the applied cursor fixed rather than
-    // throwing away committed replay. Exhaustion still fails startup without
-    // publishing the staged index; no failed read establishes absence.
-    let mut retries_left = 2;
-    loop {
-        match config.next_log_object(tenant, identity, cursor).await {
-            Err(FlapjackError::S3(_) | FlapjackError::HaStorageUnavailable(_))
-                if retries_left > 0 =>
-            {
-                retries_left -= 1;
-                tracing::warn!(
-                    tenant,
-                    retries_left,
-                    "retrying HA restore read at unchanged cursor"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            result => return result,
-        }
-    }
+    unreachable!("the third restore read returns its result")
 }
 
 /// Capture immutable committed input under a bounded hold, then confirm, archive and upload.
@@ -775,6 +760,9 @@ pub(crate) async fn settle(
 
 #[cfg(test)]
 mod snapshot_capture_tests;
+
+#[cfg(test)]
+mod transport_contract_tests;
 
 #[cfg(test)]
 mod admission_tests {

@@ -2,6 +2,57 @@
 use super::*;
 use futures::StreamExt;
 
+// Keep the cause that reqwest's Display omits, without its signed request URL.
+// Non-transport variants can contain response bodies or credential errors, so
+// they deliberately do not contribute arbitrary text to transport diagnostics.
+pub(super) fn request_error(error: s3::error::S3Error) -> String {
+    let error = match error {
+        s3::error::S3Error::Reqwest(error) => error,
+        s3::error::S3Error::Io(error) => {
+            return format!(
+                "io_kind={:?} os_error={:?}",
+                error.kind(),
+                error.raw_os_error()
+            )
+        }
+        s3::error::S3Error::HttpFailWithBody(status, _) => return format!("HTTP {status}"),
+        _ => return "S3 request failed before transport".to_owned(),
+    };
+    let error = error.without_url();
+    let mut parts = vec![format!(
+        "reqwest timeout={} connect={} request={} body={}",
+        error.is_timeout(),
+        error.is_connect(),
+        error.is_request(),
+        error.is_body()
+    )];
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(cause) = source {
+        let text = cause
+            .to_string()
+            .split_whitespace()
+            .map(|word| {
+                if word.contains("://") {
+                    "[URL omitted]"
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        parts.push(text);
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            parts.push(format!(
+                "io_kind={:?} os_error={:?}",
+                io.kind(),
+                io.raw_os_error()
+            ));
+        }
+        source = cause.source();
+    }
+    parts.join("; source: ")
+}
+
 #[derive(Default)]
 pub(super) struct Traffic {
     pub get: AtomicU64,
@@ -74,6 +125,7 @@ impl HaLogConfig {
         relative_prefix: &str,
         relative_after: Option<&str>,
     ) -> Result<Vec<(String, u64)>> {
+        use transport::AttemptError;
         let bucket = self.bucket()?;
         let prefix = self.scoped_key(relative_prefix);
         let start_after = relative_after.map(|key| self.scoped_key(key));
@@ -81,34 +133,41 @@ impl HaLogConfig {
         let mut seen = BTreeSet::new();
         let mut keys = Vec::new();
         loop {
-            let request = ReqwestRequest::new(
-                &bucket,
-                "/",
-                Command::ListObjectsV2 {
-                    prefix: prefix.clone(),
-                    delimiter: None,
-                    continuation_token: token.clone(),
-                    start_after: start_after.clone(),
-                    max_keys: Some(1000),
+            // Pagination keeps its original per-page IO budget. A document
+            // request's enclosing acknowledgement deadline still caps every page.
+            let deadline = transport::deadline(self.transfer_timeout(relative_prefix));
+            let bytes = transport::run(
+                "LIST",
+                transport::identity(self),
+                deadline,
+                true,
+                || async {
+                    let request = ReqwestRequest::new(
+                        &bucket,
+                        "/",
+                        Command::ListObjectsV2 {
+                            prefix: prefix.clone(),
+                            delimiter: None,
+                            continuation_token: token.clone(),
+                            start_after: start_after.clone(),
+                            max_keys: Some(1000),
+                        },
+                    )
+                    .await
+                    .map_err(AttemptError::Wire)?;
+                    self.traffic.list.fetch_add(1, Ordering::Relaxed);
+                    let response = request.response().await.map_err(AttemptError::Wire)?;
+                    let status = response.status().as_u16();
+                    if status != 200 {
+                        let _ = self.measured_wire_body(response).await;
+                        return Err(AttemptError::Status(status));
+                    }
+                    self.measured_wire_body(response)
+                        .await
+                        .map_err(AttemptError::Wire)
                 },
             )
-            .await
-            .map_err(storage_error)?;
-            let bytes = tokio::time::timeout(self.transfer_timeout(relative_prefix), async {
-                self.traffic.list.fetch_add(1, Ordering::Relaxed);
-                let response = request
-                    .response()
-                    .await
-                    .map_err(|error| storage_error(format!("LIST: {error}")))?;
-                let status = response.status().as_u16();
-                let body = self.measured_body(response).await?;
-                if status != 200 {
-                    return Err(storage_error(format!("LIST HTTP {status}")));
-                }
-                Ok(body)
-            })
-            .await
-            .map_err(|_| storage_error("LIST deadline"))??;
+            .await?;
             let page: s3::serde_types::ListBucketResult =
                 quick_xml::de::from_reader(bytes.as_slice())
                     .map_err(|error| invalid(format!("LIST body: {error}")))?;

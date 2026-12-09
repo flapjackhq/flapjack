@@ -63,6 +63,26 @@ pub(super) struct Pin {
 /// Every case where the routed answer differs from today's. Listed from this
 /// test's first run and reviewed once; a pin that stops differing fails.
 const PINS: &[Pin] = &[
+    // Without a nonexistent concatenation forcing a stored second run,
+    // these controls expose the existing, per-record-proven D1 difference.
+    Pin {
+        case: "seed=8 q=\"sea cobalt anch\" limit=106 filter=false",
+        label: Label::PrefixTypo,
+        total: 12,
+        ids: "r078 r011 r066 r079 r098 r023 r100 r090 r071 r031 r007 r032",
+    },
+    Pin {
+        case: "seed=8 q=\"sea cobalt anch\" limit=106 filter=true",
+        label: Label::PrefixTypo,
+        total: 6,
+        ids: "r078 r079 r090 r071 r007 r032",
+    },
+    Pin {
+        case: "seed=8 q=\"sea cobalt anch\" limit=7 filter=true",
+        label: Label::PrefixTypo,
+        total: 6,
+        ids: "r078 r079 r090 r071 r007 r032",
+    },
     Pin {
         case: "group=joined q=\"tshir\" limit=23",
         label: Label::JoinedWords,
@@ -383,8 +403,8 @@ pub(super) struct Run<'a> {
     differences: Differences,
     routed: usize,
     /// Cases with a routed execution of several words, checked record by
-    /// record. Under 50 hits its answer is the split-and-join second run's,
-    /// on today's path (R7), as in the generator's small corpora.
+    /// record. A low-hit query keeps that execution when no alternative is
+    /// added; otherwise its final answer comes from the un-routed second run.
     routed_words: usize,
     cases: usize,
     max_values: usize,

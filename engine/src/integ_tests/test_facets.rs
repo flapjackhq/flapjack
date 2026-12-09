@@ -247,7 +247,16 @@ fn capture_unfiltered_cache_entry(
     let identity = serde_json::json!({"request":"", "dictionaryApplication":"_default", "dictionaryContentSha256":null}).to_string();
     let unfiltered_key =
         crate::index::FacetCacheKey::new("test", identity, "", vec!["brand".to_string()])
-            .with_zero_limit(true);
+            .with_zero_limit(true)
+            .with_reader_generation(
+                manager
+                    .get_or_load("test")
+                    .unwrap()
+                    .reader()
+                    .searcher()
+                    .generation()
+                    .clone(),
+            );
     let stale_unfiltered_entry = manager
         .facet_cache
         .get(&unfiltered_key)
@@ -1621,12 +1630,28 @@ async fn facet_cache_generation_change_invalidates_old_counts() {
         "per-tenant invalidation must preserve unrelated tenants"
     );
 
-    // Negative control: reinsert the exact pre-write entry to simulate broken
-    // commit invalidation. The live lookup must then expose the stale total and
-    // counts, proving this fixture would catch the defect instead of passing on
-    // a cache miss.
-    mgr.facet_cache
-        .insert(unfiltered_key, stale_unfiltered_entry);
+    // An in-flight old reader can refill its entry after invalidation. The
+    // current reader must ignore that entry, while ordinary scoped hits still
+    // work (the deliberately poisoned current-generation key below proves it).
+    mgr.facet_cache.insert(
+        unfiltered_key.clone(),
+        std::sync::Arc::clone(&stale_unfiltered_entry),
+    );
+    assert_post_write_brand_cache_state(
+        &mgr,
+        &brand_request,
+        &apple_or_sony_filter,
+        &samsung_or_sony_filter,
+    );
+    let current_key = unfiltered_key.with_reader_generation(
+        mgr.get_or_load("test")
+            .unwrap()
+            .reader()
+            .searcher()
+            .generation()
+            .clone(),
+    );
+    mgr.facet_cache.insert(current_key, stale_unfiltered_entry);
     assert_brand_facets(
         &mgr,
         "test",

@@ -70,6 +70,43 @@ impl ReplicaEntry {
     }
 }
 
+/// Names whose links change, including a standard/virtual role change.
+pub fn changed_replica_entries<'a>(
+    old: &'a [ReplicaEntry],
+    new: &'a [ReplicaEntry],
+) -> impl Iterator<Item = &'a ReplicaEntry> {
+    old.iter()
+        .filter(|entry| !new.contains(entry))
+        .chain(new.iter().filter(|entry| !old.contains(entry)))
+}
+
+/// Copying settings also installs their topology, including the primary pointer.
+pub fn changed_replica_links(
+    previous: &super::settings::IndexSettings,
+    next: &super::settings::IndexSettings,
+) -> Result<Vec<String>> {
+    let entries = |settings: &super::settings::IndexSettings| {
+        settings
+            .replicas
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| parse_replica_entry(entry))
+            .collect::<Result<Vec<_>>>()
+    };
+    let old = entries(previous)?;
+    let new = entries(next)?;
+    let mut names: Vec<String> = changed_replica_entries(&old, &new)
+        .map(|entry| entry.name().to_owned())
+        .collect();
+    if previous.primary != next.primary {
+        names.extend(previous.primary.iter().chain(&next.primary).cloned());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 /// Parse a single replica entry string into a `ReplicaEntry`.
 ///
 /// Standard replicas are plain index names: `"products_price_asc"`

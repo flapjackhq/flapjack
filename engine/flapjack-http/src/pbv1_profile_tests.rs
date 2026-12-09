@@ -1415,7 +1415,27 @@ async fn pbv1_search_key_route_inventory_is_exact() {
         ))
         .await
         .unwrap();
-    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    // GET is not a multi-index exemption: the restricted key cannot name `*`.
+    assert_eq!(wrong_method.status(), StatusCode::FORBIDDEN);
+    let (_, full_reach_key) =
+        fixture
+            .key_store
+            .create_key(api_key(&["search", "browse"], &["*"], 0));
+    let full_reach_wrong_method = fixture
+        .app
+        .clone()
+        .oneshot(direct_request(
+            Method::GET,
+            DIRECT_SEARCH_PATH,
+            &full_reach_key,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        full_reach_wrong_method.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 
     // This denominator spans every currently mounted customer-facing family and
     // the explicitly excluded PBV1 families. A route accidentally made visible

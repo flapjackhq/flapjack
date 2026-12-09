@@ -853,7 +853,7 @@ async fn changed_embedder_settings_copy_refuses_old_vectors(route: SettingsCopyR
             save_settings(&state, "settings-source", &next);
             let task = state
                 .manager
-                .copy_index_from_request("settings-source", index, Some(&["settings".into()]))
+                .copy_index_from_request("settings-source", index, Some(&["settings".into()]), None)
                 .await
                 .unwrap();
             assert!(matches!(task.status, flapjack::TaskStatus::Succeeded));

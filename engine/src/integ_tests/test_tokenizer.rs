@@ -588,3 +588,124 @@ mod splitting_integration {
         }
     }
 }
+
+mod low_hit_joined_words {
+    use crate::index::settings::IndexSettings;
+    use crate::index::SearchOptions;
+    use crate::query::executor::capture_query_phase_reports;
+    use crate::types::Document;
+    use crate::IndexManager;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    async fn fixture() -> (TempDir, std::sync::Arc<IndexManager>) {
+        let tmp = TempDir::new().unwrap();
+        let manager = IndexManager::new(tmp.path());
+        manager.create_tenant("joined").unwrap();
+        IndexSettings {
+            searchable_attributes: Some(vec![
+                "first".into(),
+                "second".into(),
+                "third".into(),
+                "fourth".into(),
+            ]),
+            ..Default::default()
+        }
+        .save(tmp.path().join("joined/settings.json"))
+        .unwrap();
+        manager.invalidate_settings_cache("joined");
+        manager
+            .add_documents_sync(
+                "joined",
+                vec![
+                    Document::from_json(
+                        &json!({"objectID":"separate", "first":"furniture outdoor"}),
+                    )
+                    .unwrap(),
+                    Document::from_json(&json!({"objectID":"joined", "fourth":"bluetooth"}))
+                        .unwrap(),
+                    Document::from_json(&json!({"objectID":"near-joined", "fourth":"bluetoot"}))
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        (tmp, manager)
+    }
+
+    #[tokio::test]
+    async fn absent_joined_word_does_not_execute_a_second_search() {
+        let (_tmp, manager) = fixture().await;
+        let (result, phases) = capture_query_phase_reports(|| {
+            manager
+                .search_with_options(
+                    "joined",
+                    "furniture outdoor",
+                    &SearchOptions::with_limit(20),
+                )
+                .unwrap()
+        });
+        assert_eq!(result.total, 1);
+        assert_eq!(result.documents[0].document.id, "separate");
+        assert_eq!(
+            phases.len(),
+            1,
+            "no indexed split or concatenation should run twice: {phases:?}"
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn joined_words_are_not_typo_corrected() {
+        let (_tmp, manager) = fixture().await;
+        let result = manager
+            .search_with_options("joined", "blue toth", &SearchOptions::with_limit(20))
+            .unwrap();
+        assert_eq!(
+            result.total, 0,
+            "a misspelt concatenation must not walk typos"
+        );
+        manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn joined_prefix_in_fourth_searchable_attribute_is_retained() {
+        let (_tmp, manager) = fixture().await;
+        for (query, expected) in [
+            ("blue too", vec!["joined", "near-joined"]),
+            ("blue tooth", vec!["joined"]),
+        ] {
+            let result = manager
+                .search_with_options("joined", query, &SearchOptions::with_limit(20))
+                .unwrap();
+            let mut ids: Vec<_> = result
+                .documents
+                .iter()
+                .map(|d| d.document.id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(result.total, expected.len(), "{query}");
+            assert_eq!(ids, expected, "{query}");
+        }
+        for (query, options) in [
+            ("blue too ", SearchOptions::with_limit(20)),
+            (
+                "blue too",
+                SearchOptions {
+                    query_type: Some("prefixNone"),
+                    ..SearchOptions::with_limit(20)
+                },
+            ),
+        ] {
+            assert_eq!(
+                manager
+                    .search_with_options("joined", query, &options)
+                    .unwrap()
+                    .total,
+                0,
+                "{query}"
+            );
+        }
+        manager.graceful_shutdown().await;
+    }
+}

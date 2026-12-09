@@ -334,6 +334,8 @@ pub(crate) struct Routed {
     pub computer: FastRankingComputer,
     /// What count, then rank did for this execution.
     pub count: Arc<super::count_rank::CountStats>,
+    pub filter: Option<Filter>,
+    pub estimates: bool,
 }
 
 impl Routed {
@@ -394,6 +396,8 @@ pub(crate) struct RouteContext<'a> {
     /// At most this many records pass the request's filter, when known
     /// (`filter_bound`); asked only by R34.
     pub filter_bound: &'a dyn Fn() -> Option<u64>,
+    pub filter: Option<&'a Filter>,
+    pub estimates: bool,
 }
 
 /// Decides the route and, when routed, charges, plans and prepares. Errors
@@ -427,6 +431,8 @@ fn decide(
         budget,
         fan_out,
         filter_bound,
+        filter,
+        estimates,
     } = context;
     if let Some(reason) = todays_path(facts, plan) {
         return Ok(Err(reason));
@@ -469,14 +475,20 @@ fn decide(
     // reads, within that allowance): a search R34 sends to today's path
     // neither waits nor answers 503; one that stays on the tags waits once
     // below, for the planned size.
-    let slot = fan_out.map(|group| group.enter(bound, budget.limit() / 2));
+    let slot = {
+        let _timer = crate::query::diagnostics::PlanTimer::start("fan_out_wait");
+        fan_out.map(|group| group.enter(bound, budget.limit() / 2))
+    };
     let allowance = budget.charge(words * LIST_MAP_ALLOWANCE, std::time::Duration::ZERO);
     let uncharged = allowance.is_none();
     let holder = &states[0];
     holder.hold(allowance, slot);
     let mut planned = 0u64;
-    for state in &states {
-        planned = planned.saturating_add(state.plan(searcher)?);
+    {
+        let _timer = crate::query::diagnostics::PlanTimer::start("dictionary_plan");
+        for state in &states {
+            planned = planned.saturating_add(state.plan(searcher)?);
+        }
     }
     let matching = || states.iter().map(|state| state.matching());
     let (entries, rarest): (u64, u64) = (matching().sum(), matching().min().unwrap_or(0));
@@ -496,6 +508,7 @@ fn decide(
     // holding no budget while waiting.
     if uncharged || !holder.resize_charge(planned) {
         holder.replace_charge(None);
+        let _timer = crate::query::diagnostics::PlanTimer::start("budget_wait");
         let Some(charge) = budget.charge(planned, budget.wait()) else {
             return Err(FlapjackError::SearchBudgetExhausted);
         };
@@ -512,6 +525,8 @@ fn decide(
         computer: computer.with_tags(states.clone()),
         states,
         count: Default::default(),
+        filter: filter.cloned(),
+        estimates,
     }))
 }
 

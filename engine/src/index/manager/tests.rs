@@ -1022,36 +1022,43 @@ async fn import_tenant_staging_does_not_block_the_async_runtime() {
     let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
     let (release_tx, release_rx) = mpsc::channel();
     let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook_tenant = tenant_id.to_string();
     let _hook = IndexManager::set_import_staging_proof_hook_for_test({
         let entered_tx = Arc::clone(&entered_tx);
         let release_rx = Arc::clone(&release_rx);
+        let waiting = Arc::clone(&waiting);
         move |observed_tenant| {
             if observed_tenant != hook_tenant {
                 return;
             }
+            waiting.store(true, std::sync::atomic::Ordering::SeqCst);
             entered_tx.lock().unwrap().take().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+            waiting.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     });
 
-    let watchdog_release = release_tx.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        let _ = watchdog_release.send(());
-    });
     let started_at = Instant::now();
     let import_manager = Arc::clone(&manager);
     let import_tenant = tenant_id.to_string();
     let import_task =
         tokio::spawn(async move { import_manager.import_tenant(&import_tenant, &source).await });
 
-    entered_rx
+    tokio::time::timeout(Duration::from_secs(20), entered_rx)
         .await
+        .unwrap()
         .expect("blocking-pool import staging should reach the proof hook");
     assert!(
-        started_at.elapsed() < Duration::from_secs(1),
-        "import staging blocked the current-thread Tokio runtime"
+        waiting.load(std::sync::atomic::Ordering::SeqCst),
+        "current-thread runtime must observe staging while its blocking hook is still held"
+    );
+    eprintln!(
+        "import staging reached with runtime responsive: {:.6}s",
+        started_at.elapsed().as_secs_f64()
     );
     release_tx.send(()).unwrap();
     import_task.await.unwrap().unwrap();
@@ -8652,40 +8659,52 @@ async fn tenant_quiesce_fence_acquisition_does_not_block_async_runtime() {
         .join(".publication/quiesce_blocking_fence/epoch.lock");
 
     manager.create_tenant(&tenant_id).unwrap();
-    let (entered_lock_open_tx, entered_lock_open_rx) = mpsc::channel();
+    let (entered_lock_open_tx, entered_lock_open_rx) = tokio::sync::oneshot::channel();
+    let entered_lock_open_tx = std::sync::Mutex::new(Some(entered_lock_open_tx));
+    let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_waiting = Arc::clone(&waiting);
     let (release_lock_open_tx, release_lock_open_rx) = mpsc::channel();
     let release_lock_open_rx = std::sync::Mutex::new(release_lock_open_rx);
     let _hook = publication::set_publication_epoch_open_lock_file_checkpoint_hook_for_test(
         move |lock_path| {
             if lock_path == expected_lock_path {
-                entered_lock_open_tx.send(()).unwrap();
-                release_lock_open_rx.lock().unwrap().recv().unwrap();
+                hook_waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+                entered_lock_open_tx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                let _ = release_lock_open_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+                hook_waiting.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         },
     );
-    let release_thread = std::thread::spawn(move || {
-        entered_lock_open_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("quiesce must reach epoch.lock acquisition");
-        std::thread::sleep(Duration::from_millis(200));
-        release_lock_open_tx.send(()).unwrap();
-    });
 
     let quiescing_manager = Arc::clone(&manager);
     let quiescing_tenant = tenant_id.clone();
     let quiesce_task =
         tokio::spawn(async move { quiescing_manager.quiesce_tenant(&quiescing_tenant).await });
     let started = Instant::now();
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(20), entered_lock_open_rx)
+        .await
+        .unwrap()
+        .expect("quiesce must reach epoch.lock acquisition");
     assert!(
-        started.elapsed() < Duration::from_millis(150),
-        "contended quiesce fence acquisition must not block the async runtime"
+        waiting.load(std::sync::atomic::Ordering::SeqCst),
+        "current-thread runtime must observe the quiesce fence before it is released"
     );
-
+    eprintln!(
+        "quiesce fence reached with runtime responsive: {:.6}s",
+        started.elapsed().as_secs_f64()
+    );
+    release_lock_open_tx.send(()).unwrap();
     let quiesce = quiesce_task.await.unwrap().unwrap();
     drop(quiesce);
-    release_thread.join().unwrap();
 }
 
 async fn recall_restricted_manager(attributes: &[&str]) -> (TempDir, Arc<IndexManager>) {

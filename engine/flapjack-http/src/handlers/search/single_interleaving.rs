@@ -6,6 +6,7 @@ use flapjack::dictionaries::manager::DictionarySnapshot;
 use flapjack::error::FlapjackError;
 use flapjack::experiments::interleaving::{team_draft_interleave, Team};
 use flapjack::index::settings::IndexSettings;
+use flapjack::query::executor::MAX_FACET_VALUES;
 use flapjack::types::{FacetRequest, SearchResult};
 
 use crate::dto::SearchRequest;
@@ -98,6 +99,8 @@ impl SearchInvocation<'_> {
                     dictionary_application_id: Some(dictionary_application_id),
                     dictionary_snapshot: self.dictionary_snapshot,
                     all_query_words_optional: self.params.all_query_words_optional,
+                    variant_optional_words: self.req.variant_optional_words.is_some(),
+                    disable_variant_early_stop: self.req.disable_variant_early_stop,
                     relevancy_strictness: Some(effective_relevancy_strictness),
                     min_proximity: self.req.min_proximity,
                     advanced_syntax_features: self.req.advanced_syntax_features.as_deref(),
@@ -124,7 +127,7 @@ pub(in crate::handlers) fn execute_facet_search(
     let mut req = request.clone();
     req.validate()?;
     super::geo::resolve_around_lat_lng_via_ip(&mut req, &state.geoip_reader);
-    req.max_values_per_facet = Some(1000);
+    req.max_values_per_facet = Some(MAX_FACET_VALUES);
     let settings = Some(Arc::new(settings.clone()));
     let mut params = prepare_search_params(state, index, &mut req, false, settings)?;
     params.facet_requests = Some(vec![facet]);
@@ -327,6 +330,7 @@ fn build_interleaved_result(
         applied_rules: control_result.applied_rules,
         parsed_query: control_result.parsed_query,
         exhaustive_facet_values: control_result.exhaustive_facet_values,
+        exhaustive_facets_count: control_result.exhaustive_facets_count,
         exhaustive_rules_match: control_result.exhaustive_rules_match,
         query_after_removal: control_result.query_after_removal,
         rendering_content: control_result.rendering_content,

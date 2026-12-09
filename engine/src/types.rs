@@ -390,6 +390,9 @@ pub struct SearchResult {
     pub parsed_query: String,
     /// Whether facet values are exhaustive (not truncated/incomplete).
     pub exhaustive_facet_values: bool,
+    /// False when facet counts are estimates. Every path counts exactly
+    /// today. Rendered as `exhaustive.facetsCount` and `exhaustiveFacetsCount`.
+    pub exhaustive_facets_count: bool,
     /// Whether rules evaluation completed exhaustively (no timeout).
     pub exhaustive_rules_match: bool,
     /// When `removeWordsIfNoResults` triggers a fallback, this field contains
@@ -444,6 +447,10 @@ pub struct TaskInfo {
     pub rejected_documents: Vec<DocFailure>,
     pub rejected_count: usize,
     pub created_at: std::time::SystemTime,
+    // Only COPY/MOVE tasks have a second endpoint. MOVE reconstructs these
+    // from its existing durable intent; ordinary tasks keep one exact owner.
+    #[serde(skip)]
+    pub(crate) operation_indexes: Option<[String; 2]>,
     #[serde(skip)]
     pub(crate) explicit_delete_term_count: usize,
     #[serde(skip)]
@@ -478,6 +485,43 @@ pub struct DocFailure {
 }
 
 impl TaskInfo {
+    /// The exact index recorded in an engine-issued task or native export ID.
+    /// UUID, numeric and internal suffixes contain no underscores; index names may.
+    pub fn index_name(&self) -> Option<&str> {
+        Self::index_name_from_id(&self.id)
+    }
+
+    pub(crate) fn index_name_from_id(id: &str) -> Option<&str> {
+        let rest = id
+            .strip_prefix("task_")
+            .or_else(|| id.strip_prefix("export_"))?;
+        let (index, suffix) = rest.rsplit_once('_')?;
+        (!index.is_empty() && !suffix.is_empty()).then_some(index)
+    }
+
+    /// Exact recorded endpoints; a COPY/MOVE may be waited on either one.
+    pub fn index_names(&self) -> impl Iterator<Item = &str> {
+        self.index_name().into_iter().chain(
+            self.operation_indexes
+                .as_ref()
+                .filter(|pair| {
+                    pair.iter()
+                        .any(|name| Some(name.as_str()) == self.index_name())
+                })
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
+    }
+
+    pub fn owns_index(&self, index: &str) -> bool {
+        self.index_names().any(|owner| owner == index)
+    }
+
+    pub(crate) fn set_operation_indexes(&mut self, source: &str, destination: &str) {
+        self.operation_indexes = Some([source.to_owned(), destination.to_owned()]);
+    }
+
     /// Read-after-write position for an HA task, including issuer-only no-ops.
     pub fn ha_source_seq(&self) -> Option<u64> {
         self.committed_oplog_seqs
@@ -502,6 +546,7 @@ impl TaskInfo {
             ha_registration_generation: None,
             ha_noop_source_seq: None,
             write_timing: None,
+            operation_indexes: None,
         }
     }
 }

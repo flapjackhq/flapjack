@@ -40,6 +40,8 @@ mod internal_ops;
 pub mod keys;
 pub mod metrics;
 pub mod migration;
+#[cfg(test)]
+mod move_destination_tests;
 pub mod objects;
 pub mod personalization;
 pub mod query_suggestions;
@@ -161,3 +163,9 @@ mod poison_record_tests;
 
 #[cfg(test)]
 mod partial_update_race_tests;
+
+#[cfg(test)]
+mod tasks_owner_tests;
+
+#[cfg(test)]
+mod key_scope_guard_tests;

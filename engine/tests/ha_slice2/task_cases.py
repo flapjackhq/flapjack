@@ -553,3 +553,109 @@ class TaskCases:
             self.assertEqual((body['status'],body['pendingTask']),('published',False),raw)
             self.assertGreater(body['sourceSeq'],0,raw)
             self.assertEqual(request(resumed.base+f'/1/task/{number}')[0],404)
+
+    def native_destination_rights(self, operation, scope, secured):
+        import base64, hashlib, hmac
+        # Key administration is deliberately unavailable once HA is enabled.
+        setup = self.engine(enabled=False, promote=False)
+        code, raw, _ = request(setup.base+'/1/keys', 'POST', {
+            'acl': ['search', 'addObject'],
+            'indexes': ['docs', 'second'] if secured else ['docs'],
+        })
+        self.assertEqual(code, 200)
+        key = json.loads(raw)['key']
+        if secured:
+            params = 'restrictIndices=docs'
+            signature = hmac.new(key.encode(), params.encode(), hashlib.sha256).hexdigest()
+            key = base64.b64encode((signature+params).encode()).decode()
+        setup.close()
+        writer = self.engine()
+        for name in ['docs', 'second']:
+            code, raw, _ = self.batch(writer, [{'objectID': 'kept', 'owner': name}], tenant=name)
+            self.assertEqual(code, 200, raw)
+            self.wait_settings_published(writer, json.loads(raw)['taskID'], tenant=name)
+        body = {'operation': operation, 'destination': 'second'}
+        if scope:
+            body['scope'] = scope
+        before = self.committed_rows()
+        code, raw, _ = request(writer.base+'/1/indexes/docs/operation', 'POST', body,
+                               {'X-Algolia-API-Key': key})
+        answer = json.loads(raw)
+        # Check effects before the response assertion, including on the old409.
+        self.assertEqual(self.committed_rows(), before)
+        for name in ['docs', 'second']:
+            read_code, record, _ = request(writer.base+f'/1/indexes/{name}/kept')
+            self.assertEqual((read_code, json.loads(record)),
+                             (200, {'objectID': 'kept', 'owner': name}))
+        self.assertEqual((code, answer),
+                         (403, {'message': 'Invalid Application-ID or API key', 'status': 403}))
+
+    def test_ha_native_copy_destination_parent(self):
+        self.native_destination_rights('copy', None, False)
+
+    def test_ha_native_copy_destination_secured(self):
+        self.native_destination_rights('copy', None, True)
+
+    def test_ha_native_scoped_copy_destination_parent(self):
+        self.native_destination_rights('copy', ['settings'], False)
+
+    def test_ha_native_scoped_copy_destination_secured(self):
+        self.native_destination_rights('copy', ['settings'], True)
+
+    def test_ha_native_move_destination_parent(self):
+        self.native_destination_rights('move', None, False)
+
+    def test_ha_native_move_destination_secured(self):
+        self.native_destination_rights('move', None, True)
+
+    def test_ha_native_copy_and_move_create_no_task_before_or_after_takeover(self):
+        writer = self.engine()
+        follower = self.engine('follower', promote=False)
+        seed = {'objectID': 'seed', 'marker': 'kept'}
+        code, raw, _ = self.batch(writer, [seed])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        self.wait_document(follower, 'seed', seed)
+        def check(engine):
+            before = self.committed_rows()
+            for operation, scope in [('copy', None), ('copy', ['settings']), ('move', None)]:
+                body = {'operation': operation, 'destination': 'second'}
+                if scope:
+                    body['scope'] = scope
+                code, raw, _ = request(engine.base+'/1/indexes/docs/operation', 'POST', body)
+                self.assertEqual(json.loads(raw), {
+                    'message': 'This operation is not available on a high-availability index',
+                    'status': 409,
+                })
+                self.assertEqual(code, 409)
+                self.assertNotIn('taskID', json.loads(raw))
+            self.assertEqual(self.committed_rows(), before)
+            self.assert_acknowledged_documents(engine, {'seed': {'marker': 'kept'}})
+        check(writer)
+        self.assertEqual(self.promote(follower, 2)[0], 200)
+        check(follower)
+
+    def test_ha_native_malformed_operation_has_extractor_refusal(self):
+        writer = self.engine()
+        seed = {'objectID':'seed','marker':'kept'}
+        code, raw, _ = self.batch(writer, [seed])
+        self.assertEqual(code, 200, raw)
+        self.wait_settings_published(writer, json.loads(raw)['taskID'])
+        before = self.committed_rows()
+        replies = []
+        self.measurements['native_operation_json_rejections'] = replies
+        for body, expected, fragment in [
+            ({}, 422, b'missing field `operation`'),
+            (b'{', 400, b'Failed to parse the request body as JSON'),
+        ]:
+            code, raw, headers = request(writer.base+'/1/indexes/docs/operation', 'POST', body)
+            self.assertEqual(code, expected, raw)
+            self.assertIn(fragment, raw)
+            self.assertNotIn(b'taskID', raw)
+            content_type = next(value for name, value in headers.items() if name.lower()=='content-type')
+            replies.append({'status':code,'body':json.loads(raw),'content_type':content_type})
+            self.assertTrue(content_type.startswith('application/json'), content_type)
+            self.assertEqual(json.loads(raw)['status'], expected)
+        self.assertEqual(self.committed_rows(), before)
+        self.assert_acknowledged_documents(writer, {'seed':{'marker':'kept'}})
+        self.measurements['native_operation_json_rejections'] = replies

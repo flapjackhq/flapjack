@@ -125,6 +125,7 @@ impl Scorer for EmptyScorer {
 
 /// Parse search queries with configurable prefix/exact matching, fuzzy correction, advanced syntax (quoted phrases and word exclusion), per-field weighting, and morphological stemming.
 pub struct QueryParser {
+    variant_profile: Option<std::sync::Arc<crate::query::diagnostics::Variant>>,
     fields: Vec<tantivy::schema::Field>,
     json_exact_field: Option<tantivy::schema::Field>,
     weights: Vec<f32>,
@@ -140,6 +141,8 @@ pub struct QueryParser {
     min_word_size_for_1_typo: usize,
     min_word_size_for_2_typos: usize,
     all_optional: bool,
+    variant_optional_words: bool,
+    disable_variant_early_stop: bool,
     advanced_syntax: bool,
     /// Controls which advanced syntax features are enabled when `advanced_syntax` is true.
     /// None means both features enabled (backward compatible default).
@@ -163,11 +166,11 @@ struct FieldQueryContext<'a> {
     token: &'a str,
     token_lc: &'a str,
     path: &'a str,
-    path_idx: usize,
     is_prefix: bool,
     target_field: tantivy::schema::Field,
     json_search_field: tantivy::schema::Field,
     plural_forms: &'a [String],
+    joined: bool,
 }
 
 impl QueryParser {
@@ -176,6 +179,7 @@ impl QueryParser {
     pub fn new(_schema: &TantivySchema, default_fields: Vec<tantivy::schema::Field>) -> Self {
         let weights = vec![1.0; default_fields.len()];
         QueryParser {
+            variant_profile: None,
             fields: default_fields,
             json_exact_field: None,
             weights,
@@ -191,6 +195,8 @@ impl QueryParser {
             min_word_size_for_1_typo: 4,
             min_word_size_for_2_typos: 8,
             all_optional: false,
+            variant_optional_words: false,
+            disable_variant_early_stop: false,
             advanced_syntax: false,
             advanced_syntax_features: None,
             stemmer_language: None,
@@ -211,6 +217,7 @@ impl QueryParser {
             "Weights and searchable_paths must match"
         );
         QueryParser {
+            variant_profile: None,
             fields,
             json_exact_field: None,
             weights,
@@ -226,6 +233,8 @@ impl QueryParser {
             min_word_size_for_1_typo: 4,
             min_word_size_for_2_typos: 8,
             all_optional: false,
+            variant_optional_words: false,
+            disable_variant_early_stop: false,
             advanced_syntax: false,
             advanced_syntax_features: None,
             stemmer_language: None,
@@ -290,6 +299,18 @@ impl QueryParser {
         self
     }
 
+    /// Preserve the old variant path when optional words are requested.
+    pub fn with_variant_optional_words(mut self, enabled: bool) -> Self {
+        self.variant_optional_words = enabled;
+        self
+    }
+
+    /// Internal comparison control; does not change parsing or matching.
+    pub fn with_variant_early_stop_disabled(mut self, disabled: bool) -> Self {
+        self.disable_variant_early_stop = disabled;
+        self
+    }
+
     pub fn with_all_optional(mut self, enabled: bool) -> Self {
         self.all_optional = enabled;
         self
@@ -344,6 +365,31 @@ impl QueryParser {
     /// Parse a query into a Tantivy query tree: normalize text, try advanced syntax,
     /// then dispatch to short-query or multi-token builder based on token count.
     pub fn parse(&self, query: &Query) -> Result<Box<dyn TantivyQuery>> {
+        self.parse_alternative(query, None)
+    }
+
+    /// Only newly concatenated tokens are exact; other query words retain
+    /// their normal typo and prefix policy.
+    pub(crate) fn parse_alternative(
+        &self,
+        query: &Query,
+        joined_tokens: Option<&[usize]>,
+    ) -> Result<Box<dyn TantivyQuery>> {
+        self.parse_with_short_query_context(query, joined_tokens, true)
+    }
+
+    /// A fragment remains part of a multiword query even if only one short
+    /// word remains: its ordinary plural and stemming policy must still apply.
+    fn parse_fragment(&self, query: &Query) -> Result<Box<dyn TantivyQuery>> {
+        self.parse_with_short_query_context(query, None, false)
+    }
+
+    fn parse_with_short_query_context(
+        &self,
+        query: &Query,
+        joined_tokens: Option<&[usize]>,
+        standalone: bool,
+    ) -> Result<Box<dyn TantivyQuery>> {
         let normalized_query_text = normalize_for_search(
             &query.text,
             &self.keep_diacritics_on_characters,
@@ -368,7 +414,12 @@ impl QueryParser {
             return Ok(Box::new(tantivy::query::AllQuery));
         }
 
-        if let Some(short_query) = self.try_parse_short_query(&tokens, has_trailing_space) {
+        let short_query = if standalone {
+            self.try_parse_short_query(&tokens, has_trailing_space)
+        } else {
+            None
+        };
+        if let Some(short_query) = short_query {
             return Ok(short_query);
         }
 
@@ -377,6 +428,7 @@ impl QueryParser {
             &query.text,
             &tokens,
             has_trailing_space,
+            joined_tokens,
         ))
     }
 }

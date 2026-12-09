@@ -1,6 +1,6 @@
 //! Read-only segment and index-file observations for write-path policy and metrics.
 //!
-//! Searchable segment metadata is the source of live segment IDs and live-document counts
+//! Committed disk metadata is the source of live segment IDs and live-document counts
 //! (`max_doc - num_deleted_docs`). Tantivy's managed-file listing and the index directory are
 //! the sources for byte/file counts and stale segment file sets. Keeping those public
 //! observations here gives merge policy, backpressure, metrics, and tests one shared view.
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct SegmentObservation {
     pub live_segment_ids: BTreeSet<String>,
     pub live_segment_count: usize,
+    pub reader_segment_count: usize,
     pub has_merge_candidate: bool,
     pub live_docs: u64,
     pub per_segment_doc_counts: BTreeMap<String, u64>,
@@ -48,6 +49,7 @@ pub(crate) fn observe_segments(
 
     Ok(SegmentObservation {
         live_segment_count: live_segment_ids.len(),
+        reader_segment_count: index.reader().searcher().segment_readers().len(),
         has_merge_candidate,
         live_segment_ids,
         live_docs,

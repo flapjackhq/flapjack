@@ -1,7 +1,7 @@
 //! Facet collection and distinct deduplication for search results. Executes queries with tantivy collectors, extracts and trims facet counts, and deduplicates documents by attribute value with configurable group limits.
 use super::distinct::{group_count, DistinctGroups};
 use super::facet_collector::{PreparedFacetCollector, PreparedFacetCounts};
-use super::metrics::{QueryExecutionPath, QueryPhase};
+use super::metrics::{CollectorFallback, QueryExecutionPath, QueryPhase};
 use super::QueryExecutor;
 use crate::error::Result;
 use crate::types::{FacetCount, FacetRequest, FacetStats, SearchResult, Sort};
@@ -111,11 +111,26 @@ impl QueryExecutor {
             }
             if count_only {
                 let collect_started_at = std::time::Instant::now();
-                let (count, grouped) = self.search_bounded(
-                    searcher,
-                    final_query.as_ref(),
-                    &(Count, group_count(groups, searcher)),
-                )?;
+                let counted = self
+                    .tagged
+                    .as_ref()
+                    .filter(|_| groups.is_none())
+                    .map(|r| r.count_then_rank(searcher, final_query.as_ref(), 0))
+                    .transpose()?
+                    .flatten();
+                let (count, grouped) = match counted {
+                    Some((count, _)) => (count, None),
+                    None => self.search_bounded(
+                        searcher,
+                        final_query.as_ref(),
+                        &(Count, group_count(groups, searcher)),
+                    )?,
+                };
+                let count = self
+                    .tagged
+                    .as_ref()
+                    .and_then(|r| r.count.estimated_total())
+                    .unwrap_or(count);
                 self.observe_phase(QueryPhase::Collect, collect_started_at);
                 self.set_matched_docs(count);
                 self.set_candidates_collected(0);
@@ -135,6 +150,7 @@ impl QueryExecutor {
                     applied_rules: Vec::new(),
                     parsed_query: self.query_text.clone(),
                     exhaustive_facet_values: true,
+                    exhaustive_facets_count: true,
                     exhaustive_rules_match: true,
                     query_after_removal: None,
                     rendering_content: None,
@@ -199,6 +215,7 @@ impl QueryExecutor {
                 applied_rules: Vec::new(),
                 parsed_query: self.query_text.clone(),
                 exhaustive_facet_values: true,
+                exhaustive_facets_count: true,
                 exhaustive_rules_match: true,
                 query_after_removal: None,
                 rendering_content: None,
@@ -209,7 +226,11 @@ impl QueryExecutor {
             })
         })()?;
         result.geo = geo_info;
-        result.exhaustive_nb_hits = groups.is_none_or(|groups| groups.exhaustive());
+        result.exhaustive_nb_hits &= groups.is_none_or(|groups| groups.exhaustive())
+            && self
+                .tagged
+                .as_ref()
+                .is_none_or(|r| r.count.estimated_total().is_none());
         Ok((result, matching_rule_ids))
     }
 
@@ -251,6 +272,7 @@ impl QueryExecutor {
         );
 
         if limit == 0 && offset == 0 {
+            CollectorFallback::FacetBypass.record();
             let collect_started_at = std::time::Instant::now();
             let (count, facets, grouped) = self.search_bounded(
                 searcher,
@@ -280,6 +302,7 @@ impl QueryExecutor {
                 applied_rules: Vec::new(),
                 parsed_query: self.query_text.clone(),
                 exhaustive_facet_values,
+                exhaustive_facets_count: true,
                 exhaustive_rules_match: true,
                 query_after_removal: None,
                 rendering_content: None,
@@ -301,6 +324,7 @@ impl QueryExecutor {
                 groups,
             )?,
             None | Some(Sort::ByRelevance) => {
+                CollectorFallback::FacetBypass.record();
                 let prelim_limit = if self
                     .settings
                     .as_ref()
@@ -389,6 +413,7 @@ impl QueryExecutor {
             applied_rules: Vec::new(),
             parsed_query: self.query_text.clone(),
             exhaustive_facet_values,
+            exhaustive_facets_count: true,
             exhaustive_rules_match: true,
             query_after_removal: None,
             rendering_content: None,
@@ -493,14 +518,7 @@ impl QueryExecutor {
     }
 
     fn facet_value_limit(&self) -> usize {
-        self.max_values_per_facet
-            .or_else(|| {
-                self.settings
-                    .as_ref()
-                    .map(|settings| settings.max_values_per_facet as usize)
-            })
-            .unwrap_or(100)
-            .min(1000)
+        facet_value_limit(self.max_values_per_facet, self.settings.as_deref())
     }
 
     /// Extract exact facet counts and numeric statistics from collected child values.
@@ -524,17 +542,11 @@ impl QueryExecutor {
                 .as_deref()
                 .filter(|q| !q.is_empty())
                 .map(str::to_lowercase);
-            let all_counts: Vec<FacetCount> = facet_counts
-                .get(&req.path)
-                .map(|(facet, count)| FacetCount {
-                    path: clean_facet_path(req, facet),
-                    count,
-                })
-                .collect();
+            let (all_counts, facet_stats) = attribute_counts(facet_counts, req);
             let unique_count = all_counts.len();
             self.add_facet_cardinality(unique_count);
 
-            if let Some(facet_stats) = numeric_facet_stats(&all_counts) {
+            if let Some(facet_stats) = facet_stats {
                 stats.insert(req.field.clone(), facet_stats);
             }
             let (counts, truncated) =
@@ -553,6 +565,39 @@ impl QueryExecutor {
 
         (result, stats, exhaustive_facet_values)
     }
+}
+
+/// Values returned per facet: the request's `maxValuesPerFacet`, else the
+/// index setting, else 100; never more than 1,000.
+pub const MAX_FACET_VALUES: usize = 1_000;
+
+pub(crate) fn facet_value_limit(
+    requested: Option<usize>,
+    settings: Option<&crate::index::settings::IndexSettings>,
+) -> usize {
+    requested
+        .or_else(|| settings.map(|settings| settings.max_values_per_facet as usize))
+        .unwrap_or(100)
+        .min(MAX_FACET_VALUES)
+}
+
+/// Every value of one requested attribute with its exact count, unordered,
+/// and its `facets_stats` (`None` unless every value is a finite number).
+/// The one reading of collected counts: requests and the prepared facet
+/// table both use it, so their values and stats cannot differ.
+pub(crate) fn attribute_counts(
+    facet_counts: &PreparedFacetCounts,
+    req: &FacetRequest,
+) -> (Vec<FacetCount>, Option<FacetStats>) {
+    let all_counts: Vec<FacetCount> = facet_counts
+        .get(&req.path)
+        .map(|(facet, count)| FacetCount {
+            path: clean_facet_path(req, facet),
+            count,
+        })
+        .collect();
+    let stats = numeric_facet_stats(&all_counts);
+    (all_counts, stats)
 }
 
 fn clean_facet_path(req: &FacetRequest, facet: &tantivy::schema::Facet) -> String {
@@ -590,7 +635,10 @@ fn filter_and_limit_facet_counts(
     (counts, truncated)
 }
 
-fn sort_and_truncate_facet_counts(counts: &mut Vec<FacetCount>, limit: usize) {
+/// Keeps the `limit` values with the most records, in today's order: count
+/// descending, then value ascending (a total order, so any prefix of a longer
+/// list equals the shorter list).
+pub(crate) fn sort_and_truncate_facet_counts(counts: &mut Vec<FacetCount>, limit: usize) {
     if counts.len() > limit {
         counts.select_nth_unstable_by(limit, compare_facet_counts);
         counts.truncate(limit);

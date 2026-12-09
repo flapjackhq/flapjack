@@ -218,7 +218,8 @@ class MutationCases:
        continue
       if method in ['GET','HEAD','OPTIONS'] or (method,path) in READS|CONTROL|LOGGED:continue
       with self.subTest(method=method,path=path):
-       code,raw,_=request(engine.base+concrete(path),method,None if method=='DELETE' else {})
+       body = {'operation':'copy','destination':'second'} if path == '/1/indexes/:indexName/operation' else (None if method=='DELETE' else {})
+       code,raw,_=request(engine.base+concrete(path),method,body)
        statuses[method+' '+path]=code
        self.assertEqual(code,409,raw)
        self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')

@@ -650,9 +650,23 @@ pub fn validate_secured_key(
     None
 }
 
-/// Check whether `index_name` matches any pattern in `patterns`.
-///
-/// Supports exact matches, `*` (match all), prefix globs (`prod_*`), suffix globs (`*_prod`), and contains globs (`*prod*`). An empty pattern list matches everything.
+/// Whether this half of an index restriction grants app-wide reach.
+pub(crate) fn index_patterns_are_unrestricted(patterns: &[String]) -> bool {
+    patterns.is_empty() || patterns.iter().any(|pattern| pattern == "*")
+}
+
+pub(crate) fn index_scope_is_restricted(
+    key: Option<&ApiKey>,
+    secured: Option<&SecuredKeyRestrictions>,
+) -> bool {
+    key.is_some_and(|key| !index_patterns_are_unrestricted(&key.indexes))
+        || secured
+            .and_then(|key| key.restrict_indices.as_ref())
+            .is_some_and(|indices| !index_patterns_are_unrestricted(indices))
+}
+
+/// Check exact names or globs (`*`, `prod_*`, `*_prod`, `*prod*`).
+/// An empty list matches every index.
 pub fn index_pattern_matches(patterns: &[String], index_name: &str) -> bool {
     if patterns.is_empty() {
         return true;

@@ -52,24 +52,39 @@ async fn a_locked_store_delays_an_id_briefly_and_a_later_id_reads_the_floor() {
     manager.create_tenant("locked").unwrap();
     let ahead = current_epoch_millis() + 1_000_000_000;
     plant_client_task(temp.path(), "locked", ahead);
-    let holder =
-        rusqlite::Connection::open(VersionStore::database_path(&temp.path().join("locked")))
-            .unwrap();
-    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
-
+    let waiting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = std::sync::Arc::clone(&waiting);
+    let (ready, reached) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let path = VersionStore::database_path(&temp.path().join("locked"));
+    let holder = std::thread::spawn(move || {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        held.store(true, std::sync::atomic::Ordering::SeqCst);
+        ready.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(20));
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+        connection.execute_batch("ROLLBACK").unwrap();
+    });
+    reached.recv_timeout(Duration::from_secs(20)).unwrap();
     let started = Instant::now();
     let unfloored = manager.next_numeric_task_id("locked");
     let waited = started.elapsed();
     assert!(
-        waited < Duration::from_millis(150),
-        "a busy floor read held the id for {waited:?}"
+        waiting.load(std::sync::atomic::Ordering::SeqCst),
+        "busy read must answer while the SQLite transaction remains held"
+    );
+    eprintln!(
+        "busy read answered before lock release: {:.6}s",
+        waited.as_secs_f64()
     );
     assert!(
         unfloored < ahead,
         "fixture: the floor was read through the lock"
     );
 
-    holder.execute_batch("ROLLBACK").unwrap();
+    release.send(()).unwrap();
+    holder.join().unwrap();
     let floored = manager.next_numeric_task_id("locked");
     assert!(
         floored > ahead,

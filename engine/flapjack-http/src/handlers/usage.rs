@@ -394,12 +394,23 @@ fn build_response_with_range(
 /// `:statistic` may be a comma-separated list of statistic names.
 #[utoipa::path(get, path = "/1/usage/{statistic}", tag = "usage",
     params(("statistic" = String, Path, description = "Statistic name (comma-separated)")),
+    responses((status = 403, description = "Invalid Application-ID or API key")),
     security(("api_key" = [])))]
 pub async fn usage_global(
     State(state): State<Arc<AppState>>,
+    key: crate::auth::RequestKey,
     Path(statistic): Path<String>,
     Query(params): Query<UsageParams>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    if super::analytics::analytics_request_has_index_restrictions(
+        key.api_key.as_ref(),
+        key.secured.as_ref(),
+    ) {
+        return Err(json_error_parts(
+            StatusCode::FORBIDDEN,
+            crate::auth::INVALID_API_CREDENTIALS_MESSAGE,
+        ));
+    }
     let stats = parse_statistics(&statistic)?;
     Ok(Json(build_response_with_range(
         &state, &stats, &params, None,
@@ -415,12 +426,20 @@ pub async fn usage_global(
         ("statistic" = String, Path, description = "Statistic name (comma-separated)"),
         ("indexName" = String, Path, description = "Index name"),
     ),
+    responses((status = 403, description = "Invalid Application-ID or API key")),
     security(("api_key" = [])))]
 pub async fn usage_per_index(
     State(state): State<Arc<AppState>>,
+    key: crate::auth::RequestKey,
     Path((statistic, index_name)): Path<(String, String)>,
     Query(params): Query<UsageParams>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    key.require_indexes([index_name.as_str()]).map_err(|_| {
+        json_error_parts(
+            StatusCode::FORBIDDEN,
+            crate::auth::INVALID_API_CREDENTIALS_MESSAGE,
+        )
+    })?;
     let stats = parse_statistics(&statistic)?;
     Ok(Json(build_response_with_range(
         &state,

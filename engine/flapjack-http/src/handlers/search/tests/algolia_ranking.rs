@@ -333,3 +333,126 @@ async fn algolia_builtin_controls_keep_exact_formula_order() {
         }
     }
 }
+
+/// Exercise effective filters on unknown sample-walk records, through auth and
+/// the HTTP owner, not only a filter passed directly to the core search.
+#[tokio::test]
+async fn sampled_membership_honours_signed_key_and_forced_filters() {
+    use base64::Engine as _;
+    let tmp = TempDir::new().unwrap();
+    let state = crate::test_helpers::TestStateBuilder::new(&tmp)
+        .with_analytics()
+        .build_shared();
+    let name = "sampled-filter-restrictions";
+    state.manager.create_tenant(name).unwrap();
+    let settings = flapjack::index::settings::IndexSettings {
+        searchable_attributes: Some(vec!["title".into()]),
+        attributes_for_faceting: vec!["filterOnly(tenant)".into()],
+        custom_ranking: Some(vec!["desc(rank)".into()]),
+        ..Default::default()
+    };
+    save_index_settings(&state, name, &settings);
+    let index = state.manager.get_or_load(name).unwrap();
+    let mut writer = index
+        .inner()
+        .writer_with_num_threads(1, 1_000_000_000)
+        .unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    for i in 0..400_000usize {
+        let doc = Document::from_json(&json!({"objectID":format!("r{i:07}"), "title":"amber cobalt", "tenant":if i%2==0 {"red"} else {"blue"}, "rank":i})).unwrap();
+        writer
+            .add_document(index.converter().to_tantivy(&doc, Some(&settings)).unwrap())
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    index.reload().unwrap().build();
+    let store = Arc::new(crate::auth::KeyStore::load_or_create(
+        tmp.path(),
+        "sample-filter-test-admin",
+    ));
+    let template = store
+        .list_all()
+        .into_iter()
+        .find(|key| key.description == "Default Search API Key")
+        .unwrap();
+    let plain = template.hmac_key.clone().unwrap();
+    let signed =
+        crate::auth::generate_secured_api_key(&plain, "filters=tenant%3Ared&validUntil=9999999999");
+    let app = crate::test_helpers::build_test_router_for_state(
+        Arc::clone(&state),
+        &tmp,
+        Some(store),
+        tmp.path(),
+    );
+    let expected: Vec<_> = (399_960..400_000)
+        .rev()
+        .filter(|i| i % 2 == 0)
+        .map(|i| format!("r{i:07}"))
+        .collect();
+    // Empty-query static ranking prepares exactly the same custom order,
+    // synchronously. No polling or retry of an assertion is needed.
+    state
+        .manager
+        .search_with_options(
+            name,
+            "",
+            &flapjack::index::SearchOptions {
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let filter = flapjack::types::Filter::Equals {
+        field: "tenant".into(),
+        value: flapjack::FieldValue::Text("red".into()),
+    };
+    let check = state
+        .manager
+        .search_with_options(
+            name,
+            "amber cobalt",
+            &flapjack::index::SearchOptions {
+                limit: 20,
+                filter: Some(&filter),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!check.exhaustive_nb_hits);
+    let execution = check.tag_report.as_ref().unwrap().executions[0];
+    assert_eq!(execution.builds, 0);
+    assert_eq!(
+        execution.stop_top + execution.stop_proved + execution.stop_budget,
+        1,
+        "the prepared request must use the sample walk"
+    );
+    for (key, forced) in [(&signed, false), (&plain, true)] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1/indexes/{name}/query"))
+            .header("content-type", "application/json")
+            .header("x-algolia-application-id", "sample-test")
+            .header("x-algolia-api-key", key);
+        if forced {
+            request = request.header(
+                "x-flapjack-forced-filters",
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&["tenant:red"]).unwrap()),
+            );
+        }
+        let response=app.clone().oneshot(request.body(Body::from(json!({"query":"amber cobalt", "queryType":"prefixNone", "attributesToHighlight":[]}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let ids: Vec<_> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["objectID"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, expected, "forced={forced}");
+        assert_eq!(body["exhaustiveNbHits"], false, "{body}");
+        assert_eq!(body["nbHits"], 200_000);
+    }
+    state.manager.graceful_shutdown().await;
+}

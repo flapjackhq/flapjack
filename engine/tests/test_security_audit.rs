@@ -2694,7 +2694,11 @@ async fn a09_set_settings_post_save_failure_does_not_emit_success_audit() {
                 ))
                 .await
                 .unwrap();
-            if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            if response.status() == StatusCode::BAD_REQUEST {
+                assert_eq!(
+                    common::body_json(response).await,
+                    json!({"message":"The task failed.","status":400,"code":"task_failed"})
+                );
                 break;
             }
             assert_eq!(response.status(), StatusCode::OK);

@@ -95,6 +95,49 @@ impl super::IndexManager {
         mutation()
     }
 
+    pub(super) fn check_copied_links(
+        previous: &IndexSettings,
+        next: &IndexSettings,
+        authorized: Option<&[String]>,
+    ) -> Result<()> {
+        if let Some(authorized) = authorized {
+            if crate::index::replica::changed_replica_links(previous, next)?
+                .iter()
+                .any(|name| !authorized.contains(name))
+            {
+                return Err(FlapjackError::Forbidden(
+                    "Invalid Application-ID or API key".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_copied_tree_links(
+        &self,
+        destination: &str,
+        tree: &std::path::Path,
+        authorized: Option<&[String]>,
+    ) -> Result<()> {
+        if authorized.is_none() {
+            return Ok(());
+        }
+        let read = |root: &std::path::Path| -> Result<IndexSettings> {
+            match std::fs::read(root.join(SETTINGS_FILE)) {
+                Ok(bytes) => IndexSettings::from_reader(bytes.as_slice()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(IndexSettings::default())
+                }
+                Err(error) => Err(error.into()),
+            }
+        };
+        Self::check_copied_links(
+            &read(&self.base_path.join(destination))?,
+            &read(tree)?,
+            authorized,
+        )
+    }
+
     /// Publish a scoped copy's files. The caller holds the exclusive admission
     /// fence of both indexes. Returns false, having changed nothing, when the
     /// copied settings change the destination's embedders: main's path then
@@ -103,6 +146,7 @@ impl super::IndexManager {
         &self,
         tenant: &str,
         files: Vec<PreparedConfiguration>,
+        authorized_links: Option<&[String]>,
     ) -> Result<bool> {
         self.with_configuration_load_lock(tenant, || {
             if let Some(next) = files.iter().find_map(|file| file.settings.as_ref()) {
@@ -121,6 +165,7 @@ impl super::IndexManager {
                     }
                     Err(error) => return Err(error.into()),
                 };
+                Self::check_copied_links(&previous, next, authorized_links)?;
                 if previous.embedders != next.embedders {
                     return Ok(false);
                 }

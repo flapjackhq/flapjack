@@ -123,7 +123,7 @@ class DockerScheduling(unittest.TestCase):
         self.assertIn("release", parser._job_needs(job))
         match = re.search(r"^    if: \$\{\{ (.+) \}\}$", job, re.MULTILINE)
         self.assertIsNotNone(match)
-        expression = match[1].replace("&&", " and ").replace("||", " or ")
+        expression = match[1].replace("&&", " and ").replace("||", " or ").replace("!contains", "not contains")
         for release in ("success", "failure", "cancelled", "skipped"):
             for image in ("success", "failure", "cancelled", "skipped"):
                 needs = SimpleNamespace(release=SimpleNamespace(result=release),
@@ -131,6 +131,46 @@ class DockerScheduling(unittest.TestCase):
                 actual = eval(expression, {"__builtins__": {}}, {"always": lambda: True, "needs": needs})
                 with self.subTest(release=release, image=image):
                     self.assertEqual(bool(actual), release == image == "success")
+
+
+class ReadOnlyCandidatePackaging(unittest.TestCase):
+    def setUp(self):
+        self.source = (ROOT / ".github/workflows/release-build-validation.yml").read_text()
+        self.job = parser._jobs_from_workflow(self.source)["build"]
+
+    def test_private_linux_and_public_desktop_are_the_only_dispatches(self):
+        condition = re.search(r"^    if: (.+)$", self.job, re.MULTILINE)[1]
+        expression = condition.removeprefix("${{ ").removesuffix(" }}").replace("&&", " and ").replace("||", " or ").replace("!contains", "not contains")
+        for repo, target, wanted in (
+            ("gridl-dev/flapjack_dev", "x86_64-unknown-linux-musl", True),
+            ("gridl-dev/flapjack_dev", "aarch64-unknown-linux-musl", True),
+            ("gridl-dev/flapjack_dev", "x86_64-apple-darwin", False),
+            ("flapjackhq/flapjack", "x86_64-apple-darwin", True),
+            ("flapjackhq/flapjack", "x86_64-pc-windows-msvc", True),
+            ("flapjackhq/flapjack", "x86_64-unknown-linux-musl", False),
+            ("other/repo", "x86_64-unknown-linux-musl", False),
+        ):
+            github = SimpleNamespace(repository=repo, event_name="workflow_dispatch")
+            inputs = SimpleNamespace(**{"release-target": target})
+            # GitHub's hyphenated input needs bracket notation in this contract.
+            translated = expression.replace("inputs.release-target", "target")
+            actual = eval(translated, {"__builtins__": {}}, {
+                "github": github, "target": target, "contains": lambda value, part: part in value,
+            })
+            self.assertEqual(bool(actual), wanted, (repo, target))
+
+    def test_validation_builds_the_requested_source_without_publication(self):
+        self.assertIn("ref: ${{ inputs.source-ref }}", self.job)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$SOURCE_SHA"', self.job)
+        self.assertIn("contents: read", self.source)
+        self.assertNotIn(": write", self.source)
+        self.assertIn("package/build_release_artifact --published-predecessors public-all", self.job)
+        self.assertIn("actions/upload-artifact@", self.job)
+        self.assertIn("github.repository == 'flapjackhq/flapjack'", re.search(r"save-if: (.+)", self.job)[1])
+        self.assertNotRegex(self.source, r"git push|gh release (create|upload)|docker push|aws s3|ghcr_publish_preflight|publish_public_candidate")
+        for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+            self.assertIn("          - " + target, self.source)
+        self.assertIn("tool: cross", self.job)
 
 
 if __name__ == "__main__":

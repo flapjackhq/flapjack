@@ -804,3 +804,92 @@ async fn compaction_whose_merge_fails_keeps_the_write_worker() {
     );
     manager.graceful_shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn reader_pieces_real_commit_merge_idle_close_preserves_the_reader_gap() {
+    use crate::index::write_queue::gather_write_queue_phase_metric_families;
+    let root = TempDir::new().unwrap();
+    let tenant = format!("reader_idle_{}", uuid::Uuid::new_v4().simple());
+    let path = root.path().join(&tenant);
+    drop(seed_segments(&path, &[1; 8]));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (entered, entering) = mpsc::channel();
+    let directory = RecoveryMergeDirectory {
+        inner: MmapDirectory::open(&path).unwrap(),
+        gate: gate.clone(),
+        entered,
+        first: Arc::new(AtomicBool::new(false)),
+        waiting: Arc::new(AtomicBool::new(false)),
+        readers: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut index = Index::open_with_budget(
+        &path,
+        Arc::new(MemoryBudget::new(MemoryBudgetConfig::default())),
+    )
+    .unwrap();
+    index.inner = tantivy::Index::open(directory).unwrap();
+    Index::register_tokenizers(&index.inner, true, &[], "", &[], None);
+    index.reader = index
+        .inner
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()
+        .unwrap();
+    let index = Arc::new(index);
+    let manager = IndexManager::new(root.path());
+    let release = HeldMergeRelease(gate);
+    manager.cache_loaded_index(&tenant, index.clone());
+    manager
+        .add_documents_sync(
+            &tenant,
+            vec![write_queue_test_document("last", "last write")],
+        )
+        .await
+        .unwrap();
+    entering.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before = index.reader().searcher();
+    assert_eq!(
+        before.segment_readers().len(),
+        9,
+        "commit reload precedes the held merge"
+    );
+    let reloads = index.reload_count_for_test.load(AtomicOrdering::Relaxed);
+    drop(release);
+    let metric = |name: &str| {
+        gather_write_queue_phase_metric_families()
+            .iter()
+            .filter(|f| f.get_name() == name)
+            .flat_map(|f| f.get_metric())
+            .filter(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == "tenant" && l.get_value() == tenant)
+            })
+            .map(|m| {
+                if name == "flapjack_write_queue_writer_closes_total" {
+                    m.get_counter().get_value()
+                } else {
+                    m.get_gauge().get_value()
+                }
+            })
+            .sum::<f64>()
+    };
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while metric("flapjack_write_queue_writer_closes_total") == 0.0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("default idle close must finish after the real merge");
+    let disk = index.inner().searchable_segment_metas().unwrap().len();
+    assert!(disk < before.segment_readers().len());
+    assert_eq!(metric("flapjack_write_queue_live_segments"), disk as f64);
+    assert_eq!(metric("flapjack_write_queue_reader_segments"), 9.0);
+    assert_eq!(
+        index.reload_count_for_test.load(AtomicOrdering::Relaxed),
+        reloads
+    );
+    assert_eq!(before.num_docs(), 9);
+    manager.graceful_shutdown().await;
+}

@@ -502,7 +502,7 @@ pub(super) async fn start(
                 }
             }
             match log.activate_index(manager, &context).await {
-                Err(error @ FlapjackError::HaStorageUnavailable(_)) => return Err(error),
+                Err(error) if error.is_ha_storage_unavailable() => return Err(error),
                 Err(error) => context.fail(format!("activate {tenant}: {error}")),
                 Ok(()) => (),
             }

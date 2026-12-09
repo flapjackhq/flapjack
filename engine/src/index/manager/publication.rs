@@ -328,6 +328,27 @@ pub fn verify_current_generation_evidence(
     Ok(())
 }
 
+/// Read the exact transaction recorded by a durable task, including ordinary
+/// move journals. Never substitute another publication of the same target.
+pub(crate) fn read_bound_publication_journal(
+    base: &Path,
+    target: &PublicationTarget,
+    transaction: &PublicationTransactionId,
+) -> Result<PublicationJournal> {
+    let paths = PublicationPaths::new(base, target, transaction);
+    fsops::reject_symlinked_managed_path_components(base, &paths.journal, "task publication")?;
+    if !std::fs::symlink_metadata(&paths.journal)?.is_file() {
+        return Err(invalid_publication(
+            "task publication journal is not a file",
+        ));
+    }
+    let journal = PublicationJournal::from_recovery_json(&std::fs::read_to_string(paths.journal)?)?;
+    if journal.target != *target || journal.transaction_id != *transaction {
+        return Err(invalid_publication("task publication identity mismatch"));
+    }
+    Ok(journal)
+}
+
 fn committed_generation_journals(
     base: &Path,
     target: &PublicationTarget,

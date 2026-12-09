@@ -169,6 +169,10 @@ impl QueryExecutor {
             }
         }
         let window = limit.saturating_add(offset);
+        let backward_page = self.query_text.trim().is_empty()
+            && groups.is_none()
+            && matches!(fields.as_slice(), [(name, SortOrder::Desc)] if name == "objectID")
+            && super::ranking::is_all_matches(query.as_ref());
         let collector = super::field_sort_collector::FieldSortCollector::new(
             fields,
             window,
@@ -178,20 +182,38 @@ impl QueryExecutor {
         self.observe_phase(QueryPhase::Prepare, prepare_started_at);
         let collect_started_at = std::time::Instant::now();
         let counted = group_count(groups, searcher);
-        let (records, top_docs, facets, grouped) = if let Some(facets) = facets {
-            self.search_bounded(
+        let page = if backward_page {
+            super::object_id_page::backward(searcher, window)?
+        } else {
+            None
+        };
+        let (records, top_docs, facets, grouped, candidates) = if let Some(page) = page {
+            let (records, facets) = match facets {
+                Some(facets) => self.search_bounded(searcher, query.as_ref(), &(Count, facets))?,
+                None => (searcher.num_docs() as usize, PreparedFacetCounts::default()),
+            };
+            (records, page.hits, facets, None, page.candidates)
+        } else if let Some(facets) = facets {
+            let (records, docs, facets, grouped) = self.search_bounded(
                 searcher,
                 query.as_ref(),
                 &(Count, collector, facets, counted),
-            )?
+            )?;
+            (records, docs, facets, grouped, records)
         } else {
             let (records, docs, grouped) =
                 self.search_bounded(searcher, query.as_ref(), &(Count, collector, counted))?;
-            (records, docs, PreparedFacetCounts::default(), grouped)
+            (
+                records,
+                docs,
+                PreparedFacetCounts::default(),
+                grouped,
+                records,
+            )
         };
         self.observe_phase(QueryPhase::Collect, collect_started_at);
         self.set_matched_docs(records);
-        self.set_candidates_collected(records);
+        self.set_candidates_collected(candidates);
         let total = grouped.unwrap_or(records);
         let rank_started_at = std::time::Instant::now();
         let page = top_docs.into_iter().skip(offset).take(limit).collect();

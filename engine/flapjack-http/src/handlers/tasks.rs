@@ -8,6 +8,9 @@ use std::sync::Arc;
 use utoipa::ToSchema;
 
 use super::AppState;
+use crate::auth::RequestKey;
+use crate::error_response::HandlerError;
+use axum::http::StatusCode;
 use flapjack::error::FlapjackError;
 use flapjack::index::version_store::{ClientTaskRead, VersionStore};
 use flapjack::index::write_queue::{delete_term_observation, DeleteTermObservation};
@@ -23,6 +26,17 @@ pub struct AlgoliaTaskResponse {
     pub source_seq: Option<u64>,
 }
 
+/// Standard safe terminal-task error; diagnostics remain internal.
+#[derive(Serialize, ToSchema)]
+pub struct TaskErrorResponse {
+    pub message: String,
+    #[schema(example = 400)]
+    pub status: u16,
+    /// move_failed promises both indexes unchanged; task_failed does not.
+    #[schema(example = "move_failed")]
+    pub code: String,
+}
+
 /// Get task status by ID
 #[utoipa::path(
     get,
@@ -33,6 +47,7 @@ pub struct AlgoliaTaskResponse {
     ),
     responses(
         (status = 200, description = "Task status and results", body = AlgoliaTaskResponse),
+        (status = 400, description = "Task failed (task_failed), or MOVE failed with both indexes unchanged (move_failed)", body = TaskErrorResponse),
         (status = 404, description = "Task not found")
     ),
     security(
@@ -42,12 +57,16 @@ pub struct AlgoliaTaskResponse {
 pub async fn get_task(
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
-) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+    key: RequestKey,
+) -> Result<Json<AlgoliaTaskResponse>, HandlerError> {
     let task = if state.manager.ha_log().is_some() {
         state.manager.ha_client_task(None, &task_id)?
     } else {
         state.manager.get_task(&task_id)?
     };
+    if !task.index_names().any(|index| key.allows_index(index)) {
+        return Err(FlapjackError::TaskNotFound(task_id).into());
+    }
     trace_delete_term_observation(&task);
     let published = state
         .manager
@@ -76,6 +95,7 @@ pub async fn get_task(
     ),
     responses(
         (status = 200, description = "Task status and results", body = AlgoliaTaskResponse),
+        (status = 400, description = "Task failed (task_failed), or MOVE failed with both indexes unchanged (move_failed)", body = TaskErrorResponse),
         (status = 404, description = "Task not found")
     ),
     security(
@@ -85,7 +105,7 @@ pub async fn get_task(
 pub async fn get_task_for_index(
     State(state): State<Arc<AppState>>,
     Path((index_name, task_id)): Path<(String, String)>,
-) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+) -> Result<Json<AlgoliaTaskResponse>, HandlerError> {
     // A registered primary owns its task namespace independently of its settings
     // file (including a failed settings task). Only view names need resolution.
     let index_name = if state
@@ -106,41 +126,38 @@ pub async fn get_task_for_index(
         format!("task_{}_{}", index_name, task_id)
     };
 
-    // Validate the task belongs to this index.
-    // Task IDs have the format "task_{index_name}_{uuid}", so check that
-    // the expected prefix matches. We can't naively split on '_' because
-    // index names themselves may contain underscores.
-    let expected_prefix = format!("task_{}_", index_name);
+    // The canonical task records its owner before its final underscore. An
+    // index prefix is not an owner: a and a_b are separate task namespaces.
     let task = if state.manager.ha_log().is_some() {
         match state.manager.ha_client_task(Some(&index_name), &task_id) {
             Ok(task) => task,
             Err(FlapjackError::TaskNotFound(_)) => {
                 return ha_client_task_after_restart(&state, &index_name, task_id).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     } else {
         // The name becomes a folder path in the fallback below: refuse it first.
         if flapjack::validate_index_name(&index_name).is_err() {
-            return Err(FlapjackError::TaskNotFound(task_id));
+            return Err(FlapjackError::TaskNotFound(task_id).into());
         }
         match state
             .manager
             .get_task(&full_task_id)
             .or_else(|_| state.manager.get_task(&task_id))
         {
-            Ok(task) if task.id.starts_with(&expected_prefix) => task,
+            Ok(task) if task.id.starts_with("task_") && task.owns_index(&index_name) => task,
             // The id floor is per index: after a restart another index can be
             // issued a number this index stored. Its task is a miss here.
             Ok(_) | Err(FlapjackError::TaskNotFound(_)) => {
                 return client_task_after_restart(&state, &index_name, task_id).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     };
 
-    if !task.id.starts_with(&expected_prefix) {
-        return Err(FlapjackError::TaskNotFound(task_id));
+    if !task.id.starts_with("task_") || !task.owns_index(&index_name) {
+        return Err(FlapjackError::TaskNotFound(task_id).into());
     }
 
     trace_delete_term_observation(&task);
@@ -156,7 +173,7 @@ pub async fn get_task_for_index(
         Err(FlapjackError::TaskNotFound(_)) => {
             return ha_client_task_after_restart(&state, &index_name, task_id).await;
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     let mut result = map_task_status_to_algolia(&task.status)?;
     if let Some(published) = published {
@@ -176,9 +193,9 @@ async fn client_task_after_restart(
     state: &AppState,
     index_name: &str,
     task_id: String,
-) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+) -> Result<Json<AlgoliaTaskResponse>, HandlerError> {
     let Ok(number) = task_id.parse::<i64>() else {
-        return Err(FlapjackError::TaskNotFound(task_id));
+        return Err(FlapjackError::TaskNotFound(task_id).into());
     };
     let index_path = state.manager.base_path.join(index_name);
     let read =
@@ -188,7 +205,7 @@ async fn client_task_after_restart(
     let (status, pending_task) = match read {
         ClientTaskRead::Published(_) => ("published", false),
         ClientTaskRead::Busy => ("notPublished", true),
-        ClientTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id)),
+        ClientTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id).into()),
     };
     Ok(Json(AlgoliaTaskResponse {
         status: status.into(),
@@ -204,7 +221,7 @@ async fn ha_client_task_after_restart(
     state: &AppState,
     index_name: &str,
     task_id: String,
-) -> Result<Json<AlgoliaTaskResponse>, FlapjackError> {
+) -> Result<Json<AlgoliaTaskResponse>, HandlerError> {
     use flapjack::index::ha_log::task_numbers::HaTaskRead;
     // The name becomes a folder path in the table read: refuse it first.
     let Some(log) = state
@@ -212,7 +229,7 @@ async fn ha_client_task_after_restart(
         .ha_log()
         .filter(|_| flapjack::validate_index_name(index_name).is_ok())
     else {
-        return Err(FlapjackError::TaskNotFound(task_id));
+        return Err(FlapjackError::TaskNotFound(task_id).into());
     };
     let (status, pending_task, source_seq) = match log
         .client_task_after_restart(&state.manager, index_name, &task_id)
@@ -220,7 +237,7 @@ async fn ha_client_task_after_restart(
     {
         HaTaskRead::Published(last_seq) => ("published", false, Some(last_seq)),
         HaTaskRead::NotPublished => ("notPublished", true, None),
-        HaTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id)),
+        HaTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id).into()),
     };
     Ok(Json(AlgoliaTaskResponse {
         status: status.into(),
@@ -242,7 +259,7 @@ fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {
 
 pub(crate) fn map_task_status_to_algolia(
     task_status: &TaskStatus,
-) -> Result<AlgoliaTaskResponse, FlapjackError> {
+) -> Result<AlgoliaTaskResponse, HandlerError> {
     Ok(match task_status {
         TaskStatus::Enqueued | TaskStatus::Processing => AlgoliaTaskResponse {
             status: "notPublished".to_string(),
@@ -250,9 +267,21 @@ pub(crate) fn map_task_status_to_algolia(
             source_seq: None,
         },
         TaskStatus::Failed(message) if message.starts_with(super::indices::MOVE_FAILED_PREFIX) => {
-            return Err(FlapjackError::InvalidQuery(message.clone()))
+            // Only the MOVE owner's pre-activation failure marker promises
+            // that both indexes are unchanged. Generic task failures do not.
+            return Err(HandlerError::coded(
+                StatusCode::BAD_REQUEST,
+                "move_failed",
+                "The move failed.",
+            ));
         }
-        TaskStatus::Failed(message) => return Err(FlapjackError::Io(message.clone())),
+        TaskStatus::Failed(_) => {
+            return Err(HandlerError::coded(
+                StatusCode::BAD_REQUEST,
+                "task_failed",
+                "The task failed.",
+            ))
+        }
         TaskStatus::Succeeded => AlgoliaTaskResponse {
             status: "published".to_string(),
             pending_task: false,
@@ -264,21 +293,25 @@ pub(crate) fn map_task_status_to_algolia(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[test]
     fn maps_enqueued_and_processing_to_pending_not_published() {
-        let enqueued = map_task_status_to_algolia(&TaskStatus::Enqueued).unwrap();
+        let enqueued = map_task_status_to_algolia(&TaskStatus::Enqueued)
+            .unwrap_or_else(|_| panic!("pending status must map"));
         assert_eq!(enqueued.status, "notPublished");
         assert!(enqueued.pending_task);
 
-        let processing = map_task_status_to_algolia(&TaskStatus::Processing).unwrap();
+        let processing = map_task_status_to_algolia(&TaskStatus::Processing)
+            .unwrap_or_else(|_| panic!("processing status must map"));
         assert_eq!(processing.status, "notPublished");
         assert!(processing.pending_task);
     }
 
     #[test]
     fn maps_success_to_published_and_failure_to_error() {
-        let succeeded = map_task_status_to_algolia(&TaskStatus::Succeeded).unwrap();
+        let succeeded = map_task_status_to_algolia(&TaskStatus::Succeeded)
+            .unwrap_or_else(|_| panic!("success status must map"));
         assert_eq!(succeeded.status, "published");
         assert!(!succeeded.pending_task);
 
@@ -290,8 +323,8 @@ mod tests {
     fn failed_background_task_never_reports_published() {
         let failed = map_task_status_to_algolia(&TaskStatus::Failed("rebuild failed".into()));
         assert_eq!(
-            failed.unwrap_err().status_code(),
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            failed.unwrap_err().into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
         );
     }
 

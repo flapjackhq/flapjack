@@ -267,3 +267,57 @@ async fn clear_of_a_cold_index_whose_tree_will_not_open_answers_as_the_load_does
     let loaded = manager.get_or_load("target").map(|_| ());
     assert_eq!(format!("{cleared:?}"), format!("{loaded:?}"));
 }
+
+/// Ordinary clears fence and drain the queue; they cannot share its uncommitted
+/// writer batch. Hold a real save immediately before commit to prove the drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_clear_waits_for_buffered_save_and_leaves_no_records() {
+    let root = TempDir::new().unwrap();
+    let manager = IndexManager::new(root.path());
+    let name = "live-clear-buffered-save";
+    manager.create_tenant(name).unwrap();
+    let (entered, observed) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let released = std::sync::Mutex::new(released);
+    let hook = crate::index::write_queue::set_before_tantivy_commit_hook_for_test(
+        name,
+        Arc::new(move |_| {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }),
+    );
+    let task = manager
+        .admit_documents_durable(
+            name,
+            vec![write_queue_test_document("saved", "buffered before clear")],
+        )
+        .unwrap();
+    tokio::task::spawn_blocking(move || observed.recv_timeout(Duration::from_secs(10)).unwrap())
+        .await
+        .unwrap();
+    let clearing = manager.clone();
+    let clear = tokio::spawn(async move { clearing.clear_index_documents(name).await });
+    let target = publication::PublicationTarget::new(name).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !publication::publication_admission_is_fenced(root.path(), &target) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !clear.is_finished(),
+        "clear must wait for the admitted buffered save"
+    );
+    release.send(()).unwrap();
+    drop(hook);
+    manager.wait_for_write_durable(&task.id).await.unwrap();
+    clear.await.unwrap().unwrap();
+    assert_eq!(manager.tenant_doc_count(name), Some(0));
+    assert!(manager.get_document(name, "saved").unwrap().is_none());
+    manager.graceful_shutdown().await;
+}

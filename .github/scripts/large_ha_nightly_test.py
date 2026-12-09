@@ -9,6 +9,21 @@ ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "engine/tests/large_ha_nightly/snapshot_gate.py"
 
 
+def timing_scope(test, scope):
+    """Supply the real gate dependency to isolated executable fragments."""
+    import importlib.util
+    import tempfile
+    import weakref
+    directory = tempfile.TemporaryDirectory(prefix='gate-phase-controls-')
+    path = GATE.with_name('phase_timing.py')
+    spec = importlib.util.spec_from_file_location('gate_phase_timing', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    scope['timings'] = module.PhaseTimings(Path(directory.name) / 'phase-timings.jsonl')
+    test.addCleanup(weakref.finalize(scope['timings'], directory.cleanup))
+    return scope
+
+
 class HardSeedInputTests(unittest.TestCase):
     def parse(self, *arguments):
         import argparse
@@ -21,7 +36,7 @@ class HardSeedInputTests(unittest.TestCase):
                     and any(isinstance(t, ast.Name) and t.id == "A" for t in node.targets))
         scope = {"argparse":argparse,"Path":Path}
         with patch.object(sys, "argv", ["snapshot_gate", "release/flapjack", "--output", "result", "--scenario", "replace", *arguments]):
-            exec(compile(ast.Module(body=tree.body[first:last+1], type_ignores=[]), str(GATE), "exec"), scope)
+            exec(compile(ast.Module(body=tree.body[first:last+1], type_ignores=[]), str(GATE), "exec"), timing_scope(self, scope))
         return scope["A"]
 
     def test_prepare_one_fixed_hard_seed(self):
@@ -195,7 +210,7 @@ class FixedSeedShapeTests(unittest.TestCase):
             (index/(segment+'.999.del')).write_bytes(b'x'*64)
             (index/'committed_seq').write_text('32')
             scope={'A':SimpleNamespace(native_smoke=True),'H':GATE.parent,'json':json,'subprocess':subprocess}
-            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),scope)
+            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
             shape=scope['disk_shape'](SimpleNamespace(folder=folder))
             self.assertEqual(shape['selectedBytes'],60)
             self.assertEqual(shape['segments'],1)
@@ -259,7 +274,7 @@ console.log(JSON.stringify(rows));''' % json.dumps(module)
                 return subprocess.run(command[-3:],env=environment,**options)
             scope={'A':SimpleNamespace(native_smoke=False),
                    'subprocess':SimpleNamespace(run=execute,DEVNULL=subprocess.DEVNULL)}
-            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),scope)
+            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
             with self.subTest(flag=flag):
                 if flag:
                     with self.assertRaisesRegex(ValueError,'container overrides'):
@@ -287,9 +302,9 @@ console.log(JSON.stringify(rows));''' % json.dumps(module)
         for checked,count in [(1,2),(2,3)]:
             scope={'sdk':lambda *_a,**_k:None,
                    'finish':lambda *_a,**_k:{'wrong':[],'checked':checked,'recordCount':count}}
-            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),scope)
+            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
             with self.subTest(checked=checked,count=count), self.assertRaisesRegex(AssertionError,'verification count'):
-                scope['verify'](None,'controlled',[0,1])
+                scope['verify'](SimpleNamespace(folder=Path('controlled')),'controlled',[0,1])
 
     def readback_scope(self, directory, samples, middle, verify):
         import datetime
@@ -307,7 +322,7 @@ console.log(JSON.stringify(rows));''' % json.dumps(module)
                'result':{'failures':[]},'verify':verify,'save':lambda:None,
                'disk_shape':lambda _e:{'docstoreBlockBytes':16384},
                'summarize_window':FixedSeedTransportTests().module('memory_samples').summarize_window}
-        exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),scope)
+        exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
         return engine,scope
 
     def test_readback_records_quiet_memory_and_refuses_a_merge_contaminated_window(self):
@@ -397,7 +412,7 @@ class RegistrationRateTests(unittest.TestCase):
             scope = {'Path':Path,'datetime':datetime,'json':json,'result':{'registrations':[registration]},
                      'engines':[SimpleNamespace(folder=Path('follower'),log=SimpleNamespace(name=log))],
                      'processes':[(None,None,{'mode':'overwrite','result':str(sdk)})]}
-            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),scope)
+            exec(compile(ast.Module(body=[function],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
             scope['record_registration_rates']()
             self.assertEqual(registration['followerSourceOperations'],128)
             self.assertEqual(registration['followerBatchesPerSecond'],.4)
@@ -435,7 +450,7 @@ class NightlyVerdictTests(unittest.TestCase):
             "sys": __import__("sys"),
         }
         try:
-            exec(code, scope)
+            exec(code, timing_scope(self, scope))
         except SystemExit as error:
             return error.code, result, saved
         return 0, result, saved
@@ -444,6 +459,19 @@ class NightlyVerdictTests(unittest.TestCase):
         code, _, saved = self.finish({"pass": True, "failures": []})
         self.assertEqual(code, 0)
         self.assertTrue(saved)
+
+    def test_seed_timing_is_judged_only_when_this_run_ingested_the_seed(self):
+        tree=ast.parse(GATE.read_text(),filename=str(GATE))
+        check=next(node for node in ast.walk(tree)if isinstance(node,ast.If)
+                   and any(isinstance(child,ast.Constant)and child.value=='seed failure or timeout'
+                           for child in ast.walk(node))and not any(isinstance(child,ast.Try)for child in ast.walk(node)))
+        # Execute the narrow actual seed verdict, retaining the same failed-call and timeout bars.
+        for restored in (False,True):
+            for failed,timeouts in [(0,0),(1,0),(0,7)]:
+                result={'seed':{'failedCalls':failed,'timeoutFrames':timeouts},'failures':[]}
+                scope={'A':SimpleNamespace(seed_fixture=Path('retained')if restored else None),'result':result}
+                exec(compile(ast.Module(body=[check],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
+                self.assertEqual(result['failures'],['seed failure or timeout']if failed or (not restored and timeouts)else[])
 
     def test_recorded_write_failure_exits_red(self):
         code, result, _ = self.finish({
@@ -573,7 +601,7 @@ class RestoredEngineControlTests(unittest.TestCase):
                     "identity": {}, "bucket": "owned", "prefix": "owned/",
                     "store": SimpleNamespace(region="owned"),
                 }
-                exec(compile(ast.Module(body=[start], type_ignores=[]), str(GATE), "exec"), scope)
+                exec(compile(ast.Module(body=[start], type_ignores=[]), str(GATE), "exec"), timing_scope(self, scope))
                 scope["start"]("primary")
                 scope["start"]("first-follower")
                 scope["start"]("normal-follower-2")
@@ -584,6 +612,47 @@ class RestoredEngineControlTests(unittest.TestCase):
                 for call in calls:
                     for key in ('FLAPJACK_MAX_RECORD_BYTES','FLAPJACK_WRITE_QUEUE_MIN_MERGE_SEGMENTS','FLAPJACK_WRITE_QUEUE_MAX_DOCS_BEFORE_MERGE'):
                         self.assertNotIn(key,call[2])
+
+    def test_selected_pipeline_reaches_every_capped_writer_and_follower(self):
+        import os,tempfile
+        from unittest.mock import patch
+        tree=ast.parse(GATE.read_text(),filename=str(GATE))
+        environment=next(node for node in ast.walk(tree)if isinstance(node,ast.Assign)
+                         and any(isinstance(t,ast.Name)and t.id=='env'for t in node.targets))
+        start=next(node for node in tree.body if isinstance(node,ast.FunctionDef)and node.name=='start')
+        recorded=next(node for node in ast.walk(tree)if isinstance(node,ast.Assign)
+                      and any(isinstance(t,ast.Subscript)and isinstance(t.value,ast.Name)
+                              and t.value.id=='result'and isinstance(t.slice,ast.Constant)
+                              and t.slice.value=='pipelineEnabled'for t in node.targets))
+        labels=['primary','first-follower',*[f'normal-follower-{n}'for n in range(2,7)],
+                'measured-follower-1','measured-follower-8','final-follower']
+        for scenario in ('replace','vectors'):
+            for selected in ('0','1'):
+                with self.subTest(scenario=scenario,pipeline=selected),tempfile.TemporaryDirectory()as directory:
+                    root=Path(directory);output=root/'output';output.mkdir();calls=[]
+                    class FakeEngine:
+                        def __init__(self,_binary,folder,configuration,**_options):
+                            self.base='http://owned.invalid'
+                            calls.append((folder.name,dict(configuration)))
+                    scope={'os':os,'store':SimpleNamespace(env=lambda:{},region='owned'),
+                           'bucket':'owned','prefix':'owned/','identity':{},
+                           'A':SimpleNamespace(output=output,binary=root/'release/flapjack',restored_binary=None,
+                               native_smoke=False,scenario=scenario,seed_fixture=Path('fixed-seed'),
+                               memory_mib=3400,follower_control_seconds=0,prepare_seed=None),
+                           'Engine':FakeEngine,'ContainerEngine':FakeEngine,'work':root/'data',
+                           'production_defaults':lambda _e:{'recordLimitOverride':False,'mergeOverride':False},
+                           'engines':[],'network':'owned','time':__import__('time'),'datetime':__import__('datetime'),
+                           'result':{},'save':lambda:None,'request':lambda *_a,**_k:(202,b'{}',{}),
+                           'state':lambda _e:{'state':'following','end_confirmed_at_ms':1},
+                           'until':lambda predicate,*_a:self.assertTrue(predicate())}
+                    with patch.dict(os.environ,{'FLAPJACK_HA_PIPELINE':selected}):
+                        exec(compile(ast.Module(body=[environment,recorded,start],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
+                    for label in labels:scope['start'](label)
+                    self.assertIs(scope['result']['pipelineEnabled'],selected=='1')
+                    self.assertEqual([label for label,_ in calls],labels)
+                    self.assertEqual([cfg.get('FLAPJACK_HA_PIPELINE')for _,cfg in calls],[selected]*len(labels))
+                    self.assertEqual(FakeEngine.memory_limit,'3400m')
+                    self.assertEqual(FakeEngine.cpu_limit,2)
 
     def test_vector_seed_restart_rechecks_and_retains_production_defaults(self):
         import tempfile
@@ -614,7 +683,7 @@ class RestoredEngineControlTests(unittest.TestCase):
                     'store':SimpleNamespace(region='owned'),'promote':lambda *_a:None,'close':lambda *_a:None,
                     'subprocess':SimpleNamespace(run=lambda *_a,**_k:None),
                 }
-                exec(compile(ast.Module(body=[start],type_ignores=[]),str(GATE),'exec'),scope)
+                exec(compile(ast.Module(body=[start],type_ignores=[]),str(GATE),'exec'),timing_scope(self,scope))
                 child=scope['start']('primary')
                 self.assertEqual(len(children),2,'must exercise the configured vector restart')
                 self.assertEqual(child.production_defaults,{'recordLimitOverride':False,'mergeOverride':False,'instance':2})
@@ -646,7 +715,7 @@ class RestoredEngineControlTests(unittest.TestCase):
         scope = {"A": SimpleNamespace(native_smoke=False), "json": json, "hashlib": hashlib,
                  "ContainerEngine": SimpleNamespace(image="owned-runtime"),
                  "subprocess": SimpleNamespace(check_output=probe)}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(GATE), "exec"), scope)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(GATE), "exec"), timing_scope(self, scope))
         with tempfile.TemporaryDirectory() as directory:
             for name, contents in [("new", b"new-build"), ("old", b"old-build")]:
                 binary = Path(directory).resolve() / name / "release/flapjack"
@@ -666,7 +735,7 @@ class RestoredEngineControlTests(unittest.TestCase):
         scope = {"A": SimpleNamespace(native_smoke=False), "json": json, "hashlib": hashlib,
                  "ContainerEngine": SimpleNamespace(image="owned-runtime"),
                  "subprocess": SimpleNamespace(check_output=lambda *_a, **_k: calls.append(True) or '{"profile":"release"}')}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(GATE), "exec"), scope)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(GATE), "exec"), timing_scope(self, scope))
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory).resolve() / "release/flapjack-pre236"
             binary.parent.mkdir()

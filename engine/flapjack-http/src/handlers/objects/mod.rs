@@ -188,7 +188,9 @@ use flapjack::index::partial_update::{PartialPatch, RecordPatches};
     responses(
         (status = 200, description = "Documents added successfully", body = BatchWriteResponse),
         (status = 400, description = "Invalid request, record size or vectors"),
-        (status = 413, description = "Batch exceeds configured operation limit")
+        (status = 413, description = "Batch exceeds configured operation limit"),
+        (status = 409, description = "The earlier idempotent response is unavailable; the write is not re-executed"),
+        (status = 403, description = "Invalid Application-ID or API key")
     ),
     security(
         ("api_key" = [])
@@ -198,12 +200,13 @@ pub async fn add_documents(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedAppId(app_id)): Extension<AuthenticatedAppId>,
     Path(index_name): Path<String>,
+    request_key: crate::auth::RequestKey,
     headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> Result<axum::response::Response, FlapjackError> {
     use crate::idempotency::{IdempotencyRecord, BATCH_INDEX_WILDCARD, IDEMPOTENCY_HEADER};
 
-    validate_object_idempotency_targets(&index_name, &req)?;
+    validate_object_idempotency_targets(&index_name, &req, &request_key)?;
 
     let index_segment = if index_name == BATCH_INDEX_WILDCARD {
         BATCH_INDEX_WILDCARD
@@ -220,7 +223,31 @@ pub async fn add_documents(
             .idempotency_cache
             .lookup_scoped(&app_id, index_segment, key)
         {
-            Ok(Some(record)) => return Ok(record.into_response()),
+            Ok(Some(record)) => {
+                if index_segment == BATCH_INDEX_WILDCARD {
+                    // This cache identity deliberately keeps the first reply,
+                    // independent of the new body or key. Authorize that reply's
+                    // real targets too; never re-execute an unauthorized replay.
+                    match serde_json::from_slice::<AddDocumentsResponse>(&record.body) {
+                        Ok(AddDocumentsResponse::MultiIndexAlgolia { task_id, .. }) => {
+                            request_key.require_indexes(task_id.keys().map(String::as_str))?
+                        }
+                        Ok(
+                            AddDocumentsResponse::Algolia { .. }
+                            | AddDocumentsResponse::Legacy { .. },
+                        ) => request_key.require_indexes([BATCH_INDEX_WILDCARD])?,
+                        Err(_) => {
+                            // The first write may have happened. Keep its entry;
+                            // neither re-execute nor expose an unreadable reply.
+                            return Ok(crate::error_response::json_error(
+                                axum::http::StatusCode::CONFLICT,
+                                "The earlier request's response is unavailable.",
+                            ));
+                        }
+                    }
+                }
+                return Ok(record.into_response());
+            }
             Ok(None) => {}
             Err(err) => {
                 tracing::error!(error = %err, "idempotency cache lookup failed");
@@ -276,9 +303,11 @@ pub async fn add_documents(
 fn validate_object_idempotency_targets(
     index_name: &str,
     request: &serde_json::Value,
+    key: &crate::auth::RequestKey,
 ) -> Result<(), FlapjackError> {
     if index_name != crate::idempotency::BATCH_INDEX_WILDCARD {
-        return flapjack::validate_index_name(index_name);
+        flapjack::validate_index_name(index_name)?;
+        return key.require_indexes([index_name]);
     }
 
     if let Ok(AddDocumentsRequest::Batch { requests }) =
@@ -289,7 +318,12 @@ fn validate_object_idempotency_targets(
             .filter_map(|operation| operation.index_name.as_deref())
         {
             flapjack::validate_index_name(target)?;
+            key.require_indexes([target])?;
         }
+    } else {
+        // Non-batch fallback resolves against the literal path name. Do not
+        // let the wildcard middleware exemption bypass that name's scope.
+        key.require_indexes([index_name])?;
     }
 
     Ok(())

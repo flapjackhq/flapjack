@@ -347,20 +347,30 @@ async fn matches_over_the_work_walk() {
 /// Red 5: a count that stops on its entry or match cap (both lowered) has
 /// not finished: the search falls back to the tags and stays exact.
 #[tokio::test]
-async fn a_count_that_does_not_finish_falls_back() {
-    let (_t, m) = fixture(custom("sales"), (0..12_000).map(lighting).collect()).await;
+async fn a_small_stopped_sample_keeps_the_exact_fallback() {
+    // Samples large enough for pagination may now estimate. Keep this guard
+    // about the remaining exact fallback, with every original page assertion.
+    let settings = IndexSettings {
+        pagination_limited_to: 4_000,
+        ..custom("sales")
+    };
+    let (_t, m) = fixture(settings, (0..12_000).map(lighting).collect()).await;
     let opts = SearchOptions {
         limit: 20,
         ..Default::default()
     };
     let (old, _) = tags_only(&m, "white table lamp", &opts);
+    // At least eight chunks: four spread chunks must still leave an
+    // unknown remainder. The old 4096 minimum now covers this fixture fully.
     for limits in [
         Limits {
             entries: 1,
+            chunk: 512,
             ..Limits::DESIGN
         },
         Limits {
             matches: 1,
+            chunk: 512,
             ..Limits::DESIGN
         },
     ] {
@@ -1075,3 +1085,5 @@ fn count_then_rank_rows() {
         println!("{n} searches in 20 s: {:.3} ms each", 20_000.0 / n as f64);
     }
 }
+
+mod estimate;

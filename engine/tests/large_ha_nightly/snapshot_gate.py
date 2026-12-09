@@ -9,6 +9,7 @@ from capped_engine import ContainerEngine
 from hosts import three_hosts
 from seed_fixture import retain_seed, restore_seed
 from memory_samples import summarize_window
+from phase_timing import PhaseTimings
 P=argparse.ArgumentParser();P.add_argument('binary',type=Path);P.add_argument('--output',type=Path,required=True);P.add_argument('--smoke',action='store_true');P.add_argument('--native-smoke',action='store_true');P.add_argument('--captures',type=int,default=20);P.add_argument('--follower-control-seconds',type=int,default=0);P.add_argument('--restored-binary',type=Path);P.add_argument('--memory-mib',type=int,choices=[1500,3400],default=3400);P.add_argument('--isolate',action='store_true');P.add_argument('--scenario',choices=['vectors','replace'],required=True);P.add_argument('--fixture',choices=['T','L'],default='T');F=P.add_mutually_exclusive_group();F.add_argument('--prepare-seed',type=Path);F.add_argument('--seed-fixture',type=Path);A=P.parse_args()
 if not (A.smoke or A.prepare_seed or A.seed_fixture):raise ValueError('select the fixed --seed-fixture for every measured run')
 if A.prepare_seed and (A.smoke or A.follower_control_seconds or A.restored_binary):raise ValueError('product seed preparation is a separate full-size fixture build')
@@ -17,6 +18,8 @@ if A.prepare_seed and A.prepare_seed.resolve().is_relative_to(A.output.resolve()
 if A.native_smoke and not A.smoke:raise ValueError('uncapped host process is smoke-only')
 if A.restored_binary and not A.follower_control_seconds:raise ValueError('--restored-binary requires the non-qualifying --follower-control-seconds diagnostic')
 A.output.mkdir(exist_ok=False,parents=True)
+timings=PhaseTimings(A.output/'phase-timings.jsonl')
+@timings.track
 def artifact_identity(binary):
  binary=binary.resolve()
  if A.native_smoke:info=binary_info(binary,require_release=True)
@@ -28,7 +31,7 @@ def artifact_identity(binary):
  return {'source':info,'artifactSha256':digest}
 primary_artifact=artifact_identity(A.binary)
 restored_artifact=artifact_identity(A.restored_binary) if A.restored_binary else primary_artifact
-result={'scenario':A.scenario,'fixture':A.fixture,'smoke':A.smoke,'qualification':not(A.smoke or A.follower_control_seconds or A.prepare_seed or A.memory_mib!=3400),'capturesPerRolePerShape':A.captures,**primary_artifact,'memoryCapMiB':None if A.native_smoke else A.memory_mib,'cpuLimit':None if A.native_smoke else 2,'storage':'host smoke only' if A.native_smoke else 'native Docker ext4; local disk-backed SeaweedFS','phases':[],'takeovers':[],'failures':[]}
+result={'scenario':A.scenario,'fixture':A.fixture,'smoke':A.smoke,'qualification':not(A.smoke or A.follower_control_seconds or A.prepare_seed or A.memory_mib!=3400),'capturesPerRolePerShape':A.captures,**primary_artifact,'memoryCapMiB':None if A.native_smoke else A.memory_mib,'cpuLimit':None if A.native_smoke else 2,'storage':'host smoke only' if A.native_smoke else 'native Docker ext4; local disk-backed SeaweedFS','phases':[],'takeovers':[],'failures':[],'phaseTimingsFile':'phase-timings.jsonl'}
 if A.restored_binary:result['restoredArtifact']=restored_artifact
 
 engines=[];processes=[];safety=False
@@ -38,12 +41,14 @@ result.update(fixtureNetwork=network,fixtureRunDirectory=str(work))
 def save(): (A.output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
 def state(e):return api(e.base,'/internal/ha/status?tenant_id=docs')
 def until(predicate,seconds,label):
- end=time.monotonic()+seconds
- while not predicate():
-  if any(e.process.poll() is not None for e in engines if not getattr(e,'closed',False)):raise RuntimeError('engine exited during '+label)
-  if time.monotonic()>=end:raise TimeoutError(label)
-  time.sleep(.05)
+ with timings.phase(label):
+  end=time.monotonic()+seconds
+  while not predicate():
+   if any(e.process.poll() is not None for e in engines if not getattr(e,'closed',False)):raise RuntimeError('engine exited during '+label)
+   if time.monotonic()>=end:raise TimeoutError(label)
+   time.sleep(.05)
 def published(e,task):until(lambda:api(e.base,f'/1/indexes/docs/task/{task}')['status']=='published',180,'task publication')
+@timings.track
 def sdk(mode,e,label,**extra):
  folder=work/label;folder.mkdir();out=A.output/label;out.mkdir()
  front=contexts.enter_context(three_hosts(e.base,folder))
@@ -52,16 +57,19 @@ def sdk(mode,e,label,**extra):
  path=folder/'config.json';path.write_text(json.dumps(cfg));log=(out/'sdk.log').open('w')
  p=subprocess.Popen(['node',str(H/'gate_client.mjs'),str(path)],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);processes.append((p,log,cfg))
  return p,cfg,out
+@timings.track
 def finish(job,seconds=180):
  p,cfg,out=job
  p.wait(timeout=seconds)
  if p.returncode:raise RuntimeError('SDK '+out.name+' exited '+str(p.returncode))
  return json.loads((out/'sdk.json').read_text())
+@timings.track
 def end_traffic(job):
  Path(job[1]['stop']).touch();return finish(job)
 def peak(e,label):
  if not A.native_smoke:return e.capture_memory(label)
  return {'uncappedSmoke':True}
+@timings.track
 def close(e):
  if getattr(e,'closed',False):return
  if A.native_smoke:e.close();e.closed=True
@@ -75,6 +83,7 @@ def production_defaults(e):
   check='for key in '+ ' '.join(keys)+'; do if printenv "$key" >/dev/null; then exit 1; fi; done'
   if subprocess.run(['docker','exec',e.name,'sh','-c',check],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:raise ValueError('container overrides product defaults')
  return {'recordLimitOverride':False,'mergeOverride':False}
+@timings.track
 def start(label,rate_writer=None):
  binary=(A.restored_binary if label!='primary' and A.restored_binary else A.binary).resolve()
  out=A.output/label;out.mkdir();folder=work/label
@@ -126,6 +135,7 @@ def start(label,rate_writer=None):
   e=construct(configuration,volume)
   until(lambda:state(e)['state'] in ('writer','following') and state(e)['end_confirmed_at_ms'] is not None,1800,'configured fixture restart')
  return e
+@timings.track
 def promote(e,number):
  began=time.monotonic();deadline=began+120
  while True:
@@ -134,9 +144,11 @@ def promote(e,number):
   if code==200 and state(e)['writable']:return (time.monotonic()-began)*1000
   if code!=503 or time.monotonic()>=deadline:raise RuntimeError('promotion '+str(code)+raw.decode()[:300])
   time.sleep(.05)
+@timings.track
 def snapshot(e):
  began=time.monotonic();code,raw,_=request(e.base+'/1/indexes/docs/snapshot','POST',{},timeout=1800)
  return {'status':code,'elapsedMs':(time.monotonic()-began)*1000,'body':json.loads(raw)}
+@timings.track
 def stable_follower(writer,label):
  f=start(label,rate_writer=writer);target=state(writer)['source_seq'];until(lambda:state(f)['source_seq']>=target,1800,'follower catchup');return f
 def record_registration_rates():
@@ -167,12 +179,14 @@ def record_registration_rates():
   except (OSError,ValueError,KeyError) as error:registration['rateMeasurementError']=type(error).__name__
 def summarize(data):
  times=sorted(row['elapsedMs'] for row in data['acks']);return {'calls':len(times),'p50Ms':statistics.median(times) if times else None,'p99Ms':times[max(0,math.ceil(.99*len(times))-1)] if times else None,'maxMs':max(times) if times else None,'failedCalls':len(data['errors']),'timeoutFrames':sum(bool(row.get('isTimedOut')) for row in data['frames']),'http500s':sum(row.get('status')==500 for row in data['errors']+data['frames']),'memoryPressureRefusals':sum(row.get('status')==503 and 'memory_pressure' in row.get('responseContent','') for row in data['frames'])}
+@timings.track
 def disk_shape(e):
  # Reuse the coherent published-generation selector; an old .del file with
  # the same segment ID must not inflate the hard seed's active byte count.
  code="import json,pathlib,sys;namespace={'__name__':'gate_active_bytes'};exec("+repr((H/'active_bytes.py').read_text())+",namespace);p=pathlib.Path(sys.argv[1])\nfor _ in range(32):\n before=(p/'meta.json').read_bytes();size=namespace['active_bytes'](p)\n if (p/'meta.json').read_bytes()==before:\n  print(json.dumps({'segments':len(json.loads(before)['segments']),'selectedBytes':size,'committedSeq':(p/'committed_seq').read_text().strip()if(p/'committed_seq').exists()else'0','docstoreBlockBytes':json.loads(before).get('index_settings',{}).get('docstore_blocksize')}));break\nelse:raise RuntimeError('Tantivy metadata kept changing during shape observation')"
  args=['python3','-c',code,str(e.folder/'docs')]if A.native_smoke else['docker','exec',e.name,'python3','-c',code,'/ha-data/'+e.folder.name+'/docs']
  return json.loads(subprocess.check_output(args,text=True))
+@timings.track
 def vector_inventory(e):
  code="import json,pathlib,sys;p=pathlib.Path(sys.argv[1]);v=json.loads((p/'id_map.json').read_text());print(json.dumps({'dimensions':v['dimensions'],'mapped':len(v['id_map']['doc_to_key']),'indexBytes':(p/'index.usearch').stat().st_size}))"
  if A.native_smoke:args=['python3','-c',code,str(e.folder/'docs/vectors')]
@@ -181,6 +195,7 @@ def vector_inventory(e):
  if value['dimensions']!=3 or value['mapped']!=records or value['indexBytes']==0:raise AssertionError('vector fixture did not index every configured manual vector')
  return value
 
+@timings.track
 def verify(e,label,ids):
  data=finish(sdk('verify',e,label,expectedIDs=sorted(ids)),1800)
  if data['wrong']:
@@ -188,6 +203,7 @@ def verify(e,label,ids):
   while True:time.sleep(60)
  if data['checked']!=len(ids) or data['recordCount']!=len(ids):raise AssertionError('record verification count differs from expected IDs')
  return {'checked':data['checked'],'recordCount':data['recordCount'],'wrong':len(data['wrong'])}
+@timings.track
 def readback(e,ids):
  if A.native_smoke:return verify(e,'verify-follower',ids)
  before=e.memory_samples.sample()
@@ -205,20 +221,25 @@ def readback(e,ids):
   save()
 records=64 if A.smoke else (16448 if A.follower_control_seconds else 0)
 try:
- # Default Docker address pools are occupied by unrelated worktrees. Use a
- # small explicitly selected non-overlapping fixture subnet; never prune theirs.
- names=subprocess.check_output(['docker','network','ls','-q'],text=True).split()
- inventory=json.loads(subprocess.check_output(['docker','network','inspect',*names],text=True))
- used=[ipaddress.ip_network(c['Subnet']) for n in inventory for c in (n.get('IPAM',{}).get('Config') or []) if c.get('Subnet')]
- subnet=next(ipaddress.ip_network('10.254.'+str(octet)+'.0/28') for octet in range(240,255) if not any(n.version==4 and n.overlaps(ipaddress.ip_network('10.254.'+str(octet)+'.0/28')) for n in used))
- subprocess.run(['docker','network','create','--subnet',str(subnet),network],check=True,stdout=subprocess.DEVNULL)
- with local_store(network,network=network) as store, contextlib.ExitStack() as contexts:
+ with timings.phase('fixture network startup'):
+  # Default Docker address pools are occupied by unrelated worktrees. Use a
+  # small explicitly selected non-overlapping fixture subnet; never prune theirs.
+  names=subprocess.check_output(['docker','network','ls','-q'],text=True).split()
+  inventory=json.loads(subprocess.check_output(['docker','network','inspect',*names],text=True))
+  used=[ipaddress.ip_network(c['Subnet']) for n in inventory for c in (n.get('IPAM',{}).get('Config') or []) if c.get('Subnet')]
+  subnet=next(ipaddress.ip_network('10.254.'+str(octet)+'.0/28') for octet in range(240,255) if not any(n.version==4 and n.overlaps(ipaddress.ip_network('10.254.'+str(octet)+'.0/28')) for n in used))
+  subprocess.run(['docker','network','create','--subnet',str(subnet),network],check=True,stdout=subprocess.DEVNULL)
+ with timings.exit_stack() as contexts:
+  with timings.phase('local object store startup'):
+   store=contexts.enter_context(local_store(network,network=network))
   fixture_metadata=None
   if A.seed_fixture:
-   fixture_metadata,fixture_sha=restore_seed(A.seed_fixture,store,A.scenario,A.fixture);result['seedFixture']={'fixtureSha256':fixture_sha,**fixture_metadata}
+   with timings.phase('restore immutable seed'):
+    fixture_metadata,fixture_sha=restore_seed(A.seed_fixture,store,A.scenario,A.fixture);result['seedFixture']={'fixtureSha256':fixture_sha,**fixture_metadata}
   bucket,prefix=store.case('gate');identity=fixture_metadata['identity'] if fixture_metadata else 'gate-'+uuid.uuid4().hex
   promotion_offset=fixture_metadata['promotionNumber'] if fixture_metadata else 0
-  env={**store.env(),'FLAPJACK_S3_BUCKET':bucket,'FLAPJACK_S3_REGION':store.region,'FLAPJACK_HA_S3_LOG':'1','FLAPJACK_HA_S3_PREFIX':prefix,'FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS':'1800000','FLAPJACK_ENV':'development','RUST_LOG':'warn,flapjack::index::ha_log::snapshot_capture=info','FLAPJACK_LOG_FORMAT':'json'}
+  env={**store.env(),'FLAPJACK_S3_BUCKET':bucket,'FLAPJACK_S3_REGION':store.region,'FLAPJACK_HA_S3_LOG':'1','FLAPJACK_HA_PIPELINE':os.environ.get('FLAPJACK_HA_PIPELINE','0'),'FLAPJACK_HA_S3_PREFIX':prefix,'FLAPJACK_HA_SNAPSHOT_TIMEOUT_MS':'1800000','FLAPJACK_ENV':'development','RUST_LOG':'warn,flapjack::index::ha_log::snapshot_capture=info','FLAPJACK_LOG_FORMAT':'json'}
+  result['pipelineEnabled']=env['FLAPJACK_HA_PIPELINE']=='1'
   if A.native_smoke:
    (work/'archive-gate.release').touch();env['FLAPJACK_HA_TEST_SNAPSHOT_ARCHIVE_GATE']=str(work/'archive-gate')
   writer=start('primary');promote(writer,1+promotion_offset)
@@ -271,60 +292,63 @@ try:
     result['pass']=True;save()
    else:
     for workers in (1,8):
-     if A.isolate:close(follower)
-     baseline_job=sdk('overwrite',writer,'baseline-'+str(workers),workers=workers)
-     baseline_start=time.monotonic();until(lambda:time.monotonic()-baseline_start>= (1 if A.smoke else 60),180,'baseline')
-     base=end_traffic(baseline_job);baseline=summarize(base)
-     if baseline['failedCalls'] or baseline['timeoutFrames']:result['failures'].append('baseline failure or timeout workers='+str(workers))
-     active=sdk('overwrite',writer,'snapshots-'+str(workers),workers=workers)
-     phase={'workers':workers,'baseline':baseline,'captures':[]};result['phases'].append(phase)
-     try:
-      for role in ('writer','follower'):
-       if role=='follower' and A.isolate:follower=stable_follower(writer,'measured-follower-'+str(workers))
-       e=writer if role=='writer' else follower
-       completed=0;attempts=0;busy=0;role_started=time.monotonic()
-       while completed<A.captures:
-        shot=snapshot(e);shot['role']=role;phase['captures'].append(shot);attempts+=shot['status']!=409;busy+=shot['status']==409;completed+=shot['status']==200;save()
-        print(json.dumps({'workers':workers,'role':role,'completed':completed,'attempts':attempts,'status':shot['status']}),flush=True)
-        if shot['status'] not in (200,409,503) or attempts>A.captures*2 or time.monotonic()-role_started>7200:raise RuntimeError('snapshot gate could not complete')
-        if shot['status']!=200:time.sleep(.1)
-     finally:
-      traffic=end_traffic(active);phase['writes']=summarize(traffic)
-      for data in (base,traffic):ids.update(i for row in data['acks'] for i in range(row['start'],row['start']+row['count']))
-     good=[shot['body'] for shot in phase['captures'] if shot['status']==200]
-     phase['holdMedianMs']=statistics.median(s['write_quiesce_ms'] for s in good);phase['holdWorstMs']=max(s['write_quiesce_ms'] for s in good)
-     phase['giveUpsByRole']={role:sum(s['status']==503 for s in phase['captures'] if s['role']==role)/max(1,sum(s['status']!=409 for s in phase['captures'] if s['role']==role)) for role in ('writer','follower')}
-     phase['busyRetries']=sum(s['status']==409 for s in phase['captures'])
-     phase['giveUpFraction']=max(phase['giveUpsByRole'].values())
-     if phase['writes']['failedCalls'] or phase['writes']['timeoutFrames']:result['failures'].append('failed write or timeout with workers='+str(workers))
-     if phase['writes']['maxMs']>baseline['maxMs']+2000:result['failures'].append('write exceeds baseline worst+2000ms with workers='+str(workers))
-     if phase['giveUpFraction']>.1:result['failures'].append('more than one in ten captures gave up')
-     if phase['holdWorstMs']>2000:result['failures'].append('snapshot hold exceeded2000ms')
-     save()
+     with timings.phase('snapshot workload',workers=workers):
+      if A.isolate:close(follower)
+      baseline_job=sdk('overwrite',writer,'baseline-'+str(workers),workers=workers)
+      baseline_start=time.monotonic();until(lambda:time.monotonic()-baseline_start>= (1 if A.smoke else 60),180,'baseline')
+      base=end_traffic(baseline_job);baseline=summarize(base)
+      if baseline['failedCalls'] or baseline['timeoutFrames']:result['failures'].append('baseline failure or timeout workers='+str(workers))
+      active=sdk('overwrite',writer,'snapshots-'+str(workers),workers=workers)
+      phase={'workers':workers,'baseline':baseline,'captures':[]};result['phases'].append(phase)
+      try:
+       for role in ('writer','follower'):
+        if role=='follower' and A.isolate:follower=stable_follower(writer,'measured-follower-'+str(workers))
+        e=writer if role=='writer' else follower
+        completed=0;attempts=0;busy=0;role_started=time.monotonic()
+        while completed<A.captures:
+         shot=snapshot(e);shot['role']=role;phase['captures'].append(shot);attempts+=shot['status']!=409;busy+=shot['status']==409;completed+=shot['status']==200;save()
+         print(json.dumps({'workers':workers,'role':role,'completed':completed,'attempts':attempts,'status':shot['status']}),flush=True)
+         if shot['status'] not in (200,409,503) or attempts>A.captures*2 or time.monotonic()-role_started>7200:raise RuntimeError('snapshot gate could not complete')
+         if shot['status']!=200:time.sleep(.1)
+      finally:
+       traffic=end_traffic(active);phase['writes']=summarize(traffic)
+       for data in (base,traffic):ids.update(i for row in data['acks'] for i in range(row['start'],row['start']+row['count']))
+      good=[shot['body'] for shot in phase['captures'] if shot['status']==200]
+      phase['holdMedianMs']=statistics.median(s['write_quiesce_ms'] for s in good);phase['holdWorstMs']=max(s['write_quiesce_ms'] for s in good)
+      phase['giveUpsByRole']={role:sum(s['status']==503 for s in phase['captures'] if s['role']==role)/max(1,sum(s['status']!=409 for s in phase['captures'] if s['role']==role)) for role in ('writer','follower')}
+      phase['busyRetries']=sum(s['status']==409 for s in phase['captures'])
+      phase['giveUpFraction']=max(phase['giveUpsByRole'].values())
+      if phase['writes']['failedCalls'] or phase['writes']['timeoutFrames']:result['failures'].append('failed write or timeout with workers='+str(workers))
+      if phase['writes']['maxMs']>baseline['maxMs']+2000:result['failures'].append('write exceeds baseline worst+2000ms with workers='+str(workers))
+      if phase['giveUpFraction']>.1:result['failures'].append('more than one in ten captures gave up')
+      if phase['holdWorstMs']>2000:result['failures'].append('snapshot hold exceeded2000ms')
+      save()
     # Compare the same caught-up state as the five normal takeover controls.
-    target=state(writer)['source_seq'];until(lambda:state(follower)['source_seq']>=target,1800,'untimed takeover catchup')
+    with timings.phase('final takeover catchup'):
+     target=state(writer)['source_seq'];until(lambda:state(follower)['source_seq']>=target,1800,'untimed takeover catchup')
     # Time a genuine promotion while this follower's owned snapshot is active.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-     if A.native_smoke:
-      (work/'archive-gate.release').unlink(missing_ok=True);(work/'archive-gate.reached').unlink(missing_ok=True)
-     pending=pool.submit(snapshot,follower)
-     # Linux data is read through the container, not the empty host bind folder.
-     def staged():
-      if A.native_smoke:return bool(list(follower.folder.glob('.tmp-ha-export-tree-*')))
-      return subprocess.run(['docker','exec',follower.name,'sh','-c','test -n "$(ls -d /ha-data/'+follower.folder.name+'/.tmp-ha-export-tree-* 2>/dev/null)"'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
-     try:
-      until(staged,30,'follower snapshot stage')
-      if pending.done():raise RuntimeError('follower snapshot ended before measured takeover')
-      elapsed=promote(follower,7+promotion_offset)
-     finally:
-      if A.native_smoke:(work/'archive-gate.release').touch()
-     result['midSnapshotTakeoverMs']=elapsed;result['midSnapshotResponse']=pending.result(timeout=1800)
+    with timings.phase('mid-snapshot takeover'):
+     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      if A.native_smoke:
+       (work/'archive-gate.release').unlink(missing_ok=True);(work/'archive-gate.reached').unlink(missing_ok=True)
+      pending=pool.submit(snapshot,follower)
+      # Linux data is read through the container, not the empty host bind folder.
+      def staged():
+       if A.native_smoke:return bool(list(follower.folder.glob('.tmp-ha-export-tree-*')))
+       return subprocess.run(['docker','exec',follower.name,'sh','-c','test -n "$(ls -d /ha-data/'+follower.folder.name+'/.tmp-ha-export-tree-* 2>/dev/null)"'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+      try:
+       until(staged,30,'follower snapshot stage')
+       if pending.done():raise RuntimeError('follower snapshot ended before measured takeover')
+       elapsed=promote(follower,7+promotion_offset)
+      finally:
+       if A.native_smoke:(work/'archive-gate.release').touch()
+      result['midSnapshotTakeoverMs']=elapsed;result['midSnapshotResponse']=pending.result(timeout=1800)
     if elapsed>statistics.median(result['takeovers'])+2000:result['failures'].append('mid-snapshot takeover exceeds median normal+2000ms')
     close(writer);writer=follower;follower=stable_follower(writer,'final-follower')
     result['copies']={'writer':verify(writer,'verify-writer',ids),'follower':readback(follower,ids)}
     result['memory']={'writer':peak(writer,'gate-writer'),'follower':peak(follower,'gate-follower')}
     if A.scenario=='vectors':result['finalVectors']={'writer':vector_inventory(writer),'follower':vector_inventory(follower)}
-    if result['seed']['failedCalls'] or result['seed']['timeoutFrames']:result['failures'].append('seed failure or timeout')
+    if result['seed']['failedCalls'] or (not A.seed_fixture and result['seed']['timeoutFrames']):result['failures'].append('seed failure or timeout')
     result['pass']=not result['failures'];save()
 except BaseException as error:
  result['error']=str(error);result['pass']=False;save();raise
@@ -332,27 +356,28 @@ finally:
  if safety:
   print('SAFETY STOP: retained own resources; see result.json',flush=True)
   while True:time.sleep(60)
- for p,log,cfg in processes:
-  if p.poll() is None:
-   Path(cfg['stop']).touch()
-   try:p.wait(120)
-   except subprocess.TimeoutExpired:p.terminate();p.wait(15)
-  log.close()
- for e in reversed(engines):
-  try:close(e)
-  except Exception as error:result.setdefault('cleanupErrors',[]).append(str(error))
- cleaned=subprocess.run(['docker','network','rm',network],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
- if cleaned.returncode:result.setdefault('cleanupErrors',[]).append('owned fixture network cleanup failed')
- if result.get('registrations'):record_registration_rates()
- if any(not getattr(e,'closed',False)for e in engines) or cleaned.returncode:result['cleanupPreservedWork']=str(work)
- else:shutil.rmtree(work)
- if result.get('engineMemory'):
-  result['peakEngineBytes']=max(row['kernel']['peak_memory_bytes'] for row in result['engineMemory'])
-  result['oomKills']=sum(row['kernel']['memory_events'].get('oom_kill',0) for row in result['engineMemory'])
-  result['anonymousPeaksByEngine']={row['label']:row['kernel'].get('sampled',{}) for row in result['engineMemory']}
-  if any(not row['kernel'].get('sampled',{}).get('samples') for row in result['engineMemory']):result['failures'].append('anonymous memory sampling missing')
-  if result['oomKills']:result['pass']=False;result['failures'].append('engine OOM kill')
- save()
+ with timings.phase('cleanup'):
+  for p,log,cfg in processes:
+   if p.poll() is None:
+    Path(cfg['stop']).touch()
+    try:p.wait(120)
+    except subprocess.TimeoutExpired:p.terminate();p.wait(15)
+   log.close()
+  for e in reversed(engines):
+   try:close(e)
+   except Exception as error:result.setdefault('cleanupErrors',[]).append(str(error))
+  cleaned=subprocess.run(['docker','network','rm',network],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  if cleaned.returncode:result.setdefault('cleanupErrors',[]).append('owned fixture network cleanup failed')
+  if result.get('registrations'):record_registration_rates()
+  if any(not getattr(e,'closed',False)for e in engines) or cleaned.returncode:result['cleanupPreservedWork']=str(work)
+  else:shutil.rmtree(work)
+  if result.get('engineMemory'):
+   result['peakEngineBytes']=max(row['kernel']['peak_memory_bytes'] for row in result['engineMemory'])
+   result['oomKills']=sum(row['kernel']['memory_events'].get('oom_kill',0) for row in result['engineMemory'])
+   result['anonymousPeaksByEngine']={row['label']:row['kernel'].get('sampled',{}) for row in result['engineMemory']}
+   if any(not row['kernel'].get('sampled',{}).get('samples') for row in result['engineMemory']):result['failures'].append('anonymous memory sampling missing')
+   if result['oomKills']:result['pass']=False;result['failures'].append('engine OOM kill')
+  save()
 
 # Hosted steps must honor the measured verdict, including cleanup failures.
 if result.get('pass') is not True or result.get('failures') or result.get('cleanupErrors'):

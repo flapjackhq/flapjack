@@ -1,6 +1,6 @@
 use super::distinct::{group_count, DistinctGroups};
 use super::facet_collector::{PreparedFacetCollector, PreparedFacetCounts};
-use super::metrics::QueryPhase;
+use super::metrics::{CollectorFallback, QueryPhase};
 use super::QueryExecutor;
 use crate::error::Result;
 use crate::index::manager::{
@@ -87,6 +87,7 @@ impl QueryExecutor {
                             None,
                         )
                     } else if let Some(facets) = facets {
+                        CollectorFallback::FacetBypass.record();
                         self.search_bounded(
                             searcher,
                             query.as_ref(),
@@ -103,6 +104,11 @@ impl QueryExecutor {
                         // Counted, then every match ranked (`count_rank`).
                         (records, selected, PreparedFacetCounts::default(), None)
                     } else {
+                        if self.tagged.is_none() {
+                            CollectorFallback::NotTagged.record();
+                        } else if groups.is_some() {
+                            CollectorFallback::DistinctBypass.record();
+                        }
                         let (records, selected, grouped) = self.search_bounded(
                             searcher,
                             query.as_ref(),
@@ -110,6 +116,11 @@ impl QueryExecutor {
                         )?;
                         (records, selected, PreparedFacetCounts::default(), grouped)
                     };
+                    let records = self
+                        .tagged
+                        .as_ref()
+                        .and_then(|r| r.count.estimated_total())
+                        .unwrap_or(records);
                     computer.check_errors()?;
                     self.observe_phase(QueryPhase::Collect, start);
                     self.set_matched_docs(records);
@@ -183,6 +194,7 @@ impl QueryExecutor {
         .grouped(groups.cloned());
         let counted = group_count(groups, searcher);
         let (records, selection, facets, grouped) = if let Some(facets) = facets {
+            CollectorFallback::FacetBypass.record();
             self.search_bounded(
                 searcher,
                 query.as_ref(),
@@ -214,7 +226,7 @@ impl QueryExecutor {
 
 // A wrapper around AllQuery is common even without filters. Never bypass an
 // exclusion or any other clause when using the index's complete static order.
-fn is_all_matches(query: &dyn Query) -> bool {
+pub(super) fn is_all_matches(query: &dyn Query) -> bool {
     if query.is::<AllQuery>() {
         return true;
     }
@@ -222,6 +234,8 @@ fn is_all_matches(query: &dyn Query) -> bool {
         let clauses = boolean.clauses();
         clauses.len() == 1
             && clauses[0].0 != Occur::MustNot
+            && boolean.get_minimum_number_should_match()
+                <= usize::from(clauses[0].0 == Occur::Should)
             && is_all_matches(clauses[0].1.as_ref())
     })
 }

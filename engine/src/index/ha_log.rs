@@ -65,6 +65,10 @@ mod snapshot_policy;
 pub use snapshot_capture::{SnapshotCapture, SnapshotMetrics};
 pub mod task_numbers;
 mod traffic;
+mod transport;
+#[cfg(test)]
+#[path = "ha_log/transport_tests.rs"]
+mod transport_tests;
 pub use rebuild::{finish_rebuild, quarantine_marked_indexes};
 pub use registry::{HaIndexContext, IndexRegistration, RegistrationOutcome};
 pub use replay::ReplayGroup;
@@ -214,30 +218,37 @@ impl HaLogConfig {
     }
 
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        use transport::AttemptError;
+        let deadline = transport::deadline(self.transfer_timeout(key));
         let bucket = self.bucket()?;
         let scoped = self.scoped_key(key);
-        let request = ReqwestRequest::new(&bucket, &scoped, Command::GetObject)
-            .await
-            .map_err(storage_error)?;
-        tokio::time::timeout(self.transfer_timeout(key), async {
+        transport::run("GET", transport::identity(self), deadline, true, || async {
+            let request = ReqwestRequest::new(&bucket, &scoped, Command::GetObject)
+                .await
+                .map_err(AttemptError::Wire)?;
             self.traffic.get.fetch_add(1, Ordering::Relaxed);
             let _ = STARTUP_REPLAY_READS.try_with(|reads| {
                 reads.set(reads.get().saturating_add(1));
             });
-            let response = request
-                .response()
-                .await
-                .map_err(|error| storage_error(format!("GET: {error}")))?;
+            let response = request.response().await.map_err(AttemptError::Wire)?;
             let status = response.status().as_u16();
-            let bytes = self.measured_body(response).await?;
-            match status {
-                200 => Ok(Some(bytes)),
-                404 => Ok(None),
-                status => Err(storage_error(format!("GET HTTP {status}"))),
+            if !matches!(status, 200 | 404) {
+                let _ = self.measured_wire_body(response).await;
+                return Err(AttemptError::Status(status));
             }
+            let bytes = self.measured_wire_body(response).await.map_err(|error| {
+                if status == 404 {
+                    AttemptError::Terminal(storage_error(format!(
+                        "GET body: {}",
+                        traffic::request_error(error)
+                    )))
+                } else {
+                    AttemptError::Wire(error)
+                }
+            })?;
+            Ok((status == 200).then_some(bytes))
         })
         .await
-        .map_err(|_| storage_error("GET deadline"))?
     }
 
     pub async fn create(&self, key: &str, bytes: &[u8]) -> Result<()> {
@@ -431,49 +442,58 @@ impl HaLogConfig {
     ) -> Result<(u64, Option<String>)> {
         use futures::StreamExt;
         use std::io::Write;
+        use transport::AttemptError;
+        let deadline = transport::deadline(self.snapshot_timeout);
         let bucket = self.bucket()?;
         let scoped_key = self.scoped_key(key);
-        let request = ReqwestRequest::new(&bucket, &scoped_key, Command::GetObject)
-            .await
-            .map_err(|e| storage_error(e.to_string()))?;
-        tokio::time::timeout(self.snapshot_timeout, async {
-            self.traffic.get.fetch_add(1, Ordering::Relaxed);
-            let response = request
-                .response()
-                .await
-                .map_err(|e| storage_error(format!("file GET: {e}")))?;
-            if response.status().as_u16() != 200 {
+        transport::run(
+            "snapshot file GET",
+            transport::identity(self),
+            deadline,
+            true,
+            || async {
+                let request = ReqwestRequest::new(&bucket, &scoped_key, Command::GetObject)
+                    .await
+                    .map_err(AttemptError::Wire)?;
+                self.traffic.get.fetch_add(1, Ordering::Relaxed);
+                let response = request.response().await.map_err(AttemptError::Wire)?;
                 let status = response.status();
-                self.measured_body(response).await?;
-                let message = format!("snapshot file GET HTTP {status}");
-                return Err(if status == 404 {
-                    invalid(message)
-                } else {
-                    storage_error(message)
-                });
-            }
-            let mut stream = response.bytes_stream();
-            let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
-            let mut total = 0u64;
-            let mut digest = hash.then(Sha256::new);
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk
-                    .map_err(|e| storage_error(format!("file GET body: {}", e.without_url())))?;
-                total += chunk.len() as u64;
-                self.traffic
-                    .received
-                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                if let Some(digest) = digest.as_mut() {
-                    digest.update(&chunk);
+                if status.as_u16() != 200 {
+                    let _ = self.measured_wire_body(response).await;
+                    return Err(if status == 404 {
+                        AttemptError::Terminal(FlapjackError::HaSnapshotReadUnavailable {
+                            cause: crate::error::SnapshotReadFailure::MissingArchive,
+                            message: format!("snapshot file GET HTTP {status}"),
+                        })
+                    } else {
+                        AttemptError::Status(status.as_u16())
+                    });
                 }
-                file.write_all(&chunk)?;
-            }
-            file.flush()?;
-            file.get_ref().sync_all()?;
-            Ok((total, digest.map(|digest| hex::encode(digest.finalize()))))
-        })
+                let local = |error: std::io::Error| AttemptError::Terminal(error.into());
+                let mut stream = response.bytes_stream();
+                // Every retry truncates the failed partial file and starts a fresh hash.
+                let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(local)?);
+                let mut total = 0u64;
+                let mut digest = hash.then(Sha256::new);
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|error| {
+                        AttemptError::Body(s3::error::S3Error::Reqwest(error.without_url()))
+                    })?;
+                    total += chunk.len() as u64;
+                    self.traffic
+                        .received
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    if let Some(digest) = digest.as_mut() {
+                        digest.update(&chunk);
+                    }
+                    file.write_all(&chunk).map_err(local)?;
+                }
+                file.flush().map_err(local)?;
+                file.get_ref().sync_all().map_err(local)?;
+                Ok((total, digest.map(|digest| hex::encode(digest.finalize()))))
+            },
+        )
         .await
-        .map_err(|_| storage_error("snapshot file GET deadline"))?
     }
 
     pub async fn snapshot_notes(&self, identity: &str) -> Result<Vec<String>> {

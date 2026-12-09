@@ -262,7 +262,7 @@ fn apply_optional_response_fields(
         }
     }
     if req.facets.is_some() {
-        response["exhaustiveFacetsCount"] = serde_json::json!(true);
+        response["exhaustiveFacetsCount"] = serde_json::json!(result.exhaustive_facets_count);
     }
 
     match facet_distribution {
@@ -464,7 +464,7 @@ pub(super) fn format_search_response(
         response["length"] = serde_json::json!(hits_per_page);
     }
     if req.facets.is_some() {
-        response["exhaustive"]["facetsCount"] = serde_json::json!(true);
+        response["exhaustive"]["facetsCount"] = serde_json::json!(result.exhaustive_facets_count);
     }
 
     apply_optional_response_fields(
