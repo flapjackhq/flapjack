@@ -1,6 +1,7 @@
 //! After an HTTP DELETE removed an index, a write that would create that name
 //! again as a side effect answers the missing-index 404 and creates nothing,
 //! for as long as `FLAPJACK_DELETED_INDEX_HOLD_SECS` says (default 0: off).
+//! A committed prefix makes a multi-index reply ambiguous; the held name stays absent.
 use super::AppState;
 use crate::test_helpers::TestStateBuilder;
 use axum::body::Body;
@@ -282,7 +283,7 @@ async fn a_name_never_deleted_is_created_by_a_write_as_today() {
 }
 
 #[tokio::test]
-async fn multi_index_batch_naming_a_deleted_index_is_refused_for_it() {
+async fn multi_index_deleted_refusal_is_ambiguous_only_after_a_committed_prefix() {
     let tmp = TempDir::new().unwrap();
     let state = TestStateBuilder::new(&tmp).with_analytics().build_shared();
     state.manager.set_deleted_index_hold(HOLD);
@@ -290,20 +291,64 @@ async fn multi_index_batch_naming_a_deleted_index_is_refused_for_it() {
     create_then_delete(&app, "deleted").await;
     state.manager.create_tenant("live").unwrap();
 
+    // With no earlier effect the missing-index contract remains a 404.
     let (status, body) = send(
         &app,
         "POST",
         "/1/indexes/*/batch",
         serde_json::json!({"requests": [
-            {"action": "addObject", "indexName": "live", "body": {"objectID": "a"}},
-            {"action": "addObject", "indexName": "deleted", "body": {"objectID": "b"}}
+            {"action": "addObject", "indexName": "deleted", "body": {"objectID": "b"}},
+            {"action": "addObject", "indexName": "live", "body": {"objectID": "a"}}
         ]}),
     )
     .await;
-
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["message"], "Index 'deleted' does not exist");
+    assert!(state.manager.get_document("live", "a").unwrap().is_none());
     assert!(!tmp.path().join("deleted").exists());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/1/indexes/*/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"requests": [
+                        {"action": "addObject", "indexName": "live", "body": {"objectID": "a"}},
+                        {"action": "addObject", "indexName": "deleted", "body": {"objectID": "b"}}
+                    ]})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = crate::test_helpers::body_json(response).await;
+    let committed = state.manager.tenant_tasks_snapshot_for_test("live");
+    assert_eq!(committed.len(), 1);
+    assert!(state.manager.get_document("live", "a").unwrap().is_some());
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(headers.get("x-flapjack-write-ambiguous").unwrap(), "true");
+    assert!(headers.get("retry-after").is_none());
+    assert_eq!(body["taskID"], committed[0].numeric_id);
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("Nothing of the refused group was admitted"));
+    assert!(!body["message"].as_str().unwrap().contains("unknown"));
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Index 'deleted' does not exist"),
+        "{body}"
+    );
+    assert!(!tmp.path().join("deleted").exists());
+    state.manager.graceful_shutdown().await;
 }
 
 #[tokio::test]

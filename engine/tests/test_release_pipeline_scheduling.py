@@ -24,7 +24,17 @@ class DockerScheduling(unittest.TestCase):
     def test_candidate_images_start_when_their_own_preflights_succeed(self):
         self.assertEqual(parser._job_needs(self.jobs["docker_prepare"]), {
             "validate_release_version", "ghcr_publish_preflight", "release_ci_status_preflight",
+            "fenced_release_first_hop",
         })
+
+    def test_candidate_tags_cannot_start_when_the_release_hop_is_not_successful(self):
+        consumers=('docker_prepare','release')
+        for name in consumers:
+            with self.subTest(job=name):
+                self.assertIn('fenced_release_first_hop',parser._job_needs(self.jobs[name]))
+                self.assertNotRegex(self.jobs[name],r'(?m)^    if:')
+        for name in ('docker_build_amd64','docker_build_arm64_native','docker_build_arm64_qemu'):
+            self.assertIn('docker_prepare',parser._job_needs(self.jobs[name]))
 
     def test_release_download_selects_engine_packages_without_build_records(self):
         targets = re.findall(r"^          - target: (\S+)$", self.jobs["build"], re.MULTILINE)

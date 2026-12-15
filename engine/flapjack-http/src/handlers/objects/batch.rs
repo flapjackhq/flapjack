@@ -311,6 +311,14 @@ fn validate_operations(operations: &[(usize, BatchOperation)]) -> Result<(), Fla
         };
         if !matches!(action, "deleteObject") {
             check_record_size_at(body, Some(*position), object_id.as_deref())?;
+            if body.contains_key("_geoloc") {
+                let id = || object_id.unwrap_or_else(|| super::auto_id_from_body(body.iter()));
+                if action.starts_with("partialUpdate") {
+                    super::validate_geo_patch(id, body.get("_geoloc"))?;
+                } else {
+                    super::validate_geo_body(id, body.get("_geoloc"))?;
+                }
+            }
         }
     }
     Ok(())
@@ -365,7 +373,8 @@ async fn flush_pending_batch_operations(
         let patched: HashSet<String> = patches.iter().map(|r| r.object_id.clone()).collect();
         let task = (state.manager)
             .apply_document_changes_wait(index_name, deletes.clone(), documents.clone(), patches)
-            .await?;
+            .await
+            .map_err(AddDocumentsError::admission_failed)?;
         crate::retry_adoption::track(&task);
         if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
             return Err(patch_task_error(task.numeric_id, source));
@@ -412,7 +421,8 @@ async fn flush_pending_batch_operations(
                     )
                     .collect(),
             )
-            .await?;
+            .await
+            .map_err(AddDocumentsError::admission_failed)?;
         crate::retry_adoption::track(&task);
         state
             .manager
@@ -445,9 +455,7 @@ async fn flush_pending_batch_operations(
             delete_task.numeric_id,
         )
         .await?;
-        let task = super::add_documents_tracked(state, index_name, documents.clone())
-            .await
-            .map_err(AddDocumentsError::from)?;
+        let task = super::add_documents_tracked(state, index_name, documents.clone()).await?;
         sync_add_documents_to_standard_replicas(state, index_name, &documents)
             .await
             .map_err(AddDocumentsError::from)?;
@@ -456,9 +464,7 @@ async fn flush_pending_batch_operations(
         task.numeric_id
     } else {
         // addObject/updateObject — always upsert (Algolia replaces if objectID exists).
-        let task = super::add_documents_tracked(state, index_name, documents.clone())
-            .await
-            .map_err(AddDocumentsError::from)?;
+        let task = super::add_documents_tracked(state, index_name, documents.clone()).await?;
         sync_add_documents_to_standard_replicas(state, index_name, &documents)
             .await
             .map_err(AddDocumentsError::from)?;
@@ -511,10 +517,10 @@ async fn execute_batch_operations(
 ) -> Result<Json<AddDocumentsResponse>, AddDocumentsError> {
     use super::super::replicas::reject_writes_to_virtual_replica;
 
-    reject_writes_to_virtual_replica(&state, &index_name)?;
+    reject_writes_to_virtual_replica(&state, &index_name).map_err(AddDocumentsError::Refused)?;
 
-    validate_batch_size(operations.len())?;
-    validate_operations(&operations)?;
+    validate_batch_size(operations.len()).map_err(AddDocumentsError::Refused)?;
+    validate_operations(&operations).map_err(AddDocumentsError::Refused)?;
     if state.manager.ha_log().is_some()
         && operations.iter().any(|(_, op)| {
             !matches!(
@@ -529,11 +535,15 @@ async fn execute_batch_operations(
     {
         return Err(AddDocumentsError::HaRefused);
     }
-    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant_with_cause(
-        &index_name,
-        flapjack::index::manager::CreateCause::WriteTarget,
-    )?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)
+        .map_err(AddDocumentsError::Refused)?;
+    state
+        .manager
+        .create_tenant_with_cause(
+            &index_name,
+            flapjack::index::manager::CreateCause::WriteTarget,
+        )
+        .map_err(AddDocumentsError::Refused)?;
     // Keep production logs proportional to HTTP requests, not record count.
     // The previous event lived inside `apply_operation` and produced one line
     // per object (2,148,002 lines in the July 25 reference specimen).
@@ -602,11 +612,13 @@ pub(super) async fn add_documents_multi_index_impl(
 
     let mut all_object_ids: Vec<String> = Vec::new();
     let mut task_ids: HashMap<String, i64> = HashMap::new();
+    let mut last_committed_task_id = None;
 
     for target_index in index_order {
         let requests = grouped_operations.remove(&target_index).unwrap_or_default();
-        let response =
-            execute_batch_operations(state.clone(), target_index.clone(), requests).await?;
+        let response = execute_batch_operations(state.clone(), target_index.clone(), requests)
+            .await
+            .map_err(|error| error.after_committed_prefix(last_committed_task_id, &task_ids))?;
 
         match response.0 {
             AddDocumentsResponse::Algolia {
@@ -615,16 +627,19 @@ pub(super) async fn add_documents_multi_index_impl(
             } => {
                 all_object_ids.extend(object_ids);
                 task_ids.insert(target_index, task_id);
+                last_committed_task_id = Some(task_id);
             }
             AddDocumentsResponse::MultiIndexAlgolia { .. } => {
                 return Err(AddDocumentsError::from(FlapjackError::InvalidQuery(
                     "Unexpected multi-index response while processing grouped batch".to_string(),
-                )));
+                ))
+                .after_committed_prefix(last_committed_task_id, &task_ids));
             }
             AddDocumentsResponse::Legacy { .. } => {
                 return Err(AddDocumentsError::from(FlapjackError::InvalidQuery(
                     "Unexpected legacy response while processing grouped batch".to_string(),
-                )));
+                ))
+                .after_committed_prefix(last_committed_task_id, &task_ids));
             }
         }
     }
@@ -949,5 +964,41 @@ mod tests {
                 .any(|event| event.message.as_deref() == Some("Batch operation:")),
             "the prior per-object INFO event must not survive: {events:?}",
         );
+    }
+}
+
+#[cfg(test)]
+mod geo_auto_id_tests {
+    use super::*;
+    #[test]
+    fn geo_admission_batch_hashes_auto_id_only_for_invalid_location() {
+        for (geoloc, expected_calls) in [
+            (serde_json::json!({"lat":0,"lng":0}), 0),
+            (serde_json::json!({"lat":"0","lng":0}), 1),
+        ] {
+            let body = HashMap::from([
+                ("title".into(), serde_json::json!("auto")),
+                ("_geoloc".into(), geoloc),
+            ]);
+            let expected_id = super::super::auto_id_from_body(body.iter());
+            super::super::GEO_AUTO_ID_CALLS.with(|calls| calls.set(0));
+            let operation = BatchOperation {
+                action: "addObject".into(),
+                index_name: None,
+                create_if_not_exists: None,
+                body: Some(body),
+            };
+            let result = validate_operations(&[(0, operation)]);
+            assert_eq!(super::super::GEO_AUTO_ID_CALLS.with(|calls| calls.get()), expected_calls, "valid geo preflight must not serialize/hash the whole record just for an unused error ID");
+            if expected_calls == 0 {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(&expected_id) && message.contains("_geoloc.lat"),
+                    "{message}"
+                );
+            }
+        }
     }
 }

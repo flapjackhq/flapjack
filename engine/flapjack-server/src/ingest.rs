@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "ingest_replace.rs"]
 mod ingest_replace;
+#[path = "ingest_task_poll.rs"]
+mod ingest_task_poll;
 
 const DEFAULT_BATCH_SIZE: usize = 1_000;
 const DEFAULT_ACTION_FIELD: &str = "_action";
@@ -94,6 +96,7 @@ struct IngestReport {
     confirmed_committed: usize,
     outcome_unknown: usize,
     retries: usize,
+    task_polls: usize,
     last_retry_after_ms: Option<u64>,
     queue_high_watermark: usize,
     failure_classification: Option<FailureClassification>,
@@ -640,6 +643,11 @@ enum SendErrorKind {
 
 enum AttemptOutcome {
     Success,
+    Unknown(String),
+    TaskPending {
+        task_id: i64,
+        retry_after: Duration,
+    },
     Retryable {
         message: String,
         retry_after: Duration,
@@ -667,9 +675,27 @@ impl HttpSink<'_> {
         let mut exhausted_attempt_is_ambiguous = false;
 
         for attempt in 1..=RETRY_ATTEMPT_LIMIT {
-            match self.send_once(&path, &body, &key) {
+            let retry_after = match self.send_once(&path, &body, &key) {
                 AttemptOutcome::Success => return Ok(()),
                 AttemptOutcome::Permanent(message) => return Err(permanent_send_error(message)),
+                AttemptOutcome::Unknown(message) => {
+                    return Err(SendError {
+                        kind: SendErrorKind::Unknown,
+                        message,
+                    })
+                }
+                AttemptOutcome::TaskPending {
+                    task_id,
+                    retry_after,
+                } => {
+                    if self.poll_admitted_task(task_id, report)? {
+                        return Ok(());
+                    }
+                    // Only an indexed-route 404 permits a stable-ID resend.
+                    exhausted_attempt_is_ambiguous = true;
+                    last_retryable = Some(format!("task {task_id} outcome not recorded on writer"));
+                    retry_after
+                }
                 AttemptOutcome::Retryable {
                     message,
                     retry_after,
@@ -677,21 +703,22 @@ impl HttpSink<'_> {
                 } => {
                     exhausted_attempt_is_ambiguous |= ambiguous_on_exhaustion;
                     last_retryable = Some(message);
-                    if attempt == RETRY_ATTEMPT_LIMIT {
-                        break;
-                    }
-                    report.retries += 1;
-                    report.last_retry_after_ms = Some(duration_millis(retry_after));
-                    std::thread::sleep(retry_after);
+                    retry_after
                 }
+            };
+            if attempt == RETRY_ATTEMPT_LIMIT {
+                break;
             }
+            report.retries += 1;
+            report.last_retry_after_ms = Some(duration_millis(retry_after));
+            std::thread::sleep(retry_after);
         }
 
         let message = last_retryable.unwrap_or_else(|| "retry attempts exhausted".to_string());
         if exhausted_attempt_is_ambiguous {
             Err(SendError {
                 kind: SendErrorKind::Unknown,
-                message,
+                message: format!("write outcome unknown after retry attempts exhausted: {message}"),
             })
         } else {
             Err(SendError {
@@ -703,48 +730,57 @@ impl HttpSink<'_> {
 
     /// TODO: Document HttpSink.send_once.
     fn send_once(&self, path: &str, body: &str, key: &str) -> AttemptOutcome {
+        match self.exchange("POST", path, body, key) {
+            Ok(response) => classify_response(&response),
+            Err(error) => error,
+        }
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        key: &str,
+    ) -> Result<Vec<u8>, AttemptOutcome> {
         let mut stream = match TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port))
         {
             Ok(stream) => stream,
             Err(error) => {
-                return retryable_before_send(format!("failed to connect to sink: {error}"));
+                return Err(retryable_before_send(format!(
+                    "failed to connect to sink: {error}"
+                )));
             }
         };
         if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(5))) {
-            return retryable_before_send(format!("failed to configure sink: {error}"));
+            return Err(retryable_before_send(format!(
+                "failed to configure sink: {error}"
+            )));
         }
         if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(5))) {
-            return retryable_before_send(format!("failed to configure sink: {error}"));
+            return Err(retryable_before_send(format!(
+                "failed to configure sink: {error}"
+            )));
         }
-        let request = self.http_request(path, body, key);
+        let request = self.http_request(method, path, body, key);
         if let Err(error) = stream.write_all(request.as_bytes()) {
-            return AttemptOutcome::Retryable {
-                message: format!("failed to send batch: {error}"),
-                retry_after: Duration::ZERO,
-                ambiguous_on_exhaustion: true,
-            };
+            return Err(AttemptOutcome::Unknown(format!(
+                "write outcome unknown after send failure: {error}"
+            )));
         }
         let mut response = Vec::new();
         if let Err(error) = (&mut stream)
             .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
             .read_to_end(&mut response)
         {
-            return AttemptOutcome::Retryable {
-                message: format!("lost response after send: {error}"),
-                retry_after: Duration::ZERO,
-                ambiguous_on_exhaustion: true,
-            };
+            return Err(AttemptOutcome::Unknown(format!(
+                "write outcome unknown after lost response: {error}"
+            )));
         }
         if response.len() > MAX_HTTP_RESPONSE_BYTES {
-            return AttemptOutcome::Retryable {
-                message: format!(
-                    "sink response too large: exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
-                ),
-                retry_after: Duration::ZERO,
-                ambiguous_on_exhaustion: true,
-            };
+            return Err(AttemptOutcome::Unknown(format!("write outcome unknown: sink response too large (over {MAX_HTTP_RESPONSE_BYTES} bytes)")));
         }
-        classify_response(&response)
+        Ok(response)
     }
 
     fn next_idempotency_key(&mut self) -> String {
@@ -756,9 +792,9 @@ impl HttpSink<'_> {
         key
     }
 
-    fn http_request(&self, path: &str, body: &str, key: &str) -> String {
+    fn http_request(&self, method: &str, path: &str, body: &str, key: &str) -> String {
         format!(
-            "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nx-algolia-application-id: {}\r\nx-algolia-api-key: {}\r\nx-flapjack-idempotency-key: {}\r\n\r\n{}",
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nx-algolia-application-id: {}\r\nx-algolia-api-key: {}\r\nx-flapjack-idempotency-key: {}\r\n\r\n{}",
             self.endpoint.host,
             self.endpoint.port,
             body.len(),
@@ -773,19 +809,15 @@ impl HttpSink<'_> {
 /// TODO: Document classify_response.
 fn classify_response(response: &[u8]) -> AttemptOutcome {
     if response.is_empty() {
-        return AttemptOutcome::Retryable {
-            message: "lost response after sink read the batch".to_string(),
-            retry_after: Duration::ZERO,
-            ambiguous_on_exhaustion: true,
-        };
+        return AttemptOutcome::Unknown(
+            "write outcome unknown: lost response after sink read the batch".into(),
+        );
     }
     let text = String::from_utf8_lossy(response);
-    let Some((head, _body)) = text.split_once("\r\n\r\n") else {
-        return AttemptOutcome::Retryable {
-            message: "invalid sink response after send".to_string(),
-            retry_after: Duration::ZERO,
-            ambiguous_on_exhaustion: true,
-        };
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return AttemptOutcome::Unknown(
+            "write outcome unknown: invalid sink response after send".into(),
+        );
     };
     let status = match head
         .lines()
@@ -795,15 +827,39 @@ fn classify_response(response: &[u8]) -> AttemptOutcome {
     {
         Some(status) => status,
         None => {
-            return AttemptOutcome::Retryable {
-                message: "invalid sink response after send".to_string(),
-                retry_after: Duration::ZERO,
-                ambiguous_on_exhaustion: true,
-            };
+            return AttemptOutcome::Unknown(
+                "write outcome unknown: invalid sink response after send".into(),
+            );
         }
     };
     if (200..300).contains(&status) {
         return AttemptOutcome::Success;
+    }
+    // A stable ID prevents duplicates but does not prevent overwriting a newer
+    // client's write. Reconcile an admitted task before considering a resend.
+    if head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name.trim()
+                .eq_ignore_ascii_case("x-flapjack-write-ambiguous")
+                && value.trim().eq_ignore_ascii_case("true")
+        })
+    {
+        if let Some(task_id) = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|value| value.get("taskID").and_then(Value::as_i64))
+            .filter(|id| *id >= 0)
+        {
+            return AttemptOutcome::TaskPending {
+                task_id,
+                retry_after: bounded_retry_after(head),
+            };
+        }
+        return AttemptOutcome::Unknown(format!(
+            "write outcome unknown after sink HTTP {status}: no task ID to poll"
+        ));
     }
     if RETRYABLE_STATUSES.contains(&status) {
         return AttemptOutcome::Retryable {

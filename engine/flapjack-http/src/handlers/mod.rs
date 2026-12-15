@@ -169,3 +169,9 @@ mod tasks_owner_tests;
 
 #[cfg(test)]
 mod key_scope_guard_tests;
+
+#[cfg(test)]
+mod replacement_overlay_facts_tests;
+
+#[cfg(test)]
+mod read_frontier_tests;

@@ -1,5 +1,7 @@
 //! Restart-only quarantine. Markers are outside the tenant tree being replaced.
 use super::*;
+mod startup_exit;
+pub use startup_exit::StartupRebuildWatch;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +80,8 @@ pub fn quarantine_marked_indexes(base: &Path, config: &HaLogConfig) -> Result<()
 }
 
 pub fn finish_rebuild(base: &Path, tenant: &str) -> Result<()> {
+    crate::validate_index_name(tenant)?;
+    startup_exit::finish_receipt(base, tenant)?;
     match std::fs::remove_file(marker_path(base, tenant)?) {
         Ok(()) => std::fs::File::open(base)?.sync_all()?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

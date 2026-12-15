@@ -342,7 +342,7 @@ fn journal_round_trip_preserves_exact_fence_evidence() {
     let fence = PublicationFenceEvidence::new(
         PublicationEpoch(6),
         PublicationEpoch(7),
-        PublicationStagingBaseline(40),
+        PublicationStagingBaseline::new(40),
         PublicationWatermark(42),
     )
     .unwrap();
@@ -464,7 +464,7 @@ fn handoff_requires_publication_outcome_before_tombstone_retention() {
     let fence = PublicationFenceEvidence::new(
         PublicationEpoch(0),
         PublicationEpoch(1),
-        PublicationStagingBaseline(3),
+        PublicationStagingBaseline::new(3),
         PublicationWatermark(3),
     )
     .unwrap();
@@ -2750,7 +2750,7 @@ fn fixture_fence_evidence() -> PublicationFenceEvidence {
     PublicationFenceEvidence::new(
         PublicationEpoch(2),
         PublicationEpoch(3),
-        PublicationStagingBaseline(7),
+        PublicationStagingBaseline::new(7),
         PublicationWatermark(7),
     )
     .unwrap()
@@ -2762,7 +2762,7 @@ fn mutation_fence_strict_watermark() -> PublicationFenceEvidence {
     PublicationFenceEvidence::new(
         PublicationEpoch(2),
         PublicationEpoch(3),
-        PublicationStagingBaseline(MUTATION_FENCE_WATERMARK),
+        PublicationStagingBaseline::new(MUTATION_FENCE_WATERMARK),
         PublicationWatermark(MUTATION_FENCE_WATERMARK),
     )
     .unwrap()
@@ -2937,7 +2937,7 @@ fn activation_rejects_invalid_caller_supplied_fence_before_persistence() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -2974,7 +2974,7 @@ fn activation_invalid_fence_cleanup_leaves_old_target_loadable() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -3038,7 +3038,7 @@ async fn startup_repair_after_epoch_advance_before_journal_reopens_old_tree() {
     let fence = PublicationFenceEvidence::new(
         guard.previous(),
         guard.advanced(),
-        PublicationStagingBaseline(7),
+        PublicationStagingBaseline::new(7),
         PublicationWatermark(7),
     )
     .unwrap();
@@ -3172,7 +3172,7 @@ fn startup_repair_epoch_only_window_negative_cases_fail_closed() {
         let fence = PublicationFenceEvidence::new(
             guard.previous(),
             guard.advanced(),
-            PublicationStagingBaseline(7),
+            PublicationStagingBaseline::new(7),
             PublicationWatermark(7),
         )
         .unwrap();
@@ -3270,7 +3270,7 @@ fn crash_fenced_activation_at_checkpoint(
     let fence = PublicationFenceEvidence::new(
         guard.previous(),
         guard.advanced(),
-        PublicationStagingBaseline(watermark),
+        PublicationStagingBaseline::new(watermark),
         PublicationWatermark(watermark),
     )
     .unwrap();
@@ -3379,7 +3379,7 @@ async fn startup_repair_rejects_digest_valid_fenced_watermark_mismatch() {
             PublicationFenceEvidence::new(
                 PublicationEpoch(0),
                 PublicationEpoch(1),
-                PublicationStagingBaseline(6),
+                PublicationStagingBaseline::new(6),
                 PublicationWatermark(7),
             )
             .unwrap(),
@@ -3451,7 +3451,7 @@ fn startup_repair_fenced_journals_without_matching_epoch_fail_closed() {
             let fence = PublicationFenceEvidence::new(
                 guard.previous(),
                 guard.advanced(),
-                PublicationStagingBaseline(7),
+                PublicationStagingBaseline::new(7),
                 PublicationWatermark(7),
             )
             .unwrap();
@@ -3513,7 +3513,7 @@ fn activation_invalid_fence_cleanup_preserves_existing_durable_journal() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -3582,7 +3582,7 @@ fn activation_invalid_fence_cleanup_removes_retry_staging_drift() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -3638,7 +3638,7 @@ fn activation_invalid_fence_cleanup_removes_retry_backup_drift() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -3699,7 +3699,7 @@ fn activation_invalid_fence_cleanup_removes_retry_sidecar_drift() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -3796,7 +3796,7 @@ fn activation_invalid_fence_cleanup_removes_tampered_journaled_staging() {
     let invalid_fence = PublicationFenceEvidence {
         epoch_old: PublicationEpoch(2),
         epoch_new: PublicationEpoch(9),
-        staging_baseline: PublicationStagingBaseline(8),
+        staging_baseline: PublicationStagingBaseline::new(8),
         watermark: PublicationWatermark(7),
     };
 
@@ -6130,4 +6130,15 @@ fn repair_publication_rejects_serialized_path_mismatch() {
     assert_eq!(decision, RepairDecision::Quarantine);
     assert_eq!(fixture.read_target_file("index_meta.json"), b"new-meta");
     assert!(fixture.paths.quarantine.join("journal.json").exists());
+}
+
+#[test]
+fn replacement_overlay_baseline_wire_stays_numeric_without_runtime_authority() {
+    let bound=PublicationStagingBaseline::new(3).with_identity(StagingBaselineIdentity::CommittedRow([7;32]));
+    assert_eq!(serde_json::to_string(&bound).unwrap(),"3");
+    let decoded:PublicationStagingBaseline=serde_json::from_str("3").unwrap();
+    assert_eq!(decoded.value(),3);assert_eq!(decoded.identity(),None);
+    let evidence=PublicationFenceEvidence::new(PublicationEpoch(1),PublicationEpoch(2),bound,PublicationWatermark::new(4)).unwrap();
+    assert_eq!(serde_json::to_value(&evidence).unwrap()["staging_baseline"],serde_json::json!(3));
+    assert_eq!(evidence.staging_baseline().identity(),None,"a prepared certificate cannot admit a second build");
 }

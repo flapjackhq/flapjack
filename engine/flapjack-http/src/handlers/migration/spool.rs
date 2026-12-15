@@ -2,7 +2,8 @@
 // Stage 2 builds this migration-local persistence owner before later stages wire callers.
 use chrono::{DateTime, Duration, Utc};
 use flapjack::index::manager::publication::{
-    PublicationGenerationEvidence, PublicationPaths, PublicationTarget, PublicationTransactionId,
+    PublicationGenerationEvidence, PublicationPaths, PublicationStagingBaselineProof,
+    PublicationTarget, PublicationTransactionId,
 };
 use fs2::{available_space, FileExt};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -22,6 +23,7 @@ const JOBS_DIR: &str = "jobs";
 const MANIFEST_FILE: &str = "manifest.json";
 const SPOOL_FORMAT_VERSION: u32 = 1;
 const MIGRATION_PHASE_FILE: &str = "migration_phase.json";
+pub(super) const PENDING_IMPORT_BATCH_FILE: &str = "pending_import_batch.json";
 const ASYNC_MIGRATION_METADATA_FILE: &str = "async_migration.json";
 const PRIVACY_SCRUB_INTENT_FILE: &str = "privacy_scrub_intent.json";
 const ROOT_LOCK_FILE: &str = ".root.lock";
@@ -265,7 +267,8 @@ pub(crate) struct MigrationPhaseRecord {
     // cancelled, and non-import (privacy-scrub) jobs leave this `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_outcome: Option<MigrationImportOutcome>,
-    // Typed translation locators only; never raw source/parser/log messages.
+    // Typed translation locators or numeric import-write state; never raw
+    // source/parser/log messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_diagnostics: Vec<MigrationImportWarning>,
 }
@@ -303,6 +306,8 @@ pub(crate) struct AsyncMigrationMetadata {
     )]
     pub publication_semantic: AsyncMigrationPublicationSemantic,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_baseline: Option<PublicationStagingBaselineProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticated_app_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_transaction_id: Option<PublicationTransactionId>,
@@ -328,6 +333,8 @@ impl<'de> Deserialize<'de> for AsyncMigrationMetadata {
             #[serde(default)]
             publication_semantic: AsyncMigrationPublicationSemantic,
             #[serde(default)]
+            replacement_baseline: Option<PublicationStagingBaselineProof>,
+            #[serde(default)]
             authenticated_app_id: Option<String>,
             #[serde(default)]
             publication_transaction_id: Option<PublicationTransactionId>,
@@ -346,6 +353,7 @@ impl<'de> Deserialize<'de> for AsyncMigrationMetadata {
             target_index: wire.target_index,
             topology: wire.topology,
             publication_semantic: wire.publication_semantic,
+            replacement_baseline: wire.replacement_baseline,
             authenticated_app_id: wire.authenticated_app_id,
             publication_transaction_id: wire.publication_transaction_id,
             expected_publication_generation: wire.expected_publication_generation,
@@ -380,6 +388,7 @@ struct AsyncMigrationMetadataFields<'a> {
     target_index: &'a str,
     authenticated_app_id: Option<&'a str>,
     publication_semantic: AsyncMigrationPublicationSemantic,
+    replacement_baseline: Option<PublicationStagingBaselineProof>,
     source_provider: super::AsyncMigrationSourceProvider,
     operation_kind: AsyncMigrationOperationKind,
     topology: Option<super::MigrationTopology>,
@@ -872,6 +881,7 @@ impl SpoolStore {
             authenticated_app_id,
             super::AsyncMigrationSourceProvider::Algolia,
             publication_semantic,
+            None,
         )
     }
 
@@ -882,6 +892,7 @@ impl SpoolStore {
         authenticated_app_id: Option<&str>,
         source_provider: super::AsyncMigrationSourceProvider,
         publication_semantic: AsyncMigrationPublicationSemantic,
+        replacement_baseline: Option<PublicationStagingBaselineProof>,
     ) -> SpoolResult<MigrationPhaseRecord> {
         let _root_lock = self.lock_root()?;
         let job_dir = self.job_dir(job_uuid);
@@ -890,6 +901,7 @@ impl SpoolStore {
         }
         create_private_dir(&job_dir)?;
         let metadata = self.async_migration_metadata(AsyncMigrationMetadataFields {
+            replacement_baseline,
             job_uuid,
             target_index,
             authenticated_app_id,
@@ -918,6 +930,7 @@ impl SpoolStore {
         }
         create_private_dir(&job_dir)?;
         let metadata = self.async_migration_metadata(AsyncMigrationMetadataFields {
+            replacement_baseline: None,
             job_uuid,
             target_index,
             authenticated_app_id: Some(authenticated_app_id),
@@ -958,6 +971,7 @@ impl SpoolStore {
         }
         create_private_dir(&job_dir)?;
         let metadata = self.async_migration_metadata(AsyncMigrationMetadataFields {
+            replacement_baseline: None,
             job_uuid,
             target_index: &requested.tenant,
             authenticated_app_id: Some(&requested.authenticated_app_id),
@@ -992,6 +1006,7 @@ impl SpoolStore {
         }
         create_private_dir(&job_dir)?;
         let metadata = self.async_migration_metadata(AsyncMigrationMetadataFields {
+            replacement_baseline: None,
             job_uuid,
             target_index,
             authenticated_app_id: None,
@@ -1014,6 +1029,7 @@ impl SpoolStore {
             target_index: fields.target_index.to_string(),
             topology: fields.topology,
             publication_semantic: fields.publication_semantic,
+            replacement_baseline: fields.replacement_baseline,
             authenticated_app_id: fields.authenticated_app_id.map(str::to_owned),
             publication_transaction_id: None,
             expected_publication_generation: None,
@@ -1041,6 +1057,54 @@ impl SpoolStore {
             sync_dir(&self.root.join(JOBS_DIR))?;
         }
         Ok(cleaned)
+    }
+
+    pub(super) fn record_pending_import_batch(
+        &self,
+        job_uuid: Uuid,
+        pending: &super::document_write::PendingImportCheckpoint,
+    ) -> SpoolResult<()> {
+        let _root_lock = self.lock_root()?;
+        let _job_lock = self.lock_job(job_uuid)?;
+        self.read_migration_phase(job_uuid)?;
+        write_atomic(
+            &self.job_dir(job_uuid),
+            PENDING_IMPORT_BATCH_FILE,
+            &serde_json::to_vec(pending)
+                .map_err(|_| SpoolError::new(SpoolErrorKind::ManifestCorrupt))?,
+        )
+    }
+
+    pub(super) fn pending_import_batch(
+        &self,
+        job_uuid: Uuid,
+    ) -> SpoolResult<Option<super::document_write::PendingImportCheckpoint>> {
+        let bytes = match fs::read(self.job_dir(job_uuid).join(PENDING_IMPORT_BATCH_FILE)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let pending: super::document_write::PendingImportCheckpoint =
+            serde_json::from_slice(&bytes)
+                .map_err(|_| SpoolError::new(SpoolErrorKind::ManifestCorrupt))?;
+        if pending.batch.batch_number == 0 || pending.batch.task_id.is_some_and(|id| id <= 0) {
+            return Err(SpoolError::new(SpoolErrorKind::ManifestCorrupt));
+        }
+        use flapjack::index::manager::publication::{PublicationTarget, PublicationTransactionId};
+        PublicationTarget::new(pending.target.as_str())
+            .and_then(|_| PublicationTransactionId::new(pending.transaction_id.as_str()))
+            .map_err(|_| SpoolError::new(SpoolErrorKind::ManifestCorrupt))?;
+        Ok(Some(pending))
+    }
+
+    pub(super) fn clear_pending_import_batch(&self, job_uuid: Uuid) -> SpoolResult<()> {
+        let _root_lock = self.lock_root()?;
+        let _job_lock = self.lock_job(job_uuid)?;
+        match fs::remove_file(self.job_dir(job_uuid).join(PENDING_IMPORT_BATCH_FILE)) {
+            Ok(()) => sync_dir(&self.job_dir(job_uuid)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn initial_migration_phase_record(&self, job_uuid: Uuid) -> MigrationPhaseRecord {

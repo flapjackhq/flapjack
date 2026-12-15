@@ -155,9 +155,25 @@ impl StoreReader {
     /// `cache_num_blocks` sets the number of decompressed blocks to be cached in an LRU.
     /// The size of blocks is configurable, this should be reflexted in the
     pub fn open(store_file: FileSlice, cache_num_blocks: usize) -> io::Result<StoreReader> {
+        Self::open_bounded(store_file, cache_num_blocks, usize::MAX)
+    }
+
+    /// Open an observer's store only if its offset index fits the byte budget.
+    /// The on-disk representation and ordinary reader are unchanged.
+    pub fn open_bounded(
+        store_file: FileSlice,
+        cache_num_blocks: usize,
+        max_index_bytes: usize,
+    ) -> io::Result<StoreReader> {
         let (footer, data_and_offset) = DocStoreFooter::extract_footer(store_file)?;
 
         let (data_file, offset_index_file) = data_and_offset.split(footer.offset as usize);
+        if offset_index_file.num_bytes() > max_index_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "observer offset-index budget exceeded",
+            ));
+        }
         let index_data = offset_index_file.read_bytes()?;
         let space_usage =
             StoreSpaceUsage::new(data_file.num_bytes(), offset_index_file.num_bytes());
@@ -242,6 +258,62 @@ impl StoreReader {
         let deserializer =
             BinaryDocumentDeserializer::from_reader(&mut doc_bytes, self.doc_store_version)
                 .map_err(crate::TantivyError::from)?;
+        D::deserialize(deserializer).map_err(crate::TantivyError::from)
+    }
+
+    /// Read for a bounded observer, refusing oversized blocks or documents.
+    pub fn get_bounded<D: DocumentDeserialize>(
+        &self,
+        doc_id: DocId,
+        max_block_bytes: usize,
+        max_document_bytes: usize,
+    ) -> crate::Result<D> {
+        let checkpoint = self.block_checkpoint(doc_id)?;
+        let budget_error = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "observer document-store budget exceeded",
+            )
+        };
+        let block = if let Some(block) = self.cache.get_from_cache(checkpoint.byte_range.start) {
+            if block.len() > max_block_bytes {
+                return Err(budget_error().into());
+            }
+            block
+        } else {
+            if checkpoint.byte_range.len() > max_block_bytes {
+                return Err(budget_error().into());
+            }
+            let compressed = self.get_compressed_block(&checkpoint)?;
+            // LZ4's size prefix is checked BEFORE decompress() reserves memory.
+            // An unsupported compressor gives up to the caller's ordinary read.
+            let expanded = match self.decompressor {
+                Decompressor::None => compressed.len(),
+                #[cfg(feature = "lz4-compression")]
+                Decompressor::Lz4 => u32::from_le_bytes(
+                    compressed
+                        .get(..4)
+                        .ok_or_else(budget_error)?
+                        .try_into()
+                        .unwrap(),
+                ) as usize,
+                #[cfg(feature = "zstd-compression")]
+                Decompressor::Zstd => return Err(budget_error().into()),
+            };
+            if expanded > max_block_bytes {
+                return Err(budget_error().into());
+            }
+            let block = OwnedBytes::new(self.decompressor.decompress(&compressed)?);
+            self.cache
+                .put_into_cache(checkpoint.byte_range.start, block.clone());
+            block
+        };
+        let mut bytes = Self::get_document_bytes_from_block(block, doc_id, &checkpoint)?;
+        if bytes.len() > max_document_bytes {
+            return Err(budget_error().into());
+        }
+        let deserializer =
+            BinaryDocumentDeserializer::from_reader_bounded(&mut bytes, self.doc_store_version)?;
         D::deserialize(deserializer).map_err(crate::TantivyError::from)
     }
 

@@ -21,6 +21,25 @@ use crate::error_response::HandlerError;
 use crate::extractors::{validate_index_http, ValidatedIndexName};
 use flapjack::index::rules::{Rule, RuleStore};
 
+// Admission only: old saved rules/replay retain their stored payload. Query-time
+// application ignores an invalid radius through the same shared parser.
+fn validate_rule_radius(rule: &Rule) -> Result<(), HandlerError> {
+    if let Some(radius) = rule
+        .consequence
+        .params
+        .as_ref()
+        .and_then(|params| params.around_radius.as_ref())
+    {
+        if flapjack::query::geo::parse_around_radius(radius).is_none() {
+            return Err(HandlerError::bad_request(format!(
+                "Invalid aroundRadius for rule '{}': expected an integer of at least 1 or \"all\"",
+                rule.object_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Retrieve a query rule by its object ID from the specified index.
 #[utoipa::path(
     get,
@@ -82,8 +101,9 @@ pub async fn save_rule(
     Path((index_name, _object_id)): Path<(String, String)>,
     Json(rule): Json<Rule>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    validate_index_http(&index_name)?;
+    validate_rule_radius(&rule)?;
     if state.manager.ha_log().is_some() {
-        validate_index_http(&index_name)?;
         let mut response = crate::ha_log::metadata_write(
             &state,
             &index_name,
@@ -94,7 +114,6 @@ pub async fn save_rule(
         response.0["id"] = serde_json::Value::String(rule.object_id.to_owned());
         return Ok(response);
     }
-    validate_index_http(&index_name)?;
     save_resource_item_with_cause::<RuleStore>(
         state.manager.as_ref(),
         &index_name,
@@ -202,6 +221,9 @@ pub async fn save_rules(
     Query(params): Query<HashMap<String, String>>,
     Json(rules): Json<Vec<Rule>>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
+    for rule in &rules {
+        validate_rule_radius(rule)?;
+    }
     if state.manager.ha_log().is_some() {
         crate::ha_log::admit_document_index(&state.manager, &index_name)?;
         let replace = parse_bool_query_param(&params, "clearExistingRules")?;
@@ -352,3 +374,7 @@ pub async fn search_rules(
         "nbPages": nb_pages
     })))
 }
+
+#[cfg(test)]
+#[path = "rule_radius_tests.rs"]
+mod rule_radius_tests;

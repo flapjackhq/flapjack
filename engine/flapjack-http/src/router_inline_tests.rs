@@ -26,6 +26,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 
+#[path = "router_fence_refusal_tests.rs"]
+mod fence_refusals;
+
 fn build_test_router_for_data_dir(
     tmp: &TempDir,
     key_store: Option<Arc<KeyStore>>,

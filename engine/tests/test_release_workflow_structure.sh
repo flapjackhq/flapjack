@@ -1086,6 +1086,7 @@ assert_job_contains "engine_compatibility_gate" 'manifestSha256' "engine compati
 assert_job_contains "engine_compatibility_gate" 'old-binary-sha256 "\$binary_sha"' "engine compatibility smoke binds the predecessor executable to the exact declaration"
 assert_job_contains "engine_compatibility_gate" 'tests/upgrade_smoke\.sh' "engine compatibility gate executes the same-data-dir smoke owner"
 assert_job_contains "engine_compatibility_gate" 'rollback-mode "\$rollback_mode"' "engine compatibility smoke receives the selected rollback coordinate"
+assert_exact_count "$RELEASE_WORKFLOW" 'rollback-mode "\$rollback_mode"' 2 "both same-data smoke and HA handoff receive the declared rollback coordinate"
 assert_job_contains "engine_compatibility_gate" 'timeout --signal=TERM --kill-after=5s 90s' "each historical upgrade smoke has a 90-second hard ceiling"
 assert_job_needs "release" "engine_compatibility_gate" "the public tag and release wait for exact predecessor compatibility proof"
 

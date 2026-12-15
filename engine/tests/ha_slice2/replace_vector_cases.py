@@ -161,10 +161,11 @@ class ReplaceVectorCases:
         self.assertEqual(code, 503, raw)
         self.assertEqual({k.lower():v for k,v in headers.items()}.get('x-flapjack-write-ambiguous'), 'true')
         error_body = json.loads(raw)
-        self.assertEqual(set(error_body), {'message', 'status'}, raw)
+        self.assertEqual(set(error_body), {'taskID', 'message', 'status'}, raw)
+        self.assertEqual(error_body['taskID'], number, raw)
         self.assertEqual(error_body['status'], 503, raw)
         self.assertTrue(error_body['message'], raw)
-        self.assertEqual({k.lower(): v for k, v in headers.items()}.get('retry-after'), '1')
+        self.assertNotIn('retry-after', {k.lower(): v for k, v in headers.items()})
         self.assertEqual(task_code, 200, task_raw)
         self.assertEqual(json.loads(task_raw)['status'], 'notPublished')
 
@@ -538,7 +539,12 @@ class ReplaceVectorCases:
                 # The publication already held this generation. Keep cleanup
                 # parked so the client waiter observes that retryable refusal,
                 # before a completed task without a certificate can return 500.
-                self.cache_read_unavailable(commit.result(timeout=20))
+                code, raw, headers = commit.result(timeout=20)
+                self.assertEqual(code, 503, raw)
+                headers = {key.lower(): value for key, value in headers.items()}
+                self.assertEqual(headers.get('x-flapjack-write-ambiguous'), 'true')
+                self.assertNotIn('retry-after', headers)
+                self.assertEqual(json.loads(raw)['status'], 503)
             finally:
                 late.with_suffix('.release').write_text('continue')
         self.cache_failure_fresh_restore(writer)

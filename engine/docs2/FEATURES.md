@@ -26,7 +26,7 @@ All shipped capability status lives in the feature tables below. Other documents
 | Exact phrase / word search | ✅ | `_json_exact` field for non-prefix tokens |
 | Faceted search | ✅ | Hierarchical facets, facet counts, facet stats |
 | Numeric + string filters | ✅ | Both Algolia syntaxes: `field:value` and `field OP number`, ranges |
-| Geo search | ✅ | aroundLatLng, aroundRadius, insideBoundingBox, insidePolygon |
+| Geo search | ✅ | aroundLatLng, aroundRadius, insideBoundingBox, insidePolygon. Stored coordinates outside latitude [-90, 90] or longitude [-180, 180] are ignored by geo search; writes and stored JSON remain accepted and unchanged. Valid locations in the same record still participate. |
 | Synonyms | ✅ | Regular, one-way, and alternative correction mappings |
 | Query rules | ✅ | Conditions (query, filters, context) + consequences (pin, hide, filter, boost, redirect, userData) |
 | Distinct (deduplication) | ✅ | Variant grouping by attribute |

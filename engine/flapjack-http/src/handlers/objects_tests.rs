@@ -267,6 +267,12 @@ use tower::ServiceExt;
 #[path = "objects_id_identity_tests.rs"]
 mod id_identity;
 
+#[path = "write_timeout_review_tests.rs"]
+pub(crate) mod write_timeout_review_tests;
+
+#[path = "write_timeout_prefix_tests.rs"]
+mod write_timeout_prefix_tests;
+
 mod batch_request_order {
     use super::*;
     use serde_json::{json, Value};
@@ -777,14 +783,42 @@ mod preflight_write_validation {
             ),
         ] {
             let response = request(make_write_guard_app(state.clone()), "POST", path, body).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                crate::test_helpers::body_json(response).await,
-                json!({
-                    "message":format!("Record at the position {position} objectID=seed is too big size={size}/100000 bytes. Please have a look at {SIZE_HELP}"),
-                    "status":400
-                })
-            );
+            if position == 0 {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    crate::test_helpers::body_json(response).await,
+                    json!({
+                        "message":format!("Record at the position {position} objectID=seed is too big size={size}/100000 bytes. Please have a look at {SIZE_HELP}"),
+                        "status":400
+                    })
+                );
+            } else {
+                // The other index already committed. The oversized patch is
+                // refused, but the whole request must not invite a resend.
+                assert!(state
+                    .manager
+                    .get_document("other", "valid")
+                    .unwrap()
+                    .is_some());
+                let tasks = state.manager.tenant_tasks_snapshot_for_test("other");
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("x-flapjack-write-ambiguous")
+                        .unwrap(),
+                    "true"
+                );
+                assert!(response.headers().get("retry-after").is_none());
+                let body = crate::test_helpers::body_json(response).await;
+                assert_eq!(body["taskID"], tasks[0].numeric_id);
+                assert_eq!(body["status"], 503);
+                assert!(body["message"].as_str().unwrap().contains("unknown"));
+                assert!(body["message"].as_str().unwrap().contains(&format!(
+                    "Record at the position {position} objectID=seed is too big size={size}/100000 bytes"
+                )), "{body}");
+            }
         }
         assert_eq!(
             state
@@ -2641,3 +2675,365 @@ mod content_hash_and_idempotency {
         assert_eq!(body["objectIDs"], json!(["k1"]));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_write_timeout_is_ambiguous_and_later_task_publishes() {
+    use crate::handlers::replacement_overlay_facts_tests::call;
+    use crate::test_helpers::{build_test_router_for_state, TestStateBuilder};
+    use flapjack::{
+        index::manager::replacement_overlay_test_support::before_http_commit, IndexManager,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+    let target = "ordinary-ambiguous-timeout";
+    state.manager.create_tenant(target).unwrap();
+    let app = build_test_router_for_state(state.clone(), &root, None, root.path());
+    let (entered, observed) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let released = Mutex::new(released);
+    let hook = before_http_commit(
+        target,
+        Arc::new(move |_| {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }),
+    );
+    let request = app.clone();
+    let writer = tokio::spawn(async move {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        IndexManager::with_durable_write_timeout_for_test(
+            Duration::from_millis(25),
+            request.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/1/indexes/ordinary-ambiguous-timeout/batch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"requests":[{"action":"addObject","body":{"objectID":"same","marker":"eventually-committed"}}]}"#))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+    });
+    tokio::task::spawn_blocking(move || observed.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    let status = response.status();
+    let retry = response.headers().get("retry-after").cloned();
+    let ambiguity = response
+        .headers()
+        .get("x-flapjack-write-ambiguous")
+        .cloned();
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // Always release the owner before asserting the new response contract, so
+    // the intentionally RED control cannot leave a worker held.
+    release.send(()).unwrap();
+    drop(hook);
+    let task = body["taskID"]
+        .as_i64()
+        .expect("an admitted timeout retains its task");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, result) = call(
+                &app,
+                "GET",
+                &format!("/1/task/{task}"),
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            if result["status"] == "published" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let documents = state.manager.search(target, "", None, None, 10).unwrap();
+    assert_eq!(documents.total, 1);
+    assert_eq!(
+        documents.documents[0].document.to_json()["marker"],
+        "eventually-committed"
+    );
+    state.manager.graceful_shutdown().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        retry.is_none(),
+        "an unknown outcome must not invite a resend"
+    );
+    assert_eq!(ambiguity.unwrap(), "true");
+    assert!(!body["message"].as_str().unwrap().contains("retry later"));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn preadmission_paused_write_keeps_retry_hint_without_a_task() {
+    use crate::handlers::replacement_overlay_facts_tests::call;
+    use crate::test_helpers::{build_test_router_for_state, TestStateBuilder};
+    let root = tempfile::tempdir().unwrap();
+    let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+    let target = "preadmission-pause";
+    state.paused_indexes.pause(target);
+    let app = build_test_router_for_state(state.clone(), &root, None, root.path());
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/1/indexes/preadmission-pause")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"marker":"not-admitted"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    assert_ne!(
+        response
+            .headers()
+            .get("x-flapjack-write-ambiguous")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body.get("taskID").is_none());
+    assert!(!root.path().join(target).exists());
+    assert!(state
+        .manager
+        .tenant_tasks_snapshot_for_test(target)
+        .is_empty());
+    let (status, _) = call(&app, "GET", "/1/task/0", serde_json::Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    state.manager.graceful_shutdown().await;
+    write_timeout_review_tests::assert_real_reservation_refusal().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_timeout_auto_id_retains_task_and_later_publishes() {
+    use crate::handlers::replacement_overlay_facts_tests::call;
+    use crate::test_helpers::{build_test_router_for_state, TestStateBuilder};
+    use flapjack::{
+        index::manager::replacement_overlay_test_support::before_http_commit, IndexManager,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+    let target = "auto-ambiguous-timeout";
+    state.manager.create_tenant(target).unwrap();
+    let app = build_test_router_for_state(state.clone(), &root, None, root.path());
+    let (entered, observed) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let released = Mutex::new(released);
+    let hook = before_http_commit(
+        target,
+        Arc::new(move |_| {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }),
+    );
+    let request = app.clone();
+    let writer = tokio::spawn(async move {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        IndexManager::with_durable_write_timeout_for_test(
+            Duration::from_millis(25),
+            request.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/1/indexes/auto-ambiguous-timeout")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"marker":"eventually-committed"}"#))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+    });
+    tokio::task::spawn_blocking(move || observed.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    let status = response.status();
+    let retry = response.headers().get("retry-after").cloned();
+    let ambiguity = response
+        .headers()
+        .get("x-flapjack-write-ambiguous")
+        .cloned();
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // Always release the owner before asserting the new response contract, so
+    // the intentionally RED control cannot leave a worker held.
+    release.send(()).unwrap();
+    drop(hook);
+    let task = body["taskID"]
+        .as_i64()
+        .expect("an admitted timeout retains its task");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, result) = call(
+                &app,
+                "GET",
+                &format!("/1/task/{task}"),
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            if result["status"] == "published" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let documents = state.manager.search(target, "", None, None, 10).unwrap();
+    assert_eq!(documents.total, 1);
+    assert_eq!(
+        documents.documents[0].document.to_json()["marker"],
+        "eventually-committed"
+    );
+    state.manager.graceful_shutdown().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        retry.is_none(),
+        "an unknown outcome must not invite a resend"
+    );
+    assert_eq!(ambiguity.unwrap(), "true");
+    assert!(!body["message"].as_str().unwrap().contains("retry later"));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn review_timeout_preadmission_timeout_is_not_unknown() {
+    use axum::response::IntoResponse;
+    let response =
+        FlapjackError::WriteNotAdmitted(Box::new(FlapjackError::WriteAckTimeout)).into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-flapjack-write-ambiguous")
+            .unwrap(),
+        "false"
+    );
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    let body = crate::test_helpers::body_json(response).await;
+    assert!(
+        !body["message"].as_str().unwrap().contains("unknown"),
+        "{body}"
+    );
+    assert!(body.get("taskID").is_none());
+    write_timeout_review_tests::assert_real_reservation_refusal().await;
+}
+
+#[cfg(feature = "vector-search")]
+#[tokio::test]
+async fn review_timeout_rejected_add_keeps_main_400_body() {
+    use crate::test_helpers::TestStateBuilder;
+    use axum::response::IntoResponse;
+    let root = tempfile::tempdir().unwrap();
+    let state = TestStateBuilder::new(&root).build_shared();
+    state.manager.create_tenant("rejected-add").unwrap();
+    flapjack::index::settings::IndexSettings {
+        embedders: Some(std::collections::HashMap::from([(
+            "test".into(),
+            serde_json::json!({"source":"userProvided","dimensions":3}),
+        )])),
+        ..Default::default()
+    }
+    .save(root.path().join("rejected-add/settings.json"))
+    .unwrap();
+    state.manager.invalidate_settings_cache("rejected-add");
+    let document = Document::from_json(
+        &serde_json::json!({"objectID":"rejected", "_vectors":{"test":[1.0,2.0]}}),
+    )
+    .unwrap();
+    let error = match add_documents_tracked(&state, "rejected-add", vec![document]).await {
+        Err(error) => error,
+        Ok(_) => panic!("the commit must reject the invalid vector"),
+    };
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = crate::test_helpers::body_json(response).await;
+    state.manager.graceful_shutdown().await;
+    assert!(body.get("taskID").is_none(), "{body}");
+    assert_eq!(body["status"], 400);
+    assert!(state
+        .manager
+        .get_document("rejected-add", "rejected")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn review_timeout_non_timeout_add_errors_keep_original_responses() {
+    use axum::response::IntoResponse;
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for source in [
+        FlapjackError::InvalidDocument("commit rejected the record".into()),
+        FlapjackError::Tantivy("commit failed".into()),
+        FlapjackError::TooManyConcurrentWrites { current: 2, max: 1 },
+    ] {
+        let response = AddDocumentsError::durable_add_failed(73, source.clone()).into_response();
+        let original = source.into_response();
+        actual.push((
+            response.status(),
+            response.headers().clone(),
+            crate::test_helpers::body_json(response).await,
+        ));
+        expected.push((
+            original.status(),
+            original.headers().clone(),
+            crate::test_helpers::body_json(original).await,
+        ));
+    }
+    assert_eq!(
+        actual, expected,
+        "400, 500 and contention 503 must keep their original bodies and hints"
+    );
+}
+
+#[path = "geo_admission_tests.rs"]
+mod geo_admission_tests;

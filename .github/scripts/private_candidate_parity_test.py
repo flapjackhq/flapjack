@@ -134,7 +134,7 @@ class CandidateParity(unittest.TestCase):
         nightly = parser._jobs_from_workflow((ROOT / '.github/workflows/large-ha-nightly.yml').read_text())
         self.assertIn('--known-red engine/tests/nightly_known_red.json', nightly['search'])
 
-    def test_main_push_reuses_the_graph_without_slowing_the_queue_or_duplicating_archives(self):
+    def test_main_push_and_queue_reuse_the_existing_build_for_the_fenced_hop(self):
         self.assertIn("workflow_call", parser._workflow_events(self.ci))
         private = parser._jobs_from_workflow((ROOT / ".github/workflows/private-ci.yml").read_text())
         called = private.get("mirror-candidate", "")
@@ -142,7 +142,7 @@ class CandidateParity(unittest.TestCase):
         self.assertIn("private-main: true", called)
         for name in ["ALGOLIA_APP_ID", "ALGOLIA_ADMIN_KEY"]:
             self.assertIn(name + ": ${{ secrets." + name + " }}", called)
-        self.assertEqual(parser._job_needs(private["check"]), {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all"})
+        self.assertEqual(parser._job_needs(private["check"]), {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all", "fenced-first-hop"})
         def runs(block, repository, event, ref):
             condition = re.search(r"^    if: (.+)$", block, re.MULTILINE)
             self.assertIsNotNone(condition)
@@ -157,6 +157,8 @@ class CandidateParity(unittest.TestCase):
             self.assertEqual(runs(called, "gridl-dev/flapjack_dev", event, ref), expected)
             # The shared main graph owns both archives; PRs retain their existing suite.
             self.assertEqual(runs(private["rust-all"], "gridl-dev/flapjack_dev", event, ref), event == "pull_request")
+            self.assertEqual(runs(private["fenced-first-hop"], "gridl-dev/flapjack_dev", event, ref), event != "push")
+            self.assertTrue(runs(private["ha-build"], "gridl-dev/flapjack_dev", event, ref))
         for name in parser._job_needs(self.jobs["public-candidate-gate"]):
             self.assertNotRegex(self.jobs[name], r"(?m)^      \S+: write$", name)
 

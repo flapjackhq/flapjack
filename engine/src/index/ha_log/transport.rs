@@ -3,6 +3,13 @@ use super::*;
 use std::future::Future;
 
 const MAX_ATTEMPTS: u32 = 3;
+tokio::task_local! {static AGGREGATED_WARNINGS: ();}
+
+/// The follower owner emits a counted per-index warning. Keep individual
+/// attempts available at debug level without warning at the request rate.
+pub(super) async fn aggregate_warnings<F: Future>(future: F) -> F::Output {
+    AGGREGATED_WARNINGS.scope((), future).await
+}
 #[cfg(test)]
 tokio::task_local! {static TEST_BACKOFF_MS:u64;}
 
@@ -91,6 +98,10 @@ fn warning(
 ) {
     let retrying = delay_ms.is_some();
     let delay_ms = delay_ms.unwrap_or(0);
+    if AGGREGATED_WARNINGS.try_with(|_| ()).is_ok() {
+        tracing::debug!(operation, index_identity=identity.unwrap_or("<multiple>"),attempt,retrying,delay_ms,%error,"HA object-store transport");
+        return;
+    }
     tracing::warn!(operation, index_identity = identity.unwrap_or("<multiple>"), attempt, retrying, delay_ms, %error, "HA object-store transport");
     // The core-test binary also has test-local subscribers that intentionally
     // capture other events. Keep this record observable without installing a

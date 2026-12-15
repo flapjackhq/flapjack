@@ -13,7 +13,7 @@ use axum::{
 };
 use flapjack::{
     types::{TaskInfo, TaskStatus},
-    IndexManager,
+    FlapjackError, IndexManager,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -356,6 +356,18 @@ impl Plan {
             task_aware: !matches!(kind, Kind::Auto),
         })
     }
+    fn error_response(&self, task: i64, error: FlapjackError) -> Response {
+        if self.task_aware || error.write_outcome_is_unknown() {
+            objects::retry_task_error(
+                task,
+                error,
+                matches!(self.kind, Kind::Batch | Kind::Partial),
+            )
+        } else {
+            error.into_response()
+        }
+    }
+
     fn response(self, task: i64) -> Response {
         let now = chrono::Utc::now().to_rfc3339();
         match self.kind {
@@ -492,11 +504,7 @@ pub(crate) async fn middleware(
             let observed = scope.cache.remove(&scope.index, &task_id);
             guard.observed = true;
             if let Err(error) = result {
-                return if plan.task_aware {
-                    objects::retry_task_error(task.numeric_id, error)
-                } else {
-                    error.into_response()
-                };
+                return plan.error_response(task.numeric_id, error);
             }
             if observed {
                 let counter = state.usage_counters.entry(scope.index.clone()).or_default();
@@ -600,6 +608,55 @@ mod tests {
             Some("original")
         );
     }
+    #[tokio::test]
+    async fn review_timeout_adopted_patch_rejection_has_no_task_id() {
+        let bodies = [
+            serde_json::json!({"requests":[{"action":"partialUpdateObject","createIfNotExists":false,"body":{"objectID":"existing","counter":{"_operation":"Increment","value":1}}}]}),
+            serde_json::json!({"requests":[{"action":"deleteObject","body":{"objectID":"other"}},{"action":"partialUpdateObjectNoCreate","body":{"objectID":"existing","counter":{"_operation":"Increment","value":1}}}]}),
+        ];
+        let mut plans: Vec<_> = bodies
+            .iter()
+            .map(|body| Plan::new(Kind::Batch, None, &serde_json::to_vec(body).unwrap()).unwrap())
+            .collect();
+        plans.push(
+            Plan::new(
+                Kind::Partial,
+                Some("existing".into()),
+                br#"{"counter":{"_operation":"Increment","value":1}}"#,
+            )
+            .unwrap(),
+        );
+        for plan in plans {
+            let error = FlapjackError::InvalidDocument("merged record was rejected".into());
+            let response = plan.error_response(17, error.clone());
+            let original = error.into_response();
+            assert_eq!(response.status(), original.status());
+            assert_eq!(
+                crate::test_helpers::body_json(response).await,
+                crate::test_helpers::body_json(original).await
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn review_timeout_adopted_auto_id_timeout_keeps_task() {
+        let plan = Plan::new(Kind::Auto, None, br#"{"marker":"accepted"}"#).unwrap();
+        let response = plan.error_response(17, FlapjackError::WriteAckTimeout);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-flapjack-write-ambiguous")
+                .unwrap(),
+            "true"
+        );
+        assert!(response.headers().get("retry-after").is_none());
+        assert_eq!(crate::test_helpers::body_json(response).await["taskID"], 17);
+    }
+
     #[test]
     fn retry_batch_response_keeps_ids_and_usage_for_every_original_operation() {
         let body = serde_json::json!({"requests":[
@@ -669,6 +726,34 @@ mod tests {
             );
             let plan = Plan::new(Kind::Auto, None, &bytes).unwrap();
             assert_eq!(plan.ids, vec![stored], "{body}");
+            assert!(
+                !plan.task_aware,
+                "non-timeout auto errors keep their original response policy"
+            );
+            let response = plan.error_response(17, FlapjackError::WriteAckTimeout);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-flapjack-write-ambiguous")
+                    .unwrap(),
+                "true"
+            );
+            assert!(response.headers().get("retry-after").is_none());
+            assert_eq!(
+                crate::test_helpers::body_json(response).await["taskID"],
+                17,
+                "a generated-ID save's adopted timeout must retain its task"
+            );
+            let refusal = plan.error_response(17, FlapjackError::WriteNotApplied);
+            assert_eq!(refusal.headers().get("retry-after").unwrap(), "1");
+            assert!(refusal
+                .headers()
+                .get("x-flapjack-write-ambiguous")
+                .is_none());
+            assert!(crate::test_helpers::body_json(refusal)
+                .await
+                .get("taskID")
+                .is_none());
         }
     }
     #[test]

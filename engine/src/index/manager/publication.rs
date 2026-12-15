@@ -428,12 +428,65 @@ fn committed_generation_journals(
 /// replacement baseline was carried forward from. It must never exceed the drained
 /// watermark `W`, since staging cannot hold effects past the drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicationStagingBaseline(pub u64);
+#[serde(transparent)]
+pub struct PublicationStagingBaseline(pub u64, #[serde(skip)] Option<StagingBaselineIdentity>);
+
+/// Admission proof. A prepared journal certifies W and retains only its numeric
+/// baseline. An interrupted import persists its original proof separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(crate) enum StagingBaselineIdentity {
+    CommittedRow([u8; 32]),
+    EmptyExisting(PublicationEpoch),
+    Absent,
+}
+
+/// Original build-cut proof persisted only by the owning import job. This is
+/// deliberately separate from the journal's already-certified numeric baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationStagingBaselineProof {
+    cut: u64,
+    identity: StagingBaselineIdentity,
+}
+
+impl PublicationStagingBaselineProof {
+    pub fn baseline(self) -> PublicationStagingBaseline {
+        PublicationStagingBaseline::new(self.cut).with_identity(self.identity)
+    }
+}
 
 impl PublicationStagingBaseline {
     /// NODE-LOCAL constructor for a staging-baseline sequence.
     pub fn new(value: u64) -> Self {
-        Self(value)
+        Self(value, None)
+    }
+
+    pub(crate) fn with_identity(self, identity: StagingBaselineIdentity) -> Self {
+        Self(self.0, Some(identity))
+    }
+
+    pub(crate) fn identity(self) -> Option<StagingBaselineIdentity> {
+        self.1
+    }
+
+    pub(crate) fn row_identity(entry: &crate::index::oplog::OpLogEntry) -> Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(entry)?).into())
+    }
+
+    /// Persist the original cut; an unbound number cannot become a resume proof.
+    pub fn persistent_proof(self) -> Result<PublicationStagingBaselineProof> {
+        Ok(PublicationStagingBaselineProof {
+            cut: self.0,
+            identity: self
+                .1
+                .ok_or(FlapjackError::ReplacementBaselineUnavailable)?,
+        })
+    }
+
+    /// Whether the original, bound cut observed a missing destination.
+    pub fn destination_was_absent(self) -> bool {
+        self.identity() == Some(StagingBaselineIdentity::Absent)
     }
 
     /// NODE-LOCAL baseline sequence value.
@@ -487,7 +540,7 @@ impl PublicationFenceEvidence {
         let evidence = Self {
             epoch_old,
             epoch_new,
-            staging_baseline,
+            staging_baseline: PublicationStagingBaseline::new(staging_baseline.value()),
             watermark,
         };
         evidence.validate()?;
@@ -578,6 +631,12 @@ pub enum CrawlerRunErrorCodeEvidence {
     TransformInvalid,
     TransformFailed,
     PublicationFailed,
+    ReplacementHistoryUnavailable,
+    ReplacementDestinationChanged,
+    ReplacementDestinationCreated,
+    ReplacementBaselineUnavailable,
+    ReplacementCatchUpBusy,
+
     DeadlineExceeded,
     WorkerLost,
     InternalFailure,
@@ -2685,7 +2744,7 @@ impl RawFenceEvidence {
         PublicationFenceEvidence::new(
             PublicationEpoch(self.epoch_old),
             PublicationEpoch(self.epoch_new),
-            PublicationStagingBaseline(self.staging_baseline),
+            PublicationStagingBaseline::new(self.staging_baseline),
             PublicationWatermark(self.watermark),
         )
     }

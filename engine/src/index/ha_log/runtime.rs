@@ -54,6 +54,7 @@ impl IndexUpload {
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             apply_gate: Arc::new(Mutex::new(())),
+            read_frontier: Default::default(),
             wake: tokio::sync::Notify::new(),
             committed_wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),

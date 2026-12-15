@@ -82,6 +82,7 @@ pub(crate) struct GlobalRankingCollector {
     schema: Schema,
     mode: RankingCollectionMode,
     groups: Option<Arc<DistinctGroups>>,
+    geo: Option<crate::query::executor::GeoSelections>,
 }
 impl GlobalRankingCollector {
     pub(crate) fn new(
@@ -96,7 +97,16 @@ impl GlobalRankingCollector {
             schema,
             mode,
             groups: None,
+            geo: None,
         }
+    }
+
+    pub(crate) fn with_geo_selections(
+        mut self,
+        geo: Option<crate::query::executor::GeoSelections>,
+    ) -> Self {
+        self.geo = geo;
+        self
     }
 
     /// Under `distinct: 1`, `Top` holds the best `window` groups, each with
@@ -115,6 +125,7 @@ pub(crate) struct RankingSegment {
     fruit: RankingSegmentFruit,
     groups: Option<(HitKeys, GroupTop<Hit, LocalKey>)>,
     error: Option<tantivy::TantivyError>,
+    geo: Option<Arc<Vec<(DocId, crate::query::executor::SelectedGeo)>>>,
 }
 impl RankingSegment {
     fn collect_document(&mut self, id: DocId, score: Score) -> tantivy::Result<()> {
@@ -123,7 +134,15 @@ impl RankingSegment {
             .converter
             .from_tantivy(stored, &self.schema, String::new())
             .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
-        let mut key = self.plan.key(ScoredDocument { document, score });
+        let selected = self.geo.as_ref().and_then(|points| {
+            points
+                .binary_search_by_key(&id, |(id, _)| *id)
+                .ok()
+                .map(|position| points[position].1)
+        });
+        let mut key = self
+            .plan
+            .key_with_geo(ScoredDocument { document, score }, selected);
         self.fruit.count += 1;
         match self.mode {
             RankingCollectionMode::Lengths => self.fruit.length_sum += key.doc_len_tokens as u64,
@@ -207,6 +226,10 @@ impl Collector for GlobalRankingCollector {
                 _ => None,
             },
             error: None,
+            geo: self
+                .geo
+                .as_ref()
+                .and_then(|geo| geo.get(&reader.segment_id()).cloned()),
         })
     }
     fn requires_scoring(&self) -> bool {

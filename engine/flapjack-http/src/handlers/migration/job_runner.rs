@@ -13,8 +13,8 @@ use super::{
 };
 use dashmap::DashMap;
 use flapjack::index::manager::publication::{
-    abort_unjournaled_publication, PublicationPhase, PublicationRepairReport, PublicationTarget,
-    PublicationTargetDisposition,
+    abort_unjournaled_publication, PublicationPaths, PublicationPhase, PublicationRepairReport,
+    PublicationTarget, PublicationTargetDisposition,
 };
 use flapjack::index::replica::parse_replica_entry;
 use flapjack::index::settings::IndexSettings;
@@ -125,7 +125,15 @@ impl MigrationJobRunner {
                     if spool.cancel_requested(job_uuid).unwrap_or(false) {
                         let _ = spool.cancel_migration(job_uuid);
                     } else {
-                        let _ = spool.fail_migration(job_uuid);
+                        match task_result {
+                            Ok(Err(error)) => {
+                                let _ = import::fail_migration(&spool, job_uuid, error);
+                            }
+                            Err(_) => {
+                                let _ = spool.fail_migration(job_uuid);
+                            }
+                            Ok(Ok(())) => unreachable!("successful result handled above"),
+                        }
                     }
                 }
             }
@@ -245,7 +253,9 @@ impl MigrationJobRunner {
         F: FnOnce(&P) -> Result<R, super::algolia_client::AlgoliaClientError>,
         R: MigrationSourceReader + Send + 'static,
     {
-        let admitted = payload.admit_async(&self.manager, self.replication_manager.as_ref())?;
+        let admitted = payload
+            .admit_async(&self.manager, self.replication_manager.as_ref())
+            .await?;
         let permit = self
             .capacity
             .clone()
@@ -255,6 +265,14 @@ impl MigrationJobRunner {
             construct_reader_preserving_spool_precedence(&self.manager, &payload, source_factory)?;
         let spool = import::spool_for_manager(&self.manager)?;
         let job_uuid = Uuid::new_v4();
+        let replacement_baseline = match admitted.publication_mode {
+            MigrationPublicationMode::CreateOnly => None,
+            MigrationPublicationMode::ReplaceExisting { staging_baseline } => Some(
+                staging_baseline
+                    .persistent_proof()
+                    .map_err(super::bulk_build::flapjack_error)?,
+            ),
+        };
         let publication_semantic = async_publication_semantic(admitted.publication_mode);
         let phase_record = spool
             .create_async_migration_admission_for_provider_owner(
@@ -263,6 +281,7 @@ impl MigrationJobRunner {
                 authenticated_app_id.as_deref(),
                 source_provider,
                 publication_semantic,
+                replacement_baseline,
             )
             .map_err(super::spool_error)?;
 
@@ -281,6 +300,7 @@ impl MigrationJobRunner {
         Ok((job_uuid, phase_record))
     }
 
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
     pub(super) async fn resume_algolia_import_with_permit<F, R>(
         &self,
         job_uuid: Uuid,
@@ -289,6 +309,7 @@ impl MigrationJobRunner {
         source_factory: F,
         mutation_permit: crate::pause_registry::MutationPermit,
         profile: ApiProfile,
+        #[cfg(test)] hooks: import::ImportTestHooks,
     ) -> Result<MigrationPhaseRecord, MigrateError>
     where
         F: FnOnce(
@@ -306,7 +327,12 @@ impl MigrationJobRunner {
             .read_async_migration_metadata(job_uuid)
             .map_err(resume_spool_error)?;
         let target_index = metadata.target_index.clone();
-        let publication_mode = self.resume_publication_mode(&metadata)?;
+        let publication_mode = match self.resume_publication_mode(&metadata).await {
+            Ok(mode) => mode,
+            Err(error) => {
+                return Err(self.fail_unprovable_replacement_resume(&spool, &metadata, error)?)
+            }
+        };
         let mut reader = source_factory(&payload).map_err(algolia_error)?;
         // Algolia is the only enabled resume path, so the resume request context
         // admits that provider explicitly rather than inferring it from the reader.
@@ -318,7 +344,14 @@ impl MigrationJobRunner {
             expected_provider,
         )
         .await
-        .map_err(import::export_error)?;
+        .map_err(|error| match error {
+            super::export::ExportError::Spool(error)
+                if error.kind() == super::spool::SpoolErrorKind::JobNotInterrupted =>
+            {
+                resume_spool_error(error)
+            }
+            error => import::export_error(error),
+        })?;
         let phase_record = spool
             .read_migration_phase(job_uuid)
             .map_err(resume_spool_error)?;
@@ -334,6 +367,8 @@ impl MigrationJobRunner {
             checkpoint,
             permit,
             mutation_permit,
+            #[cfg(test)]
+            hooks,
         );
         Ok(phase_record)
     }
@@ -361,11 +396,12 @@ impl MigrationJobRunner {
             source_factory,
             mutation_permit,
             ApiProfile::Full,
+            import::ImportTestHooks::default(),
         )
         .await
     }
 
-    fn resume_publication_mode(
+    async fn resume_publication_mode(
         &self,
         metadata: &AsyncMigrationMetadata,
     ) -> Result<MigrationPublicationMode, MigrateError> {
@@ -374,18 +410,45 @@ impl MigrationJobRunner {
                 Ok(MigrationPublicationMode::CreateOnly)
             }
             AsyncMigrationPublicationSemantic::ReplaceExisting => {
-                let staging_baseline = self
-                    .manager
-                    .capture_replacement_staging_baseline(&metadata.target_index)
-                    .map_err(|error| {
-                        super::json_error_parts(
-                            axum::http::StatusCode::BAD_REQUEST,
-                            error.to_string(),
+                let staging_baseline = metadata
+                    .replacement_baseline
+                    .ok_or_else(|| {
+                        super::bulk_build::flapjack_error(
+                            flapjack::FlapjackError::ReplacementBaselineUnavailable,
                         )
-                    })?;
+                    })?
+                    .baseline();
+                self.manager
+                    .validate_replacement_staging_baseline(&metadata.target_index, staging_baseline)
+                    .await
+                    .map_err(super::bulk_build::flapjack_error)?;
                 Ok(MigrationPublicationMode::ReplaceExisting { staging_baseline })
             }
         }
+    }
+
+    fn fail_unprovable_replacement_resume(
+        &self,
+        spool: &SpoolStore,
+        metadata: &AsyncMigrationMetadata,
+        error: MigrateError,
+    ) -> Result<MigrateError, MigrateError> {
+        if let Some(transaction) = &metadata.publication_transaction_id {
+            abort_async_publication_transaction(
+                &self.manager,
+                metadata,
+                metadata.job_uuid,
+                transaction,
+            )
+            .map_err(|error| {
+                super::json_error_parts(axum::http::StatusCode::INTERNAL_SERVER_ERROR, error)
+            })?;
+        }
+        let error = import::fail_migration(spool, metadata.job_uuid, error);
+        spool
+            .delete_export_artifacts_if_present(metadata.job_uuid)
+            .map_err(super::spool_error)?;
+        Ok(error)
     }
 
     /// TODO: Document MigrationJobRunner.submit_algolia_import_with_test_hooks.
@@ -421,7 +484,9 @@ impl MigrationJobRunner {
         ) -> Result<R, super::algolia_client::AlgoliaClientError>,
         R: MigrationSourceReader + Send + 'static,
     {
-        let admitted = payload.admit_async(&self.manager, self.replication_manager.as_ref())?;
+        let admitted = payload
+            .admit_async(&self.manager, self.replication_manager.as_ref())
+            .await?;
         let mutation_permit = test_mutation_permit(&self.manager).await;
         let permit = self
             .capacity
@@ -514,6 +579,7 @@ impl MigrationJobRunner {
         let _ = published.send(());
     }
 
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
     fn spawn_resume_import<R>(
         &self,
         job_uuid: Uuid,
@@ -522,6 +588,7 @@ impl MigrationJobRunner {
         checkpoint: super::spool::ExportCheckpoint,
         permit: OwnedSemaphorePermit,
         mutation_permit: crate::pause_registry::MutationPermit,
+        #[cfg(test)] hooks: import::ImportTestHooks,
     ) where
         R: MigrationSourceReader + Send + 'static,
     {
@@ -538,6 +605,8 @@ impl MigrationJobRunner {
                 request,
                 &mut reader,
                 checkpoint,
+                #[cfg(test)]
+                hooks,
             )
             .await
         });
@@ -650,16 +719,88 @@ impl MigrationJobRunner {
             .recover_async_admissions()
             .map_err(recovery_spool_error)?;
         for job_uuid in spool.job_uuids().map_err(recovery_spool_error)? {
-            let Some(metadata) = spool
+            let metadata = spool
                 .read_async_migration_metadata_if_exists(job_uuid)
-                .map_err(recovery_spool_error)?
-            else {
+                .map_err(recovery_spool_error)?;
+            if self.recover_pending_import(&spool, job_uuid, publication_reports)? {
+                continue;
+            }
+            let Some(metadata) = metadata else {
                 continue;
             };
             self.recover_async_job(&spool, job_uuid, &metadata, publication_reports)
                 .await?;
         }
         Ok(())
+    }
+
+    fn recover_pending_import(
+        &self,
+        spool: &SpoolStore,
+        job_uuid: Uuid,
+        publication_reports: &[PublicationRepairReport],
+    ) -> Result<bool, String> {
+        let Some(pending) = spool
+            .pending_import_batch(job_uuid)
+            .map_err(recovery_spool_error)?
+        else {
+            return Ok(false);
+        };
+        let phase = spool
+            .read_migration_phase(job_uuid)
+            .map_err(recovery_spool_error)?;
+        if spool
+            .read_privacy_scrub_intent_if_exists(job_uuid)
+            .map_err(recovery_spool_error)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let paths = PublicationPaths::new(
+            &self.manager.base_path,
+            &pending.target,
+            &pending.transaction_id,
+        );
+        if paths.journal.try_exists().map_err(|e| e.to_string())?
+            || publication_reports.iter().any(|report| {
+                report.target == pending.target
+                    && report.transaction_id.as_ref() == Some(&pending.transaction_id)
+                    && report_is_committed_loadable(report)
+            })
+        {
+            spool
+                .clear_pending_import_batch(job_uuid)
+                .map_err(recovery_spool_error)?;
+            return Ok(false);
+        }
+        // Publication repair runs first. Abort only this job's still-unjournaled
+        // transaction; the canonical abort refuses any committed generation.
+        abort_unjournaled_publication(
+            &self.manager.base_path,
+            pending.target,
+            &pending.transaction_id,
+        )
+        .map_err(|error| format!("pending import recovery refused job {job_uuid}: {error}"))?;
+        if phase.disposition == MigrationDisposition::Running {
+            if phase.cancel_requested {
+                spool
+                    .cancel_migration(job_uuid)
+                    .map_err(recovery_spool_error)?;
+            } else {
+                spool
+                    .fail_migration_with_diagnostics(
+                        job_uuid,
+                        vec![pending
+                            .batch
+                            .diagnostic(super::document_write::IMPORT_STALLED)],
+                    )
+                    .map_err(recovery_spool_error)?;
+            }
+        }
+        spool
+            .clear_pending_import_batch(job_uuid)
+            .map_err(recovery_spool_error)?;
+        Ok(true)
     }
 
     pub(crate) async fn drain_active_imports(&self) {
@@ -706,6 +847,19 @@ impl MigrationJobRunner {
             return self
                 .recover_cancel_requested_async_job(spool, job_uuid, metadata, publication_reports)
                 .await;
+        }
+        if metadata.publication_semantic == AsyncMigrationPublicationSemantic::ReplaceExisting
+            && matches!(
+                phase.phase,
+                super::spool::MigrationPhase::Submitted | super::spool::MigrationPhase::Exporting
+            )
+        {
+            if let Err(error) = self.resume_publication_mode(metadata).await {
+                let _ = self
+                    .fail_unprovable_replacement_resume(spool, metadata, error)
+                    .map_err(|error| error.1 .0.to_string())?;
+                return Ok(());
+            }
         }
         if prepublication_export_can_be_interrupted(&phase, metadata) {
             // Both resume advertisement and the resume claim reject an
@@ -1433,3 +1587,7 @@ mod tests {
         assert!(escaped_replica.join("settings.json").exists());
     }
 }
+
+#[cfg(test)]
+#[path = "import_recovery_tests.rs"]
+mod import_recovery_tests;

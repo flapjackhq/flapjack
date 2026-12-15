@@ -595,6 +595,39 @@ pub(crate) fn try_lock_publication_observation(
     }
 }
 
+impl PublicationAdmissionFence {
+    /// Advance only when this already-exclusive admission owner is ready to
+    /// publish. No unlock/relock gap and no epoch change on a catch-up retry.
+    pub(crate) fn advance_epoch(
+        &self,
+        base: &Path,
+        target: &PublicationTarget,
+        expected: PublicationEpoch,
+    ) -> Result<(PublicationEpoch, PublicationEpoch), PublicationEpochError> {
+        let paths = publication_epoch_paths(base, target);
+        if self._pending_advance.lock_path != paths.lock {
+            return Err(PublicationEpochError::CorruptState { path: paths.lock });
+        }
+        let previous = read_publication_epoch(base, target)?;
+        if previous != expected {
+            return Err(PublicationEpochError::ExpectedMismatch {
+                expected,
+                actual: previous,
+            });
+        }
+        let advanced = previous
+            .0
+            .checked_add(1)
+            .map(PublicationEpoch)
+            .ok_or(PublicationEpochError::Overflow { current: previous })?;
+        persist_epoch(base, &paths, advanced)?;
+        if read_publication_epoch(base, target)? != advanced {
+            return Err(PublicationEpochError::CorruptState { path: paths.epoch });
+        }
+        Ok((previous, advanced))
+    }
+}
+
 pub fn compare_and_advance_publication_epoch(
     base: &Path,
     target: &PublicationTarget,

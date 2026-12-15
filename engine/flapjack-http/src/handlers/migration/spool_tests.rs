@@ -1244,6 +1244,7 @@ fn interrupted_exports_are_algolia_only() {
             Some("owner-app"),
             AsyncMigrationSourceProvider::Meilisearch,
             AsyncMigrationPublicationSemantic::CreateOnly,
+            None,
         )
         .unwrap();
     store

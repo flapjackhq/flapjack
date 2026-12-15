@@ -51,6 +51,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let cors_mode = cors_origins_from_env();
     let shutdown_timeout_secs = shutdown_timeout_secs_from_env();
     let data_dir = Path::new(&server_config.data_dir);
+    flapjack::index::format_gate::require_compatible(data_dir)?;
     let global_mutation_fence = crate::pause_registry::GlobalMutationFence::open(data_dir)?;
     let persistence_mode = startup_persistence_mode(&global_mutation_fence).await;
     // Topology was already parsed and validated by `load_server_config`.
@@ -222,6 +223,7 @@ pub(crate) async fn initialize_server_infrastructure(
     admin_key: Option<String>,
     node_config: NodeConfig,
 ) -> Result<crate::server_init::InfrastructureState, Box<dyn std::error::Error>> {
+    flapjack::index::format_gate::require_compatible(data_dir)?;
     let global_mutation_fence = crate::pause_registry::GlobalMutationFence::open(data_dir)?;
     let persistence_mode = startup_persistence_mode(&global_mutation_fence).await;
     initialize_server_infrastructure_with_fence(

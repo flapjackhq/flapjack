@@ -113,19 +113,16 @@ pub async fn submit_bulk_replace_http(
     let staging_baseline = state
         .manager
         .capture_replacement_staging_baseline(&query.index_name)
-        .map_err(|error| json_error_parts(StatusCode::BAD_REQUEST, error.to_string()))?;
-    let (publication_mode, publication_semantic) =
-        if state.manager.base_path.join(&query.index_name).exists() {
-            (
-                MigrationPublicationMode::ReplaceExisting { staging_baseline },
-                AsyncMigrationPublicationSemantic::ReplaceExisting,
-            )
-        } else {
-            (
-                MigrationPublicationMode::CreateOnly,
-                AsyncMigrationPublicationSemantic::CreateOnly,
-            )
-        };
+        .await
+        .map_err(super::bulk_build::flapjack_error)?;
+    // The original cut owns whether this is a new target, not a later path
+    // probe that could race with the customer's first write.
+    let publication_semantic = if staging_baseline.destination_was_absent() {
+        AsyncMigrationPublicationSemantic::CreateOnly
+    } else {
+        AsyncMigrationPublicationSemantic::ReplaceExisting
+    };
+    let publication_mode = MigrationPublicationMode::ReplaceExisting { staging_baseline };
     let permit = state
         .migration_runner
         .acquire_bulk_replace_permit()
@@ -502,11 +499,908 @@ mod tests {
         pin::Pin,
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll},
+        time::Duration,
     };
     use tempfile::TempDir;
     use tokio::sync::Notify;
     use tokio_stream::Stream;
     use tower::ServiceExt;
+
+    async fn overlay_request(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/x-ndjson")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn overlay_router(state: Arc<AppState>) -> Router {
+        let permit = state.global_mutation_fence.try_admit_mutation().unwrap();
+        Router::new()
+            .route("/1/migrations/bulk-replace", post(submit_bulk_replace_http))
+            .route(
+                "/1/migrations/bulk-replace/:job_id",
+                axum::routing::get(get_bulk_replace_status_http),
+            )
+            .layer(Extension(AuthenticatedAppId("overlay-bulk-owner".into())))
+            .layer(Extension(permit))
+            .with_state(state)
+    }
+
+    async fn wait_bulk_outcome(app: &Router, path: &str) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (status, job) = overlay_request(app, "GET", path, "").await;
+                assert_eq!(status, StatusCode::OK, "{job}");
+                if job["disposition"] != "running" {
+                    break job;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn assert_peer_ack(app: &Router, payload: serde_json::Value, seq: u64) {
+        let (status, ack) = crate::handlers::replacement_overlay_facts_tests::call(
+            app,
+            "POST",
+            "/internal/replicate",
+            payload,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(ack["acked_seq"], seq);
+    }
+
+    async fn assert_replacement_round(
+        state: &Arc<AppState>,
+        writes: &Router,
+        app: &Router,
+        payload: &serde_json::Value,
+        tail_clear: bool,
+        round: usize,
+    ) {
+        use crate::handlers::replacement_overlay_facts_tests::{call, wait_task};
+        use serde_json::json;
+        let target = payload["tenant_id"].as_str().unwrap();
+        let (entered, observed) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let released = std::sync::Mutex::new(released);
+        if tail_clear {
+            state
+                .migration_runner
+                .set_bulk_replace_prepublication_hook_for_test(move || {
+                    entered.send(()).unwrap();
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap();
+                });
+        }
+        let marker = format!("copied-{round}");
+        let body = format!("{}\n", json!({"objectID":"same","marker":marker}));
+        let (status, receipt) = overlay_request(
+            app,
+            "POST",
+            &format!("/1/migrations/bulk-replace?indexName={target}"),
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        if tail_clear {
+            tokio::task::spawn_blocking(move || {
+                observed.recv_timeout(Duration::from_secs(10)).unwrap()
+            })
+            .await
+            .unwrap();
+            let (status, clear) = call(
+                writes,
+                "POST",
+                &format!("/1/indexes/{target}/clear"),
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{clear}");
+            wait_task(writes, &clear).await;
+            release.send(()).unwrap();
+        }
+        let path = format!(
+            "/1/migrations/bulk-replace/{}",
+            receipt["jobID"].as_str().unwrap()
+        );
+        let result = wait_bulk_outcome(app, &path).await;
+        state.migration_runner.drain_active_imports().await;
+        assert_eq!(result["disposition"], "succeeded", "{result}");
+        let expected = if tail_clear {
+            None
+        } else {
+            Some(json!({"_id":"same","marker":marker}))
+        };
+        let before = state
+            .manager
+            .get_document(target, "same")
+            .unwrap()
+            .map(|doc| doc.to_json());
+        assert_eq!(before, expected);
+        assert_peer_ack(writes, payload.clone(), 1).await;
+        let after = state
+            .manager
+            .get_document(target, "same")
+            .unwrap()
+            .map(|doc| doc.to_json());
+        assert_eq!(after, expected, "delayed pre-cut peer write must not replace the copied body or resurrect a cleared record, round={round}");
+    }
+
+    async fn assert_replacement_delayed_peer_retry(tail_clear: bool) {
+        use flapjack::{index::write_queue::ReplicatedWriteOrigin, Document, IndexManager};
+        use serde_json::json;
+        let root = TempDir::new().unwrap();
+        let peer_root = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+        let peer = IndexManager::new_with_node_id(peer_root.path(), "node-b");
+        let target = "peer-replacement";
+        let clock = chrono::Utc::now().timestamp_millis() as u64 + 60_000;
+        peer.create_tenant(target).unwrap();
+        peer.add_documents_sync_for_replication_with_origins(
+            target,
+            vec![(
+                Document::from_json(&json!({"objectID":"same","marker":"pre-cut"})).unwrap(),
+                ReplicatedWriteOrigin::new(clock, "node-b".into()).with_origin_seq(1),
+            )],
+        )
+        .await
+        .unwrap();
+        let delayed = peer
+            .get_oplog(target)
+            .unwrap()
+            .read_committed_since(0)
+            .unwrap()
+            .ops;
+        assert_eq!(delayed.len(), 1);
+        let writes = crate::test_helpers::build_test_router_for_state(
+            state.clone(),
+            &root,
+            None,
+            root.path(),
+        );
+        let payload = json!({"tenant_id":target,"ops":delayed});
+        assert_peer_ack(&writes, payload.clone(), 1).await;
+        let app = overlay_router(state.clone());
+        for round in 0..2 {
+            assert_replacement_round(&state, &writes, &app, &payload, tail_clear, round).await;
+        }
+        // A genuinely later write still lands; this is not a blanket peer refusal.
+        peer.add_documents_sync_for_replication_with_origins(
+            target,
+            vec![(
+                Document::from_json(&json!({"objectID":"same","marker":"later"})).unwrap(),
+                ReplicatedWriteOrigin::new(clock + 1, "node-b".into()).with_origin_seq(2),
+            )],
+        )
+        .await
+        .unwrap();
+        let later = peer
+            .get_oplog(target)
+            .unwrap()
+            .read_committed_since(1)
+            .unwrap()
+            .ops;
+        assert_peer_ack(&writes, json!({"tenant_id":target,"ops":later}), 2).await;
+        state.manager.graceful_shutdown().await;
+        peer.graceful_shutdown().await;
+        drop(writes);
+        drop(app);
+        drop(state);
+        let restarted = IndexManager::new(root.path());
+        assert_eq!(
+            restarted
+                .get_document(target, "same")
+                .unwrap()
+                .unwrap()
+                .to_json()["marker"],
+            "later"
+        );
+        assert_eq!(
+            restarted.search(target, "", None, None, 10).unwrap().total,
+            1
+        );
+        restarted.graceful_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_peer_retry_cannot_restore_the_pre_cut_body() {
+        assert_replacement_delayed_peer_retry(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_peer_retry_cannot_restore_a_tail_cleared_record() {
+        assert_replacement_delayed_peer_retry(true).await;
+    }
+
+    async fn replace_with_window_write_at(
+        state: &Arc<AppState>,
+        writes: &Router,
+        target: &str,
+        final_suffix: bool,
+    ) {
+        use crate::handlers::replacement_overlay_facts_tests::{call, wait_task};
+        use serde_json::json;
+        let (entered, observed) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let released = std::sync::Mutex::new(released);
+        let checkpoint = Arc::new(move || {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+        });
+        let _hook = if final_suffix {
+            let target = target.to_owned();
+            let first = std::sync::atomic::AtomicBool::new(true);
+            Some(state.manager.set_configuration_load_hook_for_test(Arc::new(
+                move |name, phase| {
+                    if name == target
+                        && phase == "overlay-prefix-prepared"
+                        && first.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        checkpoint();
+                    }
+                },
+            )))
+        } else {
+            state
+                .migration_runner
+                .set_bulk_replace_prepublication_hook_for_test(move || checkpoint());
+            None
+        };
+        let app = overlay_router(state.clone());
+        let (status, receipt) = overlay_request(
+            &app,
+            "POST",
+            &format!("/1/migrations/bulk-replace?indexName={target}"),
+            "{\"objectID\":\"same\",\"marker\":\"copied\"}\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        tokio::task::spawn_blocking(move || {
+            observed.recv_timeout(Duration::from_secs(10)).unwrap()
+        })
+        .await
+        .unwrap();
+        let (status, task) = call(
+            writes,
+            "PUT",
+            &format!("/1/indexes/{target}/same"),
+            json!({"marker":"native-window"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        wait_task(writes, &task).await;
+        release.send(()).unwrap();
+        let result = wait_bulk_outcome(
+            &app,
+            &format!(
+                "/1/migrations/bulk-replace/{}",
+                receipt["jobID"].as_str().unwrap()
+            ),
+        )
+        .await;
+        state.migration_runner.drain_active_imports().await;
+        assert_eq!(result["disposition"], "succeeded", "{result}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_window_floor_rejects_a_real_between_stamp_peer_retry() {
+        assert_window_floor_transport(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_receipt_floor_final_suffix_keeps_the_native_proof() {
+        assert_window_floor_transport(false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_receipt_floor_snapshot_receiver_keeps_the_replaced_window_proof() {
+        assert_window_floor_transport(true, false).await;
+    }
+
+    async fn assert_window_floor_transport(snapshot: bool, final_suffix: bool) {
+        use flapjack::{
+            index::{version_store::VersionProofComparison, write_queue::ReplicatedWriteOrigin},
+            Document, IndexManager,
+        };
+        use serde_json::json;
+        let root = TempDir::new().unwrap();
+        let peer_root = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+        let peer = IndexManager::new_with_node_id(peer_root.path(), "node-b");
+        let target = "window-floor-peer";
+        peer.create_tenant(target).unwrap();
+        let writes = crate::test_helpers::build_test_router_for_state(
+            state.clone(),
+            &root,
+            None,
+            root.path(),
+        );
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let mut frames = Vec::new();
+        for (seq, time, marker) in [(1, now + 120_000, "between"), (2, now + 240_000, "high")] {
+            peer.add_documents_sync_for_replication_with_origins(
+                target,
+                vec![(
+                    Document::from_json(&json!({"objectID":"same","marker":marker})).unwrap(),
+                    ReplicatedWriteOrigin::new(time, "node-b".into()).with_origin_seq(seq),
+                )],
+            )
+            .await
+            .unwrap();
+            let ops = peer
+                .get_oplog(target)
+                .unwrap()
+                .read_committed_since(seq - 1)
+                .unwrap()
+                .ops;
+            assert_eq!(ops.len(), 1);
+            let version = peer.get_object_version(target, "same").unwrap().unwrap();
+            let payload = json!({"tenant_id":target,"ops":ops});
+            assert_peer_ack(&writes, payload.clone(), seq).await;
+            frames.push((payload, version));
+        }
+        replace_with_window_write_at(&state, &writes, target, final_suffix).await;
+        let snapshot_root = TempDir::new().unwrap();
+        let snapshot_state = snapshot_proof_state(&snapshot_root, "snapshot-node");
+        let snapshot_app = crate::test_helpers::build_test_router_for_state(
+            snapshot_state.clone(),
+            &snapshot_root,
+            None,
+            snapshot_root.path(),
+        );
+        let (proof_state, proof_app) = if snapshot {
+            // Export only after the real replacement and its native window task
+            // have completed. Assert against the ORIGINAL high proof, so equally
+            // wrong source and receiver floors cannot make this test pass.
+            receive_proof_snapshot(writes.clone(), snapshot_app.clone(), target).await;
+            (&snapshot_state, &snapshot_app)
+        } else {
+            (&state, &writes)
+        };
+        let promoted = proof_state
+            .manager
+            .get_object_version(target, "same")
+            .unwrap()
+            .unwrap();
+        // Refuse the replay experiment unless its metadata already protects the
+        // acknowledged body; a regressing implementation fails at this guard.
+        assert!(
+            promoted.timestamp_ms >= frames[1].1.timestamp_ms,
+            "native floor fell: {promoted:?}"
+        );
+        assert_eq!(
+            frames[0].1.compare_replication_proof(&promoted),
+            VersionProofComparison::Older
+        );
+        assert_peer_ack(proof_app, frames[0].0.clone(), 1).await;
+        assert_eq!(
+            proof_state
+                .manager
+                .get_document(target, "same")
+                .unwrap()
+                .unwrap()
+                .to_json()["marker"],
+            "native-window"
+        );
+        assert_eq!(
+            proof_state
+                .manager
+                .get_object_version(target, "same")
+                .unwrap()
+                .unwrap(),
+            promoted
+        );
+        snapshot_state.manager.graceful_shutdown().await;
+        state.manager.graceful_shutdown().await;
+        peer.graceful_shutdown().await;
+        drop(writes);
+        drop(state);
+        drop(snapshot_app);
+        drop(snapshot_state);
+        let restarted = IndexManager::new(if snapshot {
+            snapshot_root.path()
+        } else {
+            root.path()
+        });
+        assert_eq!(
+            restarted
+                .get_document(target, "same")
+                .unwrap()
+                .unwrap()
+                .to_json()["marker"],
+            "native-window"
+        );
+        assert_eq!(
+            restarted
+                .get_object_version(target, "same")
+                .unwrap()
+                .unwrap(),
+            promoted
+        );
+        assert_eq!(
+            restarted.search(target, "", None, None, 10).unwrap().total,
+            1
+        );
+        restarted.graceful_shutdown().await;
+    }
+
+    struct SnapshotProofNode {
+        url: String,
+        close: Option<tokio::sync::oneshot::Sender<()>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl SnapshotProofNode {
+        async fn start(app: Router) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (close, closed) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async {
+                    let _ = closed.await;
+                })
+                .await
+                .unwrap();
+            });
+            Self {
+                url,
+                close: Some(close),
+                server,
+            }
+        }
+
+        async fn stop(mut self) {
+            self.close.take().unwrap().send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), &mut self.server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    impl Drop for SnapshotProofNode {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn snapshot_proof_state(root: &TempDir, node: &str) -> Arc<AppState> {
+        let mut state = TestStateBuilder::new(root).with_analytics().build();
+        state.manager = flapjack::IndexManager::new_with_node_id(root.path(), node);
+        Arc::new(state)
+    }
+
+    async fn receive_proof_snapshot(source: Router, receiver: Router, target: &str) {
+        let source = SnapshotProofNode::start(source).await;
+        let receiver = SnapshotProofNode::start(receiver).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let exported = client
+            .get(format!("{}/internal/snapshot/{target}", source.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exported.status(), StatusCode::OK);
+        let bytes = exported.bytes().await.unwrap();
+        assert!(!bytes.is_empty());
+        let imported = client
+            .post(format!("{}/1/indexes/{target}/import", receiver.url))
+            .header("content-type", "application/gzip")
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        let status = imported.status();
+        let body: serde_json::Value = imported.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "imported");
+        source.stop().await;
+        receiver.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_clear_peer_and_snapshot_preserve_the_existing_proof() {
+        use crate::handlers::replacement_overlay_facts_tests::{call, wait_task};
+        use serde_json::json;
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let c = TempDir::new().unwrap();
+        let source = snapshot_proof_state(&a, "source-node");
+        let receiver = snapshot_proof_state(&b, "replayed-node");
+        let source_app =
+            crate::test_helpers::build_test_router_for_state(source.clone(), &a, None, a.path());
+        let receiver_app =
+            crate::test_helpers::build_test_router_for_state(receiver.clone(), &b, None, b.path());
+        let target = "peer-clear-proof";
+        source.manager.create_tenant(target).unwrap();
+        source
+            .manager
+            .add_documents_durable(
+                target,
+                vec![
+                    flapjack::Document::from_json(&json!({"objectID":"same","marker":"old"}))
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        let initial = source
+            .manager
+            .get_oplog(target)
+            .unwrap()
+            .read_committed_since(0)
+            .unwrap()
+            .ops;
+        let (status, ack) = call(
+            &receiver_app,
+            "POST",
+            "/internal/replicate",
+            json!({"tenant_id":target,"ops":initial}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        // A retry before the clear and one after it must not change its per-id evidence.
+        let (status, retry) = call(
+            &receiver_app,
+            "POST",
+            "/internal/replicate",
+            json!({"tenant_id":target,"ops":initial}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        let (status, clear) = call(
+            &source_app,
+            "POST",
+            &format!("/1/indexes/{target}/clear"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{clear}");
+        wait_task(&source_app, &clear).await;
+        let tail = source
+            .manager
+            .get_oplog(target)
+            .unwrap()
+            .read_committed_since(initial.last().unwrap().seq)
+            .unwrap()
+            .ops;
+        assert!(tail.iter().any(|op| op.op_type == "clear_index"));
+        let (status, ack) = call(
+            &receiver_app,
+            "POST",
+            "/internal/replicate",
+            json!({"tenant_id":target,"ops":tail}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        let (status, retry) = call(
+            &receiver_app,
+            "POST",
+            "/internal/replicate",
+            json!({"tenant_id":target,"ops":initial}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert!(source
+            .manager
+            .get_document(target, "same")
+            .unwrap()
+            .is_none());
+        assert!(receiver
+            .manager
+            .get_document(target, "same")
+            .unwrap()
+            .is_none());
+        let fresh = snapshot_proof_state(&c, "snapshot-node");
+        let fresh_app =
+            crate::test_helpers::build_test_router_for_state(fresh.clone(), &c, None, c.path());
+        // Two full nodes exchange the actual snapshot over TCP. The receiver
+        // enters through middleware, import_snapshot and the production install
+        // owner, rather than invoking the archive decoder directly.
+        receive_proof_snapshot(source_app.clone(), fresh_app.clone(), target).await;
+        let proof = source
+            .manager
+            .get_object_version(target, "same")
+            .unwrap()
+            .unwrap();
+        let replayed = receiver
+            .manager
+            .get_object_version(target, "same")
+            .unwrap()
+            .unwrap();
+        let restored = fresh
+            .manager
+            .get_object_version(target, "same")
+            .unwrap()
+            .unwrap();
+        // Local oplog coordinates differ; source stamp, origin and erased effect do not.
+        for candidate in [replayed, restored] {
+            assert_eq!(
+                (
+                    candidate.timestamp_ms,
+                    candidate.node_id,
+                    candidate.origin_seq,
+                    candidate.effect_digest,
+                    candidate.tombstone
+                ),
+                (
+                    proof.timestamp_ms,
+                    proof.node_id.clone(),
+                    proof.origin_seq,
+                    proof.effect_digest,
+                    proof.tombstone
+                )
+            );
+        }
+        let (status, retry) = call(
+            &fresh_app,
+            "POST",
+            "/internal/replicate",
+            json!({"tenant_id":target,"ops":initial}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert!(fresh
+            .manager
+            .get_document(target, "same")
+            .unwrap()
+            .is_none());
+        let after_retry = fresh
+            .manager
+            .get_object_version(target, "same")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                after_retry.timestamp_ms,
+                after_retry.node_id,
+                after_retry.origin_seq,
+                after_retry.effect_digest,
+                after_retry.tombstone
+            ),
+            (
+                proof.timestamp_ms,
+                proof.node_id,
+                proof.origin_seq,
+                proof.effect_digest,
+                proof.tombstone
+            )
+        );
+        source.manager.graceful_shutdown().await;
+        receiver.manager.graceful_shutdown().await;
+        fresh.manager.graceful_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replacement_overlay_bulk_capture_preserves_typed_refusal() {
+        let root = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).build_shared();
+        state.manager.create_tenant("bulk-capture").unwrap();
+        state
+            .manager
+            .add_documents_durable(
+                "bulk-capture",
+                vec![
+                    flapjack::Document::from_json(&serde_json::json!({"objectID":"old"})).unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+            &state.manager,
+            "bulk-capture",
+        );
+        let app = overlay_router(state.clone());
+        let (status, body) = overlay_request(
+            &app,
+            "POST",
+            "/1/migrations/bulk-replace?indexName=bulk-capture",
+            "{\"objectID\":\"stage\"}\n",
+        )
+        .await;
+        state.manager.graceful_shutdown().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "replacement_history_unavailable", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("original cut row"),
+            "{body}"
+        );
+    }
+
+    async fn assert_bulk_overlay_and_failure_surface(trim: bool, initially_absent: bool) {
+        let root = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).build_shared();
+        if !initially_absent {
+            state.manager.create_tenant("bulk-overlay").unwrap();
+            state
+                .manager
+                .add_documents_durable(
+                    "bulk-overlay",
+                    vec![flapjack::Document::from_json(
+                        &serde_json::json!({"objectID":"same","marker":"old"}),
+                    )
+                    .unwrap()],
+                )
+                .await
+                .unwrap();
+        }
+        let (entered, observed) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let released = std::sync::Mutex::new(released);
+        state
+            .migration_runner
+            .set_bulk_replace_prepublication_hook_for_test(move || {
+                entered.send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+            });
+        let app = overlay_router(state.clone());
+        let (status, receipt) = overlay_request(
+            &app,
+            "POST",
+            "/1/migrations/bulk-replace?indexName=bulk-overlay",
+            concat!(
+                "{\"objectID\":\"same\",\"marker\":\"staged\"}\n",
+                "{\"objectID\":\"deleted\",\"marker\":\"staged\"}\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        tokio::task::spawn_blocking(move || {
+            observed.recv_timeout(Duration::from_secs(10)).unwrap()
+        })
+        .await
+        .unwrap();
+        if initially_absent {
+            state.manager.create_tenant("bulk-overlay").unwrap();
+        }
+        state
+            .manager
+            .add_documents_durable(
+                "bulk-overlay",
+                vec![flapjack::Document::from_json(
+                    &serde_json::json!({"objectID":"same","marker":"acknowledged"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        state
+            .manager
+            .delete_documents_durable("bulk-overlay", vec!["deleted".into()])
+            .await
+            .unwrap();
+        if trim {
+            flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+                &state.manager,
+                "bulk-overlay",
+            );
+        }
+        release.send(()).unwrap();
+        let path = format!(
+            "/1/migrations/bulk-replace/{}",
+            receipt["jobID"].as_str().unwrap()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, body) = overlay_request(&app, "GET", &path, "").await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                if body["disposition"] != "running" {
+                    break body;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        state.migration_runner.drain_active_imports().await;
+        let body = state
+            .manager
+            .get_document("bulk-overlay", "same")
+            .unwrap()
+            .unwrap()
+            .to_json();
+        let deleted = state
+            .manager
+            .get_document("bulk-overlay", "deleted")
+            .unwrap();
+        let spool = import::spool_for_manager(&state.manager).unwrap();
+        let job = Uuid::parse_str(receipt["jobID"].as_str().unwrap()).unwrap();
+        let metadata = spool.read_async_migration_metadata(job).unwrap();
+        let transaction = metadata.publication_transaction_id.as_ref().unwrap();
+        let stage_left = flapjack::index::manager::publication::PublicationPaths::new(
+            root.path(),
+            &flapjack::index::manager::publication::PublicationTarget::new("bulk-overlay").unwrap(),
+            transaction,
+        )
+        .staging
+        .exists();
+        state.manager.graceful_shutdown().await;
+        assert_eq!(body["marker"], "acknowledged");
+        assert!(deleted.is_none());
+        assert!(!stage_left, "bulk replacement left private staging");
+        if trim || initially_absent {
+            assert_eq!(result["disposition"], "failed", "{result}");
+            assert_eq!(
+                result["errors"][0]["code"],
+                if initially_absent {
+                    "replacement_destination_created"
+                } else {
+                    "replacement_history_unavailable"
+                },
+                "{result}"
+            );
+            assert!(
+                result["errors"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(if initially_absent {
+                        "Start a new replacement now that it exists"
+                    } else {
+                        "retry when writes are quieter"
+                    }),
+                "{result}"
+            );
+        } else {
+            assert_eq!(result["disposition"], "succeeded", "{result}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_bulk_real_http_overlays_documents() {
+        assert_bulk_overlay_and_failure_surface(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_bulk_real_http_retains_failure_reason() {
+        assert_bulk_overlay_and_failure_surface(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_bulk_absent_target_created_during_upload_fails_with_reason() {
+        assert_bulk_overlay_and_failure_surface(false, true).await;
+    }
 
     struct FirstPollPendingStream {
         polls: Arc<AtomicUsize>,
@@ -573,5 +1467,195 @@ mod tests {
                 );
             }
         }
+    }
+    async fn assert_http_model_ndjson(busy: bool, in_process: bool) {
+        let target = if busy {
+            "http-bulk-busy"
+        } else {
+            "http-bulk-overlay"
+        };
+        use crate::handlers::replacement_overlay_facts_tests::ContinuousOverlayModel;
+        let root = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+        state.manager.create_tenant(target).unwrap();
+        let writes = crate::test_helpers::build_test_router_for_state(
+            state.clone(),
+            &root,
+            None,
+            root.path(),
+        );
+        let model = ContinuousOverlayModel::start(
+            writes,
+            target,
+            &[
+                "http-model-0",
+                "http-model-1",
+                "http-model-2",
+                "http-model-3",
+            ],
+        )
+        .await;
+        let model = if busy { model.refuse_at_cap() } else { model };
+        let hook = model.observe_phases(&state.manager).await;
+        let app = overlay_router(state.clone());
+        let (status,receipt)=overlay_request(&app,"POST",&format!("/1/migrations/bulk-replace?indexName={target}"),
+            "{\"objectID\":\"http-model-0\",\"marker\":\"bulk-stage\"}\n{\"objectID\":\"bulk-only\"}\n").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        let path = format!(
+            "/1/migrations/bulk-replace/{}",
+            receipt["jobID"].as_str().unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (status, body) = overlay_request(&app, "GET", &path, "").await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                if body["disposition"] != "running" {
+                    assert_eq!(
+                        body["disposition"],
+                        if busy { "failed" } else { "succeeded" },
+                        "{body}"
+                    );
+                    if busy {
+                        assert_eq!(
+                            body["errors"][0]["code"], "replacement_catch_up_busy",
+                            "{body}"
+                        );
+                        assert!(
+                            body["errors"][0]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Retry"),
+                            "{body}"
+                        );
+                    }
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        state.migration_runner.drain_active_imports().await;
+        drop(hook);
+        if in_process {
+            model
+                .finish_with_follow_up(
+                    &state.manager,
+                    if busy {
+                        vec![]
+                    } else {
+                        vec![
+                            serde_json::json!({"objectID":"http-model-0","marker":"bulk-stage"}),
+                            serde_json::json!({"objectID":"bulk-only"}),
+                        ]
+                    },
+                    &root,
+                    || async {
+                        if !busy {
+                            return None;
+                        }
+
+                        let (status, receipt) = overlay_request(
+                            &app,
+                            "POST",
+                            &format!("/1/migrations/bulk-replace?indexName={target}"),
+                            "{\"objectID\":\"retry\"}
+",
+                        )
+                        .await;
+                        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+                        let path = format!(
+                            "/1/migrations/bulk-replace/{}",
+                            receipt["jobID"].as_str().unwrap()
+                        );
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                let (_, body) = overlay_request(&app, "GET", &path, "").await;
+                                if body["disposition"] != "running" {
+                                    assert_eq!(body["disposition"], "succeeded", "{body}");
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        state.migration_runner.drain_active_imports().await;
+                        assert_eq!(state.manager.tenant_durable_doc_count(target).unwrap(), 1);
+                        assert!(state
+                            .manager
+                            .get_document(target, "retry")
+                            .unwrap()
+                            .is_some());
+
+                        Some(vec![serde_json::json!({"objectID":"retry"})])
+                    },
+                )
+                .await;
+        } else {
+            model
+                .finish(
+                    &state.manager,
+                    if busy {
+                        vec![]
+                    } else {
+                        vec![
+                            serde_json::json!({"objectID":"http-model-0","marker":"bulk-stage"}),
+                            serde_json::json!({"objectID":"bulk-only"}),
+                        ]
+                    },
+                    &root,
+                )
+                .await;
+        }
+        if busy && !in_process {
+            let fresh = TestStateBuilder::new(&root).build_shared();
+            let app = overlay_router(fresh.clone());
+            let (status, receipt) = overlay_request(
+                &app,
+                "POST",
+                &format!("/1/migrations/bulk-replace?indexName={target}"),
+                "{\"objectID\":\"retry\"}\n",
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+            let path = format!(
+                "/1/migrations/bulk-replace/{}",
+                receipt["jobID"].as_str().unwrap()
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let (_, body) = overlay_request(&app, "GET", &path, "").await;
+                    if body["disposition"] != "running" {
+                        assert_eq!(body["disposition"], "succeeded", "{body}");
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            fresh.migration_runner.drain_active_imports().await;
+            assert_eq!(fresh.manager.tenant_durable_doc_count(target).unwrap(), 1);
+            assert!(fresh
+                .manager
+                .get_document(target, "retry")
+                .unwrap()
+                .is_some());
+            fresh.manager.graceful_shutdown().await;
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_ndjson_busy_retry_in_same_process() {
+        assert_http_model_ndjson(true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_http_model_ndjson_crosses_every_admission_phase() {
+        assert_http_model_ndjson(false, false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_ndjson_busy_status_then_fresh_upload_succeeds() {
+        assert_http_model_ndjson(true, false).await;
     }
 }

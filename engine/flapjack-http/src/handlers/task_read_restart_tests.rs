@@ -111,6 +111,13 @@ fn published() -> (StatusCode, Value) {
     )
 }
 
+fn live_published() -> (StatusCode, Value) {
+    (
+        StatusCode::OK,
+        json!({"status":"published","pendingTask":false,"rejectedCount":0}),
+    )
+}
+
 fn not_found(task: &Value) -> (StatusCode, Value) {
     (
         StatusCode::NOT_FOUND,
@@ -217,7 +224,7 @@ async fn record_writes_read_published_after_restart() {
     for (route, task) in &written {
         assert_eq!(
             engine.read_task("docs", task).await,
-            published(),
+            live_published(),
             "{route} before restart"
         );
     }
@@ -527,7 +534,7 @@ async fn recreated_index_does_not_answer_for_the_old_index_ids_after_restart() {
     let new = engine
         .write("POST", "/1/indexes/docs/batch", Some(batch("b")))
         .await;
-    assert_eq!(engine.read_task("docs", &new).await, published());
+    assert_eq!(engine.read_task("docs", &new).await, live_published());
     engine.stop().await;
 
     let restarted = Engine::start(tmp.path());
@@ -573,7 +580,7 @@ async fn a_number_reissued_to_another_index_reads_published_on_the_index_that_st
         published(),
         "X's stored task, polled while Y's task holds the number in memory"
     );
-    assert_eq!(restarted.read_task("y", &reissued).await, published());
+    assert_eq!(restarted.read_task("y", &reissued).await, live_published());
     restarted.stop().await;
 }
 

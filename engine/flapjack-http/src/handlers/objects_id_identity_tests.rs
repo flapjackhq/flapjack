@@ -635,7 +635,7 @@ async fn empty_object_id_is_refused_on_every_write_path() {
 }
 
 /// An S3 store that keeps what is written, for an HA log in this process.
-async fn persistent_store() -> wiremock::MockServer {
+pub(super) async fn persistent_store() -> wiremock::MockServer {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let objects = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<

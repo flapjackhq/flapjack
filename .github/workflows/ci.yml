@@ -153,6 +153,10 @@ jobs:
       - name: Test-tier ownership contract
         run: python3 engine/tests/test_ci_test_tiers.py --verify
 
+      - name: Fenced first-hop workflow and predecessor controls
+        run: |
+          python3 .github/scripts/first_hop_predecessor_test.py
+          python3 .github/scripts/first_hop_workflow_test.py
       - name: Candidate binary handoff contract
         run: python3 engine/tests/test_extract_candidate_binary.py
       - name: CI execution budget contract
@@ -348,12 +352,51 @@ jobs:
       - name: Build server
         working-directory: engine
         run: cargo build --package flapjack-server --features vector-search
+      - name: Bind the shared normal server to this source
+        run: python3 engine/tests/verify_ha_artifact.py engine/target/debug "$GITHUB_SHA" --record --server
+      - name: Geo oracle and format refusal gates
+        working-directory: .
+        run: python3 engine/tests/run_geo_test_gates.py --binary engine/target/debug/flapjack --evidence "$RUNNER_TEMP/geo-test-gates"
+      - name: Enabled HTTP geo oracle with certified-path proof
+        timeout-minutes: 3
+        working-directory: .
+        run: python3 engine/tests/geo_scan_oracle.py --binary engine/target/debug/flapjack --geo-cell-acceleration --evidence "$RUNNER_TEMP/geo-test-gates/geo-enabled"
+      - name: Upload geo and format receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: geo-test-gates-shared
+          path: ${{ runner.temp }}/geo-test-gates/**/receipt.json
+          retention-days: 7
       - name: Upload server binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flapjack-server
-          path: engine/target/debug/flapjack
+          path: |
+            engine/target/debug/flapjack
+            engine/target/debug/manifest.json
           retention-days: 1
+
+  fenced-first-hop:
+    name: Published 1.0.36 fenced HA first hop
+    needs: [check-repo, build-server]
+    if: needs.check-repo.outputs.trusted-candidate == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: flapjack-server
+          path: ${{ runner.temp }}/first-hop-candidate
+      - name: Prove the pinned fenced first hop
+        uses: ./.github/actions/fenced-first-hop
 
   # ============================================================================
   # INTEGRATION SMOKE TEST
@@ -885,6 +928,7 @@ jobs:
       - rust-tests-fast
       - rust-tests-all
       - build-server
+      - fenced-first-hop
       - integration-smoke
       - console
       - dashboard-unit

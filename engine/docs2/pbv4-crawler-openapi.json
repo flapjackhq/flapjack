@@ -364,6 +364,11 @@
           "transform_invalid",
           "transform_failed",
           "publication_failed",
+          "replacement_history_unavailable",
+          "replacement_destination_changed",
+          "replacement_destination_created",
+          "replacement_baseline_unavailable",
+          "replacement_catch_up_busy",
           "deadline_exceeded",
           "worker_lost",
           "internal_failure"
@@ -548,6 +553,12 @@
               },
               "error_code": {
                 "$ref": "#/components/schemas/CrawlerRunErrorCode"
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "run_id": {
                 "$ref": "#/components/schemas/CrawlerRunId"

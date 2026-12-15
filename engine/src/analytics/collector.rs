@@ -89,6 +89,10 @@ pub struct AnalyticsCollector {
     /// queryID -> (query, index_name, timestamp_ms) for correlating clicks with searches
     query_id_cache: DashMap<String, QueryIdEntry>,
     shutdown: Notify,
+    #[cfg(any(test, feature = "test-support"))]
+    periodic_flush_completion: tokio::sync::watch::Sender<u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    periodic_flush_loop_started: Notify,
     accepted_events_total: AtomicU64,
     dropped_events_total: AtomicU64,
     flush_latency_ms_samples: Mutex<VecDeque<f64>>,
@@ -136,6 +140,10 @@ impl AnalyticsCollector {
             aggregator: QueryAggregator::new(30),
             query_id_cache: DashMap::new(),
             shutdown: Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            periodic_flush_completion: tokio::sync::watch::channel(0).0,
+            #[cfg(any(test, feature = "test-support"))]
+            periodic_flush_loop_started: Notify::new(),
             accepted_events_total: AtomicU64::new(0),
             dropped_events_total: AtomicU64::new(0),
             flush_latency_ms_samples: Mutex::new(VecDeque::with_capacity(FLUSH_LATENCY_SAMPLE_CAP)),
@@ -476,6 +484,23 @@ impl AnalyticsCollector {
         self.flush_all();
         self.aggregator.evict_expired();
         self.evict_old_query_ids();
+        #[cfg(any(test, feature = "test-support"))]
+        self.periodic_flush_completion
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Observe actual periodic-pass completion in tests, across blocking I/O.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscribe_periodic_flush_completion_for_test(
+        &self,
+    ) -> tokio::sync::watch::Receiver<u64> {
+        self.periodic_flush_completion.subscribe()
+    }
+
+    /// Wait for the actual interval registration without a scheduler heuristic.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_periodic_flush_start_for_test(&self) {
+        self.periodic_flush_loop_started.notified().await;
     }
 
     /// Generate one rollup through the same exact-index admission owner as
@@ -780,6 +805,8 @@ impl AnalyticsCollector {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await; // skip the first immediate tick
+        #[cfg(any(test, feature = "test-support"))]
+        self.periodic_flush_loop_started.notify_one();
 
         loop {
             tokio::select! {
@@ -1561,5 +1588,43 @@ mod tests {
         unsafe {
             std::env::remove_var("FLAPJACK_LOADTEST_SOAK_MARKER_USER_TOKEN");
         }
+    }
+
+    #[tokio::test]
+    async fn periodic_flush_completion_waits_for_real_parquet_publication() {
+        let root = TempDir::new().unwrap();
+        let config = test_config(&root);
+        let collector = AnalyticsCollector::new(config.clone());
+        collector.record_insight(insight_event("publication"));
+        let mut completion = collector.subscribe_periodic_flush_completion_for_test();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let hook_entered = entered.clone();
+        let hook_release = release.clone();
+        *collector.insight_flush_after_take_hook.lock().unwrap() = Some(Arc::new(move || {
+            hook_entered.wait();
+            hook_release.wait();
+        }));
+        let flushing = collector.clone();
+        let worker = std::thread::spawn(move || flushing.run_periodic_flush_pass());
+        entered.wait();
+        let completed_before_publication = completion.has_changed().unwrap();
+        release.wait();
+        worker.join().unwrap();
+        assert!(
+            !completed_before_publication,
+            "an observer must remain pending while Parquet publication is held"
+        );
+        assert!(completion.has_changed().unwrap());
+        assert_eq!(*completion.borrow_and_update(), 1);
+        let rows = AnalyticsQueryEngine::new(config)
+            .query_events("products", "SELECT event_type FROM events")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "completion must follow actual persisted data"
+        );
     }
 }

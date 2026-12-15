@@ -31,6 +31,60 @@ def manifest(tag, target):
 
 
 class PublishedPredecessors(unittest.TestCase):
+    @patch.object(owner, "manifest_bytes", side_effect=manifest)
+    def test_fence_floor_keeps_forward_edges_but_requires_restore(self, _download):
+        for candidate, tags, expected in (
+            ("1.0.37", ["v1.0.34", "v1.0.35", "v1.0.36"],
+             ["binary_reactivate_same_data"] * 3),
+            ("1.0.38", ["v1.0.34", "v1.0.35", "v1.0.36", "v1.0.37"],
+             ["restore_pre_upgrade_backup"] * 3),
+            ("1.0.39", ["v1.0.36", "v1.0.37", "v1.0.38"],
+             ["restore_pre_upgrade_backup"] * 2 + ["binary_reactivate_same_data"]),
+        ):
+            with self.subTest(candidate=candidate), patch.object(
+                    owner, "release_index", return_value=[release(tag) for tag in tags]):
+                result = owner.resolve(candidate)
+                for entries in result["targets"].values():
+                    self.assertEqual([entry["releaseTag"] for entry in entries], tags[-3:])
+                    self.assertEqual([entry["rollbackMode"] for entry in entries], expected)
+                    for entry in entries:
+                        self.assertEqual(entry["transitionMode"], "routine_same_host")
+                        self.assertEqual(entry["forwardTransferMode"], "reuse_same_data_directory")
+                        self.assertEqual(entry["parityProfile"], "same_data_upgrade_smoke_v1")
+        # Each old release, including34 when newer releases are unavailable,
+        # must stay forward-compatible without claiming binary reactivation.
+        for tag in ("v1.0.34", "v1.0.35", "v1.0.36", "v1.0.37"):
+            with patch.object(owner, "release_index", return_value=[release(tag)]):
+                self.assertTrue(all(entry["rollbackMode"] == "restore_pre_upgrade_backup"
+                                    for entries in owner.resolve("1.0.38")["targets"].values()
+                                    for entry in entries))
+
+    @patch.object(owner, "manifest_bytes", side_effect=manifest)
+    @patch.object(owner, "release_index", return_value=[release(f"v1.0.{n}") for n in (35, 36, 37)])
+    def test_verify_refuses_handmade_same_data_rollback_without_overwriting(self, _index, _download):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.json"
+            owner.main(["--version", "1.0.38", "--output", str(path)])
+            owner.main(["--version", "1.0.38", "--verify", str(path)])
+            validator = Path(owner.__file__).with_name("release_artifact_manifest")
+            for target in owner.TARGETS:
+                checked = subprocess.run(["bash", str(validator), "--compatibility-source",
+                                          str(path), "--compatibility-target", target],
+                                         check=True, capture_output=True, text=True, timeout=5)
+                self.assertEqual([edge["rollbackMode"] for edge in
+                                  json.loads(checked.stdout)["predecessors"]],
+                                 ["restore_pre_upgrade_backup"] * 3)
+            original = path.read_bytes()
+            for target in owner.TARGETS:
+                for index in range(3):
+                    source = json.loads(original)
+                    source["targets"][target][index]["rollbackMode"] = "binary_reactivate_same_data"
+                    tampered = (json.dumps(source, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                    path.write_bytes(tampered)
+                    with self.subTest(target=target, index=index), self.assertRaises(ValueError):
+                        owner.main(["--version", "1.0.38", "--verify", str(path)])
+                    self.assertEqual(path.read_bytes(), tampered)
+
     def test_last_three_stable_published_before_candidate(self):
         records = [release(f"v1.0.{n}") for n in (9, 18, 19, 20, 21, 22)]
         records += [dict(release("v1.0.99"), draft=True),

@@ -180,6 +180,13 @@ impl PrivacyScrubTestHooks {
 
 #[cfg(test)]
 impl ImportTestHooks {
+    pub(super) fn with_document_wait(
+        mut self,
+        hooks: super::bulk_build::DocumentWaitTestHooks,
+    ) -> Self {
+        self.bulk_build = self.bulk_build.with_document_wait(hooks);
+        self
+    }
     pub(super) fn with_after_accepted_export(
         mut self,
         hook: impl Fn(&SpoolStore, Uuid) + Send + Sync + 'static,
@@ -472,6 +479,7 @@ pub(super) async fn import_from_claimed_resume<R>(
     request: SourceImportRequest,
     reader: &mut R,
     checkpoint: ExportCheckpoint,
+    #[cfg(test)] hooks: ImportTestHooks,
 ) -> Result<Json<MigrateFromAlgoliaResponse>, MigrateError>
 where
     R: MigrationSourceReader + Send,
@@ -490,7 +498,7 @@ where
         &spool,
         job_uuid,
         request.target_index.as_str(),
-        ImportTestHooks::default().bulk_build_hooks(),
+        hooks.bulk_build_hooks(),
     );
     let export_result =
         resume_claimed_algolia_source(&spool, reader, checkpoint, request.expected_provider).await;
@@ -509,7 +517,7 @@ where
         export,
         bulk_build,
         #[cfg(test)]
-        ImportTestHooks::default(),
+        hooks,
     )
     .await
 }
@@ -780,9 +788,7 @@ async fn stage_export(
         |batch| document_sender.send(batch),
     );
     drop(document_sender);
-    bulk_build
-        .join_document_writer(document_writer)
-        .map_err(flapjack_error)?;
+    bulk_build.join_document_writer(document_writer)?;
     let outcome = translation_result.map_err(translation_error)?;
     let translated = match outcome {
         TranslationOutcome::Translated(translated) => translated,
@@ -1212,7 +1218,11 @@ fn cancel_migration(spool: &SpoolStore, job_uuid: Uuid, error: MigrateError) -> 
     }
 }
 
-fn fail_migration(spool: &SpoolStore, job_uuid: Uuid, error: MigrateError) -> MigrateError {
+pub(super) fn fail_migration(
+    spool: &SpoolStore,
+    job_uuid: Uuid,
+    error: MigrateError,
+) -> MigrateError {
     let diagnostics = failure_diagnostics(&error);
     tracing::error!(
         %job_uuid,
@@ -1229,6 +1239,25 @@ fn fail_migration(spool: &SpoolStore, job_uuid: Uuid, error: MigrateError) -> Mi
 // Only decode our existing typed translation report. Arbitrary upstream errors
 // remain generic: their raw message is never copied into durable job state.
 fn failure_diagnostics(error: &MigrateError) -> Vec<MigrationImportWarning> {
+    if let Some(diagnostic) = super::document_write::failure_diagnostic(error) {
+        return vec![diagnostic];
+    }
+    if let Some(reason) = error
+        .1
+         .0
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .and_then(flapjack::FlapjackError::replacement_refusal_from_code)
+    {
+        return vec![MigrationImportWarning {
+            code: reason.replacement_refusal_code().unwrap().into(),
+            message: reason.to_string(),
+            resource: "Index".into(),
+            page_index: None,
+            item_index: None,
+            json_path: "$".into(),
+        }];
+    }
     if error.0 != StatusCode::BAD_REQUEST {
         return Vec::new();
     }
@@ -1401,6 +1430,20 @@ mod tests {
 mod failure_diagnostic_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn replacement_overlay_retryable_busy_keeps_safe_import_diagnostics() {
+        let error = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(
+                json!({"status":503,"code":"replacement_catch_up_busy","message":"untrusted details"}),
+            ),
+        );
+        let diagnostics = failure_diagnostics(&error);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "replacement_catch_up_busy");
+        assert!(diagnostics[0].message.contains("Retry"));
+        assert!(!diagnostics[0].message.contains("untrusted"));
+    }
 
     #[test]
     fn arbitrary_errors_are_not_persisted_as_diagnostics() {
@@ -1414,6 +1457,23 @@ mod failure_diagnostic_tests {
         let unknown_report =
             rejected_translation(json!({"entries":[{"code":"credential-canary"}]}));
         assert!(failure_diagnostics(&unknown_report).is_empty());
+    }
+
+    #[test]
+    fn replacement_history_diagnostic_uses_only_the_known_safe_reason() {
+        let error = (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "code":"replacement_history_unavailable", "message":"private-source-canary"
+            })),
+        );
+        let warnings = failure_diagnostics(&error);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "replacement_history_unavailable");
+        assert!(warnings[0].message.contains("The destination received more changes during the build than the engine keeps; retry when writes are quieter"));
+        assert!(!serde_json::to_string(&warnings)
+            .unwrap()
+            .contains("private-source-canary"));
     }
 
     #[test]

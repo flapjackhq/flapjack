@@ -1,7 +1,7 @@
 //! Geographic eligibility is part of the query, before counts, facets or top-K.
 use super::QueryExecutor;
 use crate::error::Result;
-use crate::query::geo::{best_geoloc_for_filter, extract_all_geolocs, AroundRadius, GeoSearchInfo};
+use crate::query::geo::{best_geoloc_for_filter, AroundRadius, GeoSearchInfo};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 use tantivy::index::SegmentId;
@@ -26,34 +26,108 @@ impl QueryExecutor {
         };
         let automatic = params.has_around() && params.around_radius.is_none();
         let weight = query.weight(EnableScoring::disabled_from_searcher(searcher))?;
+        let cells = if self.geo_acceleration {
+            self.tantivy_schema
+                .get_field("_geo_cells")
+                .ok()
+                .filter(|field| self.tantivy_schema.get_field_entry(*field).is_indexed())
+                .map(|field| {
+                    let clauses = crate::query::geo_acceleration::cell_cover(&params)
+                        .into_iter()
+                        .map(|cell| {
+                            (
+                                Occur::Should,
+                                Box::new(tantivy::query::TermQuery::new(
+                                    tantivy::Term::from_field_u64(field, cell),
+                                    tantivy::schema::IndexRecordOption::Basic,
+                                )) as Box<dyn Query>,
+                            )
+                        })
+                        .collect();
+                    BooleanQuery::new(clauses)
+                        .weight(EnableScoring::disabled_from_searcher(searcher))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let mut matches = HashMap::new();
+        let mut chosen = self.geo_acceleration.then(HashMap::new);
         let mut nearest = BinaryHeap::new();
-        // Keep addresses and distances, never decoded records. Visit every match
-        // once so no textual shortlist can discard geographic eligibility.
         for reader in searcher.segment_readers() {
-            let store = reader.get_store_reader(8)?;
+            let coverage = cells
+                .as_ref()
+                .and_then(|_| crate::query::geo_acceleration::certificate(reader));
+            let store = if coverage.is_none() {
+                Some(reader.get_store_reader(8)?)
+            } else {
+                None
+            };
             let mut scorer = weight.scorer(reader, 1.0)?;
+            if let (Some(_), Some(cells)) = (&coverage, &cells) {
+                scorer = tantivy::query::intersect_scorers(
+                    vec![scorer, cells.scorer(reader, 1.0)?],
+                    reader.max_doc(),
+                );
+                tracing::debug!(segment=%reader.segment_id().uuid_string(), "geo certified path used");
+            }
+            #[cfg(test)]
+            let mut examined = 0;
+            #[cfg(test)]
+            let mut skipped = false;
             let mut points = Vec::new();
+            let mut cached = self.geo_acceleration.then(Vec::new);
             while scorer.doc() != TERMINATED {
                 let id = scorer.doc();
                 if !reader.is_deleted(id) {
-                    let stored: TantivyDocument = store.get(id)?;
-                    let doc =
-                        self.converter
-                            .from_tantivy(stored, &self.tantivy_schema, String::new())?;
-                    let locations = extract_all_geolocs(doc.fields.get("_geoloc"));
-                    if let Some((lat, lng)) = best_geoloc_for_filter(&locations, &params) {
-                        let distance = params.distance_from_center(lat, lng).unwrap_or(0.0);
+                    #[cfg(test)]
+                    {
+                        examined += 1;
+                    }
+                    let owned_locations;
+                    let locations = match &coverage {
+                        Some(coverage) => coverage.locations(id),
+                        None => {
+                            #[cfg(test)]
+                            crate::query::geo_acceleration::note_query(0, 1, 0);
+                            let stored: TantivyDocument =
+                                store.as_ref().expect("fallback store").get(id)?;
+                            owned_locations = self.converter.geolocs_from_tantivy(&stored)?;
+                            &owned_locations
+                        }
+                    };
+                    if let Some(point) = best_geoloc_for_filter(locations, &params) {
+                        #[cfg(test)]
+                        if coverage.is_some() && self.geo_skip_candidate && !skipped {
+                            skipped = true;
+                            scorer.advance();
+                            continue;
+                        }
+                        let distance = params.distance_from_center(point.0, point.1);
                         if automatic {
-                            nearest.push(distance as u64);
+                            nearest.push(distance.unwrap_or(0.0) as u64);
                             if nearest.len() > 1000 {
                                 nearest.pop();
                             }
                         }
-                        points.push((id, distance));
+                        points.push((id, distance.unwrap_or(0.0)));
+                        if let Some(cached) = &mut cached {
+                            cached.push((id, SelectedGeo { point, distance }));
+                        }
                     }
                 }
                 scorer.advance();
+            }
+            #[cfg(test)]
+            if coverage.is_some() {
+                crate::query::geo_acceleration::note_query(
+                    1,
+                    0,
+                    (reader.num_docs() as usize).saturating_sub(examined),
+                );
+            }
+            if let (Some(chosen), Some(cached)) = (&mut chosen, cached) {
+                chosen.insert(reader.segment_id(), cached);
             }
             matches.insert(reader.segment_id(), points);
         }
@@ -68,20 +142,34 @@ impl QueryExecutor {
         if let Some(radius) = automatic_radius {
             params.around_radius = Some(AroundRadius::Meters(radius.saturating_add(1)));
         }
+        let inside =
+            |distance: f64| automatic_radius.is_none_or(|radius| distance <= radius as f64 + 1.0);
         let eligible = matches
             .into_iter()
             .map(|(segment, matches)| {
                 let ids = matches
                     .into_iter()
-                    .filter(|(_, distance)| {
-                        automatic_radius.is_none_or(|radius| *distance <= radius as f64 + 1.0)
-                    })
+                    .filter(|(_, distance)| inside(*distance))
                     .map(|(id, _)| id)
                     .collect();
                 (segment, Arc::new(ids))
             })
             .collect();
-        let membership = GeoMatches(Arc::new(eligible));
+        let selections = chosen.map(|chosen| {
+            Arc::new(
+                chosen
+                    .into_iter()
+                    .map(|(segment, mut matches)| {
+                        matches.retain(|(_, selected)| inside(selected.distance.unwrap_or(0.0)));
+                        (segment, Arc::new(matches))
+                    })
+                    .collect(),
+            )
+        });
+        let membership = GeoMatches {
+            ids: Arc::new(eligible),
+            selections,
+        };
         Ok((
             Box::new(BooleanQuery::new(vec![
                 (Occur::Must, query),
@@ -96,7 +184,29 @@ impl QueryExecutor {
 }
 
 #[derive(Debug, Clone)]
-struct GeoMatches(Arc<HashMap<SegmentId, Arc<Vec<DocId>>>>);
+struct GeoMatches {
+    ids: Arc<HashMap<SegmentId, Arc<Vec<DocId>>>>,
+    selections: Option<GeoSelections>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SelectedGeo {
+    pub(crate) point: (f64, f64),
+    pub(crate) distance: Option<f64>,
+}
+pub(crate) type GeoSelections = Arc<HashMap<SegmentId, Arc<Vec<(DocId, SelectedGeo)>>>>;
+
+pub(super) fn selections(query: &dyn Query) -> Option<GeoSelections> {
+    query
+        .downcast_ref::<BooleanQuery>()?
+        .clauses()
+        .iter()
+        .find_map(|(_, clause)| {
+            clause
+                .downcast_ref::<GeoMatches>()
+                .and_then(|matches| matches.selections.clone())
+        })
+}
 
 struct GeoDocSet {
     ids: Arc<Vec<DocId>>,
@@ -126,7 +236,7 @@ impl Query for GeoMatches {
 impl Weight for GeoMatches {
     fn scorer(&self, reader: &SegmentReader, _: Score) -> tantivy::Result<Box<dyn Scorer>> {
         let ids = self
-            .0
+            .ids
             .get(&reader.segment_id())
             .cloned()
             .unwrap_or_default();
@@ -143,5 +253,39 @@ impl Weight for GeoMatches {
             ));
         }
         Ok(Explanation::new("geographic eligibility", 0.0))
+    }
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use super::*;
+    #[test]
+    fn geo_audit_setting_keeps_scan_location_memoization_off() {
+        let root = tempfile::tempdir().unwrap();
+        let index = crate::index::Index::create_in_dir(root.path()).unwrap();
+        index
+            .add_documents_simple(&[
+                serde_json::json!({"objectID":"point","_geoloc":{"lat":0,"lng":0}}),
+            ])
+            .unwrap();
+        let mut executor = QueryExecutor::new(index.converter(), index.inner().schema()).with_geo(
+            Some(crate::query::geo::GeoParams {
+                around: Some(crate::query::geo::GeoPoint { lat: 0., lng: 0. }),
+                around_radius: Some(AroundRadius::All),
+                ..Default::default()
+            }),
+        );
+        let searcher = index.reader().searcher();
+        for enabled in [false, true] {
+            executor.geo_acceleration = enabled;
+            let (query, _) = executor
+                .prepare_geo(&searcher, Box::new(tantivy::query::AllQuery))
+                .unwrap();
+            assert_eq!(
+                selections(query.as_ref()).is_some(),
+                enabled,
+                "the single default-off setting must also gate request-local geo memoization"
+            );
+        }
     }
 }

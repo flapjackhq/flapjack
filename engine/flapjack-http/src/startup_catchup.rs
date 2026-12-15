@@ -1694,6 +1694,7 @@ mod tests {
             snapshot_bytes_with_document(tenant_id, "generation-b", "promoted generation").await;
         let staging_baseline = manager
             .capture_replacement_staging_baseline(tenant_id)
+            .await
             .unwrap();
         let target = PublicationTarget::new(tenant_id).unwrap();
         let publication =

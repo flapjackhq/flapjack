@@ -6939,6 +6939,14 @@
           "pendingTask": {
             "type": "boolean"
           },
+          "rejectedCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Known commit rejections. Omitted when historical storage cannot prove it.",
+            "minimum": 0
+          },
           "sourceSeq": {
             "type": [
               "integer",

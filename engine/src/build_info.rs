@@ -42,6 +42,7 @@ pub(crate) const CORE_FEATURES: &[(&str, &str)] = &[
     ("CARGO_FEATURE_AXUM_SUPPORT", "axum-support"),
     ("CARGO_FEATURE_DECOMPOUND", "decompound"),
     ("CARGO_FEATURE_FAULT_INJECTION", "fault-injection"),
+    ("CARGO_FEATURE_S3_SNAPSHOTS", "fence_control_settle"),
     ("CARGO_FEATURE_MEMORY_STATS", "memory-stats"),
     ("CARGO_FEATURE_OPENAPI", "openapi"),
     ("CARGO_FEATURE_S3_SNAPSHOTS", "s3-snapshots"),

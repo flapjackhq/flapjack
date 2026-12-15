@@ -3,9 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-#[cfg(any(feature = "s3-snapshots", test))]
-use std::io::{Seek, SeekFrom};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -1900,7 +1898,7 @@ impl OpLog {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "fault-injection"))]
+    #[cfg(any(test, feature = "fault-injection", feature = "test-support"))]
     pub(crate) fn rotate_segment_for_test(&self) -> crate::error::Result<()> {
         let mut seg = self.segment.lock().unwrap();
         self.rotate_segment_locked(&mut seg)
@@ -1915,7 +1913,6 @@ impl OpLog {
     /// One bound for uploader work detection and reads. The opt-in pipeline
     /// uploads only through NUMBERING's fsynced ceiling, independently of APPLY.
     /// Other paths retain the committed watermark and its publication fence.
-    #[cfg(any(feature = "s3-snapshots", test))]
     pub(crate) fn committed_read_ceiling(&self) -> crate::error::Result<u64> {
         #[cfg(feature = "s3-snapshots")]
         if self.ha_pipeline_context().is_some() {
@@ -1936,7 +1933,6 @@ impl OpLog {
     /// actual maximum sequence, not their filename. The cursor also remembers
     /// a byte offset for successive reads of the active segment. At most one
     /// oversized row is admitted; no backlog-sized allocation is made.
-    #[cfg(any(feature = "s3-snapshots", test))]
     pub(crate) fn read_committed_bounded(
         &self,
         since: u64,
@@ -1956,7 +1952,6 @@ impl OpLog {
         self.read_bounded(since, max_bytes, false)
     }
 
-    #[cfg(any(feature = "s3-snapshots", test))]
     fn read_bounded(
         &self,
         since: u64,
@@ -1987,7 +1982,6 @@ impl OpLog {
         result
     }
 
-    #[cfg(any(feature = "s3-snapshots", test))]
     fn read_bounded_locked(
         &self,
         segment: &mut ActiveSegment,
@@ -2080,6 +2074,56 @@ impl OpLog {
     #[cfg(test)]
     pub(crate) fn take_read_segments(&self) -> u64 {
         self.read_segments.swap(0, Ordering::Relaxed)
+    }
+
+    /// First retained coordinate without materializing the retained prefix.
+    pub(crate) fn first_replacement_sequence(&self) -> crate::error::Result<Option<u64>> {
+        let mut segment = self.segment.lock().unwrap();
+        segment.writer.flush()?;
+        for entry in sorted_segment_entries(&self.dir)? {
+            for line in BufReader::new(File::open(entry.path())?).lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    return Ok(Some(serde_json::from_str::<OpLogEntry>(&line)?.seq));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Copy certified canonical rows into an unpublished replacement prefix.
+    /// This is not public admission: on any error its caller aborts the owned
+    /// private generation. Row contents and sequence coordinates are unchanged.
+    pub(crate) fn append_replacement_prefix(
+        &self,
+        rows: &[OpLogEntry],
+    ) -> crate::error::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut segment = self.segment.lock().unwrap();
+        let before = self.current_seq();
+        for (offset, row) in rows.iter().enumerate() {
+            if row.tenant_id != self.tenant_id || row.seq != before + offset as u64 + 1 {
+                return Err(crate::error::FlapjackError::ReplacementHistoryUnavailable);
+            }
+        }
+        let size_before = segment.size;
+        for row in rows {
+            let encoded = serde_json::to_vec(row)?;
+            segment.writer.write_all(&encoded)?;
+            segment.writer.write_all(b"\n")?;
+            segment.size += encoded.len() as u64 + 1;
+        }
+        segment.writer.flush()?;
+        segment.writer.get_ref().sync_all()?;
+        let last = rows.last().unwrap().seq;
+        self.record_segment_maximum(&segment, size_before, last);
+        self.current_seq.store(last, Ordering::SeqCst);
+        if segment.size >= self.segment_max_bytes.load(Ordering::Relaxed) {
+            self.rotate_segment_locked(&mut segment)?;
+        }
+        Ok(())
     }
 
     /// Read all entries with a sequence number strictly greater than `since_seq`.

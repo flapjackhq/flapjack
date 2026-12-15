@@ -1,6 +1,7 @@
 //! Stub summary for mod.rs.
 pub mod document;
 mod facet_cache;
+pub mod format_gate;
 pub use facet_cache::FacetCache;
 pub mod facet_translation;
 #[cfg(feature = "s3-snapshots")]
@@ -497,6 +498,7 @@ impl Index {
     ///
     /// Creates the directory (and parents) if it does not exist.
     pub fn create_in_dir<P: AsRef<Path>>(path: P) -> Result<Self> {
+        format_gate::require_compatible(path.as_ref())?;
         std::fs::create_dir_all(path.as_ref())?;
         let schema = Schema::builder().build();
         Self::create(path, schema)
@@ -711,6 +713,7 @@ impl Index {
         keep_diacritics_on_characters: &str,
         custom_normalization: &[(char, String)],
     ) -> Result<Self> {
+        format_gate::require_compatible(path.as_ref())?;
         let cjk = Self::needs_cjk_tokenizer(index_languages);
         let stemmer_lang = if cjk {
             None
@@ -738,6 +741,7 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "create");
+        Self::schedule_geo_coverage(&reader, &converter);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
@@ -761,6 +765,7 @@ impl Index {
         schema: Schema,
         budget: Arc<MemoryBudget>,
     ) -> Result<Self> {
+        format_gate::require_compatible(path.as_ref())?;
         let tantivy_schema = schema.to_tantivy();
         let path = path.as_ref().to_path_buf();
         let inner = TantivyIndex::create_in_dir(&path, tantivy_schema.clone())?;
@@ -777,6 +782,7 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "create");
+        Self::schedule_geo_coverage(&reader, &converter);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
@@ -835,6 +841,7 @@ impl Index {
         keep_diacritics_on_characters: &str,
         custom_normalization: &[(char, String)],
     ) -> Result<Self> {
+        format_gate::require_compatible(path.as_ref())?;
         let cjk = Self::needs_cjk_tokenizer(index_languages);
         let stemmer_lang = if cjk {
             None
@@ -864,6 +871,7 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "open");
+        Self::schedule_geo_coverage(&reader, &converter);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
@@ -883,6 +891,7 @@ impl Index {
 
     /// Open an existing index with an explicit memory budget.
     pub fn open_with_budget<P: AsRef<Path>>(path: P, budget: Arc<MemoryBudget>) -> Result<Self> {
+        format_gate::require_compatible(path.as_ref())?;
         let path = path.as_ref().to_path_buf();
         crate::dictionaries::persistence::DictionaryStore::reject_legacy_index_directory(&path)?;
         let inner = TantivyIndex::open_in_dir(&path)?;
@@ -901,6 +910,7 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "open");
+        Self::schedule_geo_coverage(&reader, &converter);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
@@ -928,6 +938,7 @@ impl Index {
 
     /// Create an index writer with a custom buffer size (in bytes).
     pub fn writer_with_size(&self, buffer_size: usize) -> Result<ManagedIndexWriter> {
+        format_gate::require_compatible(&self.path)?;
         let validated_size = self.budget.validate_buffer_size(buffer_size)?;
         let guard = self.budget.acquire_writer()?;
         let writer = self.inner.writer(validated_size)?;
@@ -966,7 +977,14 @@ impl Index {
             &self.reader_segment_metric,
             "reload",
         );
+        Self::schedule_geo_coverage(&self.reader, &self.converter);
         Ok(self.unbuilt_ranks())
+    }
+
+    fn schedule_geo_coverage(reader: &tantivy::IndexReader, converter: &Arc<DocumentConverter>) {
+        if crate::query::geo_acceleration::enabled() {
+            crate::query::geo_acceleration::enqueue(reader.searcher(), Arc::clone(converter));
+        }
     }
 
     /// Snapshot the reader at an existing boundary; never reload or inspect disk.

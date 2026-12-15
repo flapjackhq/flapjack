@@ -267,6 +267,12 @@ pub enum CrawlerRunErrorCode {
     TransformInvalid,
     TransformFailed,
     PublicationFailed,
+    ReplacementHistoryUnavailable,
+    ReplacementDestinationChanged,
+    ReplacementDestinationCreated,
+    ReplacementBaselineUnavailable,
+    ReplacementCatchUpBusy,
+
     DeadlineExceeded,
     WorkerLost,
     InternalFailure,
@@ -307,6 +313,8 @@ pub enum CrawlerRunOutcome {
         counters: CrawlerRunCounters,
         duration_ms: u64,
         error_code: CrawlerRunErrorCode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
 }
 
@@ -441,6 +449,21 @@ fn error_code(evidence: CrawlerRunErrorCodeEvidence) -> CrawlerRunErrorCode {
         CrawlerRunErrorCodeEvidence::TransformInvalid => CrawlerRunErrorCode::TransformInvalid,
         CrawlerRunErrorCodeEvidence::TransformFailed => CrawlerRunErrorCode::TransformFailed,
         CrawlerRunErrorCodeEvidence::PublicationFailed => CrawlerRunErrorCode::PublicationFailed,
+        CrawlerRunErrorCodeEvidence::ReplacementHistoryUnavailable => {
+            CrawlerRunErrorCode::ReplacementHistoryUnavailable
+        }
+        CrawlerRunErrorCodeEvidence::ReplacementDestinationChanged => {
+            CrawlerRunErrorCode::ReplacementDestinationChanged
+        }
+        CrawlerRunErrorCodeEvidence::ReplacementDestinationCreated => {
+            CrawlerRunErrorCode::ReplacementDestinationCreated
+        }
+        CrawlerRunErrorCodeEvidence::ReplacementBaselineUnavailable => {
+            CrawlerRunErrorCode::ReplacementBaselineUnavailable
+        }
+        CrawlerRunErrorCodeEvidence::ReplacementCatchUpBusy => {
+            CrawlerRunErrorCode::ReplacementCatchUpBusy
+        }
         CrawlerRunErrorCodeEvidence::DeadlineExceeded => CrawlerRunErrorCode::DeadlineExceeded,
         CrawlerRunErrorCodeEvidence::WorkerLost => CrawlerRunErrorCode::WorkerLost,
         CrawlerRunErrorCodeEvidence::InternalFailure => CrawlerRunErrorCode::InternalFailure,
@@ -492,6 +515,24 @@ fn durable_outcome(
             counters: terminal_counters,
             duration_ms: terminal.duration_ms,
             error_code: error_code(code),
+            message: match code {
+                CrawlerRunErrorCodeEvidence::ReplacementHistoryUnavailable => {
+                    Some(flapjack::FlapjackError::ReplacementHistoryUnavailable.to_string())
+                }
+                CrawlerRunErrorCodeEvidence::ReplacementDestinationChanged => {
+                    Some(flapjack::FlapjackError::ReplacementDestinationChanged.to_string())
+                }
+                CrawlerRunErrorCodeEvidence::ReplacementDestinationCreated => {
+                    Some(flapjack::FlapjackError::ReplacementDestinationCreated.to_string())
+                }
+                CrawlerRunErrorCodeEvidence::ReplacementBaselineUnavailable => {
+                    Some(flapjack::FlapjackError::ReplacementBaselineUnavailable.to_string())
+                }
+                CrawlerRunErrorCodeEvidence::ReplacementCatchUpBusy => {
+                    Some(flapjack::FlapjackError::ReplacementCatchUpBusy.to_string())
+                }
+                _ => None,
+            },
         }),
     }
 }
@@ -517,6 +558,21 @@ fn runtime_error_code(code: CrawlerRuntimeErrorCode) -> CrawlerRunErrorCodeEvide
         CrawlerRuntimeErrorCode::TransformFailed => CrawlerRunErrorCodeEvidence::TransformFailed,
         CrawlerRuntimeErrorCode::PublicationFailed => {
             CrawlerRunErrorCodeEvidence::PublicationFailed
+        }
+        CrawlerRuntimeErrorCode::ReplacementHistoryUnavailable => {
+            CrawlerRunErrorCodeEvidence::ReplacementHistoryUnavailable
+        }
+        CrawlerRuntimeErrorCode::ReplacementDestinationChanged => {
+            CrawlerRunErrorCodeEvidence::ReplacementDestinationChanged
+        }
+        CrawlerRuntimeErrorCode::ReplacementDestinationCreated => {
+            CrawlerRunErrorCodeEvidence::ReplacementDestinationCreated
+        }
+        CrawlerRuntimeErrorCode::ReplacementBaselineUnavailable => {
+            CrawlerRunErrorCodeEvidence::ReplacementBaselineUnavailable
+        }
+        CrawlerRuntimeErrorCode::ReplacementCatchUpBusy => {
+            CrawlerRunErrorCodeEvidence::ReplacementCatchUpBusy
         }
         CrawlerRuntimeErrorCode::DeadlineExceeded => CrawlerRunErrorCodeEvidence::DeadlineExceeded,
         CrawlerRuntimeErrorCode::InternalFailure => CrawlerRunErrorCodeEvidence::InternalFailure,
@@ -679,15 +735,20 @@ fn spawn_execution(
             run_id.to_string(),
             digest,
             started_at_unix_ms,
-        ) {
+        )
+        .await
+        {
             Ok(handoff) => handoff,
-            Err(_) => {
+            Err(error) => {
                 persist_runtime_terminal(
                     &store,
                     run_id,
                     started_at_unix_ms,
                     CrawlerRuntimeOutcome::Failed {
-                        code: CrawlerRuntimeErrorCode::InternalFailure,
+                        code: CrawlerRuntimeErrorCode::from_publication_error(
+                            &error,
+                            CrawlerRuntimeErrorCode::InternalFailure,
+                        ),
                         counters: Default::default(),
                         duration: Duration::ZERO,
                     },
@@ -931,4 +992,682 @@ pub async fn ack_crawler_run(
         run_id,
         acknowledged: true,
     }))
+}
+
+#[cfg(test)]
+mod replacement_overlay_tests {
+    use super::*;
+    use crate::test_helpers::TestStateBuilder;
+    use flapjack::crawler::{CrawlerBoxFuture, CrawlerFetchResponse, CrawlerFetcher};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_crawler_capture_reports_typed_reason_at_status() {
+        let root = tempfile::TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&root).build_shared();
+        state.manager.create_tenant("capture-target").unwrap();
+        state
+            .manager
+            .add_documents_durable(
+                "capture-target",
+                vec![flapjack::Document::from_json(&json!({"objectID":"old"})).unwrap()],
+            )
+            .await
+            .unwrap();
+        flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+            &state.manager,
+            "capture-target",
+        );
+        assert!(matches!(
+            state
+                .manager
+                .capture_replacement_staging_baseline("capture-target")
+                .await,
+            Err(flapjack::FlapjackError::ReplacementHistoryUnavailable)
+        ));
+        let permit = state.global_mutation_fence.try_admit_mutation().unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/internal/crawler/runs",
+                axum::routing::post(start_crawler_run),
+            )
+            .route(
+                "/internal/crawler/runs/:run_id",
+                axum::routing::get(get_crawler_run),
+            )
+            .layer(Extension(permit))
+            .with_state(state.clone());
+        let mut request: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/pbv4_crawler_wire/start_request.json"
+        ))
+        .unwrap();
+        request["run_id"] = json!(crate::crawler_contract_tests::fresh_run_id());
+        request["destination_index"] = json!("capture-target");
+        request["limits"]["max_records"] = json!(1);
+        request["limits"]["max_pages"] = json!(1);
+        request["limits"]["max_depth"] = json!(1);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/internal/crawler/runs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let path = format!(
+            "/internal/crawler/runs/{}",
+            request["run_id"].as_str().unwrap()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .uri(&path)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if value["status"] != "running" {
+                    break value;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        state.manager.graceful_shutdown().await;
+        assert_eq!(
+            result["error_code"], "replacement_history_unavailable",
+            "{result}"
+        );
+        assert!(result["message"]
+            .as_str()
+            .unwrap()
+            .contains("original cut row"));
+        assert_eq!(result["counters"]["fetched"], 0);
+    }
+
+    struct Page;
+    impl CrawlerFetcher for Page {
+        fn fetch<'a>(
+            &'a self,
+            _: &'a flapjack::security::VettedCrawlerUrlTarget,
+            _: u64,
+            _: &'a flapjack::crawler::CrawlerExecutionGuard,
+        ) -> CrawlerBoxFuture<'a, Result<CrawlerFetchResponse, CrawlerRuntimeErrorCode>> {
+            Box::pin(async {
+                Ok(CrawlerFetchResponse {
+                    status: 200,
+                    content_type: Some("text/html".into()),
+                    decoded_body: b"<html><title>Replacement</title><p>staged</p></html>".to_vec(),
+                })
+            })
+        }
+    }
+
+    async fn change_crawler_generation(manager: &Arc<flapjack::IndexManager>, case: u8) {
+        if case == 2 {
+            manager
+                .delete_tenant(&"crawler-target".to_owned())
+                .await
+                .unwrap();
+            manager.create_tenant("crawler-target").unwrap();
+            manager
+                .add_documents_durable(
+                    "crawler-target",
+                    vec![flapjack::Document::from_json(
+                        &json!({"objectID":"old","title":"recreated generation"}),
+                    )
+                    .unwrap()],
+                )
+                .await
+                .unwrap();
+        } else if case == 3 {
+            manager.create_tenant("incoming").unwrap();
+            manager
+                .add_documents_durable(
+                    "incoming",
+                    vec![flapjack::Document::from_json(
+                        &json!({"objectID":"old","title":"moved-in generation"}),
+                    )
+                    .unwrap()],
+                )
+                .await
+                .unwrap();
+            manager
+                .move_index("incoming", "crawler-target")
+                .await
+                .unwrap();
+        }
+    }
+    fn assert_crawler_refusal_status(status: &serde_json::Value, case: u8) {
+        let created_during_run = case == 1;
+        assert_eq!(status["status"], "failed");
+        let (code, message) = if created_during_run {
+            (
+                "replacement_destination_created",
+                "The destination was created while the build ran",
+            )
+        } else if case >= 2 {
+            (
+                "replacement_destination_changed",
+                "The destination was deleted, moved or replaced",
+            )
+        } else {
+            ("replacement_history_unavailable","The destination received more changes during the build than the engine keeps; retry when writes are quieter")
+        };
+        assert_eq!(status["error_code"], code, "{status}");
+        assert!(
+            status["message"].as_str().unwrap_or("").contains(message),
+            "{status}"
+        );
+    }
+
+    async fn assert_crawler_replacement_refusal(case: u8) {
+        let created_during_run = case == 1;
+        let root = tempfile::TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&root).build_shared();
+        let manager = &state.manager;
+        if !created_during_run {
+            manager.create_tenant("crawler-target").unwrap();
+            manager
+                .add_documents_durable(
+                    "crawler-target",
+                    vec![
+                        flapjack::Document::from_json(&json!({"objectID":"old","title":"kept"}))
+                            .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let run_id: CrawlerRunId =
+            serde_json::from_value(json!("018f3e2a-7b1c-7d45-8c90-1234567890ab")).unwrap();
+        let store = store_for(&state);
+        let started = now_unix_ms();
+        let digest = ContentDigest::new(format!("sha256:{}", "a".repeat(64))).unwrap();
+        store
+            .start(&run_id.to_string(), digest.clone(), started)
+            .unwrap();
+        let handoff = IndexCrawlerPublicationHandoff::new(
+            manager.clone(),
+            store.clone(),
+            "crawler-target".into(),
+            run_id.to_string(),
+            digest,
+            started,
+        )
+        .await
+        .unwrap();
+        change_crawler_generation(manager, case).await;
+        if created_during_run {
+            manager.create_tenant("crawler-target").unwrap();
+        }
+        manager
+            .add_documents_durable(
+                "crawler-target",
+                vec![flapjack::Document::from_json(
+                    &json!({"objectID":"during","title":"acknowledged"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        if case == 0 {
+            flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+                manager,
+                "crawler-target",
+            );
+        }
+        let _resolver = flapjack::security::test_helpers::install_test_outbound_host_resolver(
+            Arc::new(|_, _| Some(vec!["1.1.1.1".parse().unwrap()])),
+        );
+        let request = CrawlerRuntimeRequest {
+            start_url: "https://example.com/".into(),
+            max_run_duration: Duration::from_secs(60),
+            limits: CrawlerRuntimeLimits {
+                max_depth: 1,
+                max_pages: 1,
+                max_decoded_body_bytes: 65536,
+                max_record_bytes: 32768,
+                max_records: 1,
+                max_concurrency: 1,
+            },
+            transform: CrawlerTransformSpec {
+                fields: vec![RuntimeSelectedField {
+                    source: RuntimeCanonicalField::Title,
+                    output: "title".into(),
+                }],
+                object_id_source: RuntimeCanonicalField::Url,
+            },
+        };
+        // A successful move earlier in this fixture retains its committed
+        // publication receipt. Only this crawler's newly allocated namespace
+        // is abort-owned; a completed move receipt must remain untouched.
+        let namespace = root.path().join(".publication/crawler-target");
+        let prior_transactions: std::collections::BTreeSet<_> = if namespace.exists() {
+            std::fs::read_dir(&namespace)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        } else {
+            Default::default()
+        };
+        for path in &prior_transactions {
+            assert!(
+                !path.join("staging").exists(),
+                "prior committed operation still has staging: {path:?}"
+            );
+        }
+        let outcome = CrawlerRuntime::new(Page)
+            .execute(request, CrawlerCancellation::default(), &handoff)
+            .await;
+        persist_runtime_terminal(&store, run_id, started, outcome);
+        let app = axum::Router::new()
+            .route(
+                "/internal/crawler/runs/:run_id",
+                axum::routing::get(get_crawler_run),
+            )
+            .with_state(state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/internal/crawler/runs/{run_id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let namespace = root.path().join(".publication/crawler-target");
+        let stage_left = std::fs::read_dir(namespace).unwrap().any(|entry| {
+            let path = entry.unwrap().path();
+            path.is_dir() && !prior_transactions.contains(&path)
+        });
+        assert_eq!(
+            manager
+                .get_document("crawler-target", "old")
+                .unwrap()
+                .is_some(),
+            !created_during_run
+        );
+        assert!(manager
+            .get_document("crawler-target", "during")
+            .unwrap()
+            .is_some());
+        manager
+            .add_documents_durable(
+                "crawler-target",
+                vec![flapjack::Document::from_json(
+                    &json!({"objectID":"later","title":"writable"}),
+                )
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        if case >= 2 {
+            assert_eq!(
+                manager
+                    .get_document("crawler-target", "old")
+                    .unwrap()
+                    .unwrap()
+                    .to_json()["title"],
+                if case == 2 {
+                    "recreated generation"
+                } else {
+                    "moved-in generation"
+                }
+            );
+        }
+        manager.graceful_shutdown().await;
+        assert_crawler_refusal_status(&status, case);
+        assert!(
+            !stage_left,
+            "case={case}: failed crawler left its private transaction namespace"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(flapjack_outbound_url_policy)]
+    async fn replacement_overlay_trimmed_crawler_status_names_cause_and_cleans_stage() {
+        assert_crawler_replacement_refusal(0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(flapjack_outbound_url_policy)]
+    async fn replacement_overlay_crawler_created_during_run_reports_typed_reason() {
+        assert_crawler_replacement_refusal(1).await;
+    }
+    fn assert_http_model_crawler_terminal(terminal: &serde_json::Value, busy: bool) {
+        assert_eq!(
+            terminal["status"],
+            if busy { "failed" } else { "succeeded" },
+            "{terminal}"
+        );
+        if busy {
+            assert_eq!(
+                terminal["error_code"], "replacement_catch_up_busy",
+                "{terminal}"
+            );
+            assert!(
+                terminal["message"].as_str().unwrap().contains("Retry"),
+                "{terminal}"
+            );
+        }
+    }
+
+    async fn wait_http_model_crawler_published(
+        retry: &axum::Router,
+        app: &axum::Router,
+        path: &str,
+        target: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut missing_tasks = 0;
+            loop {
+                let (_, value) =
+                    crate::handlers::replacement_overlay_facts_tests::call(
+                        retry,
+                        "GET",
+                        path,
+                        serde_json::Value::Null,
+                    )
+                    .await;
+                if value["status"] != "running" {
+                    assert_eq!(value["status"], "succeeded", "{value}");
+                    // The durable crawler fact is written during activation.
+                    // Read the replacement only after its reported task is
+                    // published, after the original manager adopts it.
+                    let task_id = value["publication"]["task_id"].as_u64().unwrap();
+                    let (status, task) =
+                        crate::handlers::replacement_overlay_facts_tests::call(
+                            app,
+                            "GET",
+                            &format!("/1/indexes/{target}/task/{task_id}"),
+                            serde_json::Value::Null,
+                        )
+                        .await;
+                    assert!(
+                        matches!(status, StatusCode::OK | StatusCode::NOT_FOUND),
+                        "{status}: {task}"
+                    );
+                    if status == StatusCode::NOT_FOUND {
+                        missing_tasks += 1;
+                    } else if task["status"] == "published" {
+                        eprintln!("CRAWLER_RETRY_TASK_PUBLISHED task={task_id} prior_missing={missing_tasks}");
+                        break;
+                    } else {
+                        assert_eq!(task["status"], "notPublished", "{task}");
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn assert_http_model_crawler(busy: bool, in_process: bool) {
+        let target = if busy {
+            "http-crawler-busy"
+        } else {
+            "http-crawler-overlay"
+        };
+        use crate::handlers::replacement_overlay_facts_tests::ContinuousOverlayModel;
+        let root = tempfile::TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+        state.manager.create_tenant(target).unwrap();
+        let app = crate::test_helpers::build_test_router_for_state(
+            state.clone(),
+            &root,
+            None,
+            root.path(),
+        );
+        let staged_id = hex::encode(Sha256::digest(b"https://overlay-crawler.invalid/"));
+        let model = ContinuousOverlayModel::start(
+            app.clone(),
+            target,
+            &[&staged_id, "http-model-1", "http-model-2", "http-model-3"],
+        )
+        .await;
+        let model = if busy { model.refuse_at_cap() } else { model };
+        let hook = model.observe_phases(&state.manager).await;
+        // Exercise the real HTTP start, default runtime/fetcher and GET status.
+        // Only TLS routing is redirected by the existing fault-injection fixture.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _env = crate::test_helpers::ENV_MUTEX.lock().unwrap();
+        let identity =
+            rcgen::generate_simple_self_signed(vec!["overlay-crawler.invalid".into()]).unwrap();
+        let ca = root.path().join("crawler-ca.pem");
+        std::fs::write(&ca, identity.cert.pem()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _environment = [
+            crate::test_helpers::EnvVarRestoreGuard::set(
+                "FLAPJACK_TEST_CRAWLER_FIXTURE_HOST",
+                "overlay-crawler.invalid",
+            ),
+            crate::test_helpers::EnvVarRestoreGuard::set(
+                "FLAPJACK_TEST_CRAWLER_FIXTURE_PUBLIC_IP",
+                "1.1.1.1",
+            ),
+            crate::test_helpers::EnvVarRestoreGuard::set(
+                "FLAPJACK_TEST_CRAWLER_FIXTURE_ENDPOINT",
+                &listener.local_addr().unwrap().to_string(),
+            ),
+            crate::test_helpers::EnvVarRestoreGuard::set(
+                "FLAPJACK_TEST_CRAWLER_FIXTURE_CA_PATH",
+                ca.to_str().unwrap(),
+            ),
+        ];
+        let server = tokio::spawn(async move {
+            for _ in 0..if busy { 2 } else { 1 } {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|b| b == b"\r\n\r\n") {
+                    let mut buf = [0; 1024];
+                    let n = tls.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let body = "<html><title>Replacement</title></html>";
+                tls.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                tls.shutdown().await.unwrap();
+            }
+        });
+        let permit = state.global_mutation_fence.try_admit_mutation().unwrap();
+        let crawler = axum::Router::new()
+            .route(
+                "/internal/crawler/runs",
+                axum::routing::post(start_crawler_run),
+            )
+            .route(
+                "/internal/crawler/runs/:run_id",
+                axum::routing::get(get_crawler_run),
+            )
+            .layer(Extension(permit))
+            .with_state(state.clone());
+        let mut request: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/pbv4_crawler_wire/start_request.json"
+        ))
+        .unwrap();
+        request["run_id"] = json!(crate::crawler_contract_tests::fresh_run_id());
+        request["destination_index"] = json!(target);
+        request["start_url"] = json!("https://overlay-crawler.invalid/");
+        request["transform"]["fields"] = json!([{"source":"title","output":"title"}]);
+        request["limits"]["max_records"] = json!(1);
+        request["limits"]["max_pages"] = json!(1);
+        request["limits"]["max_depth"] = json!(1);
+        let (status, _) = crate::handlers::replacement_overlay_facts_tests::call(
+            &crawler,
+            "POST",
+            "/internal/crawler/runs",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let path = format!(
+            "/internal/crawler/runs/{}",
+            request["run_id"].as_str().unwrap()
+        );
+        let terminal = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (status, value) = crate::handlers::replacement_overlay_facts_tests::call(
+                    &crawler,
+                    "GET",
+                    &path,
+                    serde_json::Value::Null,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{value}");
+                if value["status"] != "running" {
+                    if !busy {
+                        wait_http_model_crawler_published(&crawler, &app, &path, target).await;
+                    }
+                    break value;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_http_model_crawler_terminal(&terminal, busy);
+        drop(hook);
+        let successful = vec![
+            json!({"objectID":hex::encode(Sha256::digest(b"https://overlay-crawler.invalid/")),"title":"Replacement"}),
+        ];
+        let staged = if busy { vec![] } else { successful.clone() };
+        if in_process {
+            model
+                .finish_with_follow_up(&state.manager, staged, &root, || async {
+                    if !busy {
+                        return None;
+                    }
+
+                    let permit = state.global_mutation_fence.try_admit_mutation().unwrap();
+                    let retry = axum::Router::new()
+                        .route(
+                            "/internal/crawler/runs",
+                            axum::routing::post(start_crawler_run),
+                        )
+                        .route(
+                            "/internal/crawler/runs/:run_id",
+                            axum::routing::get(get_crawler_run),
+                        )
+                        .layer(Extension(permit))
+                        .with_state(state.clone());
+                    request["run_id"] = json!(crate::crawler_contract_tests::fresh_run_id());
+                    let (status, result) = crate::handlers::replacement_overlay_facts_tests::call(
+                        &retry,
+                        "POST",
+                        "/internal/crawler/runs",
+                        request.clone(),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{result}");
+                    let path = format!(
+                        "/internal/crawler/runs/{}",
+                        request["run_id"].as_str().unwrap()
+                    );
+                    wait_http_model_crawler_published(&retry, &app, &path, target).await;
+                    assert_eq!(state.manager.tenant_durable_doc_count(target).unwrap(), 1);
+
+                    Some(successful)
+                })
+                .await;
+        } else {
+            model.finish(&state.manager,if busy{vec![]}else{vec![json!({"objectID":hex::encode(Sha256::digest(b"https://overlay-crawler.invalid/")),"title":"Replacement"})]},&root).await;
+        }
+        if busy && !in_process {
+            let fresh = TestStateBuilder::new(&root).with_analytics().build_shared();
+            let permit = fresh.global_mutation_fence.try_admit_mutation().unwrap();
+            let retry = axum::Router::new()
+                .route(
+                    "/internal/crawler/runs",
+                    axum::routing::post(start_crawler_run),
+                )
+                .route(
+                    "/internal/crawler/runs/:run_id",
+                    axum::routing::get(get_crawler_run),
+                )
+                .layer(Extension(permit))
+                .with_state(fresh.clone());
+            request["run_id"] = json!(crate::crawler_contract_tests::fresh_run_id());
+            let (status, result) = crate::handlers::replacement_overlay_facts_tests::call(
+                &retry,
+                "POST",
+                "/internal/crawler/runs",
+                request.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let path = format!(
+                "/internal/crawler/runs/{}",
+                request["run_id"].as_str().unwrap()
+            );
+            let reader = crate::test_helpers::build_test_router_for_state(
+                fresh.clone(),
+                &root,
+                None,
+                root.path(),
+            );
+            wait_http_model_crawler_published(&retry, &reader, &path, target).await;
+            assert_eq!(fresh.manager.tenant_durable_doc_count(target).unwrap(), 1);
+            fresh.manager.graceful_shutdown().await;
+        }
+        server.await.unwrap();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(flapjack_outbound_url_policy)]
+    async fn replacement_overlay_crawler_busy_retry_in_same_process() {
+        assert_http_model_crawler(true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(flapjack_outbound_url_policy)]
+    async fn replacement_overlay_http_model_crawler_crosses_every_admission_phase() {
+        assert_http_model_crawler(false, false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(flapjack_outbound_url_policy)]
+    async fn replacement_overlay_crawler_busy_status_then_new_run_succeeds() {
+        assert_http_model_crawler(true, false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(flapjack_outbound_url_policy)]
+    async fn replacement_overlay_crawler_recreated_and_moved_in_surface_exact_refusals() {
+        for case in [2, 3] {
+            assert_crawler_replacement_refusal(case).await;
+        }
+    }
 }

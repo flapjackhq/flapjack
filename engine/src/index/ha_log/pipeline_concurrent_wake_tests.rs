@@ -44,7 +44,7 @@ async fn pipeline_more_concurrent_indexes_than_rejected_pool_all_complete() {
     }
     manager.graceful_shutdown().await;
     let accepted = accepted.into_inner().unwrap();
-    assert_accepted_restored(config, &accepted).await;
+    assert_accepted_restored(&log, &accepted).await;
     assert!(
         contended,
         "all real APPLY waiters did not register at the gate"
@@ -54,6 +54,44 @@ async fn pipeline_more_concurrent_indexes_than_rejected_pool_all_complete() {
         "concurrent writers failed to finish: {finished:?}"
     );
     assert_eq!(accepted.len(), INDEXES);
+}
+
+async fn stop_fixture_remote_workers(log: &HaLog) {
+    // Native drain is not process shutdown. End the captured old generation's
+    // uploader/trim owners before simulating its fresh-root restore.
+    let contexts: Vec<_> = log
+        .indexes
+        .read()
+        .unwrap()
+        .values()
+        .map(|upload| HaIndexContext {
+            upload: Arc::clone(upload),
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for context in contexts {
+            super::stop_remote_workers(&context).await;
+        }
+    })
+    .await
+    .expect("fixture remote owners did not join before restore");
+}
+
+fn running_remote_workers(log: &HaLog) -> usize {
+    log.indexes
+        .read()
+        .unwrap()
+        .values()
+        .map(|upload| {
+            upload
+                .workers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|handle| !handle.is_finished())
+                .count()
+        })
+        .sum()
 }
 
 pub(super) async fn writer_fixture(
@@ -130,7 +168,14 @@ pub(super) async fn wait_for_writes(
     .await
 }
 
-pub(super) async fn assert_accepted_restored(config: HaLogConfig, accepted: &BTreeSet<String>) {
+pub(super) async fn assert_accepted_restored(log: &HaLog, accepted: &BTreeSet<String>) {
+    stop_fixture_remote_workers(log).await;
+    assert_eq!(
+        running_remote_workers(log),
+        0,
+        "fresh restore still has old remote owners"
+    );
+    let config = log.config.clone();
     let fresh_root = tempfile::tempdir().unwrap();
     let fresh = IndexManager::new(fresh_root.path());
     for tenant in config.identities.keys() {
@@ -150,4 +195,10 @@ pub(super) async fn assert_accepted_restored(config: HaLogConfig, accepted: &BTr
         );
     }
     fresh.graceful_shutdown().await;
+    stop_fixture_remote_workers(fresh.ha_log().unwrap()).await;
+    assert_eq!(
+        running_remote_workers(fresh.ha_log().unwrap()),
+        0,
+        "fresh restore left its own remote workers running"
+    );
 }

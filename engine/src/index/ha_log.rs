@@ -24,7 +24,11 @@ mod local_trim;
 pub mod metadata;
 mod multipart;
 mod promotion;
+mod read_frontier;
+#[cfg(test)]
+mod read_frontier_tests;
 mod rebuild;
+pub use read_frontier::{ReadFrontierProof, TaskReadFrontier, WriterReadProof};
 mod registry;
 pub mod replace_commit;
 pub mod replace_job;
@@ -35,7 +39,7 @@ mod retirement;
 mod roles;
 mod runtime;
 pub use retirement::{begin_snapshot_upload, finish_snapshot_upload, HaSnapshotLifetime};
-#[cfg(all(test, feature = "vector-search"))]
+#[cfg(test)]
 #[path = "ha_log/native_phase_test_gate.rs"]
 mod native_phase_test_gate;
 #[cfg(test)]
@@ -69,7 +73,7 @@ mod transport;
 #[cfg(test)]
 #[path = "ha_log/transport_tests.rs"]
 mod transport_tests;
-pub use rebuild::{finish_rebuild, quarantine_marked_indexes};
+pub use rebuild::{finish_rebuild, quarantine_marked_indexes, StartupRebuildWatch};
 pub use registry::{HaIndexContext, IndexRegistration, RegistrationOutcome};
 pub use replay::ReplayGroup;
 pub use roles::{Leadership, NextLogObject, Role};
@@ -834,6 +838,7 @@ struct IndexUpload {
     confirmed: AtomicU64,
     writable: std::sync::atomic::AtomicBool,
     apply_gate: Arc<Mutex<()>>,
+    read_frontier: read_frontier::ReadFrontier,
     // Explicit promotion/retirement controls may interrupt a pending retry.
     wake: tokio::sync::Notify,
     // Committed work never shortens or postpones an existing retry deadline.
@@ -998,6 +1003,20 @@ impl HaLog {
         }
     }
 
+    /// Confirmation is after admission and can follow a successful local
+    /// commit. A failed proof cannot certify refusal; clients must keep polling
+    /// the admitted task rather than interpreting a bare storage error as final.
+    pub(crate) async fn confirm_client_task(
+        &self,
+        manager: &IndexManager,
+        task_id: &str,
+    ) -> Result<()> {
+        self.confirm_task(manager, task_id).await.map_err(|error| {
+            tracing::warn!(%task_id, %error, "admitted write confirmation is uncertain");
+            FlapjackError::WriteAckTimeout
+        })
+    }
+
     /// A local task is published only when its own rows are remotely confirmed
     /// under the same registration generation. This check never waits on S3.
     pub fn task_published(&self, task: &crate::types::TaskInfo) -> Result<bool> {
@@ -1018,6 +1037,8 @@ impl HaLog {
             return Ok(false);
         };
         Ok(task.status == crate::types::TaskStatus::Succeeded
+            && task.rejected_count == 0
+            && task.rejected_documents.is_empty()
             && sequences.len() == task_numbers::expected_rows(task)
             && sequences
                 .last()
@@ -1091,23 +1112,52 @@ async fn follower_tick(
     poll_at: &mut tokio::time::Instant,
 ) -> Duration {
     let now = tokio::time::Instant::now();
-    if now < *poll_at {
+    let requested = upload.read_frontier.pending();
+    if requested.is_none() && now < *poll_at {
         return *poll_at - now;
     }
-    let result = roles::follow_once(manager, config, tenant, upload).await;
+    let result = transport::aggregate_warnings(async {
+        if requested.is_some() {
+            // The index's sole uploader owns this probe and its native apply gate.
+            // Only the captured cohort may use its End; later arrivals get the
+            // next probe immediately, without spending their budget on a cooldown.
+            roles::follow_read_once(manager, config, tenant, upload).await
+        } else {
+            roles::follow_once(manager, config, tenant, upload)
+                .await
+                .map(|advanced| (advanced, false))
+        }
+    })
+    .await;
+    if let Some(epoch) = requested {
+        match &result {
+            Ok((_, true)) => {
+                #[cfg(test)]
+                upload.read_frontier.after_end().await;
+                upload.read_frontier.settle(epoch, true);
+            }
+            Err(_) | Ok((false, false)) => upload.read_frontier.settle(epoch, false),
+            _ => {}
+        }
+    }
     match result {
-        Ok(true) => {
+        Ok((true, _)) => {
             *poll_at = tokio::time::Instant::now();
             Duration::ZERO
         }
-        Ok(false) => {
+        Ok((false, _)) => {
+            if upload.read_frontier.pending().is_some() {
+                return Duration::ZERO;
+            }
             let interval = upload.poll_interval(config);
             *poll_at = tokio::time::Instant::now() + interval;
             interval
         }
         Err(error) => {
             upload.invalidate_end();
-            tracing::warn!(tenant,%error,"HA follower did not advance; no writer authority granted");
+            if let Some(failures) = upload.read_frontier.failure_warning() {
+                tracing::warn!(tenant,failures,interval_ms=read_frontier::FAILURE_LOG_INTERVAL_MS,%error,"HA follower did not advance; no writer authority granted");
+            }
             let interval = upload.poll_interval(config);
             *poll_at = tokio::time::Instant::now() + interval;
             interval
@@ -1189,6 +1239,9 @@ async fn advance_index(
         let journal = upload.journal.lock().await;
         (journal.role, journal.promotion_intent.is_some())
     };
+    if promoting || role == Role::Writer {
+        upload.read_frontier.fail_pending();
+    }
     if promoting {
         return advance_promotion(manager, config, tenant, upload, poll_at)
             .await
@@ -1296,7 +1349,9 @@ async fn wait_for_upload(upload: &IndexUpload, schedule: &UploadSchedule) -> boo
     };
     let control = upload.wake.notified();
     let held = upload.held_wake.notified();
-    tokio::pin!(control, held);
+    let read = upload.read_frontier.request_wake.notified();
+    tokio::pin!(control, held, read);
+    read.as_mut().enable();
     control.as_mut().enable();
     held.as_mut().enable();
     loop {
@@ -1308,6 +1363,10 @@ async fn wait_for_upload(upload: &IndexUpload, schedule: &UploadSchedule) -> boo
             || upload.held.lock().unwrap().is_some()
         {
             return false;
+        }
+        if retry_at.is_none() && upload.read_frontier.pending().is_some() {
+            trace_uploader_trigger(upload, "read-frontier");
+            return true;
         }
         let deadline = match schedule {
             UploadSchedule::Now => {
@@ -1326,6 +1385,10 @@ async fn wait_for_upload(upload: &IndexUpload, schedule: &UploadSchedule) -> boo
             },
             _ = tokio::time::sleep_until(deadline) => {
                 trace_uploader_trigger(upload, "timer");
+                return true;
+            },
+            _ = &mut read, if retry_at.is_none() => {
+                trace_uploader_trigger(upload, "read-frontier");
                 return true;
             },
             _ = &mut committed => {},
@@ -2219,6 +2282,75 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn confirmation_error_after_local_commit_retains_ambiguous_outcome() {
+        assert_confirmation_error_is_ambiguous(false).await;
+    }
+
+    #[tokio::test]
+    async fn pipeline_confirmation_error_after_local_commit_retains_ambiguous_outcome() {
+        assert_confirmation_error_is_ambiguous(true).await;
+    }
+
+    async fn assert_confirmation_error_is_ambiguous(pipeline: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("docs").unwrap();
+        let admitted = manager
+            .add_documents_durable(
+                "docs",
+                vec![Document::from_json(&serde_json::json!({"objectID":"committed"})).unwrap()],
+            )
+            .await
+            .unwrap();
+        let mut task = manager.get_task(&admitted.id).unwrap();
+        assert_eq!(task.status, TaskStatus::Succeeded);
+        assert!(manager.get_document("docs", "committed").unwrap().is_some());
+        let mut cfg = config("http://127.0.0.1:1");
+        cfg.pipeline = pipeline;
+        let upload = Arc::new(pending_upload(&cfg));
+        task.ha_registration_generation = Some(upload.generation);
+        task.committed_oplog_seqs = None;
+        manager.insert_task_for_test(task.clone());
+        // No store/credential loading: inject only the corrupt confirmation
+        // metadata after a real local commit, before a client durable wait.
+        let log = HaLog {
+            config: cfg,
+            indexes: std::sync::RwLock::new(BTreeMap::from([("docs".into(), upload)])),
+            workers: std::sync::Mutex::new(Vec::new()),
+            registration_gate: Mutex::new(()),
+            suppressed_bootstrap: std::sync::Mutex::new(BTreeSet::new()),
+            retired_identities: std::sync::Mutex::new(BTreeSet::new()),
+            snapshot_contexts: std::sync::Mutex::new(Vec::new()),
+            retirements: std::sync::Mutex::new(BTreeMap::new()),
+            remote_put_tracking_complete: true,
+        };
+        assert!(manager.ha_log.set(Arc::new(log)).is_ok());
+        let ready = manager.get_task(&task.id).unwrap();
+        assert_eq!(ready.status, TaskStatus::Succeeded);
+        assert!(ready.committed_oplog_seqs.is_none());
+        let confirmation = manager
+            .ha_log()
+            .unwrap()
+            .confirm_task(&manager, &task.id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(confirmation, FlapjackError::S3(_)),
+            "must reach the corrupt certificate, not a pending-task timeout: {confirmation:?}"
+        );
+        let error = manager.wait_for_write_durable(&task.id).await.unwrap_err();
+        manager.graceful_shutdown().await;
+        assert!(
+            error.write_outcome_is_unknown(),
+            "post-commit confirmation error: {error:?}"
+        );
+        assert_eq!(
+            manager.get_task(&task.id).unwrap().numeric_id,
+            task.numeric_id
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn snapshot_policy_ratio_rejects_zero_negative_and_nonfinite() {
@@ -2820,6 +2952,7 @@ pub(crate) mod tests {
             confirmed: AtomicU64::new(0),
             writable: std::sync::atomic::AtomicBool::new(true),
             apply_gate: Arc::new(Mutex::new(())),
+            read_frontier: Default::default(),
             wake: tokio::sync::Notify::new(),
             committed_wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),

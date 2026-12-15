@@ -165,6 +165,7 @@ impl QueryExecutor {
                 self.tantivy_schema.clone(),
                 mode,
             )
+            .with_geo_selections(super::geo::selections(query.as_ref()))
         };
         // Relevant sorting needs the maximum over every match, not a retained window.
         // These two scalar passes use constant memory and are only needed at 1..99.

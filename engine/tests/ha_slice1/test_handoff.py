@@ -4,6 +4,31 @@ from unittest.mock import patch
 from handoff import assert_states, assert_records, run_directions, configure_vectors, replace_all_objects, vector_hit
 
 class HandoffStateTests(unittest.TestCase):
+    def test_restore_mode_tests_forward_without_starting_or_claiming_reverse(self):
+        from unittest.mock import Mock
+        for succeeds in (True, False):
+            forward = Mock(return_value=['old', 'candidate'])
+            if not succeeds:
+                forward.side_effect = AssertionError('forward failed')
+            reverse = Mock(side_effect=AssertionError('must never restart old binary'))
+            result = run_directions(['old'], forward, reverse,
+                                    rollback_mode='restore_pre_upgrade_backup')
+            forward.assert_called_once_with(['old'])
+            reverse.assert_not_called()
+            self.assertEqual(result['forward']['passed'], succeeds)
+            self.assertTrue(result['forward']['measured'])
+            self.assertFalse(result['reverse']['measured'])
+            self.assertTrue(result['reverse']['skipped'])
+            self.assertNotIn('passed', result['reverse'])
+
+    def test_unknown_rollback_contract_refuses_before_any_leg(self):
+        from unittest.mock import Mock
+        forward, reverse = Mock(), Mock()
+        with self.assertRaises(ValueError):
+            run_directions([], forward, reverse, rollback_mode='best_effort')
+        forward.assert_not_called()
+        reverse.assert_not_called()
+
     def test_production_ha_replacement_waits_for_stage_before_commit(self):
         from types import SimpleNamespace
         pending, operations, identities = [], [], []

@@ -14,6 +14,11 @@ use tokio::time::Instant;
 const DEFAULT_WRITE_DURABLE_TIMEOUT_MS: u64 = 30_000;
 const WRITE_DURABLE_FAIL_CLOSED_GRACE_MS: u64 = 1_000;
 const WRITE_DURABLE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// WriteNotApplied and WriteAckTimeout deliberately share their public display.
+// Keep a distinct terminal marker so a later waiter cannot confuse proof of
+// successful compensation with an uncertain timeout.
+const COMPENSATED_WRITE_TASK_FAILURE: &str =
+    "Write not applied: stopped-worker recovery removed all replay routes";
 
 #[cfg(any(test, feature = "fault-injection"))]
 tokio::task_local! {
@@ -203,6 +208,9 @@ impl super::IndexManager {
     }
 
     fn error_from_terminal_task_failure(message: &str) -> FlapjackError {
+        if message == COMPENSATED_WRITE_TASK_FAILURE {
+            return FlapjackError::WriteNotApplied;
+        }
         if let Some((current, max)) = parse_writer_contention_failure(message) {
             return FlapjackError::TooManyConcurrentWrites { current, max };
         }
@@ -363,8 +371,9 @@ impl super::IndexManager {
     {
         let generation = self
             .ha_log()
-            .ok_or(FlapjackError::WriteAckTimeout)?
-            .admission_generation(tenant)?;
+            .ok_or(FlapjackError::WriteNotApplied)?
+            .admission_generation(tenant)
+            .map_err(FlapjackError::write_not_applied)?;
         let mut task = TaskInfo::new(
             format!("task_{}_{}", tenant, uuid::Uuid::new_v4()),
             self.next_numeric_task_id(tenant),
@@ -1010,7 +1019,8 @@ impl super::IndexManager {
             self.ha_log
                 .get()
                 .map(|log| log.admission_generation(tenant_id))
-                .transpose()?
+                .transpose()
+                .map_err(FlapjackError::write_not_applied)?
         } else {
             None
         };
@@ -1021,7 +1031,7 @@ impl super::IndexManager {
                 .as_ref()
                 .is_some_and(|reserved| reserved.generation != ha_generation)
         {
-            return Err(FlapjackError::WriteAckTimeout);
+            return Err(FlapjackError::WriteNotApplied);
         }
         #[cfg(test)]
         self.cache_load_checkpoint(tenant_id, "write-resolved");
@@ -1155,14 +1165,15 @@ impl super::IndexManager {
         } else {
             Some(
                 self.ha_log()
-                    .ok_or(FlapjackError::WriteAckTimeout)?
-                    .admission_generation(tenant)?,
+                    .ok_or(FlapjackError::WriteNotApplied)?
+                    .admission_generation(tenant)
+                    .map_err(FlapjackError::write_not_applied)?,
             )
         };
         #[cfg(not(feature = "s3-snapshots"))]
         let generation = None;
         if expected_generation.is_some() && expected_generation != generation {
-            return Err(FlapjackError::WriteAckTimeout);
+            return Err(FlapjackError::WriteNotApplied);
         }
         let target = publication::PublicationTarget::new(tenant)?;
         let epoch = publication::capture_publication_epoch(&self.base_path, &target)
@@ -1190,7 +1201,7 @@ impl super::IndexManager {
             self.get_or_create_write_queue(tenant, index)?
         };
         #[cfg(feature = "s3-snapshots")]
-        let context = context.ok_or(FlapjackError::WriteAckTimeout)?;
+        let context = context.ok_or(FlapjackError::WriteNotApplied)?;
         #[cfg(feature = "s3-snapshots")]
         let deadline = self.ha_log().map_or_else(
             || Instant::now() + context.config().ack_timeout,
@@ -1222,7 +1233,7 @@ impl super::IndexManager {
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 tokio::time::timeout_at(deadline, reserve)
                     .await
-                    .map_err(|_| FlapjackError::WriteAckTimeout)??
+                    .map_err(|_| FlapjackError::WriteNotApplied)??
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 return Err(FlapjackError::IndexPaused(tenant.to_owned()))
@@ -1401,8 +1412,9 @@ impl super::IndexManager {
         if let Some(generation) = generation {
             self.ha_log
                 .get()
-                .ok_or(FlapjackError::WriteAckTimeout)?
-                .validate_admission_generation(tenant, generation)?;
+                .ok_or(FlapjackError::WriteNotApplied)?
+                .validate_admission_generation(tenant, generation)
+                .map_err(FlapjackError::write_not_applied)?;
             if !self
                 .loaded
                 .get(tenant)
@@ -1602,7 +1614,7 @@ impl super::IndexManager {
             .unwrap_or(false);
         let cleanup_result = self.compensate_stopped_uncommitted_task(tenant_id, &task.id);
         match cleanup_result {
-            Ok(()) => Err(FlapjackError::WriteAckTimeout),
+            Ok(()) => Err(FlapjackError::WriteNotApplied),
             Err(error) if !replayable => {
                 tracing::error!(tenant_id, task_id = %task.id, %error, "late write compensation failed; no admission record to replay");
                 Err(FlapjackError::WriteAckTimeout)
@@ -1652,6 +1664,20 @@ impl super::IndexManager {
             &task_ids,
         )?;
         recovery_permit.mark_recovered()?;
+        // No replay route remains and the worker has ended. Complete every
+        // compensated pending task through the normal retention/alias owner.
+        for id in &task_ids {
+            let Ok(mut task) = self.get_task(id) else {
+                continue;
+            };
+            if Self::tenant_id_from_task_key(&task.id) == Some(tenant_id)
+                && matches!(task.status, TaskStatus::Enqueued | TaskStatus::Processing)
+            {
+                task.status = TaskStatus::Failed(COMPENSATED_WRITE_TASK_FAILURE.to_string());
+                self.task_retention
+                    .refresh(&self.tasks, tenant_id, task, MAX_TASKS_PER_TENANT);
+            }
+        }
         Ok(())
     }
 
@@ -1660,7 +1686,7 @@ impl super::IndexManager {
     ///
     /// `FLAPJACK_WRITE_DURABLE_TIMEOUT_MS` owns the deadline. A stopped task returns
     /// 503 only after its replay routes are removed; persistent cleanup failure is
-    /// acknowledged for recovery. Active writes retain the retryable timeout.
+    /// acknowledged for recovery. Active writes retain the ambiguous timeout.
     pub async fn wait_for_write_durable(&self, task_id: &str) -> Result<()> {
         #[cfg(feature = "s3-snapshots")]
         if let Some(log) = self.ha_log.get() {
@@ -1669,7 +1695,7 @@ impl super::IndexManager {
             return tokio::time::timeout_at(log.write_deadline(), async {
                 if log.config.pipeline_enabled() {
                     self.await_task_progress(task_id, None, true).await?;
-                    return log.confirm_task(self, task_id).await;
+                    return log.confirm_client_task(self, task_id).await;
                 }
                 if let Err(error) = self.await_task_terminal(task_id, None).await {
                     if matches!(&error, FlapjackError::Tantivy(message) if message.contains("Failed to acquire Lockfile: LockBusy")) {
@@ -1684,7 +1710,7 @@ impl super::IndexManager {
                     }
                     return Err(error);
                 }
-                log.confirm_task(self, task_id).await
+                log.confirm_client_task(self, task_id).await
             })
             .await
             .map_err(|_| FlapjackError::WriteAckTimeout)?;
@@ -1792,9 +1818,10 @@ impl super::IndexManager {
     /// 200 response means the write is on disk — closing the PL-13 silent-drop where
     /// an enqueued-but-uncommitted write was ACKed before the consumer committed it.
     /// Returns [`FlapjackError::QueueFull`] (429) on backpressure,
-    /// [`FlapjackError::WriteAckTimeout`] (503) while the consumer is active or after
-    /// safe compensation, or the underlying commit error (5xx). Replication uses its
-    /// origin-aware terminal-wait helpers so a peer is acknowledged only after finalization.
+    /// [`FlapjackError::WriteAckTimeout`] (503) while the consumer is active,
+    /// [`FlapjackError::WriteNotApplied`] (503) after safe compensation, or the
+    /// underlying commit error (5xx). Replication uses its origin-aware terminal
+    /// waits so a peer is acknowledged only after finalization.
     pub async fn add_documents_durable(
         &self,
         tenant_id: &str,
@@ -1814,12 +1841,21 @@ impl super::IndexManager {
         tenant_id: &str,
         docs: Vec<Document>,
     ) -> Result<TaskInfo> {
-        let index = self.get_or_load(tenant_id)?;
-        let actions = docs.into_iter().map(WriteAction::Add).collect();
-        let task =
-            self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Durable)?;
+        let task = self.admit_documents_insert_durable(tenant_id, docs)?;
         self.wait_for_write_durable(&task.id).await?;
         Ok(task)
+    }
+
+    /// Internal staged producers retain this task before observing its outcome.
+    /// An acknowledgment timeout must not discard the identity or resend inserts.
+    pub fn admit_documents_insert_durable(
+        &self,
+        tenant_id: &str,
+        docs: Vec<Document>,
+    ) -> Result<TaskInfo> {
+        let index = self.get_or_load(tenant_id)?;
+        let actions = docs.into_iter().map(WriteAction::Add).collect();
+        self.admit_write_actions(tenant_id, &index, actions, WriteAdmissionMode::Durable)
     }
 
     /// Delete documents and wait until the write queue has durably committed the
@@ -1919,6 +1955,68 @@ mod one_index_copy_tests;
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+
+    #[test]
+    fn compensation_marker_does_not_certify_an_ambiguous_timeout() {
+        assert!(matches!(
+            IndexManager::error_from_terminal_task_failure(COMPENSATED_WRITE_TASK_FAILURE),
+            FlapjackError::WriteNotApplied
+        ));
+        assert!(matches!(
+            IndexManager::error_from_terminal_task_failure(
+                &FlapjackError::WriteAckTimeout.to_string()
+            ),
+            FlapjackError::Tantivy(_)
+        ));
+    }
+
+    #[cfg(feature = "s3-snapshots")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn review_timeout_generation_refusal_has_no_unknown_outcome() {
+        let root = tempfile::tempdir().unwrap();
+        let _credentials = crate::index::ha_log::tests::Credentials::local();
+        let (_store, manager, log) =
+            crate::index::ha_log::tests::capture_writer_fixture(root.path()).await;
+        // Use a token issued by another real HA registration. Reopening the
+        // same registration preserves its generation and cannot make it stale.
+        let other_root = tempfile::tempdir().unwrap();
+        let (_other_store, other_manager, other_log) =
+            crate::index::ha_log::tests::capture_writer_fixture(other_root.path()).await;
+        let stale_generation = other_log.admission_generation("docs").unwrap();
+        assert_ne!(stale_generation, log.admission_generation("docs").unwrap());
+        other_manager.graceful_shutdown().await;
+        let before = manager
+            .tenant_tasks_snapshot_for_test("docs")
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let index = manager.get_or_load("docs").unwrap();
+        let error = manager
+            .admit_write_actions_reserved(
+                "docs",
+                &index,
+                vec![WriteAction::Upsert(
+                    Document::from_json(&serde_json::json!({"objectID":"refused"})).unwrap(),
+                )],
+                WriteAdmissionMode::Durable,
+                None,
+                Some(stale_generation),
+            )
+            .unwrap_err();
+        let after = manager
+            .tenant_tasks_snapshot_for_test("docs")
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let applied = manager.get_document("docs", "refused").unwrap();
+        manager.graceful_shutdown().await;
+        assert!(matches!(error, FlapjackError::WriteNotApplied), "{error:?}");
+        assert_eq!(error.status_code(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!error.write_outcome_is_unknown(), "{error:?}");
+        assert_eq!(after, before);
+        assert!(applied.is_none());
+    }
 
     #[tokio::test]
     async fn completed_write_rejections_after_timeout_are_not_acknowledged_as_success() {

@@ -326,8 +326,7 @@ pub fn assert_error_envelope(body: &serde_json::Value, expected_status: u16) {
     );
 }
 
-/// Assert that a task-status response body has the Algolia-exact published shape:
-/// `{ "status": "published", "pendingTask": false }`.
+/// Assert the current live task shape, including known zero commit rejections.
 pub(crate) fn published_task_shape_error(body: &serde_json::Value) -> Option<String> {
     let object = body.as_object();
     let Some(object) = object else {
@@ -336,9 +335,9 @@ pub(crate) fn published_task_shape_error(body: &serde_json::Value) -> Option<Str
             body
         ));
     };
-    if object.len() != 2 {
+    if object.len() != 3 {
         return Some(format!(
-            "task status response must contain exactly 'status' and 'pendingTask': {}",
+            "task status response must contain exactly 'status', 'pendingTask' and 'rejectedCount': {}",
             body
         ));
     }
@@ -347,6 +346,12 @@ pub(crate) fn published_task_shape_error(body: &serde_json::Value) -> Option<Str
     }
     if body["pendingTask"].as_bool() != Some(false) {
         return Some(format!("task pendingTask must be false: {}", body));
+    }
+    if body["rejectedCount"].as_u64() != Some(0) {
+        return Some(format!(
+            "live task rejectedCount must be an integer zero: {}",
+            body
+        ));
     }
     if body.get("pending_task").is_some() {
         return Some(format!("must not have snake_case 'pending_task': {}", body));

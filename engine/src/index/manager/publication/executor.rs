@@ -118,11 +118,22 @@ impl PreStagedPublication {
 
     /// Allocate an exclusive transaction namespace before the caller extracts content.
     pub fn prepare(base: &Path, target: PublicationTarget) -> Result<Self> {
+        Self::prepare_with_intent(base, target, |_, _| Ok(()))
+    }
+
+    /// Persist caller recovery ownership before allocating any transaction
+    /// directory. A failed intent leaves no namespace for startup to discover.
+    pub fn prepare_with_intent(
+        base: &Path,
+        target: PublicationTarget,
+        record_intent: impl FnOnce(&PublicationTarget, &PublicationTransactionId) -> Result<()>,
+    ) -> Result<Self> {
         let transaction_id = PublicationTransactionId::new(format!(
             "{}{}",
             super::SNAPSHOT_TRANSACTION_PREFIX,
             uuid::Uuid::new_v4().simple()
         ))?;
+        record_intent(&target, &transaction_id)?;
         Self::prepare_with_transaction_id(base, target, transaction_id)
     }
 
@@ -386,6 +397,16 @@ impl PreStagedPublication {
             stage: stage.get(),
             source,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activate_with_fence_and_faults_for_test(
+        self,
+        fence: PublicationFenceEvidence,
+        faults: &dyn PublicationFaultHook,
+    ) -> std::result::Result<PublicationJournal, PreStagedActivationError> {
+        let io = PublicationIo::with_faults(faults);
+        self.activate_with_mode_fence_and_io(ActivationMode::Replace, Some(fence), &io)
     }
 
     #[cfg(test)]

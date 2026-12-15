@@ -255,7 +255,7 @@ fn geo_write_simple_json_writer_also_indexes_all_points() {
 }
 
 #[test]
-fn geo_write_numeric_strings_are_valid_but_invalid_points_add_nothing() {
+fn geo_write_numeric_strings_and_invalid_points_are_not_projected() {
     let temp = tempfile::tempdir().unwrap();
     let index = Index::create_in_dir(temp.path()).unwrap();
     let input = json!({"objectID":"strings","_geoloc":[
@@ -263,7 +263,14 @@ fn geo_write_numeric_strings_are_valid_but_invalid_points_add_nothing() {
         {"lat":0}, null, {"lat":"-45","lng":"-90"}
     ]});
     index.add_documents_simple(&[input]).unwrap();
-    assert_points(&index, "strings", &[NE, SW]);
+    // Historical/core application is still accepted, but strings are not geo coordinates.
+    assert_points(&index, "strings", &[]);
+    index
+        .add_documents_simple(&[json!({"objectID":"numbers","_geoloc":[
+            {"lat":45,"lng":90},{"lat":-45,"lng":-90}
+        ]})])
+        .unwrap();
+    assert_points(&index, "numbers", &[NE, SW]);
 }
 
 #[test]
@@ -399,3 +406,72 @@ async fn geo_write_ha_replay_keeps_json_and_every_point() {
         &[NE, SW, CENTRE, NE],
     );
 }
+
+#[tokio::test]
+async fn geo_bounds_accept_write_but_ignore_invalid_locations_during_search() {
+    use crate::query::geo::{AroundRadius, GeoParams, GeoPoint};
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = IndexManager::new(tmp.path());
+    manager.create_tenant("bounds").unwrap();
+    let mixed = json!({"objectID":"mixed","_geoloc":[{"lat":45,"lng":90},{"lat":360,"lng":0}]});
+    let invalid = json!({"objectID":"invalid","_geoloc":{"lat":0,"lng":360}});
+    manager
+        .add_documents_sync(
+            "bounds",
+            vec![
+                Document::from_json(&mixed).unwrap(),
+                Document::from_json(&invalid).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    for input in [&mixed, &invalid] {
+        let id = input["objectID"].as_str().unwrap();
+        let stored = manager.get_document("bounds", id).unwrap().unwrap();
+        assert_eq!(fields_to_json(&stored.fields)["_geoloc"], input["_geoloc"]);
+    }
+    let index = manager.get_or_load("bounds").unwrap();
+    assert_points(&index, "mixed", &[NE]);
+    assert_points(&index, "invalid", &[]);
+    let search = |lat, lng, radius| {
+        manager
+            .search_with_options(
+                "bounds",
+                "",
+                &SearchOptions {
+                    geo: Some(&GeoParams {
+                        around: Some(GeoPoint { lat, lng }),
+                        around_radius: Some(radius),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    assert!(
+        search(0.0, 0.0, AroundRadius::Meters(10))
+            .documents
+            .is_empty(),
+        "invalid coordinates must not wrap into an origin match"
+    );
+    for radius in [AroundRadius::Meters(10), AroundRadius::All] {
+        let result = search(45.0, 90.0, radius);
+        assert_eq!(
+            result
+                .documents
+                .iter()
+                .map(|hit| hit.document.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mixed"]
+        );
+    }
+    let unfiltered = manager
+        .search_with_options("bounds", "", &SearchOptions::default())
+        .unwrap();
+    assert_eq!(unfiltered.documents.len(), 2, "both writes remain accepted");
+    manager.graceful_shutdown().await;
+}
+
+#[path = "geo_admission_legacy_tests.rs"]
+mod geo_admission_legacy_tests;

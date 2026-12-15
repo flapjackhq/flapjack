@@ -302,6 +302,9 @@ fn lost_response_reports_outcome_unknown_not_false_exact_count() {
     assert_eq!(report["attempted"], json!(2));
     assert_eq!(report["confirmed_committed"], json!(0));
     assert_eq!(report["outcome_unknown"], json!(2));
+    assert_eq!(report["retries"], 0);
+    assert_eq!(sink.take_requests(1).len(), 1);
+    assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
 }
 
 #[test]
@@ -428,6 +431,353 @@ fn retry_reuses_serialized_envelope_and_idempotency_key() {
     let requests = sink.take_requests(3);
     assert_eq!(requests.len(), 3);
     assert_same_retry_envelope_and_key(&requests);
+}
+
+#[test]
+fn ambiguous_task_is_polled_without_resending_over_a_newer_write() {
+    let sink = FakeBatchSink::start(vec![
+        SinkResponse::AmbiguousWrite(false),
+        SinkResponse::status_with_body(
+            200,
+            r#"{"status":"notPublished","pendingTask":true,"rejectedCount":0}"#,
+        ),
+        SinkResponse::status_with_body(
+            200,
+            r#"{"status":"published","pendingTask":false,"rejectedCount":0}"#,
+        ),
+    ]);
+    let source = write_source("poll_task", r#"[{"objectID":"p1","value":"old"}]"#);
+    let output = ingest_cmd(sink.endpoint(), source.source_path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report = json_stdout(&output.stdout);
+    assert_eq!(report["confirmed_committed"], 1);
+    assert_eq!(report["outcome_unknown"], 0);
+    assert_eq!(report["retries"], 0);
+    assert_eq!(report["task_polls"], 2);
+    let first = sink.next_request();
+    assert_eq!(first.path, "/1/indexes/products/batch");
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.body["requests"][0]["action"], "addObject");
+    // Another client can write after the admitted task. Reapplying this older
+    // envelope would overwrite that client's value, despite stable IDs.
+    for _ in 0..2 {
+        let poll = sink.next_request();
+        assert_eq!(poll.path, "/1/indexes/products/task/77");
+        assert_eq!(poll.method, "GET");
+        assert_eq!(poll.headers.get("content-length").unwrap(), "0");
+        assert!(poll.body.is_null());
+    }
+    assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+}
+
+#[test]
+fn ambiguous_task_requires_a_present_valid_zero_rejected_count() {
+    for count in [
+        None,
+        Some(Value::Null),
+        Some(json!("0")),
+        Some(json!(-1)),
+        Some(json!(0.5)),
+        Some(json!(false)),
+    ] {
+        let mut body = json!({"status":"published", "pendingTask":false});
+        if let Some(count) = count {
+            body["rejectedCount"] = count;
+        }
+        let sink = FakeBatchSink::start(vec![
+            SinkResponse::AmbiguousWrite(false),
+            SinkResponse::status_with_body(200, &body.to_string()),
+        ]);
+        let source = write_source("task_rejections_unknown", r#"[{"objectID":"p1"}]"#);
+        let output = ingest_cmd(sink.endpoint(), source.source_path())
+            .assert()
+            .code(4)
+            .get_output()
+            .clone();
+        let report = json_stdout(&output.stdout);
+        assert_eq!(report["confirmed_committed"], 0);
+        assert_eq!(report["outcome_unknown"], 1);
+        assert_eq!(report["retries"], 0);
+        assert_eq!(sink.next_request().method, "POST");
+        for _ in 0..RETRY_ATTEMPTS {
+            assert_eq!(sink.next_request().method, "GET");
+        }
+        assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+    }
+}
+
+#[test]
+fn ambiguous_task_with_rejected_records_fails_without_resend() {
+    for status in ["published", "notPublished"] {
+        let body = json!({"status":status,"pendingTask":status != "published", "rejectedCount":1});
+        let sink = FakeBatchSink::start(vec![
+            SinkResponse::AmbiguousWrite(false),
+            SinkResponse::status_with_body(200, &body.to_string()),
+        ]);
+        let source = write_source("task_rejections_failed", r#"[{"objectID":"p1"}]"#);
+        let output = ingest_cmd(sink.endpoint(), source.source_path())
+            .assert()
+            .code(3)
+            .get_output()
+            .clone();
+        let report = json_stdout(&output.stdout);
+        assert_eq!(report["confirmed_committed"], 0);
+        assert_eq!(report["outcome_unknown"], 0);
+        assert_eq!(report["failure_classification"], "permanent_http_rejection");
+        assert_eq!(report["retries"], 0);
+        assert_eq!(report["task_polls"], 1);
+        assert_eq!(sink.next_request().method, "POST");
+        assert_eq!(sink.next_request().method, "GET");
+        assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+    }
+}
+
+#[test]
+fn ambiguous_task_failure_stops_without_resending() {
+    let sink = FakeBatchSink::start(vec![
+        SinkResponse::AmbiguousWrite(false),
+        SinkResponse::status_with_body(400, r#"{"code":"task_failed","status":400}"#),
+    ]);
+    let source = write_source("poll_failed_task", r#"[{"objectID":"p1"}]"#);
+    ingest_cmd(sink.endpoint(), source.source_path())
+        .assert()
+        .code(3);
+    assert_eq!(sink.next_request().path, "/1/indexes/products/batch");
+    assert_eq!(sink.next_request().path, "/1/indexes/products/task/77");
+    assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+}
+
+#[test]
+fn ambiguous_pending_task_exhaustion_never_resends() {
+    let sink = FakeBatchSink::start(vec![
+        SinkResponse::AmbiguousWrite(false),
+        SinkResponse::status_with_body(
+            200,
+            r#"{"status":"notPublished","pendingTask":true,"rejectedCount":0}"#,
+        ),
+    ]);
+    let source = write_source("poll_pending_task", r#"[{"objectID":"p1"}]"#);
+    let output = ingest_cmd(sink.endpoint(), source.source_path())
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    assert_eq!(json_stdout(&output.stdout)["outcome_unknown"], 1);
+    assert_eq!(sink.next_request().path, "/1/indexes/products/batch");
+    for _ in 0..RETRY_ATTEMPTS {
+        assert_eq!(sink.next_request().path, "/1/indexes/products/task/77");
+    }
+    assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+}
+
+#[test]
+fn ambiguous_task_unreadable_reply_never_authorizes_a_resend() {
+    for response in [
+        SinkResponse::status(503),
+        SinkResponse::status(401),
+        SinkResponse::status_with_body(
+            200,
+            r#"{"status":"published","pendingTask":true,"rejectedCount":0}"#,
+        ),
+        SinkResponse::status_with_body(200, "malformed"),
+        SinkResponse::close_after_read(),
+    ] {
+        let sink = FakeBatchSink::start(vec![SinkResponse::AmbiguousWrite(false), response]);
+        let source = write_source("unreadable_task", r#"[{"objectID":"p1"}]"#);
+        ingest_cmd(sink.endpoint(), source.source_path())
+            .assert()
+            .code(4);
+        assert_eq!(sink.next_request().method, "POST");
+        for _ in 0..RETRY_ATTEMPTS {
+            let poll = sink.next_request();
+            assert_eq!(poll.method, "GET");
+            assert_eq!(poll.path, "/1/indexes/products/task/77");
+        }
+        assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+    }
+}
+
+#[test]
+fn ambiguous_write_response_retries_only_upsert_envelopes_and_recovers() {
+    for retry_hint in [false, true] {
+        let sink = FakeBatchSink::start(vec![
+            SinkResponse::AmbiguousWrite(retry_hint),
+            SinkResponse::status(404),
+            SinkResponse::ok(),
+            SinkResponse::ok(),
+        ]);
+        let source = write_source("ambiguous_write", r#"[{"objectID":"p1","name":"Alpha"}]"#);
+        let output = ingest_cmd(sink.endpoint(), source.source_path())
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let report = json_stdout(&output.stdout);
+        let mut requests = sink.take_requests(3);
+        let poll = requests.remove(1);
+        assert_eq!(poll.path, "/1/indexes/products/task/77");
+        assert_eq!(poll.method, "GET");
+        assert!(poll.body.is_null());
+        assert_same_retry_envelope_and_key(&requests);
+        // Replaying addObject with the same ID is an UPSERT, not an insert:
+        // an insert-only action added to ingest must fail this assertion.
+        for request in &requests {
+            assert_eq!(request.body["requests"][0]["action"], "addObject");
+            assert_eq!(request.body["requests"][0]["body"]["objectID"], "p1");
+        }
+        assert_eq!(
+            apply_target_model(requests.into_iter().map(|r| r.body).collect()).len(),
+            1
+        );
+        assert_eq!(
+            sink.try_next_request(Duration::from_millis(150)),
+            None,
+            "success ends the retry loop"
+        );
+        assert_eq!(report["confirmed_committed"], 1);
+        assert_eq!(report["outcome_unknown"], 0);
+        assert_eq!(report["retries"], 1);
+        assert_eq!(
+            report["last_retry_after_ms"],
+            if retry_hint { RETRY_AFTER_CAP_MS } else { 0 }
+        );
+        assert_eq!(report["failure_classification"], Value::Null);
+    }
+}
+
+#[test]
+fn ambiguous_write_response_exhaustion_keeps_unknown_outcome() {
+    for responses in [
+        (0..RETRY_ATTEMPTS)
+            .flat_map(|_| {
+                [
+                    SinkResponse::AmbiguousWrite(false),
+                    SinkResponse::status(404),
+                ]
+            })
+            .collect(),
+        (0..RETRY_ATTEMPTS)
+            .flat_map(|_| {
+                [
+                    SinkResponse::AmbiguousWrite(true),
+                    SinkResponse::status(404),
+                ]
+            })
+            .collect(),
+        vec![
+            SinkResponse::AmbiguousWrite(false),
+            SinkResponse::status(404),
+            SinkResponse::retry_after(503, "0"),
+            SinkResponse::retry_after(503, "0"),
+        ],
+    ] {
+        let request_count = responses.len();
+        let sink = FakeBatchSink::start(responses);
+        let source = write_source(
+            "ambiguous_write_exhausted",
+            r#"[{"objectID":"p1","name":"Alpha"}]"#,
+        );
+        let output = ingest_cmd(sink.endpoint(), source.source_path())
+            .assert()
+            .code(4)
+            .get_output()
+            .clone();
+        let report = json_stdout(&output.stdout);
+        assert_eq!(report["retries"], RETRY_ATTEMPTS - 1, "{report}");
+        let requests: Vec<_> = sink
+            .take_requests(request_count)
+            .into_iter()
+            .filter(|r| {
+                if r.path.ends_with("/task/77") {
+                    assert!(r.body.is_null());
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        assert_eq!(requests.len(), RETRY_ATTEMPTS);
+        assert_same_retry_envelope_and_key(&requests);
+        for request in &requests {
+            assert_eq!(
+                request.body["requests"][0]["action"], "addObject",
+                "only upserts are replay-safe"
+            );
+            assert_eq!(request.body["requests"][0]["body"]["objectID"], "p1");
+        }
+        assert_eq!(
+            apply_target_model(requests.into_iter().map(|r| r.body).collect()).len(),
+            1
+        );
+        assert_eq!(sink.try_next_request(Duration::from_millis(150)), None);
+        assert_eq!(report["confirmed_committed"], 0);
+        assert_eq!(report["outcome_unknown"], 1);
+        assert_eq!(report["retries"], RETRY_ATTEMPTS - 1);
+        assert_eq!(report["failure_classification"], "outcome_unknown");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("outcome unknown"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_write_response_replay_is_an_upsert_on_the_real_server() {
+    let sink = FakeBatchSink::start(vec![
+        SinkResponse::AmbiguousWrite(false),
+        SinkResponse::status(404),
+        SinkResponse::ok(),
+    ]);
+    let source = write_source(
+        "ambiguous_upsert_identity",
+        r#"[
+        {"objectID":"named","name":"Explicit ID"},
+        {"name":"Server content hash"},
+        {"name":"Server content hash"}
+    ]"#,
+    );
+    ingest_cmd(sink.endpoint(), source.source_path())
+        .assert()
+        .success();
+    let mut requests = sink.take_requests(3);
+    assert_eq!(requests.remove(1).path, "/1/indexes/products/task/77");
+    assert_same_retry_envelope_and_key(&requests);
+    let data = TempDir::new("ambiguous_real_upsert");
+    let server = RunningServer::spawn_no_auth_auto_port(data.path());
+    let mut identities = None;
+    for request in requests {
+        // The retry's safety depends on actual server UPSERT behavior, including
+        // deterministic IDs for anonymous duplicates, not merely a reused key.
+        assert!(request.body["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|operation| operation["action"] == "addObject"));
+        let task = server.add_documents_batch("products", request.body);
+        server.wait_for_task_published("products", task, Duration::from_secs(5));
+        let search = wait_for_search_hits(&server, "products", 3);
+        assert_eq!(
+            search["nbHits"], 3,
+            "an insert-only replay would duplicate records"
+        );
+        let mut ids: Vec<_> = search["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["objectID"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        if let Some(first) = &identities {
+            assert_eq!(&ids, first);
+        }
+        identities = Some(ids);
+    }
 }
 
 #[test]
@@ -1162,6 +1512,7 @@ enum SinkResponse {
     Status(u16),
     StatusWithBody(u16, String),
     RetryAfter(u16, String),
+    AmbiguousWrite(bool),
     RedirectWithSecret(String),
 }
 
@@ -1197,6 +1548,7 @@ impl SinkResponse {
 
 #[derive(Debug, PartialEq, Eq)]
 struct RecordedRequest {
+    method: String,
     path: String,
     headers: BTreeMap<String, String>,
     raw_body: Vec<u8>,
@@ -1445,6 +1797,11 @@ fn handle_fake_sink_connection(
         Ok(0) | Err(_) => return Ok(false), // client hung up before sending anything
         Ok(_) => {}
     }
+    let method = request_line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
     let Some(path) = request_line.split_whitespace().nth(1).map(str::to_string) else {
         return Err(format!("malformed request line: {request_line:?}"));
     };
@@ -1506,6 +1863,7 @@ fn handle_fake_sink_connection(
     // sink fault, and reporting it as one would race `Drop`'s own fault check.
     if tx
         .send(RecordedRequest {
+            method,
             path,
             headers,
             raw_body: body_bytes,
@@ -1524,6 +1882,12 @@ fn handle_fake_sink_connection(
         }
         SinkResponse::RetryAfter(status, retry_after) => {
             write_retry_after_response(&mut stream, status, "RETRY", "{}", &retry_after)
+        }
+        SinkResponse::AmbiguousWrite(retry_hint) => {
+            let hint = if retry_hint { "Retry-After: 1\r\n" } else { "" };
+            let body = r#"{"taskID":77,"message":"Write outcome is unknown","status":503}"#;
+            let response=format!("HTTP/1.1 503 Unavailable\r\nX-Flapjack-Write-Ambiguous: true\r\n{hint}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            let _ = stream.write_all(response.as_bytes());
         }
         SinkResponse::CloseAfterRead => {}
         SinkResponse::HoldOpen => thread::sleep(Duration::from_secs(30)),

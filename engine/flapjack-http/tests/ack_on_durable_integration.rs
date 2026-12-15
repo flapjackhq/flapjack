@@ -505,13 +505,16 @@ async fn test_delete_object_restart_returns_bounded_503() {
 
     let _timeout_override = set_durable_timeout_env_for_test(100);
 
-    // Keep the queue busy so the delete stays enqueued long enough for us to
-    // abort the tenant write task after enqueue and before commit.
-    for i in 0..40 {
-        manager
-            .add_documents(tenant, vec![make_doc(i)])
-            .expect("backlog enqueue should succeed");
-    }
+    // Cancellation cannot stop a batch already inside the native commit. Keep
+    // that batch held through the delete's deadline, so this is genuinely an
+    // uncertain abort rather than a successfully compensated stopped worker.
+    let (_commit_hook, entered, release) = hold_commits(&manager, tenant);
+    let parking = manager
+        .add_documents(tenant, vec![make_doc(0)])
+        .expect("parking write should be admitted");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("parking write must reach its held native commit");
 
     let baseline_task_ids = tenant_string_task_ids_for_test(&manager, tenant);
     let state_for_delete = Arc::clone(&state);
@@ -549,29 +552,25 @@ async fn test_delete_object_restart_returns_bounded_503() {
 
     let joined = bounded.expect("delete request should complete within bounded timeout window");
     let delete_result = joined.expect("delete task should join cleanly");
-    let response = delete_result.expect(
-        "delete should render a retriable timeout response when write task dies after enqueue",
-    );
-
+    let response = delete_result.expect("an uncertain abort should render its bounded timeout");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get("retry-after").is_none());
     assert_eq!(
-        response.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
-        "timed-out durable delete must map to retriable 503"
-    );
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok());
-    assert_eq!(
-        retry_after,
-        Some("1"),
-        "timed-out durable delete must include Retry-After: 1"
+        response
+            .headers()
+            .get("x-flapjack-write-ambiguous")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
     );
     let response_body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("timed-out delete error body should be readable");
     let response_json: Value = serde_json::from_slice(&response_body)
         .expect("timed-out delete error should be valid json");
+    assert!(response_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown"));
     assert_eq!(
         response_json["taskID"].as_i64(),
         Some(accepted_delete_task_id),
@@ -584,6 +583,12 @@ async fn test_delete_object_restart_returns_bounded_503() {
         response_status, 503,
         "timed-out durable delete payload status should be 503"
     );
+    drop(release);
+    assert!(matches!(
+        wait_for_task_terminal(&manager, parking.numeric_id, Duration::from_secs(5)).await,
+        TaskStatus::Succeeded
+    ));
+    manager.graceful_shutdown().await;
 }
 
 /// TODO: Document test_delete_object_replica_durable_failure_preserves_task_id.

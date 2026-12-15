@@ -780,7 +780,7 @@ async fn ha_transport_no_row_confirmation_keeps_the_ambiguous_503_at_its_ack_dea
     drop(release);
     manager.graceful_shutdown().await;
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()["retry-after"], "1");
+    assert!(response.headers().get("retry-after").is_none());
     assert_eq!(response.headers()["x-flapjack-write-ambiguous"], "true");
     let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
@@ -788,7 +788,7 @@ async fn ha_transport_no_row_confirmation_keeps_the_ambiguous_503_at_its_ack_dea
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({
-            "message":"Write acknowledgment timed out, retry later", "status":503
+            "message":"Write acknowledgment timed out; write outcome is unknown", "status":503
         })
     );
     assert_eq!(manager.tenant_durable_doc_count("docs").unwrap(), 0);

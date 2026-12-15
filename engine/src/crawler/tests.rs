@@ -89,10 +89,12 @@ impl CrawlerPublicationHandoff for RecordingHandoff {
         batch: CrawlerPublicationBatch,
         _counters: CrawlerRuntimeCounters,
         guard: &'a CrawlerExecutionGuard,
-    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, ()>> {
+    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, CrawlerRuntimeErrorCode>> {
         Box::pin(async move {
             // This mirrors Goal 1's required in-boundary recheck.
-            guard.check().map_err(|_| ())?;
+            guard
+                .check()
+                .map_err(|_| CrawlerRuntimeErrorCode::PublicationFailed)?;
             let count = batch.records.len();
             self.batches.lock().unwrap().push(batch);
             Ok(count)
@@ -968,11 +970,13 @@ impl CrawlerPublicationHandoff for CancelInsideHandoff {
         _batch: CrawlerPublicationBatch,
         _counters: CrawlerRuntimeCounters,
         guard: &'a CrawlerExecutionGuard,
-    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, ()>> {
+    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, CrawlerRuntimeErrorCode>> {
         Box::pin(async move {
             self.attempted.fetch_add(1, Ordering::SeqCst);
             self.cancellation.cancel();
-            guard.check().map_err(|_| ())?;
+            guard
+                .check()
+                .map_err(|_| CrawlerRuntimeErrorCode::PublicationFailed)?;
             Ok(())
         })
     }
@@ -1028,6 +1032,7 @@ async fn crawler_index_handoff_atomically_replaces_once_and_persists_exact_succe
         digest,
         now_unix_ms(),
     )
+    .await
     .unwrap();
     let batch = CrawlerPublicationBatch {
         records: vec![serde_json::json!({
@@ -1112,6 +1117,7 @@ async fn crawler_index_handoff_publishes_first_generation_into_empty_destination
         digest,
         now_unix_ms(),
     )
+    .await
     .unwrap();
     assert!(
         !temp.path().join("empty_crawler_destination").exists(),
@@ -1174,6 +1180,7 @@ async fn crawler_index_handoff_fetch_failure_leaves_no_physical_destination() {
         digest,
         now_unix_ms(),
     )
+    .await
     .unwrap();
 
     let outcome = CrawlerRuntime::new(FixtureFetcher::default())
@@ -1206,6 +1213,7 @@ async fn crawler_index_handoff_canceled_before_publication_leaves_no_physical_de
         digest,
         now_unix_ms(),
     )
+    .await
     .unwrap();
     store.request_cancel(run_id, now_unix_ms()).unwrap();
 
@@ -1641,4 +1649,235 @@ fn crawler_runtime_same_origin_canonicalization_preserves_query_and_drops_fragme
 fn crawler_runtime_fixture_fetcher_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<FixtureFetcher>();
+}
+
+#[tokio::test]
+async fn replacement_overlay_facts_main_crawler() {
+    let temp = TempDir::new().unwrap();
+    let manager = IndexManager::new(temp.path());
+    let target = "overlay_crawler";
+    manager.create_tenant(target).unwrap();
+    let doc = |id: &str, title: &str| {
+        Document::from_json(&serde_json::json!({"objectID":id,"title":title})).unwrap()
+    };
+    manager
+        .add_documents_durable(target, vec![doc("same", "old"), doc("deleted", "old")])
+        .await
+        .unwrap();
+    let store = CrawlerRunStore::new(temp.path());
+    let run_id = "018f3e2a-7b1c-7d45-8c90-1234567890ab";
+    let digest = ContentDigest::new(format!("sha256:{}", "a".repeat(64))).unwrap();
+    store.start(run_id, digest.clone(), 1).unwrap();
+    let handoff = IndexCrawlerPublicationHandoff::new(
+        manager.clone(),
+        store,
+        target.into(),
+        run_id.into(),
+        digest,
+        now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    let written = manager
+        .add_documents_durable(target, vec![doc("same", "customer version")])
+        .await
+        .unwrap();
+    let deleted = manager
+        .delete_documents_durable(target, vec!["deleted".into()])
+        .await
+        .unwrap();
+    for task in [written, deleted] {
+        assert_eq!(
+            manager.get_task(&task.id).unwrap().status,
+            crate::types::TaskStatus::Succeeded
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let guard = CrawlerExecutionGuard::new(CrawlerCancellation::default(), Duration::from_secs(60));
+    handoff
+        .handoff(
+            CrawlerPublicationBatch {
+                records: vec![
+                    serde_json::json!({"objectID":"same","title":"staged"}),
+                    serde_json::json!({"objectID":"deleted","title":"staged"}),
+                ],
+            },
+            CrawlerRuntimeCounters {
+                fetched: 2,
+                discovered: 2,
+                transformed: 2,
+            },
+            &guard,
+        )
+        .await
+        .unwrap();
+    let written = manager.get_document(target, "same").unwrap().unwrap();
+    let deleted = manager.get_document(target, "deleted").unwrap();
+    eprintln!("OVERLAY_FACTS crawler same_id={written:?} delete={deleted:?}");
+    manager.graceful_shutdown().await;
+    assert_eq!(
+        written.fields["title"],
+        crate::types::FieldValue::Text("customer version".into())
+    );
+    assert!(deleted.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_model_crawler() {
+    use crate::index::manager::replacement_overlay_test_support::{exercise, staged};
+    let temp = TempDir::new().unwrap();
+    let manager = IndexManager::new(temp.path());
+    let target = "overlay_model_crawler";
+    manager.create_tenant(target).unwrap();
+    manager
+        .add_documents_durable(
+            target,
+            vec![Document::from_json(&serde_json::json!({"objectID":"same","counter":0})).unwrap()],
+        )
+        .await
+        .unwrap();
+    let store = CrawlerRunStore::new(temp.path());
+    let run = "018f3e2a-7b1c-7d45-8c90-1234567890ab";
+    let digest = ContentDigest::new(format!("sha256:{}", "a".repeat(64))).unwrap();
+    store.start(run, digest.clone(), 1).unwrap();
+    let handoff = IndexCrawlerPublicationHandoff::new(
+        manager.clone(),
+        store,
+        target.into(),
+        run.into(),
+        digest,
+        now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    let pre = exercise(
+        manager.clone(),
+        target,
+        &["same", "k2", "k3", "k4"],
+        0x5eed20261208,
+    )
+    .await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = Mutex::new(release_rx);
+    let _hook = manager.set_configuration_load_hook_for_test(Arc::new(move |tenant, phase| {
+        if tenant == target && phase == "overlay-staging-ready" {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+    }));
+    let records = vec![
+        serde_json::json!({"objectID":"same","title":"staged"}),
+        serde_json::json!({"objectID":"staged-only","title":"staged"}),
+    ];
+    let base = staged(records.clone());
+    let publishing = tokio::spawn(async move {
+        let guard =
+            CrawlerExecutionGuard::new(CrawlerCancellation::default(), Duration::from_secs(90));
+        handoff
+            .handoff(
+                CrawlerPublicationBatch { records },
+                CrawlerRuntimeCounters {
+                    fetched: 2,
+                    discovered: 2,
+                    transformed: 2,
+                },
+                &guard,
+            )
+            .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
+        .await
+        .unwrap();
+    let post = exercise(
+        manager.clone(),
+        target,
+        &["k4", "k5", "k6", "k7"],
+        0x5eed20261209,
+    )
+    .await;
+    release_tx.send(()).unwrap();
+    publishing.await.unwrap().unwrap();
+    let expected = post.overlay(pre.overlay(base));
+    pre.assert_generation(&manager, target, &expected);
+    post.assert_generation(&manager, target, &expected);
+    pre.assert_tasks(&temp.path().join(target));
+    post.assert_tasks(&temp.path().join(target));
+    manager.graceful_shutdown().await;
+    manager.unload(&target.into()).unwrap();
+    let restarted = IndexManager::new(temp.path());
+    restarted.repair_publications_before_serve().unwrap();
+    pre.assert_generation(&restarted, target, &expected);
+    post.assert_generation(&restarted, target, &expected);
+    pre.assert_tasks(&temp.path().join(target));
+    post.assert_tasks(&temp.path().join(target));
+    restarted.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn replacement_overlay_crawler_never_recreates_deleted_or_moved_empty_destination() {
+    for moved in [false, true] {
+        let root = TempDir::new().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("empty-destination").unwrap();
+        let store = CrawlerRunStore::new(root.path());
+        let run = "018f3e2a-7b1c-7d45-8c90-1234567890ab";
+        let digest = ContentDigest::new(format!("sha256:{}", "b".repeat(64))).unwrap();
+        store.start(run, digest.clone(), now_unix_ms()).unwrap();
+        let handoff = IndexCrawlerPublicationHandoff::new(
+            manager.clone(),
+            store,
+            "empty-destination".into(),
+            run.into(),
+            digest,
+            now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        if moved {
+            manager
+                .move_index("empty-destination", "moved-away")
+                .await
+                .unwrap();
+        } else {
+            manager
+                .delete_tenant(&"empty-destination".into())
+                .await
+                .unwrap();
+        }
+        let result = handoff
+            .handoff(
+                CrawlerPublicationBatch {
+                    records: vec![
+                        serde_json::json!({"objectID":"staged","title":"must not publish"}),
+                    ],
+                },
+                CrawlerRuntimeCounters::default(),
+                &CrawlerExecutionGuard::new(
+                    CrawlerCancellation::default(),
+                    Duration::from_secs(60),
+                ),
+            )
+            .await;
+        let recreated = root.path().join("empty-destination").exists();
+        manager.graceful_shutdown().await;
+        assert!(
+            matches!(
+                result,
+                Err(CrawlerRuntimeErrorCode::ReplacementDestinationChanged)
+            ),
+            "moved={moved}: expected typed retired-destination refusal, got {result:?}"
+        );
+        assert!(
+            !recreated,
+            "moved={moved}: crawler recreated retired destination"
+        );
+        if moved {
+            assert!(root.path().join("moved-away").is_dir());
+        }
+    }
 }

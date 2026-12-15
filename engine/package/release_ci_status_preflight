@@ -170,9 +170,16 @@ if [ -n "$acknowledged_run_id" ]; then
   [ "$live_acknowledged_id" = "$resolved_run_id" ] && [ "$acknowledged_event" = "push" ] || \
     fail_with 3 "CI status is not success: ${resolved_run_state}; acknowledged run ${acknowledged_run_id} is not resolved push CI run ${resolved_run_id}"
 
-  if ! failing_jobs="$(python3 "$(dirname "${BASH_SOURCE[0]}")/release_job_evidence.py" \
+  if failing_jobs="$(python3 "$(dirname "${BASH_SOURCE[0]}")/release_job_evidence.py" \
     "$repository" "$acknowledged_run_id" "$resolved_head_sha" \
-    --conclusion failure --failed-names)"; then
+    --conclusion failure --failed-names \
+    --require-successful-job "Published 1.0.36 fenced HA first hop")"; then
+    :
+  else
+    evidence_status=$?
+    if [ "$evidence_status" = 3 ]; then
+      fail_with 3 "CI failure acknowledgement cannot bypass the Published 1.0.36 fenced HA first hop"
+    fi
     fail_with 2 "could not determine CI status: ${resolved_run_state}; failing jobs for acknowledged run ${acknowledged_run_id} could not be read"
   fi
   [ -n "$failing_jobs" ] || \

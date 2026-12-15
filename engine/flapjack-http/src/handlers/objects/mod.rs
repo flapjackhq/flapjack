@@ -1,13 +1,14 @@
 //! Stub summary for engine/flapjack-http/src/handlers/objects/mod.rs.
 pub(crate) mod batch;
 mod ha_actions;
+mod read_frontier;
 
 use axum::{
     extract::{Path, Query, State},
     response::IntoResponse,
     Extension, Json,
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use super::replicas::{
     is_virtual_settings_only_index, reject_writes_to_virtual_replica,
@@ -23,9 +24,7 @@ use crate::dto::{
 use crate::filter_parser::parse_filter;
 use crate::pause_registry::check_not_paused;
 use flapjack::error::FlapjackError;
-#[cfg(test)]
-use flapjack::types::FieldValue;
-use flapjack::types::{Document, TaskInfo};
+use flapjack::types::{Document, FieldValue, TaskInfo};
 
 use flapjack::types::field_value_to_json_value;
 
@@ -55,6 +54,76 @@ pub(super) fn check_record_size_at<T: serde::Serialize>(
         return Err(record_size_error(size, limit, position, object_id));
     }
     Ok(())
+}
+
+/// New client/private-import admission only. Replay and snapshot owners never call this.
+pub(crate) fn validate_geoloc_admission(
+    object_id: impl FnOnce() -> String,
+    value: Option<&FieldValue>,
+) -> Result<(), FlapjackError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let points = match value {
+        FieldValue::Array(points) => points.as_slice(),
+        point => std::slice::from_ref(point),
+    };
+    for (position, point) in points.iter().enumerate() {
+        let FieldValue::Object(fields) = point else {
+            continue;
+        };
+        for (name, bound) in [("lat", 90.0), ("lng", 180.0)] {
+            let Some(coordinate) = fields.get(name) else {
+                continue;
+            };
+            let number = match coordinate {
+                FieldValue::Integer(number) => Some(*number as f64),
+                FieldValue::Float(number) => Some(*number),
+                _ => None,
+            };
+            if !number
+                .is_some_and(|number| number.is_finite() && (-bound..=bound).contains(&number))
+            {
+                let field = if matches!(value, FieldValue::Array(_)) {
+                    format!("_geoloc[{position}].{name}")
+                } else {
+                    format!("_geoloc.{name}")
+                };
+                let object_id = object_id();
+                return Err(FlapjackError::InvalidQuery(format!(
+                    "Invalid {field} for objectID '{object_id}': expected a finite number within [-{bound},{bound}]"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate incoming JSON without converting or cloning the rest of the record.
+fn validate_geo_body(
+    object_id: impl FnOnce() -> String,
+    value: Option<&serde_json::Value>,
+) -> Result<(), FlapjackError> {
+    let geoloc = value.and_then(flapjack::types::json_value_to_field_value);
+    validate_geoloc_admission(object_id, geoloc.as_ref())
+}
+
+/// A partial Add/AddUnique introduces its value; Remove and numeric operations
+/// do not introduce a location. Existing stored locations are not re-admitted.
+fn validate_geo_patch(
+    object_id: impl FnOnce() -> String,
+    value: Option<&serde_json::Value>,
+) -> Result<(), FlapjackError> {
+    let value = match value {
+        Some(value) if flapjack::index::partial_update::is_operation(value) => {
+            match value["_operation"].as_str() {
+                Some("Add" | "AddUnique") => value.get("value"),
+                _ => None,
+            }
+        }
+        value => value,
+    };
+    validate_geo_body(object_id, value)
 }
 
 /// Reject the same document-size failure the worker would otherwise record as
@@ -131,6 +200,11 @@ fn patch_task_error(task_id: i64, source: FlapjackError) -> AddDocumentsError {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static GEO_AUTO_ID_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Derive a deterministic 32-character hex object ID from a document body.
 ///
 /// PL-8 / ADR 0005: nginx does not retry POST writes across upstream failover,
@@ -149,6 +223,8 @@ where
     I: IntoIterator<Item = (&'a String, V)>,
     V: serde::Serialize + 'a,
 {
+    #[cfg(test)]
+    GEO_AUTO_ID_CALLS.with(|calls| calls.set(calls.get() + 1));
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
@@ -337,13 +413,17 @@ fn validate_object_idempotency_targets(
 /// preserving the Algolia write-response contract (every accepted write has a
 /// `taskID`) even when the durable commit fails or times out (PL-13 ack-on-durable).
 pub(super) enum AddDocumentsError {
-    /// Rejected before enqueue (validation, pause, parse, backpressure). No task id.
+    /// Legacy failure without a task ID; some post-admission checks also use it.
     Rejected(FlapjackError),
+    /// Proven before this group admitted any write.
+    Refused(FlapjackError),
     HaRefused,
     /// Enqueued but the durable commit failed or timed out; reports the `taskID`.
     DurableCommitFailed {
         task_id: i64,
-        source: FlapjackError,
+        source: Box<FlapjackError>,
+        committed_task_ids: HashMap<String, i64>,
+        later_refused: bool,
     },
 }
 
@@ -354,17 +434,72 @@ impl From<FlapjackError> for AddDocumentsError {
 }
 
 impl AddDocumentsError {
+    /// A local refusal cannot certify a request whose earlier group committed.
+    fn after_committed_prefix(
+        self,
+        last_committed_task_id: Option<i64>,
+        committed_task_ids: &HashMap<String, i64>,
+    ) -> Self {
+        let Some(prefix_task_id) = last_committed_task_id else {
+            return self;
+        };
+        let (task_id, source, later_refused) = match self {
+            Self::DurableCommitFailed {
+                task_id, source, ..
+            } => (task_id, source, false),
+            Self::Rejected(source) => (prefix_task_id, Box::new(source), false),
+            Self::Refused(source) => (prefix_task_id, Box::new(source), true),
+            Self::HaRefused => (
+                prefix_task_id,
+                Box::new(FlapjackError::HaOperationRefused),
+                true,
+            ),
+        };
+        Self::DurableCommitFailed {
+            task_id,
+            source,
+            committed_task_ids: committed_task_ids.clone(),
+            later_refused,
+        }
+    }
+
     // A multi-index request cannot certify that the whole request was refused,
     // even when the first group fails. Keep all other error semantics intact.
     fn without_admission_certainty(self) -> Self {
         match self {
-            Self::Rejected(FlapjackError::WriteNotAdmitted(error)) => Self::Rejected(*error),
+            Self::Rejected(FlapjackError::WriteNotAdmitted(error))
+            | Self::Refused(FlapjackError::WriteNotAdmitted(error)) => {
+                Self::Rejected((*error).write_not_applied())
+            }
             other => other,
         }
     }
 
+    fn admission_failed(source: FlapjackError) -> Self {
+        match source {
+            FlapjackError::WriteNotApplied | FlapjackError::WriteNotAdmitted(_) => {
+                Self::Refused(source)
+            }
+            other => Self::Rejected(other),
+        }
+    }
+
     fn durable_commit_failed(task_id: i64, source: FlapjackError) -> Self {
-        AddDocumentsError::DurableCommitFailed { task_id, source }
+        AddDocumentsError::DurableCommitFailed {
+            task_id,
+            source: Box::new(source),
+            committed_task_ids: HashMap::new(),
+            later_refused: false,
+        }
+    }
+
+    // Adds formerly rendered all non-timeout failures without a task ID.
+    fn durable_add_failed(task_id: i64, source: FlapjackError) -> Self {
+        if source.write_outcome_is_unknown() {
+            Self::durable_commit_failed(task_id, source)
+        } else {
+            Self::Rejected(source)
+        }
     }
 }
 
@@ -372,31 +507,49 @@ impl axum::response::IntoResponse for AddDocumentsError {
     /// TODO: Document AddDocumentsError.into_response.
     fn into_response(self) -> axum::response::Response {
         match self {
-            AddDocumentsError::Rejected(err) => err.into_response(),
+            AddDocumentsError::Rejected(err) | AddDocumentsError::Refused(err) => {
+                err.into_response()
+            }
             AddDocumentsError::HaRefused => crate::ha_log::fixed_refusal().into_response(),
-            AddDocumentsError::DurableCommitFailed { task_id, source } => {
-                let ambiguous = matches!(source, FlapjackError::WriteAckTimeout)
-                    && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1");
-                let status = source.status_code();
-                let mut response = (
-                    status,
-                    Json(serde_json::json!({
-                        "taskID": task_id,
-                        "message": source.api_message(),
-                        "status": status.as_u16(),
-                    })),
-                )
-                    .into_response();
-                // Mirror the retriable signal the default FlapjackError path
-                // attaches so task-aware responses preserve client retry behavior.
-                // WriteAckTimeout, TooManyConcurrentWrites, and QueueFull are retryable.
-                if matches!(
-                    source,
-                    FlapjackError::WriteAckTimeout
-                        | FlapjackError::TooManyConcurrentWrites { .. }
-                        | FlapjackError::QueueFull
-                ) || (matches!(source, FlapjackError::IndexPaused(_))
-                    && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1"))
+            AddDocumentsError::DurableCommitFailed {
+                task_id,
+                source,
+                committed_task_ids,
+                later_refused,
+            } => {
+                let partial = !committed_task_ids.is_empty();
+                let ambiguous = partial || source.write_outcome_is_unknown();
+                let status = if partial {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    source.status_code()
+                };
+                let message = if partial && later_refused {
+                    format!("Earlier index groups committed; later group was refused: {}. Nothing of the refused group was admitted; inspect committedTaskIDs. Do not resend the whole batch.", source.api_message())
+                } else if partial {
+                    format!("Earlier index groups committed; later group returned: {}. Whole-batch outcome is unknown; inspect taskID and committedTaskIDs.", source.api_message())
+                } else {
+                    source.api_message()
+                };
+                let mut body = serde_json::json!({
+                    "taskID": task_id,
+                    "message": message,
+                    "status": status.as_u16(),
+                });
+                if partial {
+                    body["committedTaskIDs"] = serde_json::json!(committed_task_ids);
+                }
+                let mut response = (status, Json(body)).into_response();
+                // Preserve existing pressure hints, but never invite a resend
+                // when the admitted write may still finish.
+                if !ambiguous
+                    && (matches!(
+                        source.as_ref(),
+                        FlapjackError::TooManyConcurrentWrites { .. }
+                            | FlapjackError::QueueFull
+                            | FlapjackError::WriteNotApplied
+                    ) || (matches!(source.as_ref(), FlapjackError::IndexPaused(_))
+                        && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")))
                 {
                     response
                         .headers_mut()
@@ -463,6 +616,7 @@ async fn run_add_documents(
     validate_document_vectors(state, index_name, &req)?;
 
     let document = Document::from_body(id.clone(), doc_map);
+    validate_geoloc_admission(|| document.id.clone(), document.fields.get("_geoloc"))?;
     crate::ha_log::admit_document_index(&state.manager, index_name)?;
     validate_prepared_document(state, index_name, &document, None)?;
     // Enqueue, then wait for the durable commit while still holding the task so a
@@ -476,7 +630,8 @@ async fn run_add_documents(
                 document.clone(),
             )],
         )
-        .await?;
+        .await
+        .map_err(AddDocumentsError::admission_failed)?;
     crate::retry_adoption::track(&task);
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
@@ -496,13 +651,18 @@ pub(super) async fn add_documents_tracked(
     state: &Arc<AppState>,
     index: &str,
     docs: Vec<Document>,
-) -> Result<TaskInfo, FlapjackError> {
+) -> Result<TaskInfo, AddDocumentsError> {
     let task = state
         .manager
         .admit_documents_durable_wait(index, docs)
-        .await?;
+        .await
+        .map_err(AddDocumentsError::admission_failed)?;
     crate::retry_adoption::track(&task);
-    state.manager.wait_for_write_durable(&task.id).await?;
+    state
+        .manager
+        .wait_for_write_durable(&task.id)
+        .await
+        .map_err(|source| AddDocumentsError::durable_add_failed(task.numeric_id, source))?;
     Ok(task)
 }
 
@@ -525,7 +685,8 @@ pub(super) async fn delete_documents_durable_task_aware(
                 .map(flapjack::index::write_queue::WriteAction::Delete)
                 .collect(),
         )
-        .await?;
+        .await
+        .map_err(AddDocumentsError::admission_failed)?;
     crate::retry_adoption::track(&task);
     if let Err(source) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(
@@ -573,21 +734,23 @@ pub async fn get_object(
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, FlapjackError> {
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
-    let privacy_settings = if restrictions.hide {
-        super::restrictions::settings_for_read_async(&state, &index_name).await?
-    } else {
-        None
-    };
     if state.manager.ha_log().is_none() && is_virtual_settings_only_index(&state, &index_name) {
         return Err(FlapjackError::ObjectNotFound);
     }
     let mut keyed = crate::dto::SearchRequest::default();
     key.apply_to_record_read(&mut keyed)?;
-    let doc = get_document_for_key(&state, &index_name, &object_id, keyed.key_filter.as_ref())?;
+    let doc = read_frontier::MissFrontiers::default()
+        .get(&state, &index_name, &object_id, keyed.key_filter.as_ref())
+        .await?;
 
     match doc {
         None => Err(FlapjackError::ObjectNotFound),
         Some(document) => {
+            let privacy_settings = if restrictions.hide {
+                super::restrictions::settings_for_read_async(&state, &index_name).await?
+            } else {
+                None
+            };
             let mut obj = serde_json::Map::new();
             obj.insert(
                 "objectID".to_string(),
@@ -705,16 +868,18 @@ pub async fn put_object(
     check_not_paused(&state.paused_indexes, &index_name)?;
     check_path_object_id(&object_id)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
-    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant_with_cause(
-        &index_name,
-        flapjack::index::manager::CreateCause::WriteTarget,
-    )?;
     check_record_size(&body)?;
 
     body.remove("objectID");
 
     let document = Document::from_body(object_id.clone(), body);
+    validate_geoloc_admission(|| document.id.clone(), document.fields.get("_geoloc"))?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+    state.manager.create_tenant_with_cause(
+        &index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )?;
+
     validate_prepared_document(&state, &index_name, &document, None)?;
 
     let pre_seq = state
@@ -832,24 +997,26 @@ pub async fn get_objects(
     let mut keyed = crate::dto::SearchRequest::default();
     key.apply_to_record_read(&mut keyed)?;
     let mut results = Vec::new();
-
-    for request in req.requests {
-        // The body names the indexes, so the middleware cannot check them.
-        if !key.allows_index(&request.index_name) {
-            return Err(crate::auth::invalid_api_credentials_flapjack_error());
-        }
-        let privacy_settings = if restrictions.hide {
-            super::restrictions::settings_for_read_async(&state, &request.index_name).await?
-        } else {
-            None
-        };
-        match get_document_for_key(
-            &state,
-            &request.index_name,
-            &request.object_id,
-            keyed.key_filter.as_ref(),
-        ) {
+    // Validate every requested namespace before any local lookup or proof.
+    if req
+        .requests
+        .iter()
+        .any(|request| !key.allows_index(&request.index_name))
+    {
+        return Err(crate::auth::invalid_api_credentials_flapjack_error());
+    }
+    let reads =
+        read_frontier::MissFrontiers::get_all(&state, &req.requests, keyed.key_filter.as_ref())
+            .await?;
+    for (request, read) in req.requests.into_iter().zip(reads) {
+        match read {
             Ok(Some(document)) => {
+                let privacy_settings = if restrictions.hide {
+                    super::restrictions::settings_for_read_async(&state, &request.index_name)
+                        .await?
+                } else {
+                    None
+                };
                 let mut obj = serde_json::Map::new();
                 obj.insert(
                     "objectID".to_string(),
@@ -883,6 +1050,8 @@ pub async fn get_objects(
                 results.push(serde_json::Value::Null);
             }
         }
+        #[cfg(test)]
+        super::read_frontier_tests::at(&state, &request.object_id, 0).await;
     }
 
     Ok(restrictions.acknowledge(Json(GetObjectsResponse { results }), true, false))
@@ -1108,11 +1277,6 @@ pub async fn add_record_auto_id(
 
     check_not_paused(&state.paused_indexes, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
-    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
-    state.manager.create_tenant_with_cause(
-        &index_name,
-        flapjack::index::manager::CreateCause::WriteTarget,
-    )?;
     check_record_size(&body)?;
 
     let explicit_id =
@@ -1123,13 +1287,23 @@ pub async fn add_record_auto_id(
     let generated_id = explicit_id.unwrap_or_else(|| auto_id_from_body(body.iter()));
 
     let document = Document::from_body(generated_id.clone(), body);
+    validate_geoloc_admission(|| document.id.clone(), document.fields.get("_geoloc"))?;
+    crate::ha_log::admit_document_index(&state.manager, &index_name)?;
+    state.manager.create_tenant_with_cause(
+        &index_name,
+        flapjack::index::manager::CreateCause::WriteTarget,
+    )?;
+
     validate_prepared_document(&state, &index_name, &document, None)?;
     let pre_seq = state
         .manager
         .get_oplog(&index_name)
         .map(|ol| ol.current_seq())
         .unwrap_or(0);
-    let task = add_documents_tracked(&state, &index_name, vec![document.clone()]).await?;
+    let task = match add_documents_tracked(&state, &index_name, vec![document.clone()]).await {
+        Ok(task) => task,
+        Err(error) => return Ok(error.into_response()),
+    };
     sync_add_documents_to_standard_replicas(&state, &index_name, &[document]).await?;
     batch::trigger_replication(&state, &index_name, pre_seq, true);
 
@@ -1197,6 +1371,7 @@ pub async fn partial_update_object(
     check_not_paused(&state.paused_indexes, &index_name)?;
     check_path_object_id(&object_id)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
+    validate_geo_patch(|| object_id.clone(), body.get("_geoloc"))?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     state.manager.create_tenant_with_cause(
         &index_name,
@@ -1245,8 +1420,16 @@ pub struct PartialUpdateParams {
     pub create_if_not_exists: Option<bool>,
 }
 
-pub(crate) fn retry_task_error(task: i64, error: FlapjackError) -> axum::response::Response {
-    AddDocumentsError::durable_commit_failed(task, error).into_response()
+pub(crate) fn retry_task_error(
+    task: i64,
+    error: FlapjackError,
+    reject_records: bool,
+) -> axum::response::Response {
+    if reject_records {
+        patch_task_error(task, error).into_response()
+    } else {
+        AddDocumentsError::durable_commit_failed(task, error).into_response()
+    }
 }
 
 /// A URL objectID follows the body objectID rule; the router passes an empty
@@ -1258,4 +1441,4 @@ fn check_path_object_id(object_id: &str) -> Result<(), FlapjackError> {
 
 #[cfg(test)]
 #[path = "../objects_tests.rs"]
-mod tests;
+pub(crate) mod tests;

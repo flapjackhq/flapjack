@@ -56,6 +56,8 @@ pub struct ReleaseWriteFenceResponse {
     active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     transaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover_state: Option<crate::pause_registry::IntentState>,
 }
 
 fn mutation_fence_error(error: crate::pause_registry::MutationFenceError) -> Response {
@@ -83,9 +85,11 @@ pub async fn release_write_fence_status(
     State(state): State<Arc<AppState>>,
 ) -> Json<ReleaseWriteFenceResponse> {
     let status = state.global_mutation_fence.status().await;
+    let handover_state = status.as_ref().and_then(|status| status.handover_state);
     Json(ReleaseWriteFenceResponse {
         active: status.is_some(),
         transaction_id: status.map(|status| status.transaction_id),
+        handover_state,
     })
 }
 
@@ -101,6 +105,7 @@ pub async fn acquire_release_write_fence(
         Ok(status) => Json(ReleaseWriteFenceResponse {
             active: true,
             transaction_id: Some(status.transaction_id),
+            handover_state: status.handover_state,
         })
         .into_response(),
         Err(error) => mutation_fence_error(error),
@@ -119,6 +124,7 @@ pub async fn release_release_write_fence(
         Ok(()) => Json(ReleaseWriteFenceResponse {
             active: false,
             transaction_id: Some(request.transaction_id),
+            handover_state: None,
         })
         .into_response(),
         Err(error) => mutation_fence_error(error),

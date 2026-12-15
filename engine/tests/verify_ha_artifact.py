@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind the shared fault engine's bytes and executed identity to this CI source."""
+"""Bind shared server bytes and executed identity to their CI source."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,7 @@ import re
 import subprocess
 
 
-def check_artifact(directory, source, record=False):
+def check_artifact(directory, source, record=False, *, server=False):
     if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("invalid expected source")
     binary = directory / "flapjack"
@@ -29,8 +29,9 @@ def check_artifact(directory, source, record=False):
         finally:
             os.close(descriptor)
     info = json.loads(subprocess.check_output([str(binary), "build-info", "--json"], timeout=10))
+    required = {"vector-search"} if server else {"fault-injection", "vector-search"}
     if (info.get("revisionKnown") is not True or info.get("revision") != source
-            or not {"fault-injection", "vector-search"}.issubset(info.get("features", []))):
+            or not required.issubset(info.get("features", []))):
         raise ValueError("fault engine source or required hooks differ")
     manifest = {"source": source, "sha256": digest, "buildInfo": info}
     if record:
@@ -45,5 +46,6 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("source")
     parser.add_argument("--record", action="store_true")
+    parser.add_argument("--server", action="store_true", help="normal client server; require vectors, not fault hooks")
     args = parser.parse_args()
-    check_artifact(args.directory, args.source, args.record)
+    check_artifact(args.directory, args.source, args.record, server=args.server)

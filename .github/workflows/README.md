@@ -30,9 +30,8 @@ Runs the same complete job graph on public `main` and trusted
 every expected job succeeds, so branch protection needs only one durable check
 name.
 
-Newer pushes supersede older CI on the same candidate branch. Closing a trusted
-candidate PR also cancels its unfinished CI through `candidate-lifecycle.yml`,
-which reads base-branch code and checks the PR's live state before cancellation.
+The publisher creates one candidate branch per private source SHA and pushes it
+once. CI for superseded or closed candidates runs to completion; it is not cancelled.
 
 **Tests included:**
 - Rust engine (rustfmt, clippy, fast tests)
@@ -45,9 +44,43 @@ which reads base-branch code and checks the PR's live state before cancellation.
 `ci.yml` keeps reference integration jobs on trusted public pushes or the
 explicit private-main call. Its boolean input distinguishes that call from the
 inert direct private push, so each main merge runs the complete graph once.
-Private PRs and merge groups keep their existing checks and read-only test
-permissions. The caller forwards only the two named Algolia reference inputs.
+Private PRs and merge groups add the same fenced proof when Rust is selected,
+reusing their shared HA artifact with read-only test permissions. The caller forwards only the two named Algolia reference inputs.
 Foreign repositories run neither gate.
+
+Every complete candidate also runs the fenced HA first hop from the exact published
+1.0.36 Linux artifact, using the existing normal server build. Published archive,
+manifest and binary digests are checked before execution. Both complete case JSONs, for the acknowledged
+prefix and blocked unconfirmed suffix, must explicitly record a pass; a failed, skipped or cancelled
+first-hop job refuses the Public candidate gate. This is a functional check, not
+a release-profile timing measurement. The release workflow separately proves the
+exact x86_64 musl archive it will publish through the same fenced cases; an input
+cannot skip that job. A failed CI acknowledgement also requires the named first-hop
+job to have succeeded. Both the release publisher and Docker candidate-tag
+preparation retain the default success condition and depend on the hop, so a red
+or skipped hop blocks candidate-image pushes as well as stable publication.
+<!-- fenced-proof-coverage:start -->
+Fenced proof coverage: ordinary CI runs its existing normal server build; the
+release hop runs flapjack-x86_64-unknown-linux-musl.tar.gz. The release hop does
+not execute these released artifacts (the gate derives this inventory from
+`release.yml`; its contract test checks these entries against the same source):
+
+- flapjack-aarch64-unknown-linux-musl.tar.gz
+- flapjack-x86_64-apple-darwin.tar.gz
+- flapjack-aarch64-apple-darwin.tar.gz
+- flapjack-x86_64-pc-windows-msvc.zip
+- Docker image linux/amd64
+- Docker image linux/arm64
+
+ARM musl retains its separate same-directory/predecessor compatibility gate.
+Both images are separate glibc builds. A passing hop does not certify fencing on
+the artifacts listed above.
+<!-- fenced-proof-coverage:end -->
+
+#467 follows #466, and release waits for a green hop on main.
+Observed native collection cost: 0.92 runner-minutes, including 0.50 in the cases.
+The existing shared builder took 7.13 minutes; those observed components sum to
+8.05 minutes for the new queue dependency, before runner scheduling.
 
 ### private-ci.yml / rust-tests.yml / ci-red.yml
 
@@ -249,6 +282,10 @@ rerun against the same workflow source and version.
 The private workflow builds the fault-test engine once on a standard runner with
 two compiler jobs. A dedicated test-profile dependency cache is written only by
 main pushes.
+The build job runs `Fence settle router contracts` with `vector-search,fault-injection`
+and checks the real candidate's build-info against the same closed feature check
+used by release packaging. Only the test binary's extra `fault-injection` feature
+is allowed; this check does not publish a release artifact.
 The artifact records the executed build identity and SHA-256; each consumer checks
 both against its exact workflow source before the protocol suite runs. Eight independent local
 stores run disjoint round-robin portions of the complete HTTP test list. Offline

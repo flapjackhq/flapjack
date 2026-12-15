@@ -6,6 +6,7 @@ pub mod executor;
 pub mod filter;
 pub mod fuzzy;
 pub mod geo;
+pub(crate) mod geo_acceleration;
 pub mod highlighter;
 pub mod parser;
 pub mod plurals;

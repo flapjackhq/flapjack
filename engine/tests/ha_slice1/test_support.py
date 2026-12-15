@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -18,6 +19,150 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def image_pull_case(self, failures, *, run_failure=False):
+        import contextlib
+        from run import IMAGE, local_store
+        calls, sleeps = [], []
+        output = io.StringIO()
+        failures = iter(failures)
+
+        def docker(command, **kwargs):
+            calls.append(command)
+            if command[:2] == ['docker', 'pull']:
+                self.assertEqual(command, ['docker', 'pull', IMAGE])
+                self.assertIn('@sha256:', command[2])
+                self.assertNotIn('timeout', kwargs)
+                result = next(failures, None)
+                return subprocess.CompletedProcess(command, 1 if result else 0, result or 'pulled digest\n')
+            if command[:2] == ['docker', 'run']:
+                self.assertTrue(any(c[:2] == ['docker', 'pull'] for c in calls[:-1]),
+                                'pull the pinned image before docker run')
+                self.assertEqual(command[command.index(IMAGE)], IMAGE)
+                if run_failure:
+                    raise subprocess.CalledProcessError(125, command, output='container runtime failed')
+            return subprocess.CompletedProcess(command, 0)
+
+        error = None
+        with patch('run.subprocess.run', side_effect=docker), \
+             patch('run.subprocess.check_output', return_value='127.0.0.1:18333'), \
+             patch('run.request', return_value=(200, b'')), \
+             patch('run.time.sleep', side_effect=sleeps.append), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                with local_store('offline-pull-test'):
+                    pass
+            except subprocess.CalledProcessError as caught:
+                error = caught
+        return calls, sleeps, output.getvalue(), error
+
+    def test_pinned_image_pull_precedes_run_without_a_retry_on_success(self):
+        calls, sleeps, _, error = self.image_pull_case([])
+        self.assertIsNone(error)
+        self.assertEqual([c[1] for c in calls], ['pull', 'run', 'rm'])
+        self.assertEqual(sleeps, [])
+
+    def test_pinned_image_pull_recovers_registry_and_transport_errors(self):
+        failures = [
+            'failed to copy: unexpected status from GET request to https://registry-1.docker.io/v2/blobs/sha256:abc: 502 Bad Gateway\n',
+            'net/http: TLS handshake timeout\n',
+        ]
+        calls, sleeps, output, error = self.image_pull_case(failures)
+        self.assertIsNone(error)
+        self.assertEqual([c[1] for c in calls], ['pull', 'pull', 'pull', 'run', 'rm'])
+        self.assertEqual(sleeps, [1, 2])
+        for failure in failures:
+            self.assertIn(failure, output)
+
+    def test_pinned_image_pull_third_failure_stops_before_run_with_real_output(self):
+        failure = 'failed to copy: unexpected EOF\n'
+        calls, sleeps, output, error = self.image_pull_case([failure] * 3)
+        self.assertEqual([c[1] for c in calls], ['pull'] * 3)
+        self.assertEqual(sleeps, [1, 2])
+        self.assertIsNotNone(error)
+        self.assertEqual(error.returncode, 1)
+        self.assertEqual(error.output, failure)
+        self.assertEqual(output.count(failure), 3)
+
+    def test_pinned_image_pull_does_not_retry_nontransport_failures(self):
+        for failure in ['unauthorized: authentication required\n',
+                        'manifest unknown\n', 'no space left on device\n',
+                        'Cannot connect to the Docker daemon\n',
+                        'unrecognized failure\n']:
+            with self.subTest(failure=failure):
+                calls, sleeps, output, error = self.image_pull_case([failure])
+                self.assertEqual([c[1] for c in calls], ['pull'])
+                self.assertEqual(sleeps, [])
+                self.assertIsNotNone(error)
+                self.assertEqual(error.output, failure)
+                self.assertIn(failure, output)
+
+    def test_pinned_image_pull_stops_on_permanent_failure_after_transport_error(self):
+        failures = ['net/http: TLS handshake timeout\n', 'no space left on device\n']
+        calls, sleeps, output, error = self.image_pull_case(failures)
+        self.assertEqual([c[1] for c in calls], ['pull', 'pull'])
+        self.assertEqual(sleeps, [1])
+        self.assertEqual(error.output, failures[1])
+        for failure in failures:
+            self.assertIn(failure, output)
+
+    def test_pinned_image_pull_does_not_retry_container_start_failure(self):
+        calls, sleeps, _, error = self.image_pull_case([], run_failure=True)
+        self.assertEqual([c[1] for c in calls], ['pull', 'run', 'rm'])
+        self.assertEqual(sleeps, [])
+        self.assertIsNotNone(error)
+        self.assertEqual(error.returncode, 125)
+
+    def test_first_hop_release_accepts_native_inactive_fence_shape(self):
+        from first_hop import assert_released_fence
+        assert_released_fence({'active': False})
+
+    def test_first_hop_release_rejects_active_or_stale_transaction(self):
+        from first_hop import assert_released_fence
+        for status in [{'active': True}, {'active': False, 'transactionId': None},
+                       {'active': False, 'transactionId': 'old-fence'}]:
+            with self.subTest(status=status), self.assertRaises(AssertionError):
+                assert_released_fence(status)
+
+    def test_first_hop_mode_requires_explicit_predecessor_and_candidate(self):
+        args = parse_args(['candidate', '--predecessor', 'published36', '--fence-first-hop'])
+        self.assertTrue(args.fence_first_hop)
+        with self.assertRaises(SystemExit):
+            parse_args(['candidate', '--fence-first-hop'])
+
+    def test_first_hop_receipt_rejects_another_build_fence_root_or_inventory(self):
+        import copy
+        from first_hop import checked_receipt
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stat = root.stat()
+            runtime = {'revision': 'published36', 'features': ['s3-snapshots']}
+            receipt = {'schemaVersion': 1, 'kind': 'flapjack_shutdown_inventory',
+                'runtime': runtime, 'transactionId': 'owned-stop',
+                'dataRoot': {'path': str(root.resolve()), 'device': stat.st_dev, 'inode': stat.st_ino},
+                'inventory': [{'indexId': 'docs', 'documentCount': 2}]}
+            checked_receipt(receipt, runtime, 'owned-stop', root, 2)
+            for key, wrong in [('schemaVersion', True), ('runtime', {'revision': 'another-build'}),
+                    ('transactionId', 'another-stop'), ('dataRoot', {**receipt['dataRoot'], 'inode': stat.st_ino + 1}),
+                    ('inventory', [{'indexId': 'docs', 'documentCount': 1}])]:
+                broken = copy.deepcopy(receipt)
+                broken[key] = wrong
+                with self.subTest(key=key), self.assertRaises(AssertionError):
+                    checked_receipt(broken, runtime, 'owned-stop', root, 2)
+
+    def test_first_hop_pair_rejects_stopped_or_different_identity_and_pending_promotion(self):
+        import copy
+        from first_hop import pair
+        writer = {'identity': 'same', 'state': 'writer', 'promotion_intent': None,
+            'promotion_number': 1, 'writer_id': 'writer', 'last_applied_slot': 2, 'source_seq': 1}
+        following = {**writer, 'state': 'following'}
+        with patch('first_hop.caught_up', return_value=[writer, following]):
+            self.assertEqual(len(pair(None, None)), 2)
+        for key, wrong in [('state', 'needs_rebuild'), ('identity', 'other'), ('promotion_intent', 2)]:
+            broken = copy.deepcopy(following)
+            broken[key] = wrong
+            with self.subTest(key=key), patch('first_hop.caught_up', return_value=[writer, broken]), self.assertRaises(AssertionError):
+                pair(None, None)
+
     def test_handoff_selects_two_release_binaries_without_fault_injection(self):
         args = parse_args(['candidate', '--predecessor', 'published'])
         self.assertEqual(args.predecessor, 'published')
@@ -38,9 +183,11 @@ class HarnessTests(unittest.TestCase):
                  patch('handoff.run_handoff', return_value={'passed':True}) as handoff, \
                  contextlib.redirect_stdout(io.StringIO()):
                 code = run([str(root/'candidate'), '--predecessor', str(root/'old'),
+                            '--rollback-mode', 'restore_pre_upgrade_backup',
                             '--work-dir', str(root/'work'), '--output', str(root/'output')])
             self.assertEqual(code, 0)
-            handoff.assert_called_once_with(root/'old', root/'candidate', store, root/'output', root/'work')
+            handoff.assert_called_once_with(root/'old', root/'candidate', store, root/'output', root/'work',
+                                           rollback_mode='restore_pre_upgrade_backup')
             self.assertEqual(len(info.call_args_list), 2)
             self.assertTrue(all(call.args[1] is True and call.kwargs == {'require_fault_injection':False}
                                 for call in info.call_args_list))

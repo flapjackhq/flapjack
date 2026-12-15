@@ -1279,10 +1279,15 @@ async fn enforce_global_mutation_fence(
     let permit = match mutation_fence.admit_mutation().await {
         Ok(permit) => permit,
         Err(_) => {
-            return crate::error_response::json_error(
+            let mut response = crate::error_response::json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Mutations are temporarily unavailable during a release upgrade",
-            )
+            );
+            response.headers_mut().insert(
+                "x-flapjack-write-ambiguous",
+                axum::http::HeaderValue::from_static("false"),
+            );
+            return response;
         }
     };
     request.extensions_mut().insert(permit.clone());

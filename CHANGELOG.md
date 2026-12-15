@@ -7,6 +7,32 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.38] - 2026-12-13
+
+### Fixed
+- Keep an import batch on its original task after an uncertain acknowledgement; stop on an unknown outcome instead of resending records, and reject a repeated batch with changed content.
+- When a write acknowledgement times out with an unknown outcome, report "Write acknowledgment timed out; write outcome is unknown" or, on high-availability confirmation deadlines, "HA write confirmation deadline expired"; proven write-timeout refusals still say "Write acknowledgment timed out, retry later".
+- Include `x-flapjack-write-ambiguous: true` on write-acknowledgement timeouts with unknown outcomes, including writes without high availability; proven write-timeout refusals omit this header.
+- Omit `Retry-After` on uncertain write acknowledgements; a timeout is not permission to resend.
+- Include rejected-record counts in task responses when known.
+- After an uncertain acknowledgement with a task ID, command-line ingest polls that task and confirms only after publication with an explicit zero rejected-record count; it stops on rejection or an unknown outcome.
+- Verify fresh replicated state before reporting an object or task missing from an eligible follower; return a retryable error if verification or the refreshed read fails.
+- Reject malformed geo search parameters.
+- Refuse invalid geographic coordinates before writing records.
+- Reject attempts to save a query rule with an invalid search radius.
+- Ignore previously stored locations outside valid latitude and longitude ranges during geo search.
+- Avoid reconstructing unrelated document fields when checking record locations during geo searches.
+- Preserve writes acknowledged by a destination index while it is being replaced, including the update and deletion history needed to prevent lost or returning records.
+- Mark writes refused before admission by an upgrade fence with `x-flapjack-write-ambiguous: false`.
+
+### Changed
+- Add geo search acceleration that is off by default and uses verified cached locations, with an exact scan when coverage cannot be verified.
+- Exit once before serving with status 75 when activation discovers that stored data needs rebuilding; restart the engine for recovery.
+- Refuse startup before modifying stored data when its required storage format is unsupported.
+- Allow operators to wait for accepted index changes to finish while new writes are paused for an engine upgrade.
+- Declare forward upgrade paths from 1.0.35, 1.0.36 and 1.0.37; to roll back to those versions, stop the engine and restore the backup taken before the upgrade. Never reopen data written by 1.0.38 with those versions.
+- Declare no upgrade or rollback path for 1.0.34; never use 1.0.34 to reopen data written by 1.0.38.
+
 ## [1.0.37] - 2026-12-09
 
 ### Fixed

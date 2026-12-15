@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-async fn store() -> MockServer {
+pub(crate) async fn store() -> MockServer {
     let server = MockServer::start().await;
     let objects = Arc::new(std::sync::Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
     Mock::given(wiremock::matchers::any()).respond_with(move |request: &wiremock::Request| {
@@ -170,4 +170,94 @@ async fn retirement_requested_during_confirmed_capture_finishes_before_compressi
         before_compression_finished,
         "retirement requested during hold exceeded3s while compression was held before upload"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+#[allow(clippy::await_holding_lock)]
+async fn review_timeout_settle_keeps_one_second_retry_pacing() {
+    use crate::test_helpers::{EnvVarRestoreGuard, TestStateBuilder, ENV_MUTEX};
+    use axum::{
+        extract::{Path, State},
+        http::StatusCode,
+    };
+    use flapjack::index::manager::replacement_overlay_test_support::before_http_commit;
+    use std::time::Duration;
+    let _env = ENV_MUTEX.lock().unwrap();
+    let store = store().await;
+    let root = tempfile::tempdir().unwrap();
+    let _vars = [
+        EnvVarRestoreGuard::set("FLAPJACK_HA_S3_LOG", "1"),
+        EnvVarRestoreGuard::set("FLAPJACK_HA_PIPELINE", "1"),
+        EnvVarRestoreGuard::set("FLAPJACK_S3_BUCKET", "capture-delete"),
+        EnvVarRestoreGuard::set("FLAPJACK_S3_REGION", "us-east-1"),
+        EnvVarRestoreGuard::set("FLAPJACK_S3_ENDPOINT", &store.uri()),
+        EnvVarRestoreGuard::set("AWS_ACCESS_KEY_ID", "local-test"),
+        EnvVarRestoreGuard::set("AWS_SECRET_ACCESS_KEY", "local-test"),
+        EnvVarRestoreGuard::set("AWS_SESSION_TOKEN", "local-test"),
+        EnvVarRestoreGuard::set("FLAPJACK_HA_S3_PREFIX", "settle-retry-pacing"),
+        EnvVarRestoreGuard::set(
+            "FLAPJACK_HA_INDEX_IDENTITIES",
+            r#"{"docs":"settle-retry-docs"}"#,
+        ),
+    ];
+    let state = TestStateBuilder::new(&root).build_shared();
+    state.manager.create_tenant("docs").unwrap();
+    let mut cfg = HaLogConfig::from_env().unwrap().unwrap();
+    cfg.ack_timeout = Duration::from_millis(250);
+    cfg.prepare_registrations(root.path()).unwrap();
+    state.manager.enable_ha_log(cfg).await.unwrap();
+    assert!(state
+        .manager
+        .ha_log()
+        .unwrap()
+        .promote(&state.manager, "docs", 1)
+        .await
+        .unwrap());
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    struct Release(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    let release = Release(Some(release));
+    let released = std::sync::Mutex::new(released);
+    let hook = before_http_commit(
+        "docs",
+        Arc::new(move |_| {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }),
+    );
+    state
+        .manager
+        .admit_ha_document_actions(
+            "docs",
+            vec![flapjack::index::write_queue::WriteAction::Upsert(
+                flapjack::Document::from_json(&serde_json::json!({"objectID":"held"})).unwrap(),
+            )],
+        )
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || observed.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    let response = settle(State(state.clone()), Path("docs".to_owned()))
+        .await
+        .unwrap_or_else(axum::response::IntoResponse::into_response);
+    let status = response.status();
+    let retry = response.headers().get("retry-after").cloned();
+    drop(hook);
+    drop(release);
+    state.manager.graceful_shutdown().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry.as_ref().and_then(|h| h.to_str().ok()), Some("1"));
 }

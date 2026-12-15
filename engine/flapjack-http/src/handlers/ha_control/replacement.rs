@@ -161,3 +161,39 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod geo_legacy_stage_tests {
+    use super::*;
+    #[tokio::test]
+    async fn geo_admission_legacy_private_stage_preserves_stored_coordinates() {
+        let root = tempfile::TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&root).build_shared();
+        state.manager.create_tenant("docs").unwrap();
+        let records = vec![
+            serde_json::json!({"objectID":"strings","_geoloc":{"lat":"45","lng":"90"}}),
+            serde_json::json!({"objectID":"range","_geoloc":{"lat":91,"lng":181}}),
+        ];
+        let stage = prepare_stage(
+            &state,
+            "docs",
+            StageRequest {
+                tenant_id: "docs".into(),
+                id: "legacy-stage".into(),
+                part: 0,
+                records: records.clone(),
+            },
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "private stage must preserve stored coordinates: {}",
+                axum::response::IntoResponse::into_response(error).status()
+            )
+        });
+        for (stored, expected) in stage["records"].as_array().unwrap().iter().zip(&records) {
+            assert_eq!(stored["_geoloc"], expected["_geoloc"]);
+            assert_eq!(stored["_id"], expected["objectID"]);
+        }
+        state.manager.graceful_shutdown().await;
+    }
+}

@@ -10,6 +10,8 @@ import tempfile
 
 REPOSITORY = "flapjackhq/flapjack"
 TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
+# fence_control_settle persists control state older engines must not reopen.
+SAME_DATA_ROLLBACK_FLOOR = (1, 0, 38)
 
 
 def version(value):
@@ -59,6 +61,9 @@ def resolve(candidate):
     for target in TARGETS:
         entries = []
         for tag in tags:
+            rollback = ("restore_pre_upgrade_backup"
+                        if version(tag) < SAME_DATA_ROLLBACK_FLOOR <= version(candidate)
+                        else "binary_reactivate_same_data")
             raw = manifest_bytes(tag, target)
             manifest = json.loads(raw, object_pairs_hook=unique)
             artifact, build = manifest["artifact"], manifest["build"]
@@ -73,7 +78,7 @@ def resolve(candidate):
             entries.append({"releaseTag": tag, "manifestSha256": hashlib.sha256(raw).hexdigest(),
                             "binarySha256": binary, "transitionMode": "routine_same_host",
                             "forwardTransferMode": "reuse_same_data_directory",
-                            "rollbackMode": "binary_reactivate_same_data",
+                            "rollbackMode": rollback,
                             "parityProfile": "same_data_upgrade_smoke_v1"})
         targets[target] = entries
     return {"schemaVersion": 2, "dataDisposition": "preserve",

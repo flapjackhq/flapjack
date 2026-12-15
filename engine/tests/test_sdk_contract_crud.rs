@@ -459,7 +459,7 @@ async fn multi_index_get_objects_returns_results_array() {
 // ── task-status routes ─────────────────────────────────────────────────────
 
 /// GET /1/tasks/{taskID} — global task route — must return
-/// { "status": "published", "pendingTask": false } after task completes.
+/// { "status": "published", "pendingTask": false, "rejectedCount": 0 } for a live successful task.
 #[tokio::test]
 async fn global_task_status_returns_published_shape() {
     let (app, _tmp) = common::build_test_app_for_local_requests(Some(ADMIN_KEY));

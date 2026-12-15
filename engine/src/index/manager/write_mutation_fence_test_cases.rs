@@ -68,7 +68,7 @@
             .await
             .unwrap();
         let staging_baseline = manager
-            .capture_replacement_staging_baseline("mutation_fence_live")
+            .capture_replacement_staging_baseline("mutation_fence_live").await
             .unwrap();
         (temp_dir, manager, staging_baseline)
     }
@@ -368,7 +368,7 @@
         let manager = IndexManager::new(temp_dir.path());
         create_drain_failure_fixture(&manager, destination_id, staging_id, control_id).await;
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
 
         let release_drain =
@@ -456,7 +456,7 @@
         // Capture the baseline while the destination holds only the snapshot; the
         // tail lands after the baseline and must be replayed into staging.
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
         manager
             .add_documents_sync(
@@ -530,6 +530,7 @@
             )
             .await
             .unwrap();
+        let staging_baseline = manager.capture_replacement_staging_baseline(destination_id).await.unwrap();
         manager
             .add_documents_sync(
                 destination_id,
@@ -553,7 +554,6 @@
         crate::index::oplog::write_committed_seq(&temp_dir.path().join(staging_id), 88).unwrap();
         // The drained destination proves committed_seq = W = 2 (snapshot + tail).
         let watermark = 2;
-        let staging_baseline = publication::PublicationStagingBaseline::new(1);
 
         manager
             .replace_index_contents(staging_id, destination_id, staging_baseline)
@@ -610,7 +610,7 @@
             .await
             .unwrap();
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
         let _hook = IndexManager::set_replacement_reopen_proof_hook_for_test(
             move |manager, observed, _| {
@@ -725,7 +725,7 @@
             .await
             .unwrap();
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
         manager
             .add_documents_sync(
@@ -776,7 +776,7 @@
         manager.create_tenant(destination_id).unwrap();
         manager.create_tenant(staging_id).unwrap();
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
         manager
             .add_documents_sync(
@@ -838,7 +838,7 @@
             .await
             .unwrap();
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
         manager
             .add_documents_sync(
@@ -903,6 +903,8 @@
         let manager = IndexManager::new(temp_dir.path());
         manager.create_tenant(destination_id).unwrap();
         manager.create_tenant(staging_id).unwrap();
+        let staging_baseline=manager.capture_replacement_staging_baseline(destination_id).await.unwrap();
+        assert_eq!(staging_baseline.value(),0);
         // Three committed destination writes → committed_seq = W = 3, oplog 1..3.
         manager
             .add_documents_sync(destination_id, vec![document("d1", "one")])
@@ -928,13 +930,12 @@
         // (baseline 0, W 3] is non-contiguous and must refuse rather than certify W.
         remove_oplog_entry(temp_dir.path(), destination_id, 2);
 
-        let staging_baseline = publication::PublicationStagingBaseline::new(0);
         let error = manager
             .replace_index_contents(staging_id, destination_id, staging_baseline)
             .await
             .expect_err("gapped retained delta must refuse rather than certify W");
         assert!(
-            error.to_string().contains("retained destination delta"),
+            matches!(error, FlapjackError::ReplacementHistoryUnavailable),
             "unexpected refusal message: {error}"
         );
         assert_replacement_refused_before_promotion(
@@ -945,3 +946,77 @@
             "staging_seed",
         );
     }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn replacement_overlay_baseline_waits_for_admitted_work() {
+    let temp=TempDir::new().unwrap();let manager=IndexManager::new(temp.path());
+    manager.create_tenant("baseline_live").unwrap();
+    manager.add_documents_durable("baseline_live",vec![document("kept","kept")]).await.unwrap();
+    let (entered_tx,entered_rx)=std::sync::mpsc::sync_channel(1);
+    let (release_tx,release_rx)=std::sync::mpsc::sync_channel(1);let release_rx=std::sync::Mutex::new(release_rx);
+    let first=std::sync::atomic::AtomicBool::new(true);
+    let hook=crate::index::write_queue::set_before_tantivy_commit_hook_for_test("baseline_live",Arc::new(move |_| {
+        if first.swap(false,std::sync::atomic::Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+    }));
+    let writing=manager.clone();
+    let write=tokio::spawn(async move {writing.add_documents_durable("baseline_live",vec![document("already-admitted","must precede cut")]).await});
+    tokio::task::spawn_blocking(move ||entered_rx.recv_timeout(Duration::from_secs(30)).unwrap()).await.unwrap();
+    let started=Arc::new(tokio::sync::Notify::new());let capture_started=started.clone();
+    let capture_manager=manager.clone();
+    let mut capture=tokio::spawn(async move {capture_started.notify_one();capture_manager.capture_replacement_staging_baseline("baseline_live").await});
+    started.notified().await;
+    let early=tokio::time::timeout(Duration::from_millis(100),&mut capture).await;
+    release_tx.send(()).unwrap();
+    let task=write.await.unwrap().unwrap();drop(hook);
+    let completed_before_commit=early.is_ok();
+    let cut=match early {Ok(result)=>result.unwrap().unwrap(),Err(_)=>capture.await.unwrap().unwrap()};
+    assert_eq!(manager.get_task(&task.id).unwrap().status,TaskStatus::Succeeded);
+    let watermark=manager.get_oplog("baseline_live").unwrap().current_seq();
+    manager.graceful_shutdown().await;
+    assert!(!completed_before_commit,"baseline was captured before an admitted native write committed");
+    assert_eq!(cut.value(),watermark,"already admitted native write must be before the cut");
+}
+
+async fn retired_destination_overlay(moved:bool) {
+    let temp=TempDir::new().unwrap();let manager=IndexManager::new(temp.path());
+    manager.create_tenant("retired_live").unwrap();manager.create_tenant("retired_stage").unwrap();
+    manager.add_documents_durable("retired_live",vec![document("kept","customer")]).await.unwrap();
+    let baseline=manager.capture_replacement_staging_baseline("retired_live").await.unwrap();
+    manager.add_documents_durable("retired_stage",vec![document("staged","staged")]).await.unwrap();
+    if moved {manager.move_index("retired_live","moved_customer").await.unwrap();}
+    else {manager.delete_tenant(&"retired_live".into()).await.unwrap();}
+    assert!(!temp.path().join("retired_live").exists());
+    let result=manager.replace_index_contents("retired_stage","retired_live",baseline).await;
+    eprintln!("RETIRED_OVERLAY moved={moved} result={result:?}");
+    assert!(matches!(result,Err(FlapjackError::ReplacementDestinationChanged)),"stale replacement must refuse with its cause: {result:?}");
+    assert!(!temp.path().join("retired_live").exists(),"replacement recreated a retired destination");
+    if moved {assert_document_title(&manager,"moved_customer","kept","customer");}
+    manager.graceful_shutdown().await;
+}
+#[tokio::test] async fn replacement_overlay_destination_deleted(){retired_destination_overlay(false).await;}
+#[tokio::test] async fn replacement_overlay_destination_moved(){retired_destination_overlay(true).await;}
+
+#[cfg(feature="vector-search")]
+#[tokio::test]
+async fn replacement_overlay_private_vectors_never_replace_a_public_staging_cache() {
+    let temp=TempDir::new().unwrap();let manager=IndexManager::new(temp.path());
+    for name in ["live","staging"] {manager.create_tenant(name).unwrap();save_user_provided_vector_settings(temp.path(),name);}
+    manager.add_documents_durable("staging",vec![vector_document("customer","customer",[1.,0.,0.])]).await.unwrap();
+    manager.add_documents_durable("live",vec![vector_document("before","before",[0.,0.,1.])]).await.unwrap();
+    let baseline=manager.capture_replacement_staging_baseline("live").await.unwrap();
+    manager.add_documents_durable("live",vec![vector_document("delta","delta",[0.,1.,0.])]).await.unwrap();
+    let publication=publication::PreStagedPublication::prepare(temp.path(),publication::PublicationTarget::new("live").unwrap()).unwrap();
+    let work=publication.paths().staging.parent().unwrap().join(".vectors-build");let private=IndexManager::new(&work);private.create_tenant("live").unwrap();save_user_provided_vector_settings(&work,"live");
+    private.add_documents_durable("live",vec![vector_document("private","private",[0.,0.,1.])]).await.unwrap();
+    private.drain_all_write_queues().await.unwrap();private.unload(&"live".into()).unwrap();private.scrub_transient_runtime_artifacts("live").unwrap();drop(private);
+    std::fs::rename(work.join("live"),&publication.paths().staging).unwrap();std::fs::remove_dir_all(work).unwrap();
+    manager.replace_index_contents_from_pre_staged(publication,"live",baseline).await.unwrap();
+    {
+    let vectors=manager.get_vector_index("staging").unwrap();let vectors=vectors.read().unwrap();
+    assert_eq!(vectors.get("customer").unwrap(),Some(vec![1.,0.,0.]),"private replacement changed a different public index's vector cache");
+    assert!(vectors.get("private").unwrap().is_none());
+    }
+    manager.graceful_shutdown().await;
+}

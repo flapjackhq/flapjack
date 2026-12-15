@@ -305,16 +305,15 @@ mod tests {
         // Keep the existing50ms GET deadline. Response2 waits for the positive
         // completion of response3, rather than sleeping for the whole deadline.
         let config = super::super::tests::config(&endpoint);
-        let group = config
-            .read_startup_replay_group(
-                "docs",
-                "identity",
-                &Cursor::default(),
-                &Leadership::default(),
-                &wires[0],
-            )
-            .await
-            .unwrap();
+        let group = super::super::transport_tests::drive(config.read_startup_replay_group(
+            "docs",
+            "identity",
+            &Cursor::default(),
+            &Leadership::default(),
+            &wires[0],
+        ))
+        .await
+        .unwrap();
         while let Some(server) = server.join_next().await {
             server.unwrap();
         }
@@ -349,7 +348,8 @@ mod tests {
                     .parse()
                     .unwrap();
                 if slot == error {
-                    return ResponseTemplate::new(500);
+                    // This fixture proves where an error is observed, not retry jitter.
+                    return ResponseTemplate::new(403);
                 }
                 if slot == missing {
                     return ResponseTemplate::new(404);
@@ -362,15 +362,14 @@ mod tests {
             .mount(&server)
             .await;
         let config = super::super::tests::config(&server.uri());
-        config
-            .read_startup_replay_group(
-                "docs",
-                "identity",
-                &Cursor::default(),
-                &Leadership::default(),
-                &wires[0],
-            )
-            .await
+        super::super::transport_tests::drive(config.read_startup_replay_group(
+            "docs",
+            "identity",
+            &Cursor::default(),
+            &Leadership::default(),
+            &wires[0],
+        ))
+        .await
     }
 
     #[tokio::test]
@@ -407,7 +406,8 @@ mod tests {
                     .parse()
                     .unwrap();
                 if slot == error {
-                    return ResponseTemplate::new(500);
+                    // This fixture proves where an error is observed, not retry jitter.
+                    return ResponseTemplate::new(403);
                 }
                 stored
                     .get(slot as usize - 1)
@@ -419,15 +419,14 @@ mod tests {
         let mut config = super::super::tests::config(&server.uri());
         // This is a size/error boundary proof, not a transfer-latency test.
         config.io_timeout = Duration::from_secs(2);
-        config
-            .read_startup_replay_group(
-                "docs",
-                "identity",
-                &Cursor::default(),
-                &Leadership::default(),
-                &wires[0],
-            )
-            .await
+        super::super::transport_tests::drive(config.read_startup_replay_group(
+            "docs",
+            "identity",
+            &Cursor::default(),
+            &Leadership::default(),
+            &wires[0],
+        ))
+        .await
     }
 
     #[tokio::test]

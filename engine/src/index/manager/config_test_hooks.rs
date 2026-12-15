@@ -14,7 +14,7 @@ impl IndexManager {
             .insert(self.base_path.clone(), hook);
         HookGuard(self.base_path.clone())
     }
-    pub(super) fn cache_load_checkpoint(&self, tenant: &str, kind: &str) {
+    pub(crate) fn cache_load_checkpoint(&self, tenant: &str, kind: &str) {
         let hook = HOOKS
             .get_or_init(Default::default)
             .lock()

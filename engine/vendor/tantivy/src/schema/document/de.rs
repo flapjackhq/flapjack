@@ -1156,3 +1156,85 @@ mod tests {
         );
     }
 }
+
+// Bounded observer-only preflight. Ordinary decoding above is unchanged.
+impl<'de> BinaryDocumentDeserializer<'de, common::OwnedBytes> {
+    pub(crate) fn from_reader_bounded(
+        reader: &'de mut common::OwnedBytes,
+        doc_store_version: DocStoreVersion,
+    ) -> Result<Self, DeserializeError> {
+        validate_bounded_document_bytes(reader)?;
+        Self::from_reader(reader, doc_store_version)
+    }
+}
+
+fn validate_bounded_document_bytes(mut bytes: &[u8]) -> io::Result<()> {
+    fn invalid() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bounded document length exceeds remaining serialized bytes or nesting budget",
+        )
+    }
+    fn take(bytes: &mut &[u8], len: usize) -> io::Result<()> {
+        *bytes = bytes.get(len..).ok_or_else(invalid)?;
+        Ok(())
+    }
+    fn length(bytes: &mut &[u8]) -> io::Result<usize> {
+        let value = VInt::deserialize(bytes)?.val();
+        let len = usize::try_from(value).map_err(|_| invalid())?;
+        if len > bytes.len() {
+            return Err(invalid());
+        }
+        Ok(len)
+    }
+    fn value(bytes: &mut &[u8], depth: usize) -> io::Result<()> {
+        if depth > 64 {
+            return Err(invalid());
+        }
+        let code = u8::deserialize(bytes)?;
+        match code {
+            type_codes::NULL_CODE => Ok(()),
+            type_codes::BOOL_CODE => take(bytes, 1),
+            type_codes::U64_CODE
+            | type_codes::I64_CODE
+            | type_codes::F64_CODE
+            | type_codes::DATE_CODE => take(bytes, 8),
+            type_codes::IP_CODE => take(bytes, 16),
+            type_codes::TEXT_CODE
+            | type_codes::BYTES_CODE
+            | type_codes::HIERARCHICAL_FACET_CODE => {
+                let len = length(bytes)?;
+                take(bytes, len)
+            }
+            type_codes::EXT_CODE => {
+                if u8::deserialize(bytes)? != type_codes::TOK_STR_EXT_CODE {
+                    return Err(invalid());
+                }
+                let len = length(bytes)?;
+                take(bytes, len)
+            }
+            type_codes::ARRAY_CODE | type_codes::OBJECT_CODE => {
+                let len = length(bytes)?;
+                if code == type_codes::OBJECT_CODE && len % 2 != 0 {
+                    return Err(invalid());
+                }
+                for _ in 0..len {
+                    value(bytes, depth + 1)?;
+                }
+                Ok(())
+            }
+            // Deprecated raw-JSON/unknown encodings retain ordinary scan; the
+            // observer never enters a decoder without a bounded preflight.
+            _ => Err(invalid()),
+        }
+    }
+    let fields = length(&mut bytes)?;
+    for _ in 0..fields {
+        take(&mut bytes, 4)?;
+        value(&mut bytes, 0)?;
+    }
+    if !bytes.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}

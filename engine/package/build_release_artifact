@@ -14,6 +14,7 @@ GENERATED_DASHBOARD_PLACEHOLDER="$DASHBOARD_DIR/dist/index.html"
 usage() {
   cat >&2 <<'EOF'
 Usage:
+  package/build_release_artifact --check-build-features <profile> <target> [--fault-test] < build-info.json
   package/build_release_artifact [--published-predecessors] <profile> <target> <source-sha> <source-tree> <compatibility-source> <output-dir>
 
 Profiles:
@@ -35,34 +36,62 @@ require_tool() {
   command -v "$1" >/dev/null 2>&1 || die "required tool is unavailable: $1"
 }
 
-PUBLISHED_PREDECESSORS=0
-if [ "${1:-}" = "--published-predecessors" ]; then
-  PUBLISHED_PREDECESSORS=1
+# CI can exercise the exact packaging feature check on its real fault engine,
+# without publishing or pretending that its test profile is a release artifact.
+check_build_features() {
+  python3 -c '
+import json, sys
+expected = sys.argv[1].split(",")
+if sys.argv[2] == "1":
+    expected = sorted(expected + ["fault-injection"])
+if json.load(sys.stdin).get("features") != expected:
+    raise SystemExit("build release artifact: manifest build features differ from the closed profile")
+' "$EXPECTED_CORE_FEATURES" "$FAULT_TEST"
+}
+
+CHECK_BUILD_FEATURES=0
+FAULT_TEST=0
+if [ "${1:-}" = "--check-build-features" ]; then
+  CHECK_BUILD_FEATURES=1
   shift
-fi
-if [ "$#" -ne 6 ]; then
-  usage
-  die "expected profile, target, source SHA, source tree, compatibility source, and output directory"
-fi
+  if [ "$#" -eq 3 ] && [ "$3" = "--fault-test" ]; then
+    FAULT_TEST=1
+  elif [ "$#" -ne 2 ]; then
+    usage
+    die "expected profile, target and optional --fault-test"
+  fi
+  PROFILE="$1"
+  TARGET="$2"
+else
+  PUBLISHED_PREDECESSORS=0
+  if [ "${1:-}" = "--published-predecessors" ]; then
+    PUBLISHED_PREDECESSORS=1
+    shift
+  fi
+  if [ "$#" -ne 6 ]; then
+    usage
+    die "expected profile, target, source SHA, source tree, compatibility source, and output directory"
+  fi
 
-PROFILE="$1"
-TARGET="$2"
-SOURCE_SHA="$3"
-SOURCE_TREE="$4"
-COMPATIBILITY_ARGUMENT="$5"
-OUTPUT_ARGUMENT="$6"
+  PROFILE="$1"
+  TARGET="$2"
+  SOURCE_SHA="$3"
+  SOURCE_TREE="$4"
+  COMPATIBILITY_ARGUMENT="$5"
+  OUTPUT_ARGUMENT="$6"
 
-if ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-  die "source SHA must be exactly 40 lowercase hexadecimal characters"
+  if ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    die "source SHA must be exactly 40 lowercase hexadecimal characters"
+  fi
+  if ! [[ "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+    die "source tree must be exactly 40 lowercase hexadecimal characters"
+  fi
+  [ -n "$OUTPUT_ARGUMENT" ] || die "output directory must not be empty"
+  [ -f "$COMPATIBILITY_ARGUMENT" ] \
+    || die "compatibility source does not exist: $COMPATIBILITY_ARGUMENT"
+  [ -r "$COMPATIBILITY_ARGUMENT" ] \
+    || die "compatibility source is not readable: $COMPATIBILITY_ARGUMENT"
 fi
-if ! [[ "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]; then
-  die "source tree must be exactly 40 lowercase hexadecimal characters"
-fi
-[ -n "$OUTPUT_ARGUMENT" ] || die "output directory must not be empty"
-[ -f "$COMPATIBILITY_ARGUMENT" ] \
-  || die "compatibility source does not exist: $COMPATIBILITY_ARGUMENT"
-[ -r "$COMPATIBILITY_ARGUMENT" ] \
-  || die "compatibility source is not readable: $COMPATIBILITY_ARGUMENT"
 
 BUILD_TOOL=""
 BUILD_FEATURE_NAME=""
@@ -90,9 +119,14 @@ case "$PROFILE:$TARGET" in
     ;;
 esac
 
-EXPECTED_CORE_FEATURES="analytics,axum-support,decompound,memory-stats,openapi,s3-snapshots"
+EXPECTED_CORE_FEATURES="analytics,axum-support,decompound,fence_control_settle,memory-stats,openapi,s3-snapshots"
 if [ -n "$BUILD_FEATURE_NAME" ]; then
   EXPECTED_CORE_FEATURES="$EXPECTED_CORE_FEATURES,$BUILD_FEATURE_NAME"
+fi
+
+if [ "$CHECK_BUILD_FEATURES" = 1 ]; then
+  check_build_features
+  exit
 fi
 
 if [ "$PUBLISHED_PREDECESSORS" = 1 ]; then

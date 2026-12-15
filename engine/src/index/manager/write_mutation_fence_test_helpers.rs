@@ -28,6 +28,7 @@
             )
             .await
             .unwrap();
+        let first_staging_baseline=manager.capture_replacement_staging_baseline(destination_id).await.unwrap();
         manager
             .add_documents_sync(
                 destination_id,
@@ -44,7 +45,6 @@
             .unwrap();
         // The drained destination proves committed_seq = W = 2 (snapshot + tail);
         // the baseline captures the pre-tail snapshot point so the tail replays.
-        let first_staging_baseline = publication::PublicationStagingBaseline::new(1);
 
         manager
             .replace_index_contents(staging_id, destination_id, first_staging_baseline)
@@ -61,7 +61,7 @@
             .unwrap();
         assert_tenant_oplog_contains_object(temp_dir.path(), staging_id, "staging_v2");
         let second_staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
 
         manager
@@ -119,32 +119,14 @@
             .await
             .unwrap();
 
-        let destination_oplog = manager.get_or_create_oplog_result(destination_id).unwrap();
-        // Baseline is the pre-tail destination watermark; the vector tail below lands
-        // after it and must be replayed into staging.
-        let staging_baseline =
-            publication::PublicationStagingBaseline::new(destination_oplog.current_seq());
-        let deleted_tail = vector_document("vector_deleted", "deleted tail", [1.0, 0.0, 0.0]);
-        let cleared_tail = vector_document("vector_cleared", "cleared tail", [0.0, 1.0, 0.0]);
-        let surviving_tail = vector_document("vector_survivor", "surviving tail", [0.0, 0.0, 1.0]);
-        destination_oplog
-            .append_batch(&[
-                oplog_upsert_payload(&deleted_tail),
-                (
-                    "delete".to_string(),
-                    serde_json::json!({"objectID": "vector_deleted"}),
-                ),
-                oplog_upsert_payload(&cleared_tail),
-                ("clear".to_string(), serde_json::json!({})),
-                oplog_upsert_payload(&surviving_tail),
-            ])
-            .unwrap();
-        // The drained destination proves committed_seq = W = the post-tail oplog max.
-        crate::index::oplog::write_committed_seq(
-            &temp_dir.path().join(destination_id),
-            destination_oplog.current_seq(),
-        )
-        .unwrap();
+        manager.add_documents_durable(destination_id,vec![document("baseline","before vector tail")]).await.unwrap();
+        let staging_baseline=manager.capture_replacement_staging_baseline(destination_id).await.unwrap();
+        manager.add_documents_durable(destination_id,vec![vector_document("vector_deleted","deleted tail",[1.,0.,0.])]).await.unwrap();
+        manager.delete_documents_durable(destination_id,vec!["vector_deleted".into()]).await.unwrap();
+        manager.add_documents_durable(destination_id,vec![vector_document("vector_cleared","cleared tail",[0.,1.,0.])]).await.unwrap();
+        manager.clear_index_documents(destination_id).await.unwrap();
+        drop(manager.append_oplog(destination_id,"clear_index",serde_json::json!({})).await.unwrap());
+        manager.add_documents_durable(destination_id,vec![vector_document("vector_survivor","surviving tail",[0.,0.,1.])]).await.unwrap();
 
         manager
             .replace_index_contents(staging_id, destination_id, staging_baseline)
@@ -170,7 +152,7 @@
         let manager = IndexManager::new(temp_dir.path());
         create_drain_failure_fixture(&manager, destination_id, staging_id, control_id).await;
         let staging_baseline = manager
-            .capture_replacement_staging_baseline(destination_id)
+            .capture_replacement_staging_baseline(destination_id).await
             .unwrap();
 
         replace_destination_write_handle(&manager, destination_id, failure).await;
@@ -359,14 +341,6 @@
                 crate::index::oplog::AppendDurability::Buffered,
             )
             .unwrap()
-    }
-
-    #[cfg(feature = "vector-search")]
-    fn oplog_upsert_payload(document: &Document) -> (String, serde_json::Value) {
-        (
-            "upsert".to_string(),
-            serde_json::json!({"objectID": document.id, "body": document.to_json()}),
-        )
     }
 
     fn assert_replacement_refused_before_promotion(

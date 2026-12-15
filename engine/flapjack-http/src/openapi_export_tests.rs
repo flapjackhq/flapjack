@@ -396,3 +396,29 @@ fn export_output_includes_federated_batch_contract_components() {
         "SearchRequest description should not ship as a placeholder"
     );
 }
+
+/// Public task metadata must match the real exporter in local fault builds too.
+#[test]
+fn committed_task_schema_matches_actual_export() {
+    let actual = exported_openapi_doc();
+    let pointer = "/components/schemas/AlgoliaTaskResponse";
+    let task = actual
+        .pointer(pointer)
+        .expect("native task response schema");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for path in [
+        root.join("../docs2/openapi.json"),
+        root.join("../demo-dualclient/public/openapi.json"),
+    ] {
+        let committed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("committed OpenAPI snapshot"),
+        )
+        .unwrap();
+        assert_eq!(
+            committed.pointer(pointer),
+            Some(task),
+            "task schema must be regenerated from the actual export: {}",
+            path.display()
+        );
+    }
+}
