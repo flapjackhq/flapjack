@@ -22,8 +22,11 @@ pub(crate) use algolia_client::{with_test_algolia_base_url_override, TEST_ALGOLI
 mod algolia_source_reader;
 mod bulk_build;
 pub mod bulk_replace;
+mod document_write;
 mod export;
 mod import;
+#[cfg(test)]
+mod import_wait_contract_tests;
 mod job_runner;
 #[allow(dead_code)]
 mod meilisearch_client;
@@ -507,6 +510,12 @@ impl AsyncMigrationStatusResponse {
         resume_handle: Option<String>,
     ) -> Self {
         let mut response = Self::with_metadata(record, metadata);
+        if response.errors.iter().any(|error| {
+            flapjack::FlapjackError::replacement_refusal_from_code(&error.code).is_some()
+                || error.code == document_write::IMPORT_STALLED
+        }) {
+            response.resumable = Some(false);
+        }
         if let Some(handle) = resume_handle {
             response.resumable = Some(true);
             response.operation = Some("resume".to_string());
@@ -709,6 +718,7 @@ type TestMigrationSourceReaderBuilder = dyn Fn(
 #[derive(Clone)]
 pub(crate) struct TestMigrationSourceReaderFactory {
     build: Arc<TestMigrationSourceReaderBuilder>,
+    import_hooks: import::ImportTestHooks,
 }
 
 #[cfg(test)]
@@ -724,7 +734,13 @@ impl TestMigrationSourceReaderFactory {
     ) -> Self {
         Self {
             build: Arc::new(build),
+            import_hooks: import::ImportTestHooks::default(),
         }
+    }
+
+    fn with_import_test_hooks(mut self, hooks: import::ImportTestHooks) -> Self {
+        self.import_hooks = hooks;
+        self
     }
 
     fn build(
@@ -761,7 +777,7 @@ pub(super) trait AsyncMigrationSubmitPayload {
         &self,
         manager: &Arc<flapjack::IndexManager>,
         replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
-    ) -> Result<AdmittedMigration, MigrateError>;
+    ) -> impl std::future::Future<Output = Result<AdmittedMigration, MigrateError>> + Send;
 }
 
 trait MigrationPreviewPayload {
@@ -836,32 +852,32 @@ impl MigrationPreviewPayload for MigrateFromTypesenseRequest {
 }
 
 impl AsyncMigrationSubmitPayload for MigrateFromAlgoliaRequest {
-    fn admit_async(
+    async fn admit_async(
         &self,
         manager: &Arc<flapjack::IndexManager>,
         replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     ) -> Result<AdmittedMigration, MigrateError> {
-        admit_migration_payload(manager, replication_manager, self)
+        admit_migration_payload(manager, replication_manager, self).await
     }
 }
 
 impl AsyncMigrationSubmitPayload for MigrateFromMeilisearchRequest {
-    fn admit_async(
+    async fn admit_async(
         &self,
         manager: &Arc<flapjack::IndexManager>,
         replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     ) -> Result<AdmittedMigration, MigrateError> {
-        admit_meilisearch_migration_payload(manager, replication_manager, self)
+        admit_meilisearch_migration_payload(manager, replication_manager, self).await
     }
 }
 
 impl AsyncMigrationSubmitPayload for MigrateFromTypesenseRequest {
-    fn admit_async(
+    async fn admit_async(
         &self,
         manager: &Arc<flapjack::IndexManager>,
         replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     ) -> Result<AdmittedMigration, MigrateError> {
-        admit_typesense_migration_payload(manager, replication_manager, self)
+        admit_typesense_migration_payload(manager, replication_manager, self).await
     }
 }
 
@@ -1103,6 +1119,8 @@ macro_rules! define_source_migration_openapi_lifecycle {
                 payload,
                 algolia_source_reader,
                 mutation_permit,
+                #[cfg(test)]
+                import::ImportTestHooks::default(),
             )
             .await
         }
@@ -1566,6 +1584,7 @@ pub(crate) async fn resume_algolia_migration_http(
             payload,
             |_: &MigrateFromAlgoliaRequest| factory.build(source_provider),
             mutation_permit,
+            factory.import_hooks.clone(),
         )
         .await;
     }
@@ -1577,10 +1596,13 @@ pub(crate) async fn resume_algolia_migration_http(
         payload,
         |payload| algolia_source_reader_for_profile(payload, profile),
         mutation_permit,
+        #[cfg(test)]
+        import::ImportTestHooks::default(),
     )
     .await
 }
 
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn resume_source_migration<F, R>(
     state: Arc<AppState>,
     (owner, profile): (String, ApiProfile),
@@ -1589,6 +1611,7 @@ async fn resume_source_migration<F, R>(
     payload: MigrateFromAlgoliaRequest,
     source_factory: F,
     mutation_permit: crate::pause_registry::MutationPermit,
+    #[cfg(test)] hooks: import::ImportTestHooks,
 ) -> Result<(StatusCode, Json<AsyncMigrationStatusResponse>), MigrateError>
 where
     F: FnOnce(&MigrateFromAlgoliaRequest) -> Result<R, AlgoliaClientError>,
@@ -1605,6 +1628,8 @@ where
             source_factory,
             mutation_permit,
             profile,
+            #[cfg(test)]
+            hooks,
         )
         .await?;
     Ok((
@@ -2023,7 +2048,7 @@ where
     F: FnOnce(&MigrateFromAlgoliaRequest) -> Result<R, AlgoliaClientError>,
     R: source_reader::MigrationSourceReader + Send,
 {
-    let admitted = admit_migration_request(&state, &payload)?;
+    let admitted = admit_migration_request(&state, &payload).await?;
     let mut reader = source_factory(&payload).map_err(algolia_error)?;
     import::import_from_source_with_test_hooks(
         &state.manager,
@@ -2050,7 +2075,7 @@ where
     F: FnOnce(&MigrateFromAlgoliaRequest) -> Result<R, AlgoliaClientError>,
     R: source_reader::MigrationSourceReader + Send,
 {
-    let admitted = admit_migration_request(&state, &payload)?;
+    let admitted = admit_migration_request(&state, &payload).await?;
     let mut reader = source_factory(&payload).map_err(algolia_error)?;
     import::import_from_source(
         &state.manager,
@@ -2066,14 +2091,14 @@ where
 }
 
 /// TODO: Document admit_migration_request.
-fn admit_migration_request(
+async fn admit_migration_request(
     state: &AppState,
     payload: &MigrateFromAlgoliaRequest,
 ) -> Result<AdmittedMigration, MigrateError> {
-    admit_migration_payload(&state.manager, state.replication_manager.as_ref(), payload)
+    admit_migration_payload(&state.manager, state.replication_manager.as_ref(), payload).await
 }
 
-fn admit_migration_payload(
+async fn admit_migration_payload(
     manager: &Arc<flapjack::IndexManager>,
     replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     payload: &MigrateFromAlgoliaRequest,
@@ -2085,9 +2110,10 @@ fn admit_migration_payload(
         migration_target_index(payload),
         payload.overwrite,
     )
+    .await
 }
 
-fn admit_meilisearch_migration_payload(
+async fn admit_meilisearch_migration_payload(
     manager: &Arc<flapjack::IndexManager>,
     replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     payload: &MigrateFromMeilisearchRequest,
@@ -2099,9 +2125,10 @@ fn admit_meilisearch_migration_payload(
         meilisearch_target_index(payload),
         payload.overwrite,
     )
+    .await
 }
 
-fn admit_typesense_migration_payload(
+async fn admit_typesense_migration_payload(
     manager: &Arc<flapjack::IndexManager>,
     replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     payload: &MigrateFromTypesenseRequest,
@@ -2113,9 +2140,10 @@ fn admit_typesense_migration_payload(
         typesense_target_index(payload),
         payload.overwrite,
     )
+    .await
 }
 
-fn admit_source_migration_target(
+async fn admit_source_migration_target(
     manager: &Arc<flapjack::IndexManager>,
     replication_manager: Option<&Arc<flapjack_replication::manager::ReplicationManager>>,
     target_index: &str,
@@ -2127,7 +2155,8 @@ fn admit_source_migration_target(
     if overwrite {
         let staging_baseline = manager
             .capture_replacement_staging_baseline(target_index)
-            .map_err(|error| json_error_parts(StatusCode::BAD_REQUEST, error.to_string()))?;
+            .await
+            .map_err(bulk_build::flapjack_error)?;
         return Ok(AdmittedMigration {
             target_index: target_index.to_string(),
             publication_mode: MigrationPublicationMode::ReplaceExisting { staging_baseline },

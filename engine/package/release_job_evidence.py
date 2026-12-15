@@ -118,9 +118,15 @@ def main():
     parser.add_argument("source")
     parser.add_argument("--conclusion", choices=("success", "failure"), required=True)
     parser.add_argument("--failed-names", action="store_true")
+    parser.add_argument("--require-successful-job")
     args = parser.parse_args()
     try:
         jobs = read_jobs(args.repository, args.run_id, args.source, conclusion=args.conclusion)
+        if args.require_successful_job:
+            required=[job for job in jobs if job['name']==args.require_successful_job]
+            if len(required)!=1 or required[0].get('status')!='completed' or required[0].get('conclusion')!='success':
+                print('required fenced first hop did not succeed; failure acknowledgement refused',file=sys.stderr)
+                return 3
         if args.failed_names:
             for job in jobs:
                 if job.get("conclusion") == "failure":

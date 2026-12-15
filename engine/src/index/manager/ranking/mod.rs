@@ -383,6 +383,14 @@ impl GlobalRankingPlan {
     }
 
     fn key(&self, doc: ScoredDocument) -> RankedDoc {
+        self.key_with_geo(doc, None)
+    }
+
+    fn key_with_geo(
+        &self,
+        doc: ScoredDocument,
+        selected: Option<crate::query::executor::SelectedGeo>,
+    ) -> RankedDoc {
         let query_terms = &self.query_terms;
         let searchable_paths = self.searchable_paths.as_slice();
         let keep_diacritics_on_characters = self.keep_diacritics_on_characters.as_str();
@@ -508,10 +516,20 @@ impl GlobalRankingPlan {
             .geo
             .as_ref()
             .and_then(|params| {
-                let points =
-                    crate::query::geo::extract_all_geolocs(doc.document.fields.get("_geoloc"));
-                let (lat, lng) = crate::query::geo::best_geoloc_for_filter(&points, params)?;
-                params.distance_from_center(lat, lng).map(|distance| {
+                let distance = match selected {
+                    Some(selected) => selected.distance.or_else(|| {
+                        params.distance_from_center(selected.point.0, selected.point.1)
+                    }),
+                    None => {
+                        let points = crate::query::geo::extract_all_geolocs(
+                            doc.document.fields.get("_geoloc"),
+                        );
+                        let (lat, lng) =
+                            crate::query::geo::best_geoloc_for_filter(&points, params)?;
+                        params.distance_from_center(lat, lng)
+                    }
+                };
+                distance.map(|distance| {
                     if params.around_precision.fixed.is_none()
                         && params.around_precision.ranges.is_empty()
                     {

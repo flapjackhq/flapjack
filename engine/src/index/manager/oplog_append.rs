@@ -145,11 +145,23 @@ impl IndexManager {
         source: &str,
         payload: serde_json::Value,
     ) -> Result<OpLogEntry> {
+        self.append_oplog_while_quiesced(source, "copy_index", payload)
+            .await
+    }
+
+    /// The caller retains its exclusive lifecycle fence through effect and row.
+    /// No fresh admission may be attempted while that same fence is held.
+    pub(super) async fn append_oplog_while_quiesced(
+        &self,
+        source: &str,
+        op_type: &str,
+        payload: serde_json::Value,
+    ) -> Result<OpLogEntry> {
         let oplog = self.get_or_create_oplog_result(source)?;
         let mut permit = oplog.acquire_finalization().await?;
         let expected = AppendedOperationIdentity {
             tenant_id: source.to_owned(),
-            op_type: "copy_index".to_owned(),
+            op_type: op_type.to_owned(),
             payload: payload.clone(),
         };
         // Library-test observation at the effect itself, not before finish_log.
@@ -159,9 +171,9 @@ impl IndexManager {
                 &self.base_path,
                 &publication::PublicationTarget::new(source)?
             ),
-            "source fence must still be held at the actual copy-log append"
+            "lifecycle fence must still be held at the actual metadata append"
         );
-        let sequence = oplog.append("copy_index", payload, AppendDurability::Synced)?;
+        let sequence = oplog.append(op_type, payload, AppendDurability::Synced)?;
         permit.advance_committed_seq(sequence, std::iter::once(sequence))?;
         permit.mark_safe();
         let mut receipt = OpLogAppendReceipt {

@@ -121,6 +121,64 @@ That script exercises:
 - `binary_reactivate_same_data`, when declared, also proves the predecessor can
   restart after the new binary accepted a write and can search both generations
 
+## Required storage-format reader gate
+
+This is the compatibility reader only. It emits no format marker and supports
+no new required feature. Legacy data without a marker remains readable and
+writable; geo requests retain the current exact scan and existing bounded-work
+refusal. Missing future geo coverage never introduces a rebuild refusal.
+
+The shared data-root requirement for future geo generations and resumable
+imports is `.flapjack-required-format.json`. Schema version 1 is strict JSON:
+
+```json
+{"version":1,"requiredFeatures":[]}
+```
+
+Requirements are mandatory, not hints. Unknown version/features, missing or
+unknown schema fields, malformed JSON, more than 64 KiB, symlinks and non-regular
+files refuse access. This reader supports only the empty requirement. Future
+feature names in tests are unsupported fixtures, not emitted product formats.
+The check reads only; it neither repairs nor removes a marker. Its error tells
+the operator to use a compatible engine and retain the requirement.
+
+The requirement applies to the entire data root. Lexical and physical ancestors
+are checked so direct index opens and symlink aliases retain that requirement.
+Server startup checks before opening the mutation fence, generating auth keys,
+constructing infrastructure or repairing publications. The legacy infallible
+`IndexManager` constructor panics before retired-directory cleanup on an
+unsupported root; embedders wanting a recoverable startup error should call
+`format_gate::require_compatible` first. Direct index open/create/writer entry
+points return an error. Uncached manager loads check before generic open-error
+oplog recovery; publication startup repair checks before mutation.
+
+The marker is immutable for a running process; this is not a live format switch
+or a filesystem access firewall. Future writers must stop service, durably
+install the root requirement before any dependent file, and restart only a
+compatible reader. There is no per-query marker scan. The subsequent writer
+must preserve requirements across backup/restore, copy/replacement and replay
+before it is allowed to emit its format. That writer is not part of this change.
+A future reader must use this same gate for geo and import resume.
+
+A prior gate-aware engine refuses startup before accepting either reads or
+writes, preserving file bytes and names. Pre-gate binaries cannot provide that
+protection: downgrading to them after a required-format writer is unsupported.
+No released or pre-gate engine is claimed to refuse these future formats.
+
+Run the opt-in real-process proof against an existing local binary:
+
+```sh
+nice -n 10 python3 engine/tests/format_gate_probe.py \
+  --binary /absolute/path/to/flapjack --evidence /owned/new/folder
+```
+
+It first proves legacy and empty-requirement read/write behavior, then checks
+future geo/resume requirements, version, schema, size and file-type refusals.
+Each refusal must precede serving and preserve a complete byte/name snapshot,
+including a retired-cleanup sentinel. Core `format_gate` tests also cover the
+infallible constructor, direct opens/creates/writers, the open-error recovery
+boundary, publication repair, new paths and physical-parent aliases.
+
 ## Rollback guidance
 
 Rollback currently means restoring the previous known-good binary and, when
@@ -232,6 +290,12 @@ On graceful shutdown, the server waits for active migration imports to drain wit
 Recovery does not run from `startup_catchup.rs`: it is invoked from `server.rs`, and the only periodic background loops started today are SSL, analytics, S3 backup, replication, usage, metrics, and alert tasks. <!-- owner: engine/flapjack-http/src/server.rs:123 --> <!-- owner: engine/flapjack-http/src/background_tasks.rs:212 --> <!-- owner: engine/flapjack-http/src/background_tasks.rs:391 -->
 
 Failed jobs expose terminal status but no retryability taxonomy; treat a failed migration as an investigation target, inspect the durable status and server logs, and submit a fresh job only after the source or target cause is understood. <!-- owner: engine/flapjack-http/src/handlers/migration/mod.rs:161 --> <!-- owner: engine/flapjack-http/src/handlers/migration/import.rs:968 --> <!-- owner: engine/flapjack-http/src/handlers/migration/spool.rs:803 -->
+
+An admitted import document batch is never resent: the importer observes the same task for up to 120 seconds from admission, including the initial acknowledgment wait. Retry-safe refusals before admission retain their separate backpressure budget. A final failed task aborts the private build without publishing its data. <!-- owner: engine/flapjack-http/src/handlers/migration/document_write.rs -->
+
+Cancellation interrupts that observation without waiting for the settlement bound. If an aborted job still has an active private writer, its completion runtime stays alive in the background until the worker and merges exit; cleanup then retries removal of that job's unjournaled transaction folder. <!-- owner: engine/flapjack-http/src/handlers/migration/bulk_build.rs -->
+
+If that bound expires, or the process restarts with an unjournaled private import, the job fails with `import_stalled_outcome_unknown`, a batch number and the recorded task ID (or “not recorded” before admission or between batches). Status reports `resumable=false`; startup discards the private staging generation. The checkpoint exists from staging creation through publication journaling, including source/translation gaps between batches. A finished failed or cancelled job with a leftover checkpoint also has its unjournaled residue removed at startup, preserving its terminal status. Journaled/committed publication stays with the existing publication-recovery owner and is never aborted by this checkpoint path. Submit a new import from zero. The public HTTP write replies are unchanged. <!-- owner: engine/flapjack-http/src/handlers/migration/job_runner.rs -->
 
 Operators may inspect spool internals during incident review, but should not manually delete `migration_exports/jobs/<uuid>` contents: deletion mechanics are code-owned, cancellation deletes export artifacts only through `delete_export_artifacts_if_present`, and production migration spool garbage collection is not automated until `ROADMAP.md` MIG-9 defines the owner. <!-- owner: engine/flapjack-http/src/handlers/migration/import.rs:957 --> <!-- owner: engine/flapjack-http/src/handlers/migration/spool.rs:1136 --> <!-- owner: engine/flapjack-http/src/handlers/migration/spool.rs:1195 --> <!-- owner: ROADMAP.md:37 -->
 
@@ -537,7 +601,7 @@ and ADR `0005`.
 | Restart | Same-node restart durability proof and persistent-cache ownership live in [OPS_CONFIGURATION.md](./OPS_CONFIGURATION.md#idempotency-restart-durability-proof); the canonical SQLite path is `${FLAPJACK_DATA_DIR}/_idempotency/cache.db`. |
 | Add durability | `add_documents_durable` waits for `await_task_terminal`/`wait_for_write_durable` before acking success, so accepted add writes are durable-commit acknowledgements rather than queue-only acceptance. |
 | Delete durability | PL-14 is done: delete handlers route through the durable delete path instead of unbounded `delete_documents_sync` calls. Behavioral ownership remains with `delete_documents_durable` in `engine/src/index/manager/write.rs`, delete callers in `objects/batch.rs`, `objects/mod.rs`, and `replicas.rs`, plus the non-terminal task eviction guard in `engine/src/index/manager/mod.rs`. |
-| 429 / 503 | Transient errors include `Retry-After: 1`; clients SHOULD retry with the same key. |
+| 429 / 503 | Known retry-safe refusals include `Retry-After: 1`; retry with the same key. A response with `x-flapjack-write-ambiguous: true` has no retry hint: its write may appear later, so do not blindly resend. A committed prefix makes every later failure of that multi-index request ambiguous; its body keeps the later refusal message and the later task ID when one exists. The additive `committedTaskIDs` map identifies finished prefix groups. A proven pre-admission refusal states that the later group admitted nothing; only uncertain outcomes retain unknown wording. The marker still forbids a whole-batch resend because the prefix committed. |
 
 ### Known limitations (current self-hosted posture)
 
@@ -559,14 +623,19 @@ and ADR `0005`.
 ### Recommended client retry pattern
 
 1. Generate a fresh idempotency key per logical write attempt (UUID v4 is fine).
-2. Re-use that key only when retrying the *same* request after a transport
-   error, 429, or 503.
+2. Re-use that key only when retrying the *same* request after a certified
+   retry-safe refusal. After an ambiguous answer with a task ID, poll its indexed
+   task route; do not resend while it is pending. A missing response without a
+   task ID remains unknown, rather than proving that the write was refused.
 3. Honor `Retry-After` (currently always `1s` on transient errors).
 4. Treat `X-Flapjack-Idempotency-Replayed: true` as confirmation of a prior
    successful execution; do not re-emit the request.
 5. Do not treat queue admission as success: accepted add writes acknowledge only
-   after durable commit; on transient `429`/`503`, retry the same request with
-   the same idempotency key.
+   after durable commit. On a known retry-safe `429`/`503`, retry the same request
+   with the same idempotency key. An ambiguous reply takes the polling path above;
+   only a writer's task 404 permits an identical stable-ID resend. The ingest CLI
+   uses three bounded task reads and ends unknown if they cannot establish an
+   answer, without sending the older write over a newer client's value.
 
 Canonical runtime and proof commands are owned by
 [OPS_CONFIGURATION.md](./OPS_CONFIGURATION.md#idempotency-restart-durability-proof).

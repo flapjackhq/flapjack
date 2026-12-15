@@ -84,7 +84,34 @@ content length and bytes. Log I/O retains
 its separate short timeout. One 10-second document-request deadline spans body
 handling and every task in a batch or PUT. Snapshot/checkpoint work uses its own
 long budget. Confirmation expiry returns 503 with
-`x-flapjack-write-ambiguous: true` and `Retry-After: 1`; the write may appear later.
+`x-flapjack-write-ambiguous: true` and no `Retry-After`; the write may appear later.
+Do not blindly resend an ambiguous request. This outer deadline also covers work
+before admission and conservatively keeps the unknown answer. A known refusal
+before admission, or a successfully compensated stopped worker, may retain
+`Retry-After: 1`. If any group of a multi-index request committed, every later
+failure is ambiguous even if that later group itself was refused.
+Its body preserves that group's refusal message. A proven pre-admission refusal
+states that the earlier groups committed and nothing in the refused group was
+admitted; it does not claim an unknown outcome. The `true` marker and absence
+of `Retry-After` still prevent replay of the already-committed whole batch.
+If the later group was admitted,
+`taskID` names its task, not an earlier finished task; otherwise it names the last
+committed task. The additive `committedTaskIDs` map names all finished prefix
+groups. Clients need both facts: the prefix is done, and only the later admitted
+task still needs reconciliation.
+The ingest CLI polls the indexed task route after an ambiguous reply carrying
+`taskID`; it does not resend over a possibly newer client's value. Publication
+ends successfully; `task_failed` ends as a terminal error. Only a 404 from that
+writer permits the identical stable-ID upsert/delete envelope to be resent.
+It makes at most three task reads, 100 ms apart, with the existing 5 s socket
+read/write bounds; a pending, unreadable or malformed answer ends
+`outcome_unknown` without another write. A lost answer without a task ID also
+ends unknown without resend. `task_polls` and `retries` report reads and repeated
+writes separately. Stable IDs prevent duplicates; they do not prevent an old
+retry from overwriting a newer value. Once stopped-worker compensation removes
+all replay paths, its task becomes failed; the accepted ID is retained and both
+indexed and global task routes return terminal `task_failed`, never an endless
+pending answer. Failed compensation retains the existing unknown/replay policy.
 
 An acknowledgment requires a succeeded task and its complete committed sequence
 certificate, attached by durable write-queue finalization, with the final row
@@ -605,6 +632,42 @@ is not transferred; native replay of the log tail can create its own rows.
 Retention and an unavailable frame prefix can also leave an old number unknown.
 Only complete eligible frames can create a client task certificate.
 
+
+### Client API: reconcile an in-flight write after failover
+
+Poll `GET /1/indexes/{indexName}/task/{taskID}` on the current copy. Settings
+may return HTTP 200 and a task ID before background work runs; document writes
+may return an ambiguous HTTP 503 carrying a task ID. Neither response proves
+publication. After losing the issuer:
+
+* HTTP 200 with `status: notPublished, pendingTask: true` means keep polling.
+  Followers cannot certify absence and keep this answer for a missing task.
+* HTTP 200 with `status: published, pendingTask: false` proves publication.
+* HTTP 404 from the **newly admitted writer**, after its fresh log-end probe,
+  means this copy holds no record of that task's outcome. It does **not** prove
+  that no rows were applied. An interrupted large batch can replay a durable
+  prefix; a record rejected at commit can leave accepted rows without a task
+  record; a restored snapshot can contain rows while omitting their task history.
+* After that 404, resend the identical settings write or document upsert/delete
+  with the **same stable record IDs**. This converges even if some rows already
+  applied. The retry has its own task ID; poll it to published. Writes without
+  stable IDs are not safe to resend. A 404 is neither a succeeded nor a failed
+  task, and must never be read as proof that nothing applied.
+
+Use the indexed route, not the memory-only global task route. This rule is for
+reconciling the current failover, not auditing arbitrary old tasks: snapshots
+and bounded task retention can omit already-applied historical task IDs, as
+specified above. Do not repeat a non-idempotent increment or replay an entire
+multi-index batch whose `committedTaskIDs` already identify a published prefix.
+
+The recurring HA HTTP cases
+`test_ha_second_copy_settings_refusal_404_then_identical_retry` and
+`test_ha_second_copy_ambiguous_document_404_then_identical_retry` SIGKILL the
+issuer before failover, prove no effect, and verify one successful identical
+retry in those held-before-commit scenarios. Each case runs in one of eight private HA
+protocol shards on pull requests and pushes to main when Rust/protocol inputs
+change. They require no new log entry type or failure certificate.
+
 The private removal call accepts `retire: true`. It persistently fences the exact
 index identity, joins its remote workers and any captured snapshots, settles
 only its already-journaled pending slot with the same bytes in the same slot,
@@ -882,6 +945,14 @@ which have answered before reaching the channel. It then queues a zero-row
 barrier, waits for preceding APPLY work, and uses the same tail/probe
 confirmation. Settings keep their asynchronous task API. Settle owns the HA
 acknowledgment deadline and refuses followers,
-held or superseded writers. It is not mounted when HA is off. The temporary
+held or superseded writers. Admin settle remains available under an active
+release write fence; ordinary writes remain refused. Missing or valid non-admin
+keys receive 403 with the fence up or down.
+
+The build-info feature `fence_control_settle` means this support is compiled in,
+not that the route exists in the running configuration. Settle is mounted only
+with HA enabled and authentication enabled. A 404 from settle means the route is
+absent on that engine; the update tool must hold rather than infer a completed
+barrier from the marker. The temporary
 pipeline switch and `FLAPJACK_HA_S3_LOG` remain off by default; neither early ACK
 nor the uploader's committed-row limit changes here.

@@ -120,8 +120,8 @@ async fn pipeline5_review_background_metadata_capacity_has_a_deadline() {
     )
     .await;
     assert!(
-        matches!(result, Ok(Err(FlapjackError::WriteAckTimeout))),
-        "background wait outlived its admission budget: {result:?}"
+        matches!(result, Ok(Err(FlapjackError::WriteNotApplied))),
+        "background capacity refusal must finish before its admission budget without claiming an unknown outcome: {result:?}"
     );
     drop(restore);
     manager.graceful_shutdown().await;

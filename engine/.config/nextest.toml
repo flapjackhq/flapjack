@@ -49,3 +49,10 @@ threads-required = "num-test-threads"
 [[profile.ci.overrides]]
 filter = 'test(query::executor::metrics_tests::) | test(writes_are_refused_after_one_client_wait_while_every_slot_stays_busy) | test(read_during_a_10000_record_commit_answers_in_time_never_404_or_5xx) | test(single_worker_runtime_serves_count_during_injected_two_second_commit)'
 threads-required = "num-test-threads"
+
+# Overlay models own native writer/merge pools and hold admitted writes across
+# phase barriers with strict deadlines. Retain those limits and their internal
+# concurrent writers, reserving the runner as for the liveness fixtures above.
+[[profile.ci.overrides]]
+filter = 'test(replacement_overlay_)'
+threads-required = "num-test-threads"

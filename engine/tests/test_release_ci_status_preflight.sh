@@ -175,7 +175,7 @@ case "$scenario:$1:$2" in
   cancelled:run:list)
     printf '[{"databaseId":9001,"headSha":"%s","event":"push","status":"completed","conclusion":"cancelled"}]\n' "$FAKE_TARGET_SHA"
     ;;
-  same_sha_different_run:run:list|ack_not_failure:run:list|ack_unreadable:run:list|jobs_unreadable:run:list)
+  first_hop_*:run:list|same_sha_different_run:run:list|ack_not_failure:run:list|ack_unreadable:run:list|jobs_unreadable:run:list)
     resolved_failure
     ;;
   same_sha_different_run:run:view)
@@ -184,8 +184,16 @@ case "$scenario:$1:$2" in
   ack_not_failure:run:view)
     printf '{"databaseId":9001,"headSha":"%s","event":"push","status":"completed","conclusion":"success"}\n' "$FAKE_TARGET_SHA"
     ;;
-  jobs_unreadable:run:view)
+  first_hop_*:run:view|jobs_unreadable:run:view)
     printf '{"databaseId":9001,"headSha":"%s","event":"push","status":"completed","conclusion":"failure"}\n' "$FAKE_TARGET_SHA"
+    ;;
+  first_hop_*:api:*)
+    state="${scenario#first_hop_}"
+    if [ "$state" = missing ]; then
+      printf '[{"jobs":[{"name":"other-test","status":"completed","conclusion":"failure"}]}]\n'
+    else
+      printf '[{"jobs":[{"name":"other-test","status":"completed","conclusion":"failure"},{"name":"Published 1.0.36 fenced HA first hop","status":"completed","conclusion":"%s"}]}]\n' "$state"
+    fi
     ;;
   ack_unreadable:run:view|jobs_unreadable:api:*)
     exit 99
@@ -247,6 +255,14 @@ code="$(run_fake_preflight "jobs_unreadable" "9001")"
 assert_exit_code 2 "$code" "acknowledgement refuses when failing job names are unreadable"
 assert_output_contains "failing jobs for acknowledged run 9001 could not be read" "job API failure is described as indeterminate"
 
+section "The fenced first hop is never acknowledged past"
+for state in failure skipped cancelled missing; do
+  code="$(run_fake_preflight "first_hop_$state" "9001")"
+  assert_exit_code 3 "$code" "an acknowledged run with first hop $state refuses release"
+done
+code="$(run_fake_preflight "first_hop_success" "9001")"
+assert_exit_code 0 "$code" "an unrelated failed job remains acknowledgeable after the first hop passed"
+
 section "Refuses a known terminal failure without acknowledgement"
 code="$(run_preflight "$FAILED_SHA" "")"
 assert_exit_code 3 "$code" "failed run $FAILED_RUN_ID refuses release without acknowledgement"
@@ -265,11 +281,10 @@ code="$(run_preflight "$SUCCESS_SHA" "")"
 assert_exit_code 0 "$code" "terminal-success run $SUCCESS_RUN_ID allows release"
 assert_output_contains "run $SUCCESS_RUN_ID is terminal success" "success verdict names the resolved run"
 
-section "Allows only the resolved failed run when acknowledged"
+section "A historical failure without the required first hop remains non-waivable"
 code="$(run_preflight "$FAILED_SHA" "$FAILED_RUN_ID")"
-assert_exit_code 0 "$code" "resolved failed run $FAILED_RUN_ID is allowed when explicitly acknowledged"
-assert_output_contains "Rust tests (all)" "acknowledgement logs the first failing job name"
-assert_output_contains "Dashboard full e2e tests" "acknowledgement logs the second failing job name"
+assert_exit_code 3 "$code" "resolved failed run $FAILED_RUN_ID without a first-hop success cannot be acknowledged"
+assert_output_contains "cannot bypass" "the refusal names the non-waivable first hop"
 
 section "Refuses when no terminal or active push run exists"
 if no_run_evidence="$(gh run list --repo "$REPOSITORY" --workflow "$WORKFLOW_FILE" \

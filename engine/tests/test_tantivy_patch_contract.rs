@@ -1,7 +1,7 @@
 //! Pinned crates.io Tantivy 0.26.2, archive SHA256
 //! 861facfabd71044968f364837f9a083b56464ba5a59079f88706ee5c451ca069.
 //! The manifest omits dropped targets and disables the omitted README.
-//! Strip exactly the named accessors and clear helper methods before hashing every retained file.
+//! Strip exactly the named accessors, clear and bounded-observer helpers before hashing every retained file.
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -82,6 +82,183 @@ const INVENTORY_OBSERVER: &str = r#"    pub(crate) fn merge_reduction_observer(&
 
 "#;
 
+const SEGMENT_BOUNDED_STORE_READER: &str = r#"    /// Open an observer's store with an explicit offset-index byte budget.
+    pub fn get_store_reader_bounded(
+        &self,
+        cache_num_blocks: usize,
+        max_index_bytes: usize,
+    ) -> io::Result<StoreReader> {
+        StoreReader::open_bounded(self.store_file.clone(), cache_num_blocks, max_index_bytes)
+    }
+
+"#;
+
+const STORE_BOUNDED_OPEN_HEADER: &str = r#"    pub fn open(store_file: FileSlice, cache_num_blocks: usize) -> io::Result<StoreReader> {
+        Self::open_bounded(store_file, cache_num_blocks, usize::MAX)
+    }
+
+    /// Open an observer's store only if its offset index fits the byte budget.
+    /// The on-disk representation and ordinary reader are unchanged.
+    pub fn open_bounded(
+        store_file: FileSlice,
+        cache_num_blocks: usize,
+        max_index_bytes: usize,
+    ) -> io::Result<StoreReader> {
+"#;
+
+const STORE_OFFSET_INDEX_BUDGET: &str = r#"        if offset_index_file.num_bytes() > max_index_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "observer offset-index budget exceeded",
+            ));
+        }
+"#;
+
+const STORE_BOUNDED_GET: &str = r#"    /// Read for a bounded observer, refusing oversized blocks or documents.
+    pub fn get_bounded<D: DocumentDeserialize>(
+        &self,
+        doc_id: DocId,
+        max_block_bytes: usize,
+        max_document_bytes: usize,
+    ) -> crate::Result<D> {
+        let checkpoint = self.block_checkpoint(doc_id)?;
+        let budget_error = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "observer document-store budget exceeded",
+            )
+        };
+        let block = if let Some(block) = self.cache.get_from_cache(checkpoint.byte_range.start) {
+            if block.len() > max_block_bytes {
+                return Err(budget_error().into());
+            }
+            block
+        } else {
+            if checkpoint.byte_range.len() > max_block_bytes {
+                return Err(budget_error().into());
+            }
+            let compressed = self.get_compressed_block(&checkpoint)?;
+            // LZ4's size prefix is checked BEFORE decompress() reserves memory.
+            // An unsupported compressor gives up to the caller's ordinary read.
+            let expanded = match self.decompressor {
+                Decompressor::None => compressed.len(),
+                #[cfg(feature = "lz4-compression")]
+                Decompressor::Lz4 => u32::from_le_bytes(
+                    compressed
+                        .get(..4)
+                        .ok_or_else(budget_error)?
+                        .try_into()
+                        .unwrap(),
+                ) as usize,
+                #[cfg(feature = "zstd-compression")]
+                Decompressor::Zstd => return Err(budget_error().into()),
+            };
+            if expanded > max_block_bytes {
+                return Err(budget_error().into());
+            }
+            let block = OwnedBytes::new(self.decompressor.decompress(&compressed)?);
+            self.cache
+                .put_into_cache(checkpoint.byte_range.start, block.clone());
+            block
+        };
+        let mut bytes = Self::get_document_bytes_from_block(block, doc_id, &checkpoint)?;
+        if bytes.len() > max_document_bytes {
+            return Err(budget_error().into());
+        }
+        let deserializer =
+            BinaryDocumentDeserializer::from_reader_bounded(&mut bytes, self.doc_store_version)?;
+        D::deserialize(deserializer).map_err(crate::TantivyError::from)
+    }
+
+"#;
+
+const STORE_ORIGINAL_OPEN_HEADER: &str = r#"    pub fn open(store_file: FileSlice, cache_num_blocks: usize) -> io::Result<StoreReader> {
+"#;
+
+const BOUNDED_DOCUMENT_VALIDATOR: &str = r#"
+// Bounded observer-only preflight. Ordinary decoding above is unchanged.
+impl<'de> BinaryDocumentDeserializer<'de, common::OwnedBytes> {
+    pub(crate) fn from_reader_bounded(
+        reader: &'de mut common::OwnedBytes,
+        doc_store_version: DocStoreVersion,
+    ) -> Result<Self, DeserializeError> {
+        validate_bounded_document_bytes(reader)?;
+        Self::from_reader(reader, doc_store_version)
+    }
+}
+
+fn validate_bounded_document_bytes(mut bytes: &[u8]) -> io::Result<()> {
+    fn invalid() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bounded document length exceeds remaining serialized bytes or nesting budget",
+        )
+    }
+    fn take(bytes: &mut &[u8], len: usize) -> io::Result<()> {
+        *bytes = bytes.get(len..).ok_or_else(invalid)?;
+        Ok(())
+    }
+    fn length(bytes: &mut &[u8]) -> io::Result<usize> {
+        let value = VInt::deserialize(bytes)?.val();
+        let len = usize::try_from(value).map_err(|_| invalid())?;
+        if len > bytes.len() {
+            return Err(invalid());
+        }
+        Ok(len)
+    }
+    fn value(bytes: &mut &[u8], depth: usize) -> io::Result<()> {
+        if depth > 64 {
+            return Err(invalid());
+        }
+        let code = u8::deserialize(bytes)?;
+        match code {
+            type_codes::NULL_CODE => Ok(()),
+            type_codes::BOOL_CODE => take(bytes, 1),
+            type_codes::U64_CODE
+            | type_codes::I64_CODE
+            | type_codes::F64_CODE
+            | type_codes::DATE_CODE => take(bytes, 8),
+            type_codes::IP_CODE => take(bytes, 16),
+            type_codes::TEXT_CODE
+            | type_codes::BYTES_CODE
+            | type_codes::HIERARCHICAL_FACET_CODE => {
+                let len = length(bytes)?;
+                take(bytes, len)
+            }
+            type_codes::EXT_CODE => {
+                if u8::deserialize(bytes)? != type_codes::TOK_STR_EXT_CODE {
+                    return Err(invalid());
+                }
+                let len = length(bytes)?;
+                take(bytes, len)
+            }
+            type_codes::ARRAY_CODE | type_codes::OBJECT_CODE => {
+                let len = length(bytes)?;
+                if code == type_codes::OBJECT_CODE && len % 2 != 0 {
+                    return Err(invalid());
+                }
+                for _ in 0..len {
+                    value(bytes, depth + 1)?;
+                }
+                Ok(())
+            }
+            // Deprecated raw-JSON/unknown encodings retain ordinary scan; the
+            // observer never enters a decoder without a bounded preflight.
+            _ => Err(invalid()),
+        }
+    }
+    let fields = length(&mut bytes)?;
+    for _ in 0..fields {
+        take(&mut bytes, 4)?;
+        value(&mut bytes, 0)?;
+    }
+    if !bytes.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+"#;
+
 fn files(root: &Path, path: &Path, result: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(path).unwrap() {
         let entry = entry.unwrap();
@@ -123,6 +300,9 @@ fn pinned_tantivy_sources_differ_only_by_the_named_accessors() {
                 &[UPDATER_ACCESSOR, UPDATER_REDUCTION, UPDATER_OBSERVER]
             }
             "src/indexer/merge_operation.rs" => &[INVENTORY_REDUCTION, INVENTORY_OBSERVER],
+            "src/index/segment_reader.rs" => &[SEGMENT_BOUNDED_STORE_READER],
+            "src/store/reader.rs" => &[STORE_OFFSET_INDEX_BUDGET, STORE_BOUNDED_GET],
+            "src/schema/document/de.rs" => &[BOUNDED_DOCUMENT_VALIDATOR],
             _ => &[],
         };
         for patch in patches {
@@ -142,6 +322,13 @@ fn pinned_tantivy_sources_differ_only_by_the_named_accessors() {
                 .replacen(CLEAR_SEND_GUARD, OLD_SEND_GUARD, 1)
                 .into_bytes();
         }
+        if name == Path::new("src/store/reader.rs") {
+            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(text.matches(STORE_BOUNDED_OPEN_HEADER).count(), 1);
+            bytes = text
+                .replacen(STORE_BOUNDED_OPEN_HEADER, STORE_ORIGINAL_OPEN_HEADER, 1)
+                .into_bytes();
+        }
         digest.update(name.to_str().unwrap().as_bytes());
         digest.update([0]);
         digest.update(bytes);
@@ -150,7 +337,7 @@ fn pinned_tantivy_sources_differ_only_by_the_named_accessors() {
     assert_eq!(
         format!("{:x}", digest.finalize()),
         "184860e68314f7ab32e54b8d8ea368bd0aa6d27f2d26af95438d13af44fa744d",
-        "only the named accessors, clear helpers and manifest target omissions are allowed over crates.io0.26.2"
+        "only the named accessors, clear/bounded-observer helpers and manifest target omissions are allowed over crates.io0.26.2"
     );
 }
 

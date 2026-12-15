@@ -463,7 +463,7 @@ fn unknown_digest_version_retry_and_restart_remove_nothing() {
         let invalid_fence = PublicationFenceEvidence {
             epoch_old: PublicationEpoch(2),
             epoch_new: PublicationEpoch(9),
-            staging_baseline: PublicationStagingBaseline(8),
+            staging_baseline: PublicationStagingBaseline::new(8),
             watermark: PublicationWatermark(7),
         };
 
@@ -574,7 +574,7 @@ async fn v2_replace_passes_runtime_adoption_and_is_served_after_restart() {
     {
         let _v2 = executor::write_journals_with_digest_version_for_test(TreeDigestVersion::V2);
         let baseline = manager
-            .capture_replacement_staging_baseline("destination")
+            .capture_replacement_staging_baseline("destination").await
             .unwrap();
         manager
             .replace_index_contents("staging", "destination", baseline)

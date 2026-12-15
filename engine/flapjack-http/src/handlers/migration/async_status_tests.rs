@@ -2106,6 +2106,7 @@ async fn non_algolia_resume_routes_reject_without_mutating_shared_lifecycle_stat
                 Some(OWNER_APP),
                 provider,
                 AsyncMigrationPublicationSemantic::CreateOnly,
+                None,
             )
             .unwrap();
         let phase_before = spool.read_migration_phase(job_uuid).unwrap();
@@ -2163,6 +2164,7 @@ async fn typesense_resume_refuses_every_attestation_arm_before_source_io() {
                 Some(OWNER_APP),
                 AsyncMigrationSourceProvider::Typesense,
                 AsyncMigrationPublicationSemantic::CreateOnly,
+                None,
             )
             .unwrap();
         let phase_before = spool.read_migration_phase(job_uuid).unwrap();
@@ -2205,6 +2207,7 @@ async fn fabricated_running_outcomes_stay_hidden_for_every_provider_route() {
                 Some(&owner_identity),
                 provider,
                 AsyncMigrationPublicationSemantic::CreateOnly,
+                None,
             )
             .unwrap();
         for phase in [
@@ -2676,6 +2679,28 @@ fn shared_migration_lifecycle_rejects_provider_private_owner_mutations() {
     }
 }
 
+#[test]
+fn shared_migration_lifecycle_rejects_removed_shared_phase_reads() {
+    let baseline = production_rust_sources();
+    assert_shared_migration_lifecycle_owners(&baseline);
+    for path in [
+        "flapjack-http/src/handlers/migration/job_runner.rs",
+        "flapjack-http/src/handlers/migration/spool.rs",
+    ] {
+        let mut sources = baseline.clone();
+        let (_, source) = sources.iter_mut().find(|(name, _)| name == path).unwrap();
+        let marker = "read_migration_phase(";
+        assert!(source.contains(marker));
+        *source = source.replacen(marker, "phase_read_removed(", 1);
+        let rejected =
+            std::panic::catch_unwind(|| assert_shared_migration_lifecycle_owners(&sources));
+        let message =
+            panic_message(rejected.expect_err("a removed shared phase read must be rejected"));
+        assert!(message.contains(marker), "{message}");
+        assert!(message.contains(path), "{message}");
+    }
+}
+
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
@@ -2735,10 +2760,10 @@ fn assert_shared_migration_lifecycle_owners(sources: &[(String, String)]) {
         (
             "read_migration_phase(",
             &[
-                ("flapjack-http/src/handlers/migration/job_runner.rs", 2),
+                ("flapjack-http/src/handlers/migration/job_runner.rs", 3),
                 ("flapjack-http/src/handlers/migration/mod.rs", 3),
                 ("flapjack-http/src/handlers/migration/privacy_scrub.rs", 2),
-                ("flapjack-http/src/handlers/migration/spool.rs", 11),
+                ("flapjack-http/src/handlers/migration/spool.rs", 12),
                 ("flapjack-http/src/handlers/migration/spool_lifecycle.rs", 2),
                 ("flapjack-http/src/handlers/migration/spool_support.rs", 1),
             ],

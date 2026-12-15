@@ -19,6 +19,8 @@ async fn registered_ha_follower_no_effect_groups_preserve_commits_and_certificat
         let log = Arc::clone(follower.ha_log().unwrap());
         let context = log.index_context("docs").unwrap();
         assert_eq!(context.config().pipeline_enabled(), pipeline);
+        // Only the explicit follow_once calls below may advance this fixture.
+        super::stop_remote_workers(&context).await;
         roles::follow_once(&follower, context.config(), "docs", &context.upload)
             .await
             .unwrap();
@@ -28,14 +30,6 @@ async fn registered_ha_follower_no_effect_groups_preserve_commits_and_certificat
         let counted = Arc::clone(&commits);
         let counting = Arc::new(AtomicBool::new(false));
         let active = Arc::clone(&counting);
-        let _hook = crate::index::write_queue::set_before_tantivy_commit_hook_for_test(
-            "docs",
-            Arc::new(move |_| {
-                if active.load(Ordering::Acquire) {
-                    counted.fetch_add(1, Ordering::Relaxed);
-                }
-            }),
-        );
         let reloads = index.reload_count_for_test.load(Ordering::Relaxed);
         let doc = |id: &str| {
             Document::from_json(&serde_json::json!({"objectID":id,"marker":id})).unwrap()
@@ -47,12 +41,53 @@ async fn registered_ha_follower_no_effect_groups_preserve_commits_and_certificat
         for _ in 0..8 {
             tasks.push(writer.make_noop_task_durable("docs").await.unwrap());
         }
+        assert!(writer.wait_for_pending_tasks(Duration::from_secs(5)).await);
+        let mut gate =
+            pipeline.then(|| native_phase_test_gate::NativePhaseGate::new("docs", || {}));
+        let phase = gate.as_ref().map(|gate| gate.hook());
+        let _hook = crate::index::write_queue::set_before_tantivy_commit_hook_for_test(
+            "docs",
+            Arc::new(move |tenant| {
+                if let Some(phase) = &phase {
+                    phase(tenant);
+                }
+                if active.load(Ordering::Acquire) {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
         tasks.push(
             writer
                 .add_documents_durable("docs", vec![doc("after")])
                 .await
                 .unwrap(),
         );
+        let entered = if let Some(gate) = &mut gate {
+            gate.reached().await
+        } else {
+            true
+        };
+        let held_after_ack = !pipeline
+            || writer.get_task(&tasks.last().unwrap().id).unwrap().status
+                != crate::types::TaskStatus::Succeeded;
+        if let Some(gate) = &mut gate {
+            gate.release();
+        }
+        let settled = writer.wait_for_pending_tasks(Duration::from_secs(5)).await;
+        assert!(
+            entered && held_after_ack,
+            "pipeline ACK did not precede held APPLY"
+        );
+        assert!(
+            settled,
+            "source APPLY did not finish before follower measurement"
+        );
+        assert_eq!(
+            writer.get_task(&tasks.last().unwrap().id).unwrap().status,
+            crate::types::TaskStatus::Succeeded
+        );
+        // This hook is tenant-global, so a remote ACK alone does not exclude
+        // the source's own APPLY. Start counting only after it is published.
         counting.store(true, Ordering::Release);
         roles::follow_once(&follower, context.config(), "docs", &context.upload)
             .await

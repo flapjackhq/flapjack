@@ -1,5 +1,8 @@
 //! Convert documents between JSON, internal `Document`, and Tantivy representations, handling field splitting for search vs. filter indexes and geo-location extraction.
 #[cfg(test)]
+#[path = "document/geo_projection_tests.rs"]
+mod geo_projection_tests;
+#[cfg(test)]
 #[path = "document/geo_write_tests.rs"]
 mod geo_write_tests;
 
@@ -144,6 +147,28 @@ pub struct DocumentConverter {
 }
 
 impl DocumentConverter {
+    /// Read geo eligibility without rebuilding unrelated stored fields.
+    /// Keep the full converter's envelope validation and value semantics.
+    pub(crate) fn geolocs_from_tantivy(&self, stored: &TantivyDocument) -> Result<Vec<(f64, f64)>> {
+        use tantivy::schema::Value as _;
+        stored
+            .get_first(self.id_field)
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| FlapjackError::MissingField("_id".into()))?;
+        let value = stored
+            .get_first(self.json_filter_field)
+            .ok_or_else(|| FlapjackError::MissingField("_json_filter".into()))?;
+        let fields = value
+            .as_object()
+            .ok_or_else(|| FlapjackError::InvalidDocument("Expected object".into()))?;
+        // Like owned_value_to_fields, the last convertible duplicate wins.
+        let geoloc = fields
+            .filter(|(name, _)| *name == "_geoloc")
+            .filter_map(|(_, value)| owned_to_field_value(&OwnedValue::from(value)))
+            .last();
+        Ok(crate::query::geo::extract_all_geolocs(geoloc.as_ref()))
+    }
+
     #[cfg(test)]
     pub(crate) fn decoded_document_count(&self) -> usize {
         self.decoded_documents
@@ -868,16 +893,16 @@ fn add_geo_points(doc: &mut TantivyDocument, fields: Option<(Field, Field)>, val
         .map(Vec::as_slice)
         .unwrap_or_else(|| std::slice::from_ref(value));
     for point in points {
-        let coordinate = |name: &str, bound: f64| {
+        let coordinate = |name: &str| {
             let value = point.get(name)?;
-            let number = value
-                .as_f64()
-                .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
-            (number.is_finite() && (-bound..=bound).contains(&number)).then_some(number)
+            value.as_f64()
         };
-        let (Some(lat), Some(lng)) = (coordinate("lat", 90.0), coordinate("lng", 180.0)) else {
+        let (Some(lat), Some(lng)) = (coordinate("lat"), coordinate("lng")) else {
             continue;
         };
+        if !crate::query::geo::coordinates_in_range(lat, lng) {
+            continue;
+        }
         // Signed floor quantization, biased to unsigned so increasing coordinates
         // have increasing codes. Clamp the inclusive north/east endpoint.
         let encode = |number: f64, span: f64| {

@@ -164,6 +164,7 @@ async fn source_import_recovery_marks_running_export_interrupted_before_serve() 
             None,
             AsyncMigrationSourceProvider::Algolia,
             AsyncMigrationPublicationSemantic::CreateOnly,
+            None,
         )
         .unwrap();
     spool
@@ -226,6 +227,7 @@ async fn source_import_recovery_preserves_already_interrupted_export() {
             None,
             AsyncMigrationSourceProvider::Algolia,
             AsyncMigrationPublicationSemantic::CreateOnly,
+            None,
         )
         .unwrap();
     spool
@@ -288,6 +290,7 @@ async fn meilisearch_source_import_recovery_fails_closed_without_resume_state() 
             None,
             AsyncMigrationSourceProvider::Meilisearch,
             AsyncMigrationPublicationSemantic::CreateOnly,
+            None,
         )
         .unwrap();
     spool
@@ -368,6 +371,7 @@ async fn assert_legacy_source_import_recovery_settles_failed(lifecycle: LegacyEx
             None,
             AsyncMigrationSourceProvider::Algolia,
             AsyncMigrationPublicationSemantic::CreateOnly,
+            None,
         )
         .unwrap();
     spool
@@ -1162,6 +1166,7 @@ async fn interrupt_bulk_replace_at(
     let staging_baseline = state
         .manager
         .capture_replacement_staging_baseline(BULK_REPLACE_TARGET)
+        .await
         .unwrap();
     let import_manager = Arc::clone(&state.manager);
     let mut reader = bulk_replace_source_reader();
@@ -1478,6 +1483,7 @@ async fn create_committed_async_replacement_job(
     let staging_baseline = state
         .manager
         .capture_replacement_staging_baseline(target_index)
+        .await
         .unwrap();
     let publication = PreStagedPublication::prepare(
         &state.manager.base_path,
@@ -1747,4 +1753,1070 @@ fn advance_to_activating(spool: &SpoolStore, job_uuid: uuid::Uuid) {
 
 fn spool_for_state(state: &Arc<crate::handlers::AppState>) -> SpoolStore {
     SpoolStore::new(&state.manager.base_path, SpoolLimits::default()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_facts_main_bulk_import() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    seed_bulk_replace_generation(&state, BULK_REPLACE_NEW).await;
+    let baseline = state
+        .manager
+        .capture_replacement_staging_baseline(BULK_REPLACE_TARGET)
+        .await
+        .unwrap();
+    let spool = spool_for_state(&state);
+    let job = uuid::Uuid::new_v4();
+    spool
+        .create_async_migration_admission(
+            job,
+            BULK_REPLACE_TARGET,
+            AsyncMigrationPublicationSemantic::ReplaceExisting,
+        )
+        .unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let hooks = ImportTestHooks::default().with_before_document_batch_write(move |_| {
+        entered_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        Ok(())
+    });
+    let manager = state.manager.clone();
+    let import = tokio::spawn(async move {
+        let mut reader = bulk_replace_source_reader();
+        crate::handlers::migration::import::import_from_admitted_source_with_test_hooks(
+            &manager,
+            job,
+            crate::handlers::migration::import::SourceImportRequest {
+                profile: crate::api_profile::ApiProfile::Full,
+                expected_provider:
+                    crate::handlers::migration::AsyncMigrationSourceProvider::Algolia,
+                target_index: BULK_REPLACE_TARGET.into(),
+                publication_mode:
+                    crate::handlers::migration::MigrationPublicationMode::ReplaceExisting {
+                        staging_baseline: baseline,
+                    },
+            },
+            &mut reader,
+            hooks,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+        .await
+        .unwrap();
+    let written = state.manager.add_documents_durable(BULK_REPLACE_TARGET,vec![Document::from_json(&json!({"objectID":"new-rank-1","title":"customer version","generation":"customer","rank":1000})).unwrap()]).await.unwrap();
+    let deleted = state
+        .manager
+        .delete_documents_durable(BULK_REPLACE_TARGET, vec!["new-rank-2".into()])
+        .await
+        .unwrap();
+    for task in [written, deleted] {
+        assert_eq!(
+            state
+                .manager
+                .get_task(&task.numeric_id.to_string())
+                .unwrap()
+                .status,
+            flapjack::types::TaskStatus::Succeeded
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    release_tx.send(()).unwrap();
+    let _response = import.await.unwrap().unwrap();
+    let written = state
+        .manager
+        .get_document(BULK_REPLACE_TARGET, "new-rank-1")
+        .unwrap()
+        .unwrap();
+    let deleted = state
+        .manager
+        .get_document(BULK_REPLACE_TARGET, "new-rank-2")
+        .unwrap();
+    eprintln!("OVERLAY_FACTS bulk_import same_id={written:?} delete={deleted:?}");
+    state.manager.graceful_shutdown().await;
+    assert_eq!(
+        written.fields["title"],
+        flapjack::types::FieldValue::Text("customer version".into())
+    );
+    assert!(deleted.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_model_bulk_import() {
+    use flapjack::index::manager::replacement_overlay_test_support::{exercise, staged};
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    seed_bulk_replace_generation(&state, BULK_REPLACE_NEW).await;
+    let baseline = state
+        .manager
+        .capture_replacement_staging_baseline(BULK_REPLACE_TARGET)
+        .await
+        .unwrap();
+    let spool = spool_for_state(&state);
+    let job = uuid::Uuid::new_v4();
+    spool
+        .create_async_migration_admission(
+            job,
+            BULK_REPLACE_TARGET,
+            AsyncMigrationPublicationSemantic::ReplaceExisting,
+        )
+        .unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(2);
+    let entered_rx = Arc::new(std::sync::Mutex::new(entered_rx));
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(2);
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let (entered, release) = (entered_tx.clone(), release_rx.clone());
+    let hooks = ImportTestHooks::default()
+        .with_before_document_batch_write(move |_| {
+            entered.send("baseline").unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            Ok(())
+        })
+        .with_before_activation(move || {
+            entered_tx.send("staging").unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        });
+    let manager = state.manager.clone();
+    let publishing = tokio::spawn(async move {
+        let mut reader = bulk_replace_source_reader();
+        crate::handlers::migration::import::import_from_admitted_source_with_test_hooks(
+            &manager,
+            job,
+            crate::handlers::migration::import::SourceImportRequest {
+                profile: crate::api_profile::ApiProfile::Full,
+                expected_provider:
+                    crate::handlers::migration::AsyncMigrationSourceProvider::Algolia,
+                target_index: BULK_REPLACE_TARGET.into(),
+                publication_mode:
+                    crate::handlers::migration::MigrationPublicationMode::ReplaceExisting {
+                        staging_baseline: baseline,
+                    },
+            },
+            &mut reader,
+            hooks,
+        )
+        .await
+    });
+    let rx = entered_rx.clone();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap())
+        .await
+        .unwrap(),
+        "baseline"
+    );
+    let pre = exercise(
+        state.manager.clone(),
+        BULK_REPLACE_TARGET,
+        &["new-rank-1", "k2", "k3", "k4"],
+        0x5eed20261208,
+    )
+    .await;
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || entered_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap())
+        .await
+        .unwrap(),
+        "staging"
+    );
+    let post = exercise(
+        state.manager.clone(),
+        BULK_REPLACE_TARGET,
+        &["k4", "k5", "k6", "k7"],
+        0x5eed20261209,
+    )
+    .await;
+    release_tx.send(()).unwrap();
+    let _reply = publishing.await.unwrap().unwrap();
+    let expected =
+        post.overlay(pre.overlay(staged(bulk_replace_document_values(BULK_REPLACE_NEW))));
+    pre.assert_generation(&state.manager, BULK_REPLACE_TARGET, &expected);
+    post.assert_generation(&state.manager, BULK_REPLACE_TARGET, &expected);
+    pre.assert_tasks(&tmp.path().join(BULK_REPLACE_TARGET));
+    post.assert_tasks(&tmp.path().join(BULK_REPLACE_TARGET));
+    state.manager.graceful_shutdown().await;
+    state.manager.unload(&BULK_REPLACE_TARGET.into()).unwrap();
+    let restarted = flapjack::IndexManager::new(tmp.path());
+    restarted.repair_publications_before_serve().unwrap();
+    pre.assert_generation(&restarted, BULK_REPLACE_TARGET, &expected);
+    post.assert_generation(&restarted, BULK_REPLACE_TARGET, &expected);
+    pre.assert_tasks(&tmp.path().join(BULK_REPLACE_TARGET));
+    post.assert_tasks(&tmp.path().join(BULK_REPLACE_TARGET));
+    restarted.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_trimmed_import_reports_failure_and_removes_staging() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    seed_bulk_replace_generation(&state, BULK_REPLACE_OLD).await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let hooks = ImportTestHooks::default().with_before_document_batch_write(move |_| {
+        entered_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        Ok(())
+    });
+    let request = MigrateFromAlgoliaRequest {
+        target_index: Some(BULK_REPLACE_TARGET.into()),
+        source_index: BULK_REPLACE_SOURCE.into(),
+        overwrite: true,
+        ..valid_request()
+    };
+    let (job, _) = state
+        .migration_runner
+        .submit_algolia_import_with_test_hooks_for_owner(
+            request,
+            Some("overlay-owner".into()),
+            |_| Ok(bulk_replace_source_reader()),
+            hooks,
+        )
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
+        .await
+        .unwrap();
+    state
+        .manager
+        .add_documents_durable(
+            BULK_REPLACE_TARGET,
+            vec![
+                Document::from_json(&json!({"objectID":"during","marker":"acknowledged"})).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+        &state.manager,
+        BULK_REPLACE_TARGET,
+    );
+    release_tx.send(()).unwrap();
+    wait_for_terminal_phase(&state, job, MigrationDisposition::Failed).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.migration_runner.drain_active_imports(),
+    )
+    .await
+    .unwrap();
+    let Json(status) = crate::handlers::migration::get_source_migration_status(
+        state.clone(),
+        "overlay-owner".into(),
+        job.to_string(),
+        Some(AsyncMigrationSourceProvider::Algolia),
+    )
+    .await
+    .unwrap();
+    let customer = serde_json::to_value(status).unwrap();
+    let namespace = tmp.path().join(".publication").join(BULK_REPLACE_TARGET);
+    let stage_left = std::fs::read_dir(namespace)
+        .unwrap()
+        .any(|entry| entry.unwrap().path().is_dir());
+    assert_eq!(
+        state
+            .manager
+            .get_document(BULK_REPLACE_TARGET, "old-rank-1")
+            .unwrap()
+            .unwrap()
+            .fields["title"],
+        flapjack::FieldValue::Text("old bulk generation".into())
+    );
+    assert_eq!(
+        state
+            .manager
+            .get_document(BULK_REPLACE_TARGET, "during")
+            .unwrap()
+            .unwrap()
+            .fields["marker"],
+        flapjack::FieldValue::Text("acknowledged".into())
+    );
+    state
+        .manager
+        .add_documents_durable(
+            BULK_REPLACE_TARGET,
+            vec![
+                Document::from_json(&json!({"objectID":"after-refusal","marker":"writable"}))
+                    .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    eprintln!("TRIMMED_IMPORT customer={customer} stage_left={stage_left}");
+    state.manager.graceful_shutdown().await;
+    assert_eq!(customer["disposition"], "failed");
+    assert!(
+        customer.to_string().contains("operation-log history")
+            && customer.to_string().contains("FLAPJACK_OPLOG_RETENTION") && customer.to_string().contains("The destination received more changes during the build than the engine keeps; retry when writes are quieter"),
+        "{customer}"
+    );
+    assert!(
+        !stage_left,
+        "failed import stranded its recorded private staging"
+    );
+}
+
+async fn assert_unbound_interrupted_replacement_settles_failed(resume: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&root).build_shared();
+    seed_bulk_replace_generation(&state, BULK_REPLACE_OLD).await;
+    let job = uuid::Uuid::new_v4();
+    let spool = spool_for_state(&state);
+    spool
+        .create_async_migration_admission_for_owner(
+            job,
+            BULK_REPLACE_TARGET,
+            Some("overlay-owner"),
+            AsyncMigrationPublicationSemantic::ReplaceExisting,
+        )
+        .unwrap();
+    spool
+        .transition_migration_phase(job, MigrationPhase::Exporting)
+        .unwrap();
+    let digest = hex::encode(Sha256::digest(b"unbound-interrupted-overlay"));
+    let view = spool
+        .create_export(
+            job,
+            &digest,
+            ResourceDenominators {
+                settings: 1,
+                documents: 2,
+                rules: 0,
+                synonyms: 0,
+                config: 0,
+            },
+        )
+        .unwrap();
+    spool.interrupt_export(job, &digest).unwrap();
+    assert_eq!(
+        spool
+            .checkpoint(&view.checkpoint_handle, &digest)
+            .unwrap()
+            .state,
+        "Interrupted"
+    );
+    let called = Arc::new(AtomicUsize::new(0));
+    if resume {
+        let calls = called.clone();
+        let request = MigrateFromAlgoliaRequest {
+            target_index: Some(BULK_REPLACE_TARGET.into()),
+            source_index: BULK_REPLACE_SOURCE.into(),
+            overwrite: true,
+            ..valid_request()
+        };
+        let error = state
+            .migration_runner
+            .resume_algolia_import(job, view.checkpoint_handle, request, move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(bulk_replace_source_reader())
+            })
+            .await
+            .expect_err("unbound resume must fail before contacting the source");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error.1 .0["code"], "replacement_baseline_unavailable");
+    } else {
+        let reports = repair_publications(&state);
+        recover_jobs(&state, &reports).await;
+    }
+    let phase = spool.read_migration_phase(job).unwrap();
+    let Json(status) = crate::handlers::migration::get_source_migration_status(
+        state.clone(),
+        "overlay-owner".into(),
+        job.to_string(),
+        Some(AsyncMigrationSourceProvider::Algolia),
+    )
+    .await
+    .unwrap();
+    let customer = serde_json::to_value(status).unwrap();
+    let resume_handle = spool.resumable_export_handle(job).unwrap();
+    state.manager.graceful_shutdown().await;
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        phase.disposition,
+        MigrationDisposition::Failed,
+        "resume={resume}: {customer}"
+    );
+    assert!(phase.terminal_at.is_some());
+    assert_eq!(customer["disposition"], "failed");
+    assert_eq!(customer["resumable"], false, "{customer}");
+    assert_eq!(
+        customer["errors"][0]["code"], "replacement_baseline_unavailable",
+        "{customer}"
+    );
+    assert!(
+        customer["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Start a new replacement"),
+        "{customer}"
+    );
+    assert!(
+        resume_handle.is_none(),
+        "failed replacement must not advertise a resume handle"
+    );
+    assert!(spool
+        .read_async_migration_metadata(job)
+        .unwrap()
+        .publication_transaction_id
+        .is_none());
+}
+
+#[tokio::test]
+async fn replacement_overlay_interrupted_unbound_resume_becomes_terminal_failed() {
+    assert_unbound_interrupted_replacement_settles_failed(true).await;
+}
+
+#[tokio::test]
+async fn replacement_overlay_interrupted_unbound_restart_becomes_terminal_failed() {
+    assert_unbound_interrupted_replacement_settles_failed(false).await;
+}
+
+async fn assert_interrupted_replacement_resumes_original_cut(restart: bool) {
+    let tmp = TempDir::new().unwrap();
+    let mut state = TestStateBuilder::new(&tmp).with_analytics().build_shared();
+    state.manager.create_tenant(TARGET_INDEX).unwrap();
+    state
+        .manager
+        .add_documents_durable(
+            TARGET_INDEX,
+            vec![
+                Document::from_json(&json!({"objectID":"old-only","title":"pre-cut body"}))
+                    .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let cut =
+        flapjack::index::oplog::read_committed_seq(&state.manager.base_path.join(TARGET_INDEX));
+    let counters = Arc::new(ResumeContractCounters::new());
+    let initial_counters = counters.clone();
+    let request = MigrateFromAlgoliaRequest {
+        overwrite: true,
+        ..valid_request()
+    };
+    let (job, _) = state
+        .migration_runner
+        .submit_algolia_import(request, move |_| {
+            Ok(interrupted_resume_source_reader_with_counters(
+                initial_counters,
+            ))
+        })
+        .await
+        .unwrap();
+    wait_for_resume_interruption(&state, job).await;
+    let spool = spool_for_state(&state);
+    let (_, handle) = spool.handles(job).unwrap();
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(spool.async_migration_metadata_path(job)).unwrap())
+            .unwrap();
+    let task = state.manager.add_documents_durable(TARGET_INDEX, vec![
+        Document::from_json(&json!({"objectID":"resume-object-001","title":"acknowledged destination body","postCut":true})).unwrap(),
+        Document::from_json(&json!({"objectID":"during","title":"post-cut new ID"})).unwrap(),
+    ]).await.unwrap();
+    if restart {
+        state.manager.graceful_shutdown().await;
+        drop(state);
+        state = TestStateBuilder::new(&tmp).with_analytics().build_shared();
+        let reports = repair_publications(&state);
+        recover_jobs(&state, &reports).await;
+    }
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let response = state
+        .migration_runner
+        .resume_algolia_import(
+            job,
+            handle,
+            MigrateFromAlgoliaRequest {
+                overwrite: true,
+                ..valid_request()
+            },
+            move |_| Ok(ResumedResumeSourceReader::new(counters, started, release)),
+        )
+        .await;
+    eprintln!("INTERRUPTED_REPLACEMENT restart={restart} persisted={metadata} resume={response:?}");
+    if let Err(error) = response {
+        state.manager.graceful_shutdown().await;
+        panic!("bound replacement must resume its original cut: {error:?}");
+    }
+    wait_for_terminal_phase(&state, job, MigrationDisposition::Succeeded).await;
+    wait_for_active_count(&state, 0).await;
+    assert_eq!(
+        metadata["replacement_baseline"]["cut"], cut,
+        "the original cut must be durable, not captured on resume"
+    );
+    assert_eq!(state.manager.tenant_doc_count(TARGET_INDEX), Some(7));
+    assert!(state
+        .manager
+        .get_document(TARGET_INDEX, "old-only")
+        .unwrap()
+        .is_none());
+    assert!(state
+        .manager
+        .get_document(TARGET_INDEX, "during")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        state
+            .manager
+            .get_document(TARGET_INDEX, "resume-object-001")
+            .unwrap()
+            .unwrap()
+            .to_json()["postCut"],
+        true
+    );
+    let Json(public_task) = crate::handlers::tasks::get_task_for_index(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((TARGET_INDEX.to_string(), task.numeric_id.to_string())),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "public task read failed: {}",
+            error.into_response().status()
+        )
+    });
+    assert_eq!(
+        serde_json::to_value(public_task).unwrap()["status"],
+        "published"
+    );
+    state.manager.graceful_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_interrupted_export_resumes_original_baseline() {
+    assert_interrupted_replacement_resumes_original_cut(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_interrupted_export_restart_resumes_original_baseline() {
+    assert_interrupted_replacement_resumes_original_cut(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_overwrite_import_into_missing_target_creates_it() {
+    let root = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&root).build_shared();
+    let request = MigrateFromAlgoliaRequest {
+        target_index: Some(BULK_REPLACE_TARGET.into()),
+        source_index: BULK_REPLACE_SOURCE.into(),
+        overwrite: true,
+        ..valid_request()
+    };
+    let (job, _) = state
+        .migration_runner
+        .submit_algolia_import(request, |_| Ok(bulk_replace_source_reader()))
+        .await
+        .unwrap();
+    state.migration_runner.drain_active_imports().await;
+    let phase = spool_for_state(&state).read_migration_phase(job).unwrap();
+    state.manager.graceful_shutdown().await;
+    assert_eq!(
+        phase.disposition,
+        MigrationDisposition::Succeeded,
+        "{phase:?}"
+    );
+    assert_eq!(phase.import_outcome.unwrap().objects_imported, 3);
+}
+
+#[tokio::test]
+async fn replacement_overlay_import_capture_preserves_typed_refusal() {
+    let root = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&root).build_shared();
+    seed_bulk_replace_generation(&state, BULK_REPLACE_OLD).await;
+    // The generation fixture stages raw Tantivy content; establish a real
+    // acknowledged canonical cut before exercising its retention boundary.
+    state
+        .manager
+        .add_documents_durable(
+            BULK_REPLACE_TARGET,
+            vec![
+                flapjack::Document::from_json(&serde_json::json!({"objectID":"native-cut"}))
+                    .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+        &state.manager,
+        BULK_REPLACE_TARGET,
+    );
+    let error = crate::handlers::migration::admit_source_migration_target(
+        &state.manager,
+        None,
+        BULK_REPLACE_TARGET,
+        true,
+    )
+    .await
+    .err()
+    .expect("trimmed cut must refuse admission");
+    state.manager.graceful_shutdown().await;
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1 .0["code"], "replacement_history_unavailable");
+    assert!(error.1 .0["message"]
+        .as_str()
+        .unwrap()
+        .contains("original cut row"));
+}
+
+fn overlay_import_router(state: SharedAppState) -> axum::Router {
+    let permit = state.global_mutation_fence.try_admit_mutation().unwrap();
+    axum::Router::new()
+        .route(
+            "/1/migrations/algolia",
+            axum::routing::post(super::super::submit_algolia_migration_http),
+        )
+        .route(
+            "/1/migrations/algolia/:job",
+            axum::routing::get(super::super::get_algolia_migration_status_http),
+        )
+        .with_state(state)
+        .layer(Extension(permit))
+        .layer(Extension(crate::api_profile::ApiProfile::Full))
+        .layer(Extension(AuthenticatedAppId("overlay-owner".into())))
+        .layer(Extension(TestMigrationSourceReaderFactory::new(|_| {
+            Ok(Box::new(bulk_replace_source_reader()))
+        })))
+}
+async fn submit_overlay_import(app: &axum::Router, target: &str) -> uuid::Uuid {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/1/migrations/algolia")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(
+                        &json!({"appId":valid_request().app_id,"apiKey":valid_request().api_key,
+                "sourceIndex":BULK_REPLACE_SOURCE,"targetIndex":target,"overwrite":true}),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let receipt: serde_json::Value = body_json(response).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    uuid::Uuid::parse_str(receipt["jobId"].as_str().unwrap()).unwrap()
+}
+fn assert_overlay_import_status(status: &serde_json::Value, busy: bool) {
+    if busy {
+        assert_eq!(
+            status["errors"][0]["code"], "replacement_catch_up_busy",
+            "{status}"
+        );
+        assert_eq!(status["resumable"], false, "{status}");
+        assert!(
+            status["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Retry"),
+            "{status}"
+        );
+    } else {
+        assert_eq!(status["disposition"], "succeeded", "{status}");
+    }
+}
+
+async fn assert_http_model_import(busy: bool, in_process: bool) {
+    use crate::handlers::replacement_overlay_facts_tests::ContinuousOverlayModel;
+    let target = if busy {
+        "http-import-busy"
+    } else {
+        "http-import-overlay"
+    };
+    let root = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+    state.manager.create_tenant(target).unwrap();
+    state
+        .manager
+        .add_documents_durable(
+            target,
+            vec![Document::from_json(&json!({"objectID":"old","marker":"old"})).unwrap()],
+        )
+        .await
+        .unwrap();
+    let app =
+        crate::test_helpers::build_test_router_for_state(state.clone(), &root, None, root.path());
+    let model = ContinuousOverlayModel::start(
+        app,
+        target,
+        &["new-rank-1", "new-rank-2", "new-rank-3", "http-model-3"],
+    )
+    .await;
+    let model = if busy { model.refuse_at_cap() } else { model };
+    let hook = model.observe_phases(&state.manager).await;
+    let imports = overlay_import_router(state.clone());
+    let job = submit_overlay_import(&imports, target).await;
+    wait_for_terminal_phase(
+        &state,
+        job,
+        if busy {
+            MigrationDisposition::Failed
+        } else {
+            MigrationDisposition::Succeeded
+        },
+    )
+    .await;
+    wait_for_active_count(&state, 0).await;
+    let metadata = spool_for_state(&state)
+        .read_async_migration_metadata(job)
+        .unwrap();
+    assert!(
+        metadata.replacement_baseline.is_some(),
+        "the HTTP import must persist its captured proof"
+    );
+    let (_, status) = crate::handlers::replacement_overlay_facts_tests::call(
+        &imports,
+        "GET",
+        &format!("/1/migrations/algolia/{job}"),
+        json!(null),
+    )
+    .await;
+    assert_overlay_import_status(&status, busy);
+    drop(hook);
+    if in_process {
+        model
+            .finish_with_follow_up(
+                &state.manager,
+                if busy {
+                    vec![json!({"objectID":"old","marker":"old"})]
+                } else {
+                    bulk_replace_document_values(BULK_REPLACE_NEW)
+                },
+                &root,
+                || async {
+                    if !busy {
+                        return None;
+                    }
+
+                    let retry = submit_overlay_import(&imports, target).await;
+                    assert_ne!(
+                        retry, job,
+                        "an import refusal is not resumable; retry is a fresh upload"
+                    );
+                    wait_for_terminal_phase(&state, retry, MigrationDisposition::Succeeded).await;
+                    wait_for_active_count(&state, 0).await;
+                    assert_eq!(state.manager.tenant_durable_doc_count(target).unwrap(), 3);
+
+                    Some(bulk_replace_document_values(BULK_REPLACE_NEW))
+                },
+            )
+            .await;
+    } else {
+        model
+            .finish(
+                &state.manager,
+                if busy {
+                    vec![json!({"objectID":"old","marker":"old"})]
+                } else {
+                    bulk_replace_document_values(BULK_REPLACE_NEW)
+                },
+                &root,
+            )
+            .await;
+    }
+    if busy && !in_process {
+        let fresh = TestStateBuilder::new(&root).build_shared();
+        let retry = submit_overlay_import(&overlay_import_router(fresh.clone()), target).await;
+        assert_ne!(
+            retry, job,
+            "an import refusal is not resumable; retry is a fresh upload"
+        );
+        wait_for_terminal_phase(&fresh, retry, MigrationDisposition::Succeeded).await;
+        wait_for_active_count(&fresh, 0).await;
+        assert_eq!(fresh.manager.tenant_durable_doc_count(target).unwrap(), 3);
+        fresh.manager.graceful_shutdown().await;
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_import_busy_retry_in_same_process() {
+    assert_http_model_import(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_http_model_import_uses_its_persisted_admission() {
+    assert_http_model_import(false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_import_busy_status_then_fresh_upload_succeeds() {
+    assert_http_model_import(true, false).await;
+}
+
+fn assert_invalid_bound_resume_status(
+    status: &serde_json::Value,
+    code: &str,
+    restart: bool,
+    trimmed: bool,
+) {
+    assert_eq!(
+        status["disposition"], "failed",
+        "restart={restart} trimmed={trimmed}: {status}"
+    );
+    assert_eq!(status["resumable"], false, "{status}");
+    assert_eq!(status["errors"][0]["code"], code, "{status}");
+    assert!(status["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains(if trimmed {
+            "retry when writes are quieter"
+        } else {
+            "Start a new replacement"
+        }));
+}
+
+async fn assert_bound_interrupted_replacement_refuses_invalid_cut(restart: bool, trimmed: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = TempDir::new().unwrap();
+    let mut state = TestStateBuilder::new(&root).with_analytics().build_shared();
+    state.manager.create_tenant(TARGET_INDEX).unwrap();
+    state
+        .manager
+        .add_documents_durable(
+            TARGET_INDEX,
+            vec![Document::from_json(&json!({"objectID":"old-only","mark":"kept"})).unwrap()],
+        )
+        .await
+        .unwrap();
+    let counters = Arc::new(ResumeContractCounters::new());
+    let (job, _) = state
+        .migration_runner
+        .submit_algolia_import_for_owner(
+            MigrateFromAlgoliaRequest {
+                overwrite: true,
+                ..valid_request()
+            },
+            Some("overlay-owner".into()),
+            move |_| Ok(interrupted_resume_source_reader_with_counters(counters)),
+        )
+        .await
+        .unwrap();
+    wait_for_resume_interruption(&state, job).await;
+    let spool = spool_for_state(&state);
+    assert!(spool
+        .read_async_migration_metadata(job)
+        .unwrap()
+        .replacement_baseline
+        .is_some());
+    let (_, handle) = spool.handles(job).unwrap();
+    if trimmed {
+        state
+            .manager
+            .add_documents_durable(
+                TARGET_INDEX,
+                vec![
+                    Document::from_json(&json!({"objectID":"after-cut","mark":"acknowledged"}))
+                        .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        flapjack::index::manager::replacement_overlay_test_support::trim_current_tail(
+            &state.manager,
+            TARGET_INDEX,
+        );
+    } else {
+        state
+            .manager
+            .delete_tenant(&TARGET_INDEX.to_owned())
+            .await
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let code = if trimmed {
+        "replacement_history_unavailable"
+    } else {
+        "replacement_destination_changed"
+    };
+    if restart {
+        state.manager.graceful_shutdown().await;
+        drop(state);
+        state = TestStateBuilder::new(&root).with_analytics().build_shared();
+        let reports = repair_publications(&state);
+        recover_jobs(&state, &reports).await;
+    } else {
+        let source_calls = calls.clone();
+        let error = state
+            .migration_runner
+            .resume_algolia_import(
+                job,
+                handle,
+                MigrateFromAlgoliaRequest {
+                    overwrite: true,
+                    ..valid_request()
+                },
+                move |_| {
+                    source_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(bulk_replace_source_reader())
+                },
+            )
+            .await
+            .expect_err("a bound but invalid cut must refuse before source access");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error.1 .0["code"], code);
+    }
+    let Json(status) = crate::handlers::migration::get_source_migration_status(
+        state.clone(),
+        "overlay-owner".into(),
+        job.to_string(),
+        Some(AsyncMigrationSourceProvider::Algolia),
+    )
+    .await
+    .unwrap();
+    let status = serde_json::to_value(status).unwrap();
+    assert_invalid_bound_resume_status(&status, code, restart, trimmed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(spool.resumable_export_handle(job).unwrap().is_none());
+    assert!(spool
+        .read_async_migration_metadata(job)
+        .unwrap()
+        .publication_transaction_id
+        .is_none());
+    if trimmed {
+        assert_eq!(
+            state
+                .manager
+                .tenant_durable_doc_count(TARGET_INDEX)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            state
+                .manager
+                .get_document(TARGET_INDEX, "after-cut")
+                .unwrap()
+                .unwrap()
+                .to_json()["mark"],
+            "acknowledged"
+        );
+    } else {
+        assert!(!root.path().join(TARGET_INDEX).exists());
+    }
+    state.manager.graceful_shutdown().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_bound_interruption_invalid_cut_refuses_on_resume_and_restart() {
+    for restart in [false, true] {
+        for trimmed in [false, true] {
+            assert_bound_interrupted_replacement_refuses_invalid_cut(restart, trimmed).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_overlay_missing_import_target_created_during_export_refuses_and_keeps_writes()
+{
+    let root = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+    let (entered, receive) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let released = std::sync::Mutex::new(released);
+    let hooks = ImportTestHooks::default().with_before_document_batch_write(move |_| {
+        entered.send(()).unwrap();
+        released
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        Ok(())
+    });
+    let (job, _) = state
+        .migration_runner
+        .submit_algolia_import_with_test_hooks_for_owner(
+            MigrateFromAlgoliaRequest {
+                target_index: Some(BULK_REPLACE_TARGET.into()),
+                source_index: BULK_REPLACE_SOURCE.into(),
+                overwrite: true,
+                ..valid_request()
+            },
+            Some("overlay-owner".into()),
+            |_| Ok(bulk_replace_source_reader()),
+            hooks,
+        )
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || receive.recv_timeout(Duration::from_secs(15)).unwrap())
+        .await
+        .unwrap();
+    state.manager.create_tenant(BULK_REPLACE_TARGET).unwrap();
+    state
+        .manager
+        .add_documents_durable(
+            BULK_REPLACE_TARGET,
+            vec![
+                Document::from_json(&json!({"objectID":"customer","mark":"acknowledged"})).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    wait_for_terminal_phase(&state, job, MigrationDisposition::Failed).await;
+    wait_for_active_count(&state, 0).await;
+    let Json(status) = crate::handlers::migration::get_source_migration_status(
+        state.clone(),
+        "overlay-owner".into(),
+        job.to_string(),
+        Some(AsyncMigrationSourceProvider::Algolia),
+    )
+    .await
+    .unwrap();
+    let status = serde_json::to_value(status).unwrap();
+    assert_eq!(
+        status["errors"][0]["code"], "replacement_destination_created",
+        "{status}"
+    );
+    assert!(status["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Start a new replacement now that it exists"));
+    assert_eq!(
+        state
+            .manager
+            .tenant_durable_doc_count(BULK_REPLACE_TARGET)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        state
+            .manager
+            .get_document(BULK_REPLACE_TARGET, "customer")
+            .unwrap()
+            .unwrap()
+            .to_json()["mark"],
+        "acknowledged"
+    );
+    let namespace = root.path().join(".publication").join(BULK_REPLACE_TARGET);
+    assert!(!std::fs::read_dir(namespace)
+        .unwrap()
+        .any(|entry| entry.unwrap().path().is_dir()));
+    state.manager.graceful_shutdown().await;
 }

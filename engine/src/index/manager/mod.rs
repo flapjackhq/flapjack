@@ -226,12 +226,10 @@ use {query::*, ranking::*, tokenization::*};
 
 impl IndexManager {
     /// Create a new IndexManager with the given base directory.
-    ///
     /// Each tenant's index will be stored in `{base_path}/{tenant_id}/`.
     pub fn new<P: AsRef<Path>>(base_path: P) -> Arc<Self> {
         Self::new_with_node_id(base_path, crate::index::configured_node_id())
     }
-
     /// Create a new IndexManager with an explicit node identifier for local oplog entries.
     pub fn new_with_node_id<P: AsRef<Path>, S: Into<String>>(
         base_path: P,
@@ -249,6 +247,7 @@ impl IndexManager {
         node_id: S,
         bulk_build_writer_config: BulkBuildWriterConfig,
     ) -> Arc<Self> {
+        super::format_gate::assert_compatible(base_path.as_ref());
         retired_indexes::sweep_at_startup(base_path.as_ref());
         Arc::new_cyclic(|weak| {
             let tasks = Arc::new(DashMap::new());
@@ -547,6 +546,7 @@ impl IndexManager {
         // A concurrent create may make this one request observe NotFound; its
         // retry will take the normal locked path.
         let path = self.base_path.join(tenant_id);
+        super::format_gate::require_compatible(&path)?;
         let Some(load_lock) = self.load_lock_if_present(tenant_id) else {
             return Err(FlapjackError::TenantNotFound(tenant_id.to_string()));
         };
@@ -762,3 +762,6 @@ impl Drop for IndexManager {
         }
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod replacement_overlay_test_support;

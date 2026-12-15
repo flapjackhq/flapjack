@@ -24,11 +24,25 @@
     ".github/workflows/private-ci.yml#check",
     ".github/workflows/private-ci.yml#mirror-candidate",
     ".github/workflows/ci-red.yml#record",
-    ".github/workflows/candidate-lifecycle.yml#cancel",
     ".github/workflows/ci.yml#rust-validation",
     ".github/workflows/ci.yml#validation-status"
   ],
   "classes": [
+    {
+      "id": "fenced_ha_first_hop",
+      "minimum_tier": "public_complete",
+      "owner_jobs": [
+        ".github/workflows/ci.yml#fenced-first-hop",
+        ".github/workflows/private-ci.yml#fenced-first-hop",
+        ".github/workflows/release.yml#fenced_release_first_hop"
+      ],
+      "required_fragments": ["./.github/actions/fenced-first-hop", "prepare_first_hop_release.py"],
+      "source_contracts": [{
+        "path": ".github/actions/fenced-first-hop/action.yml",
+        "required_fragments": ["verify_first_hop_predecessor.py", "--fence-first-hop", "check_first_hop_results.py"]
+      }],
+      "risks": ["durability", "release"]
+    },
     {
       "id": "source_quality",
       "minimum_tier": "public_fast",
@@ -260,6 +274,7 @@
     {"source": "engine/tests/searchable_paths_at_size.rs", "name": "twenty_first_searches_after_a_one_record_commit_at_size", "minimum_tier": "manual_evidence"},
     {"source": "engine/tests/static_ranks_write_latency.rs", "name": "record_write_after_cold_open_settings_change_and_merge_at_size", "minimum_tier": "manual_evidence"},
     {"source": "engine/src/index/manager/ranking/static_ranks_tests.rs", "name": "large_unique_attribute_stays_on_the_fast_key", "minimum_tier": "manual_evidence"},
+    {"source": "engine/flapjack-http/src/handlers/migration/import_retry_tests.rs", "name": "import_digest_100000_record_measurement", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-http/src/handlers/migration/algolia_client_tests.rs", "name": "live_algolia_client_lists_indexes_with_canonical_credentials", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-http/src/handlers/migration/preview_tests.rs", "name": "meilisearch_live_preview_reports_exact_seeded_counts_and_codes", "minimum_tier": "manual_evidence"},
     {"source": "engine/flapjack-http/src/handlers/migration/spool_gc_probe_tests.rs", "name": "seed_migration_spool_gc_probe_fixture", "minimum_tier": "manual_evidence"},

@@ -1,5 +1,8 @@
 //! Shared owner for node-local staged bulk builds and atomic publication.
 
+use super::document_write::{
+    DocumentBatchWriter, DocumentWriteError, PendingImportBatch, PendingImportCheckpoint,
+};
 use super::source_identity_partitions::{SourceIdentityError, SourceIdentityValidation};
 use super::spool::{MigrationPhase, SpoolError, SpoolStore};
 use super::{migration_cancelled_error, spool_error, MigrateError, MigrationPublicationMode};
@@ -10,8 +13,8 @@ use flapjack::error::FlapjackError;
 #[cfg(test)]
 use flapjack::index::manager::publication::PublicationFaultPoint;
 use flapjack::index::manager::publication::{
-    fsync_dir, rename_with_transient_retry, PreStagedActivationError, PreStagedPublication,
-    PublicationTarget,
+    abort_unjournaled_publication, fsync_dir, rename_with_transient_retry,
+    PreStagedActivationError, PreStagedPublication, PublicationTarget, PublicationTransactionId,
 };
 use flapjack::index::rules::RuleStore;
 use flapjack::index::synonyms::SynonymStore;
@@ -21,7 +24,7 @@ use std::error::Error;
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uuid::Uuid;
 
 // Backpressure can remain sticky across several 30-second observation samples while
@@ -37,6 +40,26 @@ pub(super) type BeforeDocumentBatchWriteHook =
 pub(super) type AfterDocumentBatchWriteHook = Arc<dyn Fn(&flapjack::types::TaskInfo) + Send + Sync>;
 #[cfg(test)]
 type BulkBuildEventHook = Arc<dyn Fn(BulkBuildTestEvent) + Send + Sync>;
+#[cfg(test)]
+type BeforeDocumentAdmissionHook = Arc<dyn Fn(&Arc<IndexManager>, &str) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ObservationGate {
+    pub(super) blocked: std::sync::atomic::AtomicBool,
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct DocumentWaitTestHooks {
+    pub(super) before_admission: BeforeDocumentAdmissionHook,
+    pub(super) on_timeout: Arc<dyn Fn() + Send + Sync>,
+    pub(super) observation_timeout: Duration,
+    pub(super) settle_expiry: Option<Arc<tokio::sync::Notify>>,
+    pub(super) observation_gate: Option<Arc<ObservationGate>>,
+}
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +74,7 @@ pub(super) enum BulkBuildTestEvent {
 #[cfg(test)]
 #[derive(Clone)]
 pub(super) struct BulkBuildTestHooks {
+    document_wait: Option<DocumentWaitTestHooks>,
     event_hook: Option<BulkBuildEventHook>,
     replacement_publication_fault: Option<PublicationFaultPoint>,
     prepublication_validation_enabled: bool,
@@ -60,6 +84,7 @@ pub(super) struct BulkBuildTestHooks {
 impl Default for BulkBuildTestHooks {
     fn default() -> Self {
         Self {
+            document_wait: None,
             event_hook: None,
             replacement_publication_fault: None,
             prepublication_validation_enabled: true,
@@ -69,6 +94,10 @@ impl Default for BulkBuildTestHooks {
 
 #[cfg(test)]
 impl BulkBuildTestHooks {
+    pub(super) fn with_document_wait(mut self, hooks: DocumentWaitTestHooks) -> Self {
+        self.document_wait = Some(hooks);
+        self
+    }
     pub(super) fn with_event_hook(
         mut self,
         hook: impl Fn(BulkBuildTestEvent) + Send + Sync + 'static,
@@ -113,6 +142,13 @@ impl MigrationCancellationCheck {
         }
     }
 
+    pub(super) fn spool(&self) -> &SpoolStore {
+        &self.spool
+    }
+    pub(super) fn job_uuid(&self) -> Uuid {
+        self.job_uuid
+    }
+
     pub(super) fn cancel_requested(&self) -> Result<bool, SpoolError> {
         self.spool.cancel_requested(self.job_uuid)
     }
@@ -139,6 +175,7 @@ pub(super) struct BulkBuildCounts {
 pub(super) struct BulkBuildStaging {
     manager: Arc<IndexManager>,
     tenant: String,
+    transaction_id: PublicationTransactionId,
 }
 
 impl BulkBuildStaging {
@@ -148,75 +185,6 @@ impl BulkBuildStaging {
 
     pub(super) fn tenant(&self) -> &str {
         &self.tenant
-    }
-}
-
-struct RetryingDocumentBatchWriter {
-    staging_manager: Arc<IndexManager>,
-    staging_tenant: String,
-    cancellation: MigrationCancellationCheck,
-    retry_cap: Duration,
-    #[cfg(test)]
-    before_write: Option<BeforeDocumentBatchWriteHook>,
-}
-
-impl RetryingDocumentBatchWriter {
-    fn write(
-        &self,
-        runtime: &tokio::runtime::Runtime,
-        batch: &[Document],
-    ) -> Result<Option<flapjack::types::TaskInfo>, FlapjackError> {
-        let started_at = Instant::now();
-        let mut retry_attempt = 0usize;
-
-        loop {
-            match self.write_once(runtime, batch) {
-                Ok(task) => return Ok(task),
-                Err(error) => {
-                    let Some(retry_after) = error.retry_after() else {
-                        return Err(error);
-                    };
-                    let elapsed = started_at.elapsed();
-                    if elapsed.saturating_add(retry_after) > self.retry_cap {
-                        return Err(error);
-                    }
-                    retry_attempt += 1;
-                    tracing::warn!(
-                        attempt = retry_attempt,
-                        elapsed = ?elapsed,
-                        retry_cap = ?self.retry_cap,
-                        staging_tenant = %self.staging_tenant,
-                        error = %error,
-                        "flapjack.migration.bulk_build.backpressure_retry"
-                    );
-                    std::thread::sleep(retry_after);
-                }
-            }
-        }
-    }
-
-    fn write_once(
-        &self,
-        runtime: &tokio::runtime::Runtime,
-        batch: &[Document],
-    ) -> Result<Option<flapjack::types::TaskInfo>, FlapjackError> {
-        #[cfg(test)]
-        if let Some(hook) = &self.before_write {
-            hook(batch)?;
-        }
-        if self
-            .cancellation
-            .cancel_requested()
-            .map_err(|error| FlapjackError::Io(error.to_string()))?
-        {
-            return Ok(None);
-        }
-        runtime
-            .block_on(
-                self.staging_manager
-                    .add_documents_insert_durable(&self.staging_tenant, batch.to_vec()),
-            )
-            .map(Some)
     }
 }
 
@@ -260,8 +228,28 @@ impl<'a> BulkBuildService<'a> {
         self.spool
             .transition_migration_phase(self.job_uuid, MigrationPhase::Preparing)
             .map_err(spool_error)?;
-        let publication = PreStagedPublication::prepare(&self.state_manager.base_path, target)
-            .map_err(flapjack_error)?;
+        // The checkpoint must exist before even the empty transaction namespace:
+        // startup cannot infer ownership if the process stops between these writes.
+        let publication = PreStagedPublication::prepare_with_intent(
+            &self.state_manager.base_path,
+            target,
+            |target, transaction_id| {
+                self.spool
+                    .record_pending_import_batch(
+                        self.job_uuid,
+                        &PendingImportCheckpoint {
+                            batch: PendingImportBatch {
+                                batch_number: 1,
+                                task_id: None,
+                            },
+                            target: target.clone(),
+                            transaction_id: transaction_id.clone(),
+                        },
+                    )
+                    .map_err(|error| flapjack::error::FlapjackError::Io(error.to_string()))
+            },
+        )
+        .map_err(flapjack_error)?;
         self.spool
             .record_async_publication_receipt_if_present(
                 self.job_uuid,
@@ -292,7 +280,11 @@ impl<'a> BulkBuildService<'a> {
         );
         self.cancellation.check()?;
         manager.create_tenant(&tenant).map_err(flapjack_error)?;
-        Ok(BulkBuildStaging { manager, tenant })
+        Ok(BulkBuildStaging {
+            manager,
+            tenant,
+            transaction_id: publication.transaction_id().clone(),
+        })
     }
 
     pub(super) fn spawn_document_writer(
@@ -303,31 +295,63 @@ impl<'a> BulkBuildService<'a> {
         #[cfg(test)] retry_cap: Option<Duration>,
     ) -> (
         SyncSender<Vec<Document>>,
-        JoinHandle<Result<(), FlapjackError>>,
+        JoinHandle<Result<(), DocumentWriteError>>,
     ) {
         let (document_sender, document_receiver) =
             std::sync::mpsc::sync_channel::<Vec<Document>>(1);
         let staging_manager = Arc::clone(&staging.manager);
         let staging_tenant = staging.tenant.clone();
+        let publication_transaction_id = staging.transaction_id.clone();
+        let publication_base = self.state_manager.base_path.clone();
         let cancellation = self.cancellation.clone();
         #[cfg(test)]
         let retry_cap = retry_cap.unwrap_or(DOCUMENT_WRITE_RETRY_CAP);
+        #[cfg(test)]
+        let document_wait = self.test_hooks.document_wait.clone();
         #[cfg(not(test))]
         let retry_cap = DOCUMENT_WRITE_RETRY_CAP;
-        let writer = std::thread::spawn(move || -> Result<(), FlapjackError> {
+        let writer = std::thread::spawn(move || -> Result<(), DocumentWriteError> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?;
-            let batch_writer = RetryingDocumentBatchWriter {
+                .build()
+                .map_err(FlapjackError::from)?;
+            let batch_writer = DocumentBatchWriter {
                 staging_manager,
                 staging_tenant,
+                publication_transaction_id,
                 cancellation,
                 retry_cap,
+                last_admission: Default::default(),
                 #[cfg(test)]
                 before_write,
+                #[cfg(test)]
+                document_wait,
             };
+            let mut batch_number = 0;
             while let Ok(batch) = document_receiver.recv() {
-                let Some(task) = batch_writer.write(&runtime, &batch)? else {
+                batch_number += 1;
+                let result = match batch_writer.write(&runtime, &batch, batch_number) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        // Keep the completion runtime alive while the OS writer
+                        // exits, then retry the canonical private-folder abort.
+                        std::thread::spawn(move || {
+                            let _ = runtime
+                                .block_on(batch_writer.staging_manager.drain_all_write_queues());
+                            let target = PublicationTarget::new(batch_writer.staging_tenant)
+                                .expect("already validated import target");
+                            if let Err(error) = abort_unjournaled_publication(
+                                &publication_base,
+                                target,
+                                &batch_writer.publication_transaction_id,
+                            ) {
+                                tracing::warn!(%error, "aborted import cleanup failed");
+                            }
+                        });
+                        return Err(error);
+                    }
+                };
+                let Some(task) = result else {
                     continue;
                 };
                 #[cfg(test)]
@@ -338,15 +362,9 @@ impl<'a> BulkBuildService<'a> {
                 #[cfg(not(test))]
                 let _ = task;
             }
-            // This drain is NOT redundant with the one in `finish_staging`, even though both
-            // call `drain_all_write_queues`. The staging tenant's write tasks were spawned on
-            // THIS thread's current-thread runtime by `add_documents_insert_durable` above, so
-            // they can only be driven to completion from inside this runtime; awaiting the same
-            // handles from the caller's runtime after this thread exits never completes them.
-            // This call quiesces the write worker; `finish_staging`'s call is the publication
-            // path's own quiescence gate before validation and activation. Removing either one
-            // breaks staged bulk builds — verified: deleting this drain fails 10 migration
-            // tests including `bulk_build_quiesces_staging_writer_before_activation`.
+            // The OS worker owns its runtime; this runtime owns its completion
+            // monitor. Drive it through worker/merge completion before release.
+            // finish_staging retains its separate publication-quiescence check.
             runtime.block_on(batch_writer.staging_manager.drain_all_write_queues())?;
             Ok(())
         });
@@ -355,11 +373,16 @@ impl<'a> BulkBuildService<'a> {
 
     pub(super) fn join_document_writer(
         &self,
-        document_writer: JoinHandle<Result<(), FlapjackError>>,
-    ) -> Result<(), FlapjackError> {
-        document_writer.join().map_err(|_| {
-            FlapjackError::Io("migration staging document writer panicked".to_string())
-        })?
+        document_writer: JoinHandle<Result<(), DocumentWriteError>>,
+    ) -> Result<(), MigrateError> {
+        document_writer
+            .join()
+            .map_err(|_| {
+                flapjack_error(FlapjackError::Io(
+                    "migration staging document writer panicked".to_string(),
+                ))
+            })?
+            .map_err(DocumentWriteError::into_migrate_error)
     }
 
     pub(super) async fn finish_staging(
@@ -462,6 +485,11 @@ impl<'a> BulkBuildService<'a> {
                 activation.map_err(flapjack_error)?;
             }
         }
+        // Activation has journaled the transaction. A leftover checkpoint is
+        // safe: recovery recognizes that journal instead of aborting publication.
+        if let Err(error) = self.spool.clear_pending_import_batch(self.job_uuid) {
+            tracing::warn!(%error, "published import checkpoint cleanup deferred to recovery");
+        }
         Ok(())
     }
 
@@ -543,6 +571,15 @@ fn activation_error(error: PreStagedActivationError) -> MigrateError {
 }
 
 pub(super) fn flapjack_error(error: FlapjackError) -> MigrateError {
+    if let Some(code) = error.replacement_refusal_code() {
+        return (
+            error.status_code(),
+            axum::Json(serde_json::json!({
+                "message": error.api_message(), "status": error.status_code().as_u16(),
+                "code": code
+            })),
+        );
+    }
     json_error_parts(error.status_code(), error.api_message())
 }
 
@@ -562,3 +599,7 @@ fn source_identity_validation_error(error: SourceIdentityError) -> MigrateError 
         _ => internal_error(),
     }
 }
+
+#[cfg(test)]
+#[path = "geo_admission_private_tests.rs"]
+mod geo_admission_private_tests;

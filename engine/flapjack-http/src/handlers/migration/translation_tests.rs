@@ -165,6 +165,7 @@ fn accepted_spool_fixture_from_spec(spec: AcceptedSpoolSpec) -> AcceptedSpoolFix
                 None,
                 source_provider,
                 AsyncMigrationPublicationSemantic::default(),
+                None,
             )
             .unwrap();
     }

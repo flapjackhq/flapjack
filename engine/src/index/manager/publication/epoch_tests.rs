@@ -1035,3 +1035,35 @@ fn metric_file_observation_does_not_hold_global_admission_registry() {
         "filesystem work must not block unrelated publication admission"
     );
 }
+
+#[test]
+fn nonadvancing_fence_advances_only_when_publication_is_ready_without_unlocking() {
+    let temp = TempDir::new().unwrap();
+    let target = target("ready-only");
+    let before = super::read_publication_epoch(temp.path(), &target).unwrap();
+    let fence = super::fence_publication_admission(temp.path(), &target).unwrap();
+    assert_eq!(
+        super::read_publication_epoch(temp.path(), &target).unwrap(),
+        before
+    );
+    assert!(super::publication_admission_is_fenced(temp.path(), &target));
+    assert!(fence
+        .advance_epoch(temp.path(), &self::target("other"), before)
+        .is_err());
+    let (previous, advanced) = fence.advance_epoch(temp.path(), &target, before).unwrap();
+    assert_eq!(previous, before);
+    assert_ne!(advanced, before);
+    assert_eq!(
+        super::read_publication_epoch(temp.path(), &target).unwrap(),
+        advanced
+    );
+    assert!(
+        super::publication_admission_is_fenced(temp.path(), &target),
+        "advancing must retain the SAME admission guard"
+    );
+    drop(fence);
+    assert!(!super::publication_admission_is_fenced(
+        temp.path(),
+        &target
+    ));
+}

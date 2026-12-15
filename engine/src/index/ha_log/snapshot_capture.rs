@@ -8,7 +8,7 @@ use tokio::sync::OwnedMutexGuard;
 #[derive(Clone, Default)]
 pub(super) struct ConfirmedPosition {
     cursor: Cursor,
-    leadership: Leadership,
+    pub(super) leadership: Leadership,
 }
 
 #[derive(Default)]

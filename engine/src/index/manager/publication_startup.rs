@@ -103,6 +103,7 @@ impl IndexManager {
 
     /// Repair node-local publication transactions before any affected tenant is served.
     pub fn repair_publications_before_serve(&self) -> Result<Vec<PublicationRepairReport>> {
+        crate::index::format_gate::require_compatible(&self.base_path)?;
         let mut targets = publication_scan_targets(&self.base_path)?;
         // Legacy indexes predate the publication namespace. Admit only readable
         // durable indexes with a checked watermark, through the existing fenced

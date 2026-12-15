@@ -36,7 +36,8 @@ pub(super) async fn batch(
     let task = state
         .manager
         .admit_ha_document_actions(index, actions)
-        .await?;
+        .await
+        .map_err(AddDocumentsError::admission_failed)?;
     crate::retry_adoption::track(&task);
     if let Err(error) = state.manager.wait_for_write_durable(&task.id).await {
         return Err(AddDocumentsError::durable_commit_failed(

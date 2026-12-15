@@ -139,6 +139,15 @@ impl SegmentReader {
         StoreReader::open(self.store_file.clone(), cache_num_blocks)
     }
 
+    /// Open an observer's store with an explicit offset-index byte budget.
+    pub fn get_store_reader_bounded(
+        &self,
+        cache_num_blocks: usize,
+        max_index_bytes: usize,
+    ) -> io::Result<StoreReader> {
+        StoreReader::open_bounded(self.store_file.clone(), cache_num_blocks, max_index_bytes)
+    }
+
     /// Open a new segment for reading.
     pub fn open(segment: &Segment) -> crate::Result<SegmentReader> {
         Self::open_with_custom_alive_set(segment, None)

@@ -1550,6 +1550,10 @@ async fn index_deletion_and_replacement_quiesce_the_persistent_writer() {
             .upsert("source-only-version", &source_only_version)
             .unwrap());
     }
+    let erased_version = manager
+        .get_object_version(replace_target, "old_generation")
+        .unwrap()
+        .unwrap();
     let replacement_merge_wait_before = retained_channel_closed_count(replace_target);
     let old_destination_files = tenant_managed_files(&manager, replace_target);
     assert!(
@@ -1558,6 +1562,7 @@ async fn index_deletion_and_replacement_quiesce_the_persistent_writer() {
     );
     let staging_baseline = manager
         .capture_replacement_staging_baseline(replace_target)
+        .await
         .unwrap();
     let publication = publication::PreStagedPublication::prepare(
         temp_dir.path(),
@@ -1604,11 +1609,39 @@ async fn index_deletion_and_replacement_quiesce_the_persistent_writer() {
     .unwrap()
     .parse::<u64>()
     .unwrap();
-    assert_eq!(
-        promoted_store.get("replacement-version").unwrap(),
-        Some(destination_version),
-        "replacement must align the staged version store to the drained destination generation"
-    );
+    let cut_row = manager
+        .get_or_create_oplog_result(replace_target)
+        .unwrap()
+        .read_retained_row(staging_baseline.value())
+        .unwrap()
+        .unwrap();
+    for (id, previous) in [
+        ("replacement-version", &destination_version),
+        ("source-newer-version", &destination_older_version),
+    ] {
+        let expected = crate::index::version_store::VersionRecord::new(
+            cut_row.timestamp_ms,
+            cut_row.node_id.clone(),
+            true,
+            staging_baseline.value(),
+        )
+        .with_origin_proof(
+            crate::index::oplog::replication_origin_seq(&cut_row.payload)
+                .unwrap()
+                .unwrap_or(cut_row.seq),
+            crate::index::oplog::delete_effect_digest(id),
+        );
+        assert_eq!(
+            promoted_store.get(id).unwrap(),
+            Some(expected.clone()),
+            "native cut floor: {id}"
+        );
+        assert_eq!(
+            previous.compare_replication_proof(&expected),
+            crate::index::version_store::VersionProofComparison::Older,
+            "pre-cut native retry: {id}"
+        );
+    }
     assert_eq!(
         promoted_store.get("source-only-version").unwrap(),
         Some(
@@ -1616,7 +1649,7 @@ async fn index_deletion_and_replacement_quiesce_the_persistent_writer() {
                 source_only_version.timestamp_ms,
                 source_only_version.node_id.clone(),
                 source_only_version.tombstone,
-                promoted_watermark,
+                staging_baseline.value(),
             )
             .with_origin_proof(
                 source_only_version.origin_seq.unwrap(),
@@ -1625,21 +1658,28 @@ async fn index_deletion_and_replacement_quiesce_the_persistent_writer() {
         ),
         "replacement must preserve staged-only rows with a destination-local sequence"
     );
+    assert!(promoted_watermark >= staging_baseline.value());
+    let removed = promoted_store.get("old_generation").unwrap().unwrap();
     assert_eq!(
-        promoted_store.get("source-newer-version").unwrap(),
-        Some(
-            crate::index::version_store::VersionRecord::new(
-                source_newer_version.timestamp_ms,
-                source_newer_version.node_id.clone(),
-                source_newer_version.tombstone,
-                promoted_watermark,
-            )
-            .with_origin_proof(
-                source_newer_version.origin_seq.unwrap(),
-                source_newer_version.effect_digest.unwrap(),
-            )
+        removed,
+        crate::index::version_store::VersionRecord::new(
+            cut_row.timestamp_ms,
+            cut_row.node_id.clone(),
+            true,
+            staging_baseline.value()
+        )
+        .with_origin_proof(
+            crate::index::oplog::replication_origin_seq(&cut_row.payload)
+                .unwrap()
+                .unwrap_or(cut_row.seq),
+            erased_version.effect_digest.unwrap()
         ),
-        "replacement must preserve staged-newer rows with a destination-local sequence"
+        "the cut is the erased write itself, so retain its exact source fingerprint"
+    );
+    assert_eq!(
+        erased_version.compare_replication_proof(&removed),
+        crate::index::version_store::VersionProofComparison::Older,
+        "redelivery of the replaced-away body is already applied"
     );
 }
 
@@ -1720,6 +1760,7 @@ async fn olr_replacement_legacy_null_requires_exact_retained_oplog() {
 
         let baseline = manager
             .capture_replacement_staging_baseline(&destination)
+            .await
             .unwrap();
 
         let origin = crate::index::oplog::OpLogOrigin::new(9_000_000_000_000, "source-node")
@@ -1912,11 +1953,35 @@ async fn olr_replacement_legacy_null_requires_exact_retained_oplog() {
             let promoted_staged = promoted_store.get("shared-doc").unwrap().unwrap();
             assert_eq!(promoted_staged.origin_seq, staging_receipt.origin_seq);
             assert_eq!(promoted_staged.effect_digest, staging_receipt.effect_digest);
+            let cut_row = manager
+                .get_oplog(&destination)
+                .unwrap()
+                .read_retained_row(baseline.value())
+                .unwrap()
+                .unwrap();
+            assert!(cut_row.timestamp_ms > destination_only_legacy.timestamp_ms);
             assert_eq!(
                 promoted_store.get("destination-only-legacy").unwrap(),
-                Some(destination_only_legacy),
-                "a non-overlapping destination-only legacy row must survive without invented proof"
+                Some(
+                    crate::index::version_store::VersionRecord::new(
+                        cut_row.timestamp_ms,
+                        cut_row.node_id.clone(),
+                        true,
+                        baseline.value(),
+                    )
+                    .with_origin_proof(
+                        crate::index::oplog::replication_origin_seq(&cut_row.payload)
+                            .unwrap()
+                            .unwrap_or(cut_row.seq),
+                        crate::index::oplog::delete_effect_digest("destination-only-legacy"),
+                    )
+                ),
+                "replacement removes the destination-only legacy row; its deletion is proven by the opening cut, not invented old-row evidence"
             );
+            assert!(manager
+                .get_document(&destination, "destination-only-legacy")
+                .unwrap()
+                .is_none());
         } else {
             let error = result.expect_err(
                 "missing or mismatched retained oplog evidence must refuse replacement",
@@ -3971,15 +4036,15 @@ async fn post_admission_write_queue_abort_returns_write_ack_timeout_and_keeps_ta
         .wait_for_write_durable_with_timeout_for_test(&task.id, ABORTED_CONSUMER_DEADLINE)
         .await;
     assert!(
-        matches!(result, Err(FlapjackError::WriteAckTimeout)),
-        "stalled post-admission write_queue consumer must surface WriteAckTimeout, got {result:?}"
+        matches!(result, Err(FlapjackError::WriteNotApplied)),
+        "a compensated stopped write must report its known no-apply outcome, got {result:?}"
     );
     let canonical_task = manager
         .get_task(&task.id)
         .expect("accepted task must remain inspectable after durable timeout");
     assert!(
-        matches!(canonical_task.status, TaskStatus::Enqueued),
-        "accepted task must remain pending after durable timeout, got {:?}",
+        matches!(canonical_task.status, TaskStatus::Failed(_)),
+        "successful compensation must finish the accepted task, got {:?}",
         canonical_task.status
     );
     assert_eq!(
@@ -3987,6 +4052,22 @@ async fn post_admission_write_queue_abort_returns_write_ack_timeout_and_keeps_ta
         task.id,
         "numeric task alias must remain inspectable after durable timeout"
     );
+    assert_eq!(
+        manager
+            .get_task(&task.numeric_id.to_string())
+            .unwrap()
+            .status,
+        canonical_task.status,
+        "both task identities must expose the same terminal outcome"
+    );
+    let repeated = manager
+        .wait_for_write_durable_with_timeout_for_test(&task.id, ABORTED_CONSUMER_DEADLINE)
+        .await;
+    assert!(
+        matches!(repeated, Err(FlapjackError::WriteNotApplied)),
+        "rereading a compensated task must retain the known no-apply outcome, got {repeated:?}"
+    );
+    assert_eq!(tenant_admission_record_count(temp_dir.path(), tenant_id), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -9757,3 +9838,6 @@ mod client_task_measure_tests;
 
 #[path = "client_task_floor_tests.rs"]
 mod client_task_floor_tests;
+
+#[path = "format_gate_tests.rs"]
+mod format_gate_tests;

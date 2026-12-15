@@ -106,9 +106,6 @@ pub(crate) async fn scope_guard(
                         axum::http::HeaderValue::from_static("true"),
                     );
                     response
-                        .headers_mut()
-                        .insert("retry-after", axum::http::HeaderValue::from_static("1"));
-                    response
                 }
             };
         }
@@ -729,7 +726,7 @@ pub(crate) async fn settle(
     let log = state
         .manager
         .ha_log()
-        .ok_or(FlapjackError::WriteAckTimeout)?;
+        .ok_or(FlapjackError::WriteNotApplied)?;
     let operation = async {
         state.manager.settle_ha_accepted_tasks(&index).await?;
         let task = state
@@ -743,23 +740,34 @@ pub(crate) async fn settle(
         Ok::<_, FlapjackError>(task)
     };
     match tokio::time::timeout_at(log.write_deadline(), operation).await {
-        Ok(result) => {
-            let task = result?;
+        Ok(Ok(task)) => {
             Ok(axum::Json(serde_json::json!({"taskID": task.numeric_id})).into_response())
         }
-        Err(_) => {
-            let mut response = FlapjackError::WriteAckTimeout.into_response();
-            response.headers_mut().insert(
-                "x-flapjack-write-ambiguous",
-                axum::http::HeaderValue::from_static("true"),
-            );
-            Ok(response)
-        }
+        Ok(Err(error)) => Ok(settle_error_response(error)),
+        Err(_) => Ok(settle_error_response(FlapjackError::WriteAckTimeout)),
     }
 }
 
+fn settle_error_response(error: FlapjackError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let ambiguous = error.write_outcome_is_unknown();
+    let mut response = error.into_response();
+    // Settle is a repeatable admin barrier, not a document resend. Keep its
+    // existing one-second controller pacing even when the barrier times out.
+    if ambiguous {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    response
+}
+
 #[cfg(test)]
-mod snapshot_capture_tests;
+pub(crate) mod snapshot_capture_tests;
+
+#[cfg(all(test, feature = "fault-injection"))]
+mod fence_settle_tests;
 
 #[cfg(test)]
 mod transport_contract_tests;

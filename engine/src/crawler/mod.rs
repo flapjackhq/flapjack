@@ -244,6 +244,12 @@ pub enum CrawlerRuntimeErrorCode {
     TransformInvalid,
     TransformFailed,
     PublicationFailed,
+    ReplacementHistoryUnavailable,
+    ReplacementDestinationChanged,
+    ReplacementDestinationCreated,
+    ReplacementBaselineUnavailable,
+    ReplacementCatchUpBusy,
+
     DeadlineExceeded,
     InternalFailure,
 }
@@ -265,7 +271,7 @@ pub trait CrawlerPublicationHandoff: Send + Sync {
         batch: CrawlerPublicationBatch,
         counters: CrawlerRuntimeCounters,
         guard: &'a CrawlerExecutionGuard,
-    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, ()>>;
+    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, CrawlerRuntimeErrorCode>>;
 }
 
 /// Thin composition of the crawler batch with the existing staged replacement
@@ -281,7 +287,7 @@ pub struct IndexCrawlerPublicationHandoff {
 }
 
 impl IndexCrawlerPublicationHandoff {
-    pub fn new(
+    pub async fn new(
         manager: Arc<IndexManager>,
         store: CrawlerRunStore,
         destination_index: String,
@@ -290,7 +296,9 @@ impl IndexCrawlerPublicationHandoff {
         started_at_unix_ms: u64,
     ) -> crate::error::Result<Self> {
         PublicationTarget::new(destination_index.clone())?;
-        let staging_baseline = manager.capture_replacement_staging_baseline(&destination_index)?;
+        let staging_baseline = manager
+            .capture_replacement_staging_baseline(&destination_index)
+            .await?;
         Ok(Self {
             manager,
             store,
@@ -317,6 +325,9 @@ impl IndexCrawlerPublicationHandoff {
             let _ = publication.abort();
             return Err(error);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        self.manager
+            .cache_load_checkpoint(&self.destination_index, "overlay-staging-ready");
         let counters = CrawlerRunCountersEvidence {
             fetched: runtime_counters.fetched,
             discovered: runtime_counters.discovered,
@@ -352,6 +363,28 @@ impl IndexCrawlerPublicationHandoff {
     }
 }
 
+impl CrawlerRuntimeErrorCode {
+    /// Keep replacement refusals actionable at capture and activation alike.
+    pub fn from_publication_error(error: &crate::error::FlapjackError, fallback: Self) -> Self {
+        match error {
+            crate::error::FlapjackError::ReplacementHistoryUnavailable => {
+                Self::ReplacementHistoryUnavailable
+            }
+            crate::error::FlapjackError::ReplacementDestinationChanged => {
+                Self::ReplacementDestinationChanged
+            }
+            crate::error::FlapjackError::ReplacementDestinationCreated => {
+                Self::ReplacementDestinationCreated
+            }
+            crate::error::FlapjackError::ReplacementBaselineUnavailable => {
+                Self::ReplacementBaselineUnavailable
+            }
+            crate::error::FlapjackError::ReplacementCatchUpBusy => Self::ReplacementCatchUpBusy,
+            _ => fallback,
+        }
+    }
+}
+
 impl CrawlerPublicationHandoff for IndexCrawlerPublicationHandoff {
     type Receipt = ();
 
@@ -360,10 +393,15 @@ impl CrawlerPublicationHandoff for IndexCrawlerPublicationHandoff {
         batch: CrawlerPublicationBatch,
         counters: CrawlerRuntimeCounters,
         guard: &'a CrawlerExecutionGuard,
-    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, ()>> {
+    ) -> CrawlerBoxFuture<'a, Result<Self::Receipt, CrawlerRuntimeErrorCode>> {
         Box::pin(async move {
-            self.publish(batch, counters, guard).await.map_err(|_| {
-                tracing::error!(run_id = %self.run_id, "crawler publication failed");
+            self.publish(batch, counters, guard).await.map_err(|error| {
+                let code = CrawlerRuntimeErrorCode::from_publication_error(
+                    &error,
+                    CrawlerRuntimeErrorCode::PublicationFailed,
+                );
+                tracing::error!(run_id = %self.run_id, ?code, "crawler publication failed");
+                code
             })
         })
     }
@@ -969,12 +1007,8 @@ where
                 counters,
                 duration: guard.elapsed(),
             },
-            Err(()) => match guard.check() {
-                Ok(()) => terminal_from_error(
-                    CrawlerRuntimeErrorCode::PublicationFailed,
-                    counters,
-                    &guard,
-                ),
+            Err(code) => match guard.check() {
+                Ok(()) => terminal_from_error(code, counters, &guard),
                 Err(error) => terminal_from_guard(error, counters, &guard),
             },
         }

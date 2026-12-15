@@ -31,6 +31,21 @@ pub enum FlapjackError {
     #[error("Invalid query: {0}")]
     InvalidQuery(String),
 
+    #[error("Replacement cannot publish: required operation-log history, including the original cut row, is no longer retained or is incomplete. The destination received more changes during the build than the engine keeps; retry when writes are quieter, or increase FLAPJACK_OPLOG_RETENTION for the expected build window.")]
+    ReplacementHistoryUnavailable,
+
+    #[error("The destination was deleted, moved or replaced while the build ran. Start a new replacement against the current destination.")]
+    ReplacementDestinationChanged,
+
+    #[error("The destination was created while the build ran. Start a new replacement now that it exists.")]
+    ReplacementDestinationCreated,
+
+    #[error("This replacement's original destination baseline cannot be proven after interruption or a lifecycle change. Start a new replacement.")]
+    ReplacementBaselineUnavailable,
+
+    #[error("The destination kept changing during replacement catch-up. Retry the replacement when writes are quieter.")]
+    ReplacementCatchUpBusy,
+
     #[error("Query too complex: {0}")]
     QueryTooComplex(String),
 
@@ -79,6 +94,10 @@ pub enum FlapjackError {
 
     #[error("Write acknowledgment timed out")]
     WriteAckTimeout,
+
+    /// Admission was refused, or compensation proved the stopped write cannot apply.
+    #[error("Write acknowledgment timed out")]
+    WriteNotApplied,
 
     /// The current request was refused by HA admission before creating a task.
     /// Later worker checks must return their original error instead.
@@ -209,6 +228,30 @@ impl FlapjackError {
         )
     }
 
+    /// Stable native job diagnostic for a safe replacement refusal.
+    pub fn replacement_refusal_code(&self) -> Option<&'static str> {
+        match self {
+            Self::ReplacementHistoryUnavailable => Some("replacement_history_unavailable"),
+            Self::ReplacementDestinationChanged => Some("replacement_destination_changed"),
+            Self::ReplacementDestinationCreated => Some("replacement_destination_created"),
+            Self::ReplacementBaselineUnavailable => Some("replacement_baseline_unavailable"),
+            Self::ReplacementCatchUpBusy => Some("replacement_catch_up_busy"),
+            _ => None,
+        }
+    }
+
+    /// Recognize only public static reasons; never persist source error text.
+    pub fn replacement_refusal_from_code(code: &str) -> Option<Self> {
+        match code {
+            "replacement_history_unavailable" => Some(Self::ReplacementHistoryUnavailable),
+            "replacement_destination_changed" => Some(Self::ReplacementDestinationChanged),
+            "replacement_destination_created" => Some(Self::ReplacementDestinationCreated),
+            "replacement_baseline_unavailable" => Some(Self::ReplacementBaselineUnavailable),
+            "replacement_catch_up_busy" => Some(Self::ReplacementCatchUpBusy),
+            _ => None,
+        }
+    }
+
     // Status-code mapping policy (Algolia parity):
     // Variant(s)                                               | HTTP | Rationale
     // ---------------------------------------------------------|------|--------------------------------------------
@@ -245,7 +288,12 @@ impl FlapjackError {
             FlapjackError::IndexAlreadyExists(_) | FlapjackError::HaOperationRefused => {
                 StatusCode::CONFLICT
             }
-            FlapjackError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
+            FlapjackError::InvalidQuery(_)
+            | FlapjackError::ReplacementHistoryUnavailable
+            | FlapjackError::ReplacementDestinationChanged
+            | FlapjackError::ReplacementDestinationCreated
+            | FlapjackError::ReplacementBaselineUnavailable => StatusCode::BAD_REQUEST,
+            FlapjackError::ReplacementCatchUpBusy => StatusCode::SERVICE_UNAVAILABLE,
             FlapjackError::QueryTooComplex(_) => StatusCode::BAD_REQUEST,
             FlapjackError::InvalidSchema(_) => StatusCode::BAD_REQUEST,
             FlapjackError::MissingField(_) => StatusCode::BAD_REQUEST,
@@ -258,7 +306,9 @@ impl FlapjackError {
             FlapjackError::TaskNotFound(_) => StatusCode::NOT_FOUND,
             FlapjackError::ObjectNotFound => StatusCode::NOT_FOUND,
             FlapjackError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
-            FlapjackError::WriteAckTimeout => StatusCode::SERVICE_UNAVAILABLE,
+            FlapjackError::WriteAckTimeout | FlapjackError::WriteNotApplied => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             FlapjackError::ApplicationConfigurationUnavailable(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -281,20 +331,37 @@ impl FlapjackError {
         }
     }
 
+    /// A timed-out acknowledgment does not cancel the admitted write.
+    pub fn write_outcome_is_unknown(&self) -> bool {
+        matches!(self, Self::WriteAckTimeout)
+    }
+
+    /// Use only where this operation is certified not to have entered the queue.
+    pub fn write_not_applied(self) -> Self {
+        match self {
+            Self::WriteAckTimeout => Self::WriteNotApplied,
+            other => other,
+        }
+    }
+
     /// Return the delay callers should observe before retrying this error.
     ///
     /// This is the canonical retryability contract for both HTTP clients and
     /// internal producers that still own the original error variant.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            FlapjackError::WriteNotAdmitted(error) => error.retry_after(),
+            FlapjackError::WriteNotAdmitted(error) => match error.as_ref() {
+                Self::WriteAckTimeout => Self::WriteNotApplied.retry_after(),
+                _ => error.retry_after(),
+            },
             FlapjackError::MemoryPressure { .. } => Some(Duration::from_secs(5)),
             FlapjackError::IndexPaused(_)
+            | FlapjackError::WriteNotApplied
+            | FlapjackError::ReplacementCatchUpBusy
             | FlapjackError::SearchBudgetExhausted
             | FlapjackError::ApplicationConfigurationUnavailable(_)
             | FlapjackError::QueueFull
-            | FlapjackError::TooManyConcurrentWrites { .. }
-            | FlapjackError::WriteAckTimeout => Some(Duration::from_secs(1)),
+            | FlapjackError::TooManyConcurrentWrites { .. } => Some(Duration::from_secs(1)),
             _ => None,
         }
     }
@@ -541,7 +608,6 @@ mod tests {
                 FlapjackError::TooManyConcurrentWrites { current: 5, max: 4 },
                 one_second,
             ),
-            (FlapjackError::WriteAckTimeout, one_second),
             (
                 FlapjackError::MemoryPressure {
                     allocated_mb: 900,
@@ -559,6 +625,19 @@ mod tests {
                 "{error:?} must retain its exact retry delay"
             );
         }
+    }
+
+    #[test]
+    fn write_timeout_has_no_retry_delay_for_an_unknown_outcome() {
+        assert_eq!(FlapjackError::WriteAckTimeout.retry_after(), None);
+    }
+
+    #[test]
+    fn replacement_catch_up_busy_is_retryable_with_wait_hint() {
+        let error = FlapjackError::ReplacementCatchUpBusy;
+        assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(1)));
+        assert!(error.to_string().contains("Retry"));
     }
 
     #[test]
@@ -652,20 +731,18 @@ mod tests {
             );
         }
 
-        /// PL-13: 503 WriteAckTimeout is a transient durable-write signal —
-        /// the consumer did not ack commit within the deadline — and must carry
-        /// Retry-After so clients retry instead of treating it as a hard failure.
+        /// A deadline does not cancel an admitted write.
         #[test]
-        fn test_write_ack_timeout_is_503_with_retry_after() {
+        fn test_write_ack_timeout_is_503_ambiguous_without_retry_hint() {
             let response = FlapjackError::WriteAckTimeout.into_response();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().get("Retry-After").is_none());
             assert_eq!(
                 response
                     .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok()),
-                Some("1"),
-                "WriteAckTimeout (503) response must include Retry-After: 1"
+                    .get("x-flapjack-write-ambiguous")
+                    .unwrap(),
+                "true"
             );
         }
 
@@ -732,6 +809,7 @@ mod tests {
                 FlapjackError::ObjectNotFound,
                 FlapjackError::QueueFull,
                 FlapjackError::WriteAckTimeout,
+                FlapjackError::WriteNotApplied,
                 FlapjackError::Io("err".into()),
                 FlapjackError::Tantivy("err".into()),
                 FlapjackError::QueryParse("err".into()),
@@ -883,7 +961,10 @@ impl FlapjackError {
     /// message as the default [`IntoResponse`] path instead of duplicating it.
     pub fn api_message(&self) -> String {
         match self {
-            FlapjackError::WriteNotAdmitted(error) => error.api_message(),
+            FlapjackError::WriteNotAdmitted(error) => match error.as_ref() {
+                Self::WriteAckTimeout => Self::WriteNotApplied.api_message(),
+                _ => error.api_message(),
+            },
             FlapjackError::TenantNotFound(t) => format!("Index '{}' does not exist", t),
             FlapjackError::IndexAlreadyExists(t) => format!("Index '{}' already exists", t),
             FlapjackError::InvalidQuery(msg) => msg.clone(),
@@ -912,12 +993,18 @@ impl FlapjackError {
                 format!("Batch size {} exceeds max {} documents", size, max)
             }
             FlapjackError::TaskNotFound(id) => format!("Task '{}' not found", id),
-            FlapjackError::HaOperationRefused => self.to_string(),
+            FlapjackError::HaOperationRefused
+            | FlapjackError::ReplacementHistoryUnavailable
+            | FlapjackError::ReplacementDestinationChanged
+            | FlapjackError::ReplacementDestinationCreated
+            | FlapjackError::ReplacementBaselineUnavailable
+            | FlapjackError::ReplacementCatchUpBusy => self.to_string(),
             FlapjackError::ObjectNotFound => "ObjectID does not exist".to_string(),
             FlapjackError::QueueFull => "Write queue full".to_string(),
             FlapjackError::WriteAckTimeout => {
-                "Write acknowledgment timed out, retry later".to_string()
+                "Write acknowledgment timed out; write outcome is unknown".to_string()
             }
+            FlapjackError::WriteNotApplied => "Write acknowledgment timed out, retry later".into(),
             FlapjackError::InvalidDocument(msg) => msg.clone(),
             FlapjackError::QueryParse(e) => format!("Query parse error: {}", e),
             FlapjackError::Json(e) => format!("JSON error: {}", e),
@@ -963,7 +1050,7 @@ impl IntoResponse for FlapjackError {
     /// so that file paths, stack traces, and infrastructure details are never exposed to clients.
     fn into_response(self) -> Response {
         if let Self::WriteNotAdmitted(error) = self {
-            let mut response = error.into_response();
+            let mut response = (*error).write_not_applied().into_response();
             // Only admit_document_index may certify a refusal before this
             // request has a task. Auth refusals and errors after task allocation
             // must never carry false: the cell re-sends these writes elsewhere.
@@ -997,9 +1084,7 @@ impl IntoResponse for FlapjackError {
         };
 
         let mut response = (status, Json(error_response)).into_response();
-        if matches!(self, FlapjackError::WriteAckTimeout)
-            && std::env::var("FLAPJACK_HA_S3_LOG").as_deref() == Ok("1")
-        {
+        if self.write_outcome_is_unknown() {
             response
                 .headers_mut()
                 .insert("x-flapjack-write-ambiguous", "true".parse().unwrap());

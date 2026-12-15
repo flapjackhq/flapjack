@@ -29,6 +29,41 @@ class FastHaCI(unittest.TestCase):
         self.assertNotIn("cargo build", tests)
         self.assertIn("--no-fail-fast", self.jobs["rust-all"] if "--no-fail-fast" in self.jobs["rust-all"] else (ROOT / ".github/workflows/rust-tests.yml").read_text())
 
+    def test_geo_and_format_gates_run_on_private_and_shared_ci(self):
+        shared = parser._jobs_from_workflow((ROOT / '.github/workflows/ci.yml').read_text())
+        for job, condition, binary in (
+            (self.jobs['ha'], '        if: matrix.shard == 1', '$HA_TEST_BINARY'),
+            (shared['build-server'], None, 'engine/target/debug/flapjack'),
+        ):
+            start = job.index('      - name: Geo oracle and format refusal gates\n')
+            end = job.index('\n      - ', start + 1)
+            step = job[start:end]
+            self.assertEqual([line for line in step.splitlines() if line.strip().startswith('if:')],
+                             [] if condition is None else [condition])
+            argument = '"$HA_TEST_BINARY"' if binary.startswith('$') else binary
+            runs = [line.strip() for line in step.splitlines() if line.strip().startswith('run:')]
+            self.assertEqual(runs, ['run: python3 engine/tests/run_geo_test_gates.py --binary ' + argument + ' --evidence "$RUNNER_TEMP/geo-test-gates"'])
+            self.assertIn('path: ${{ runner.temp }}/geo-test-gates/**/receipt.json', job)
+
+    def test_main_push_runs_protocol_cases_using_the_shared_artifact(self):
+        def enabled(job, event, needed="true", repo="gridl-dev/flapjack_dev"):
+            condition = next(line.strip()[4:] for line in job.splitlines()
+                             if line.strip().startswith("if:"))
+            expression = condition.replace("github.repository", repr(repo)).replace(
+                "github.event_name", repr(event)).replace(
+                "needs.paths.outputs.rust-needed", repr(needed))
+            return eval(expression.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}})
+        for name in ("ha-build", "ha"):
+            for event in ("pull_request", "workflow_dispatch", "push"):
+                self.assertTrue(enabled(self.jobs[name], event), (name, event))
+            self.assertFalse(enabled(self.jobs[name], "push", needed="false"))
+            self.assertFalse(enabled(self.jobs[name], "push", repo="another/repo"))
+        self.assertFalse(enabled(self.jobs["ha"], "merge_group"))
+        if "fenced-first-hop" in self.jobs:
+            self.assertTrue(enabled(self.jobs["ha-build"], "merge_group"), "the fenced queue hop needs its builder")
+        upload = self.jobs["ha-build"].split("actions/upload-artifact@", 1)[1]
+        self.assertNotIn("if:", upload, "main's protocol consumers also need the binary")
+
     def test_protected_gate_waits_for_every_pr_test_family(self):
         self.assertTrue({"ha-build", "ha", "rust-all"}.issubset(parser._job_needs(self.jobs["check"])))
 

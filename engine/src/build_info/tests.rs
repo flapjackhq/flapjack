@@ -125,6 +125,7 @@ fn enabled_core_features_excludes_umbrella_and_reports_concrete_features() {
         "analytics",
         "axum-support",
         "decompound",
+        "fence_control_settle",
         "openapi",
         "s3-snapshots",
     ];
@@ -580,4 +581,10 @@ fn workspace_digest_includes_vendored_runtime_dependency() {
         with_code, with_manifest,
         "the dependency manifest must participate too"
     );
+}
+
+#[test]
+fn s3_build_advertises_fence_control_settle() {
+    let features = enabled_core_features_from_env(|name| name == "CARGO_FEATURE_S3_SNAPSHOTS");
+    assert!(features.contains(&"fence_control_settle"));
 }

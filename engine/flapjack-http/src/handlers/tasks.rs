@@ -7,6 +7,9 @@ use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
 
+#[path = "tasks_frontier.rs"]
+mod frontier;
+
 use super::AppState;
 use crate::auth::RequestKey;
 use crate::error_response::HandlerError;
@@ -24,6 +27,9 @@ pub struct AlgoliaTaskResponse {
     /// Last source row, or the log tail captured when a no-row HA task was accepted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_seq: Option<u64>,
+    /// Known commit rejections. Omitted when historical storage cannot prove it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_count: Option<usize>,
 }
 
 /// Standard safe terminal-task error; diagnostics remain internal.
@@ -60,7 +66,13 @@ pub async fn get_task(
     key: RequestKey,
 ) -> Result<Json<AlgoliaTaskResponse>, HandlerError> {
     let task = if state.manager.ha_log().is_some() {
-        state.manager.ha_client_task(None, &task_id)?
+        match state.manager.ha_client_task(None, &task_id) {
+            Ok(task) if task.index_names().any(|index| key.allows_index(index)) => task,
+            Ok(_) | Err(FlapjackError::TaskNotFound(_)) => {
+                return frontier::global_miss(&state, &key, task_id).await
+            }
+            Err(error) => return Err(error.into()),
+        }
     } else {
         state.manager.get_task(&task_id)?
     };
@@ -68,12 +80,19 @@ pub async fn get_task(
         return Err(FlapjackError::TaskNotFound(task_id).into());
     }
     trace_delete_term_observation(&task);
-    let published = state
+    let published = match state
         .manager
         .ha_log()
         .map(|log| log.task_published(&task))
-        .transpose()?;
-    let mut result = map_task_status_to_algolia(&task.status)?;
+        .transpose()
+    {
+        Ok(published) => published,
+        Err(FlapjackError::TaskNotFound(_)) => {
+            return frontier::global_miss(&state, &key, task.id.clone()).await
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut result = task_response(&task)?;
     if let Some(published) = published {
         result.source_seq = task.ha_source_seq();
         if !published {
@@ -175,7 +194,7 @@ pub async fn get_task_for_index(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut result = map_task_status_to_algolia(&task.status)?;
+    let mut result = task_response(&task)?;
     if let Some(published) = published {
         result.source_seq = task.ha_source_seq();
         if !published {
@@ -211,13 +230,14 @@ async fn client_task_after_restart(
         status: status.into(),
         pending_task,
         source_seq: None,
+        rejected_count: None,
     }))
 }
 
 /// An HA engine's task read for an id memory does not hold for this index:
 /// its `client_tasks` row if native applied and remote confirmed both cover it,
 /// otherwise 404 only from the admitted writer after a log-end probe.
-async fn ha_client_task_after_restart(
+pub(super) async fn ha_client_task_after_restart(
     state: &AppState,
     index_name: &str,
     task_id: String,
@@ -231,10 +251,74 @@ async fn ha_client_task_after_restart(
     else {
         return Err(FlapjackError::TaskNotFound(task_id).into());
     };
-    let (status, pending_task, source_seq) = match log
-        .client_task_after_restart(&state.manager, index_name, &task_id)
-        .await
-    {
+    let number = frontier::number_for_index(index_name, &task_id)
+        .ok_or_else(|| FlapjackError::TaskNotFound(task_id.clone()))?;
+    let writer = log.writer_read_proof(index_name);
+    let history = async {
+        #[cfg(test)]
+        super::read_frontier_tests::at(state, "history", 0).await;
+        log.client_task_after_restart(&state.manager, index_name, &number)
+            .await
+    };
+    let read = if let Some(proof) = writer {
+        // Preserve the writer's existing disk/500ms unknown-history probe path.
+        // Revalidate the pre-lookup identity before any absence response.
+        let read = history.await;
+        if !matches!(read, HaTaskRead::Published(_)) {
+            proof
+                .check(log)
+                .map_err(|_| FlapjackError::IndexPaused(index_name.into()))?;
+        }
+        read
+    } else {
+        let deadline = flapjack::index::ha_log::HaLog::read_miss_deadline();
+        let (mut read, pending_apply) = match tokio::time::timeout_at(deadline, history).await {
+            Ok(read) => (read, false),
+            Err(_) if log.task_apply_pending(index_name) => (HaTaskRead::NotPublished, true),
+            Err(_) => return Err(FlapjackError::IndexPaused(index_name.into()).into()),
+        };
+        if read == HaTaskRead::NotPublished && (pending_apply || log.task_apply_pending(index_name))
+        {
+            return frontier::pending_after_apply(state, index_name, &number, deadline).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(FlapjackError::IndexPaused(index_name.into()).into());
+        }
+        if read == HaTaskRead::NotPublished {
+            match log.read_task_frontier(index_name, deadline).await? {
+                flapjack::index::ha_log::TaskReadFrontier::Pending => {
+                    return frontier::pending_after_apply(state, index_name, &number, deadline)
+                        .await;
+                }
+                flapjack::index::ha_log::TaskReadFrontier::End(proof) => {
+                    proof.check(log)?;
+                    read = tokio::time::timeout_at(
+                        deadline,
+                        log.client_task_after_restart(&state.manager, index_name, &number),
+                    )
+                    .await
+                    .map_err(|_| FlapjackError::IndexPaused(index_name.into()))?;
+                    proof.check(log)?;
+                }
+                flapjack::index::ha_log::TaskReadFrontier::Writer => {
+                    let proof = log
+                        .writer_read_proof(index_name)
+                        .ok_or_else(|| FlapjackError::IndexPaused(index_name.into()))?;
+                    read = tokio::time::timeout_at(
+                        deadline,
+                        log.client_task_after_restart(&state.manager, index_name, &number),
+                    )
+                    .await
+                    .map_err(|_| FlapjackError::IndexPaused(index_name.into()))?;
+                    proof
+                        .check(log)
+                        .map_err(|_| FlapjackError::IndexPaused(index_name.into()))?;
+                }
+            }
+        }
+        read
+    };
+    let (status, pending_task, source_seq) = match read {
         HaTaskRead::Published(last_seq) => ("published", false, Some(last_seq)),
         HaTaskRead::NotPublished => ("notPublished", true, None),
         HaTaskRead::Unknown => return Err(FlapjackError::TaskNotFound(task_id).into()),
@@ -243,6 +327,7 @@ async fn ha_client_task_after_restart(
         status: status.into(),
         pending_task,
         source_seq,
+        rejected_count: None,
     }))
 }
 
@@ -257,6 +342,13 @@ fn trace_delete_term_observation(task: &TaskInfo) -> DeleteTermObservation {
     observation
 }
 
+fn task_response(task: &TaskInfo) -> Result<AlgoliaTaskResponse, HandlerError> {
+    let mut response = map_task_status_to_algolia(&task.status)?;
+    // Match the completed-write validator: either count or details prove failure.
+    response.rejected_count = Some(task.rejected_count.max(task.rejected_documents.len()));
+    Ok(response)
+}
+
 pub(crate) fn map_task_status_to_algolia(
     task_status: &TaskStatus,
 ) -> Result<AlgoliaTaskResponse, HandlerError> {
@@ -265,6 +357,7 @@ pub(crate) fn map_task_status_to_algolia(
             status: "notPublished".to_string(),
             pending_task: true,
             source_seq: None,
+            rejected_count: None,
         },
         TaskStatus::Failed(message) if message.starts_with(super::indices::MOVE_FAILED_PREFIX) => {
             // Only the MOVE owner's pre-activation failure marker promises
@@ -286,6 +379,7 @@ pub(crate) fn map_task_status_to_algolia(
             status: "published".to_string(),
             pending_task: false,
             source_seq: None,
+            rejected_count: None,
         },
     })
 }

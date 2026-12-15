@@ -117,6 +117,7 @@ pub(crate) async fn initialize_infrastructure(
             std::io::Error::other("HA refuses replication peers and bootstrap peers").into(),
         );
     }
+    flapjack::index::format_gate::require_compatible(data_dir)?;
     flapjack::dictionaries::persistence::DictionaryStore::validate_data_layout(data_dir)?;
     flapjack::personalization::PersonalizationProfileStore::validate_data_layout(data_dir)
         .map_err(std::io::Error::other)?;
@@ -481,10 +482,17 @@ async fn initialize_s3(
         crate::ha_log::prepare_startup_families(manager, &mut config)
             .map_err(std::io::Error::other)?;
         let s3 = config.s3.clone();
+        let startup_rebuild =
+            flapjack::index::ha_log::StartupRebuildWatch::capture(data_dir, &config);
         manager
             .enable_ha_log(config)
             .await
             .map_err(std::io::Error::other)?;
+        if startup_rebuild.claim_restart() {
+            return Err(std::io::Error::other(
+                crate::startup_rebuild::StartupRebuildRestart,
+            ));
+        }
         let interval = std::env::var("FLAPJACK_SNAPSHOT_INTERVAL")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())

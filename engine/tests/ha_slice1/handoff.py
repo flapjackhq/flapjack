@@ -8,9 +8,15 @@ import uuid
 from step1_probe import Engine, api, ensure_writer, request
 
 
-def run_directions(initial, forward, reverse):
+def run_directions(initial, forward, reverse, *, rollback_mode='binary_reactivate_same_data'):
+    if rollback_mode not in ('binary_reactivate_same_data', 'restore_pre_upgrade_backup'):
+        raise ValueError('unsupported rollback mode')
     state, results = initial, {}
     for name, leg in (('forward', forward), ('reverse', reverse)):
+        if name == 'reverse' and rollback_mode == 'restore_pre_upgrade_backup':
+            results[name] = {'measured': False, 'skipped': True,
+                             'reason': 'HOLD and restore; no same-data binary rollback claimed'}
+            continue
         started = time.monotonic()
         try:
             state = leg(state)
@@ -122,11 +128,11 @@ def stop_gracefully(engine):
     engine.close()
 
 
-def run_handoff(predecessor, candidate, store, output, work_dir):
+def run_handoff(predecessor, candidate, store, output, work_dir, *, rollback_mode='binary_reactivate_same_data'):
     # State uses HTTP requests the production cell sends to the running
     # predecessor. Never edit its tree or use a fault-injection hook.
     output = Path(output)
-    receipt = {'passed': False, 'phase': 'setup', 'operations': [],
+    receipt = {'passed': False, 'phase': 'setup', 'operations': [], 'rollback_mode': rollback_mode,
                'forward': {'passed': False, 'measured': False, 'error': 'predecessor setup did not complete'},
                'reverse': {'passed': False, 'measured': False, 'error': 'predecessor setup did not complete'}}
     engines = []
@@ -252,8 +258,9 @@ def run_handoff(predecessor, candidate, store, output, work_dir):
 
             receipt.update(run_directions((before, expected, expected_records),
                 lambda state: restart_leg(candidate, 'forward', state),
-                lambda state: restart_leg(predecessor, 'reverse', state)))
-            receipt.update(passed=all(receipt[name]['passed'] for name in ('forward', 'reverse')),
+                lambda state: restart_leg(predecessor, 'reverse', state), rollback_mode=rollback_mode))
+            receipt.update(passed=receipt['forward']['passed'] and
+                           (receipt['reverse'].get('skipped', False) or receipt['reverse']['passed']),
                            phase='complete', same_directories=True, same_object_store=True)
             assert receipt['passed'], {name: receipt[name] for name in ('forward', 'reverse')}
             return receipt

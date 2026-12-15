@@ -273,11 +273,37 @@ jobs:
             os: windows-latest
     steps: *release_build_steps
 
+  fenced_release_first_hop:
+    name: Fenced first hop on the exact release musl archive
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: flapjack-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/first-hop-release
+      - name: Attest the archive that the publisher consumes
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/prepare_first_hop_release.py "$RUNNER_TEMP/first-hop-release" \
+            "$RUNNER_TEMP/first-hop-candidate" "$GITHUB_SHA" > "$RUNNER_TEMP/first-hop-release-identity.json"
+          python3 engine/tests/verify_ha_artifact.py "$RUNNER_TEMP/first-hop-candidate" "$GITHUB_SHA" --record --server
+      - name: Prove the pinned fenced first hop
+        uses: ./.github/actions/fenced-first-hop
+
   engine_compatibility_gate:
     name: Verify exact engine upgrade compatibility (${{ matrix.target }})
     needs: build
     runs-on: ubuntu-latest
-    # Three predecessor smokes plus bounded forward/reverse HA handoffs.
+    # Three forward smokes; reverse handoff only when the manifest permits it.
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -445,6 +471,7 @@ jobs:
             timeout --signal=INT --kill-after=30s 240s \
               python3 tests/ha_slice1/run.py "$scratch_dir/new/flapjack" \
                 --predecessor "$old_binary" \
+                --rollback-mode "$rollback_mode" \
                 --work-dir "$scratch_dir/ha-work/$release_tag" \
                 --output "$RUNNER_TEMP/ha-handoff/$release_tag"
           done <"$predecessors_file"
@@ -459,13 +486,14 @@ jobs:
           retention-days: 3
 
   release:
-    # All four are irreversibility gates: build proves both Linux artifacts exist,
+    # All five are irreversibility gates: build proves both Linux artifacts exist,
     # engine_compatibility_gate proves every claimed same-data-dir handoff,
+    # fenced_release_first_hop proves the exact musl archive under the fence,
     # ghcr_publish_preflight proves the images will be publishable, and
     # release_ci_status_preflight proves the target's push CI is terminal green
-    # (or its exact failed run is acknowledged). Creating the tag before these
+    # (an acknowledgement still requires the fenced CI hop to have passed). Creating the tag before these
     # proofs is what leaves a partial release on the public mirror.
-    needs: [build, engine_compatibility_gate, ghcr_publish_preflight, release_ci_status_preflight]
+    needs: [build, engine_compatibility_gate, fenced_release_first_hop, ghcr_publish_preflight, release_ci_status_preflight]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -599,7 +627,8 @@ jobs:
 
   docker_prepare:
     name: Docker tag source
-    needs: [validate_release_version, ghcr_publish_preflight, release_ci_status_preflight]
+    # Candidate image pushes also wait for the mandatory release hop.
+    needs: [validate_release_version, ghcr_publish_preflight, release_ci_status_preflight, fenced_release_first_hop]
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.tags.outputs.image }}
@@ -623,12 +652,14 @@ jobs:
           arm64_candidate_tag="${image}:${VERSION}-linux-arm64"
           candidate_manifest_tag="${image}:${VERSION}-candidate"
 
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
-          echo "version_tag=${version_tag}" >> "$GITHUB_OUTPUT"
-          echo "latest_tag=${latest_tag}" >> "$GITHUB_OUTPUT"
-          echo "amd64_candidate_tag=${amd64_candidate_tag}" >> "$GITHUB_OUTPUT"
-          echo "arm64_candidate_tag=${arm64_candidate_tag}" >> "$GITHUB_OUTPUT"
-          echo "candidate_manifest_tag=${candidate_manifest_tag}" >> "$GITHUB_OUTPUT"
+          {
+            echo "image=${image}"
+            echo "version_tag=${version_tag}"
+            echo "latest_tag=${latest_tag}"
+            echo "amd64_candidate_tag=${amd64_candidate_tag}"
+            echo "arm64_candidate_tag=${arm64_candidate_tag}"
+            echo "candidate_manifest_tag=${candidate_manifest_tag}"
+          } >> "$GITHUB_OUTPUT"
 
   docker_build_amd64:
     name: Docker build linux/amd64

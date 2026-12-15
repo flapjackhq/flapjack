@@ -272,12 +272,12 @@ async fn served_search_persists_only_minimized_client_ip() {
             reqwest::StatusCode::OK,
             "unexpected task response: {task_body}"
         );
-        if task_body == json!({"status": "published", "pendingTask": false}) {
+        if task_body == json!({"status": "published", "pendingTask": false, "rejectedCount": 0}) {
             break;
         }
         assert_eq!(
             task_body,
-            json!({"status": "notPublished", "pendingTask": true}),
+            json!({"status": "notPublished", "pendingTask": true, "rejectedCount": 0}),
             "unexpected task payload"
         );
         assert!(

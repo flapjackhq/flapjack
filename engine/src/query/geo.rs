@@ -1,7 +1,7 @@
 //! Stub summary for geo.rs.
 use crate::types::FieldValue;
 
-const EARTH_RADIUS_M: f64 = 6_371_000.0;
+pub(crate) const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
 pub fn haversine(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let dlat = (lat2 - lat1).to_radians();
@@ -139,6 +139,8 @@ impl GeoParams {
             self.bounding_boxes.clear();
             self.polygons.clear();
         }
+        // Historical malformed rule values are ignored; retain the request radius
+        // (or automatic radius) instead of failing a previously saved search.
         if let Some(radius) = radius.and_then(parse_around_radius) {
             if self.around.is_some() {
                 self.around_radius = Some(radius);
@@ -196,6 +198,11 @@ impl GeoParams {
     }
 }
 
+/// Shared inclusive coordinate bounds for cell writes and exact geometry.
+pub(crate) fn coordinates_in_range(lat: f64, lng: f64) -> bool {
+    (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng)
+}
+
 pub fn extract_single_geoloc(value: &FieldValue) -> Option<(f64, f64)> {
     match value {
         FieldValue::Object(map) => {
@@ -209,7 +216,7 @@ pub fn extract_single_geoloc(value: &FieldValue) -> Option<(f64, f64)> {
                 FieldValue::Integer(i) => *i as f64,
                 _ => return None,
             };
-            Some((lat, lng))
+            coordinates_in_range(lat, lng).then_some((lat, lng))
         }
         _ => None,
     }
@@ -252,16 +259,21 @@ pub fn parse_around_lat_lng(s: &str) -> Option<GeoPoint> {
     }
     let lat = parts[0].trim().parse::<f64>().ok()?;
     let lng = parts[1].trim().parse::<f64>().ok()?;
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+    if !coordinates_in_range(lat, lng) {
         return None;
     }
     Some(GeoPoint { lat, lng })
 }
 
+/// Public request/rule radii are positive integers or "all".
+/// Internal exact geometry may still construct AroundRadius::Meters(0) directly.
 pub fn parse_around_radius(v: &serde_json::Value) -> Option<AroundRadius> {
     match v {
         serde_json::Value::String(s) if s == "all" => Some(AroundRadius::All),
-        serde_json::Value::Number(n) => n.as_u64().map(AroundRadius::Meters),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .filter(|meters| *meters > 0)
+            .map(AroundRadius::Meters),
         _ => None,
     }
 }
@@ -278,112 +290,87 @@ pub fn parse_around_radius(v: &serde_json::Value) -> Option<AroundRadius> {
 ///
 /// A vector of parsed bounding boxes. Returns an empty vector if input is invalid or coordinates are incomplete.
 pub fn parse_bounding_boxes(v: &serde_json::Value) -> Vec<BoundingBox> {
-    let mut boxes = Vec::new();
-    match v {
-        serde_json::Value::Array(outer) => {
-            if outer.is_empty() {
-                return boxes;
-            }
-            if outer[0].is_array() {
-                for inner in outer {
-                    if let serde_json::Value::Array(coords) = inner {
-                        if coords.len() == 4 {
-                            if let (Some(a), Some(b), Some(c), Some(d)) = (
-                                coords[0].as_f64(),
-                                coords[1].as_f64(),
-                                coords[2].as_f64(),
-                                coords[3].as_f64(),
-                            ) {
-                                boxes.push(BoundingBox {
-                                    p1_lat: a,
-                                    p1_lng: b,
-                                    p2_lat: c,
-                                    p2_lng: d,
-                                });
-                            }
-                        }
-                    }
-                }
-            } else {
-                let floats: Vec<f64> = outer.iter().filter_map(|v| v.as_f64()).collect();
-                for chunk in floats.chunks(4) {
-                    if chunk.len() == 4 {
-                        boxes.push(BoundingBox {
-                            p1_lat: chunk[0],
-                            p1_lng: chunk[1],
-                            p2_lat: chunk[2],
-                            p2_lng: chunk[3],
-                        });
-                    }
-                }
-            }
-        }
-        serde_json::Value::String(s) => {
-            let floats: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-            for chunk in floats.chunks(4) {
-                if chunk.len() == 4 {
-                    boxes.push(BoundingBox {
-                        p1_lat: chunk[0],
-                        p1_lng: chunk[1],
-                        p2_lat: chunk[2],
-                        p2_lng: chunk[3],
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
-    boxes
+    parse_shape_coordinates(v, Some(4))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|coords| BoundingBox {
+            p1_lat: coords[0],
+            p1_lng: coords[1],
+            p2_lat: coords[2],
+            p2_lng: coords[3],
+        })
+        .collect()
 }
 
-/// Parse JSON into a vector of polygons, where each polygon is a sequence of (latitude, longitude) coordinate pairs.
-///
-/// Accepts nested arrays `[[lat, lng, lat, lng, ...]]`, flat arrays `[lat, lng, lat, lng, ...]`, or comma-separated strings `"lat,lng,lat,lng,..."`.
-///
-/// # Arguments
-///
-/// * `v` - A JSON value to parse.
-///
-/// # Returns
-///
-/// A vector of polygons; each polygon is a vector of (lat, lng) tuples. Returns an empty vector if input is invalid or has fewer than 6 coordinates (less than 3 points).
+/// Parse complete polygons; one malformed coordinate invalidates the input.
+/// Accepts a flat array/string or nested arrays, each with at least three pairs.
 pub fn parse_polygons(v: &serde_json::Value) -> Vec<Vec<(f64, f64)>> {
-    let mut polygons = Vec::new();
-    match v {
-        serde_json::Value::Array(outer) => {
-            if outer.is_empty() {
-                return polygons;
-            }
-            if outer[0].is_array() {
-                for inner in outer {
-                    if let serde_json::Value::Array(coords) = inner {
-                        let floats: Vec<f64> = coords.iter().filter_map(|v| v.as_f64()).collect();
-                        if floats.len() >= 6 && floats.len().is_multiple_of(2) {
-                            let pts: Vec<(f64, f64)> =
-                                floats.chunks(2).map(|c| (c[0], c[1])).collect();
-                            polygons.push(pts);
-                        }
-                    }
-                }
-            } else {
-                let floats: Vec<f64> = outer.iter().filter_map(|v| v.as_f64()).collect();
-                if floats.len() >= 6 && floats.len().is_multiple_of(2) {
-                    let pts: Vec<(f64, f64)> = floats.chunks(2).map(|c| (c[0], c[1])).collect();
-                    polygons.push(pts);
-                }
-            }
-        }
-        serde_json::Value::String(s) => {
-            let floats: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-            if floats.len() >= 6 && floats.len().is_multiple_of(2) {
-                let pts: Vec<(f64, f64)> = floats.chunks(2).map(|c| (c[0], c[1])).collect();
-                polygons.push(pts);
-            }
-        }
-        _ => {}
-    }
-    polygons
+    parse_shape_coordinates(v, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|coords| coords.chunks_exact(2).map(|c| (c[0], c[1])).collect())
+        .collect()
 }
+
+fn coordinate_values(value: &serde_json::Value) -> Option<Vec<f64>> {
+    let values: Vec<f64> = match value {
+        serde_json::Value::Array(values) => {
+            values.iter().map(|v| v.as_f64()).collect::<Option<_>>()?
+        }
+        serde_json::Value::String(value) => value
+            .split(',')
+            .map(|part| part.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .ok()?,
+        _ => return None,
+    };
+    if values.is_empty()
+        || !values.len().is_multiple_of(2)
+        || !values
+            .chunks_exact(2)
+            .all(|pair| coordinates_in_range(pair[0], pair[1]))
+    {
+        return None;
+    }
+    Some(values)
+}
+
+fn parse_shape_coordinates(
+    value: &serde_json::Value,
+    width: Option<usize>,
+) -> Option<Vec<Vec<f64>>> {
+    let nested = value
+        .as_array()
+        .is_some_and(|values| values.first().is_some_and(|v| v.is_array()));
+    let groups = if nested {
+        value
+            .as_array()?
+            .iter()
+            .map(coordinate_values)
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        let values = coordinate_values(value)?;
+        if let Some(width) = width {
+            if !values.len().is_multiple_of(width) {
+                return None;
+            }
+            values
+                .chunks_exact(width)
+                .map(|chunk| chunk.to_vec())
+                .collect()
+        } else {
+            vec![values]
+        }
+    };
+    groups
+        .iter()
+        .all(|group| match width {
+            Some(width) => group.len() == width,
+            None => group.len() >= 6,
+        })
+        .then_some(groups)
+}
+
 /// Parse JSON into an AroundPrecisionConfig for precision-based distance bucketing.
 ///
 /// Accepts a single fixed precision number or an array of objects with `from` (distance threshold) and `value` (precision). Ranges are automatically sorted by distance.
@@ -423,6 +410,43 @@ pub fn parse_around_precision(v: &serde_json::Value) -> AroundPrecisionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geo_bounds_ignore_invalid_locations_and_keep_inclusive_endpoints() {
+        let mixed = crate::types::Document::from_json(&serde_json::json!({
+            "objectID": "mixed", "_geoloc": [{"lat":45,"lng":90},{"lat":360,"lng":0}]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_all_geolocs(mixed.fields.get("_geoloc")),
+            vec![(45.0, 90.0)]
+        );
+        for (lat, lng) in [
+            (91.0, 0.0),
+            (-91.0, 0.0),
+            (0.0, 181.0),
+            (0.0, -181.0),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let point = FieldValue::Object(std::collections::HashMap::from([
+                ("lat".into(), FieldValue::Float(lat)),
+                ("lng".into(), FieldValue::Float(lng)),
+            ]));
+            assert!(
+                extract_single_geoloc(&point).is_none(),
+                "invalid point {lat},{lng}"
+            );
+        }
+        let edges = crate::types::Document::from_json(&serde_json::json!({
+            "objectID":"edges", "_geoloc":[{"lat":90,"lng":180},{"lat":-90,"lng":-180}]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_all_geolocs(edges.fields.get("_geoloc")),
+            vec![(90.0, 180.0), (-90.0, -180.0)]
+        );
+    }
 
     #[test]
     fn test_haversine_nyc_to_la() {

@@ -79,7 +79,7 @@ pub(super) async fn set_settings(
     let log = state.manager.ha_log().unwrap();
     let context = log
         .index_context(&primary)
-        .ok_or(flapjack::FlapjackError::WriteAckTimeout)?;
+        .ok_or(flapjack::FlapjackError::WriteNotApplied)?;
     // Reserve the original registration through validation and queue admission.
     let _admission = context.pin(&state.manager, log)?;
     let replica_authorized_names =
@@ -102,7 +102,7 @@ pub(super) async fn set_settings(
     let forward = parse_bool_query_param(&query_params, "forwardToReplicas")?;
     let (planned_primary, plan) = self::plan(&state, &index_name, payload.clone(), forward)?;
     if planned_primary != primary {
-        return Err(flapjack::FlapjackError::WriteAckTimeout.into());
+        return Err(flapjack::FlapjackError::WriteNotApplied.into());
     }
     let unsupported = plan.unsupported;
     let owner = Arc::clone(&state);

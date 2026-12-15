@@ -17,7 +17,7 @@ export function rowFailures(rows){
    if(s.header_ms>2000||s.header_ms==null&&(s.wire?.length||0)===0)errors.push('headers timeout');
    if(!s.wire?.length)continue;
    const success=s.status>=200&&s.status<300&&!s.error;
-   if(!success){if(!primary&&s.status===503&&s.retry_after)continue;errors.push(s.status>=200&&s.status<300?'client error':'refused '+s.status);}
+   if(!success){if(!primary&&s.status===503&&s.retry_after&&String(s.write_ambiguous).trim().toLowerCase()!=='true')continue;errors.push(s.status>=200&&s.status<300?'client error':'refused '+s.status);}
    if(primary&&success&&!Number.isFinite(s.published_ms))errors.push('missing published task');
   }
   result[key]=[...new Set(errors)];

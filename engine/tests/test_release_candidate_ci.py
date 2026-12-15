@@ -108,8 +108,9 @@ class JobEvidenceFixture:
                    status="completed", conclusion=conclusion, run_attempt=1,
                    check_suite_id=23, created_at="2026-12-01T00:00:00Z")
         names = ["Public candidate gate"] if private else ["Rust tests (all)", "Dashboard full e2e tests"]
+        if not private:names.append("Published 1.0.36 fenced HA first hop")
         checks = [dict(id=i + 1, name=name, head_sha=run["head_sha"],
-                       status="completed", conclusion=conclusion, check_suite={"id": 23},
+                       status="completed", conclusion="success" if name == "Published 1.0.36 fenced HA first hop" else conclusion, check_suite={"id": 23},
                        app={"slug": "github-actions"},
                        details_url=f"https://github.com/{repo}/actions/runs/17/job/{100 + i}")
                   for i, name in enumerate(names)]
@@ -212,25 +213,41 @@ class ReleaseJobMetadata(JobEvidenceFixture, unittest.TestCase):
         duplicate["details_url"] = duplicate["details_url"].replace("job/100", "job/102")
         f["checks"].append(duplicate)
         self.assertNotEqual(self.invoke(f)[0].returncode, 0)
-        f = self.fixture(); f["pages"] = [{"total_count": 3, "check_runs": f["checks"]}]
+        f = self.fixture(); f["pages"] = [{"total_count": len(f["checks"])+1, "check_runs": f["checks"]}]
         self.assertNotEqual(self.invoke(f)[0].returncode, 0)
 
     def test_primary_job_read_still_needs_no_suite_lookup(self):
         f = self.fixture(); f["jobs_error"] = None
         f["jobs"] = [{"name": name, "status": "completed", "conclusion": "failure"}
                      for name in ("Rust tests (all)", "Dashboard full e2e tests")]
+        f["jobs"].append(dict(name="Published 1.0.36 fenced HA first hop",status="completed",conclusion="success"))
         result, calls = self.invoke(f)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any('/check-suites/' in arg for call in calls for arg in call))
 
     def test_all_suite_pages_are_read_before_reporting_failed_jobs(self):
         f = self.fixture()
-        f["pages"] = [{"total_count": 2, "check_runs": [f["checks"][0]]},
-                      {"total_count": 2, "check_runs": [f["checks"][1]]}]
+        f["pages"] = [{"total_count": 3, "check_runs": f["checks"][:1]},
+                      {"total_count": 3, "check_runs": f["checks"][1:]}]
         result, _ = self.invoke(f)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Rust tests (all)", result.stdout)
         self.assertIn("Dashboard full e2e tests", result.stdout)
+
+    def test_failure_acknowledgement_needs_successful_hop_in_both_metadata_routes(self):
+        for primary in (False,True):
+            for verdict in ('failure','missing'):
+                f=self.fixture()
+                if primary:
+                    f['jobs_error']=None
+                    f['jobs']=[{key:row[key] for key in ('name','status','conclusion')} for row in f['checks']]
+                rows=f['jobs'] if primary else f['checks']
+                if verdict=='missing':rows.pop()
+                else:rows[-1]['conclusion']='failure'
+                with self.subTest(primary=primary,verdict=verdict):
+                    result,_=self.invoke(f)
+                    self.assertEqual(result.returncode,3,result.stderr)
+                    self.assertIn('cannot bypass',result.stderr)
 
 
 if __name__ == "__main__":

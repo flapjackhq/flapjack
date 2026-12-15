@@ -1,0 +1,56 @@
+name: Fenced published predecessor proof
+description: Verify the candidate, pinned predecessor and both first-hop case receipts
+runs:
+  using: composite
+  steps:
+    - name: Report fenced proof coverage
+      shell: bash
+      run: |
+        python3 .github/scripts/first_hop_coverage.py
+    - name: Verify the existing normal server bytes and executed source
+      shell: bash
+      run: |
+        chmod +x "$RUNNER_TEMP/first-hop-candidate/flapjack"
+        python3 engine/tests/verify_ha_artifact.py "$RUNNER_TEMP/first-hop-candidate" "$GITHUB_SHA" --server
+    - name: Restore the shared debug dashboard fixture
+      shell: bash
+      run: |
+        mkdir -p engine/dashboard/dist/assets
+        echo '<html></html>' > engine/dashboard/dist/index.html
+    - name: Install existing local-store dependencies
+      shell: bash
+      run: python3 -m pip install -r engine/tests/ha_slice1/requirements-s3.txt
+    - name: Verify the published predecessor before execution
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir "$RUNNER_TEMP/published36"
+        gh release download v1.0.36 --repo flapjackhq/flapjack --dir "$RUNNER_TEMP/published36" \
+          --pattern flapjack-x86_64-unknown-linux-musl.tar.gz \
+          --pattern flapjack-x86_64-unknown-linux-musl.tar.gz.sha256 \
+          --pattern flapjack-x86_64-unknown-linux-musl.manifest.json
+        env -u GH_TOKEN -u GITHUB_TOKEN python3 .github/scripts/verify_first_hop_predecessor.py "$RUNNER_TEMP/published36" "$RUNNER_TEMP/published36-runtime" > "$RUNNER_TEMP/first-hop-published-identity.json"
+    - name: Run the two first-hop cases
+      working-directory: engine
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir "$RUNNER_TEMP/first-hop-work"
+        env -u GH_TOKEN -u GITHUB_TOKEN python3 tests/ha_slice1/run.py "$RUNNER_TEMP/first-hop-candidate/flapjack" \
+          --predecessor "$RUNNER_TEMP/published36-runtime/flapjack" --fence-first-hop \
+          --output "$RUNNER_TEMP/first-hop-proof" --work-dir "$RUNNER_TEMP/first-hop-work"
+        env -u GH_TOKEN -u GITHUB_TOKEN python3 "$GITHUB_WORKSPACE/.github/scripts/check_first_hop_results.py" "$RUNNER_TEMP/first-hop-proof"
+    - name: Retain bounded first-hop results and binary identities
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: fenced-first-hop-proof
+        path: |
+          ${{ runner.temp }}/first-hop-proof
+          ${{ runner.temp }}/first-hop-candidate/manifest.json
+          ${{ runner.temp }}/first-hop-published-identity.json
+          ${{ runner.temp }}/first-hop-release-identity.json
+        retention-days: 7
+        if-no-files-found: warn

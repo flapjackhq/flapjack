@@ -631,3 +631,7 @@ async fn submit(job: &Job, operation: &str, payload: Value) -> Result<(), Stop> 
         .await
         .map_err(|error| Stop::Unconfirmed(format!("replacement end check failed: {error}")))
 }
+
+#[cfg(test)]
+#[path = "geo_legacy_copy_tests.rs"]
+mod geo_legacy_copy_tests;

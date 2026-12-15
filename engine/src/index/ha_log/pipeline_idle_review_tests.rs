@@ -110,7 +110,7 @@ async fn pipeline_several_idle_holders_wake_for_more_waiters_than_slots() {
         }
     }
     manager.graceful_shutdown().await;
-    assert_accepted_restored(log.config.clone(), &accepted.into_inner().unwrap()).await;
+    assert_accepted_restored(&log, &accepted.into_inner().unwrap()).await;
     assert!(
         parked && registered,
         "fixture missed parked holders or three registered waiters"

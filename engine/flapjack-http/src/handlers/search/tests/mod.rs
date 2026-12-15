@@ -31,6 +31,7 @@ mod facet_modifiers;
 mod facet_table;
 mod filter_names_and_values;
 mod filter_nesting;
+mod geo_parameter_errors;
 mod ha_parity_view_gate;
 mod key_header_restrictions;
 mod multiword_recall;

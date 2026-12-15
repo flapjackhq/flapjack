@@ -117,7 +117,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if cli.no_auth {
                 std::env::set_var("FLAPJACK_NO_AUTH", "1");
             }
-            serve().await
+            match serve().await {
+                Err(error) => {
+                    if let Some(code) = flapjack_http::startup_rebuild::exit_code(error.as_ref()) {
+                        eprintln!("{error}");
+                        std::process::exit(code);
+                    }
+                    Err(error)
+                }
+                result => result,
+            }
         }
     }
 }
@@ -169,6 +178,7 @@ fn run_repair_publication(
 }
 
 fn run_reset_admin_key(data_dir: &str) -> Result<(), Box<dyn std::error::Error>> {
+    flapjack::index::format_gate::require_compatible(std::path::Path::new(data_dir))?;
     match flapjack_http::auth::reset_admin_key(std::path::Path::new(data_dir)) {
         Ok(new_key) => {
             println!("{}", new_key);

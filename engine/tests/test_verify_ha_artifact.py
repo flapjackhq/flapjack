@@ -27,6 +27,29 @@ class HaArtifact(unittest.TestCase):
         check_artifact(self.root, self.source, record=True)
         check_artifact(self.root, self.source)
 
+    def test_plain_server_mode_keeps_exact_source_bytes_and_vector_requirement(self):
+        self.info['features'] = ['vector-search', 'fence_control_settle']
+        self.binary()
+        with self.assertRaises(ValueError):
+            check_artifact(self.root, self.source, record=True)
+        check_artifact(self.root, self.source, record=True, server=True)
+        check_artifact(self.root, self.source, server=True)
+        for key, value in (('revision', 'b' * 40), ('revisionKnown', False), ('features', [])):
+            with self.subTest(field=key):
+                before = self.info[key]
+                self.info[key] = value
+                self.binary()
+                with self.assertRaises(ValueError):
+                    check_artifact(self.root, self.source, record=True, server=True)
+                self.info[key] = before
+        self.binary()
+        check_artifact(self.root, self.source, record=True, server=True)
+        marker = self.root / 'must-not-execute'
+        (self.root / 'flapjack').write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+        with self.assertRaises(ValueError):
+            check_artifact(self.root, self.source, server=True)
+        self.assertFalse(marker.exists())
+
     def test_wrong_source_and_missing_fault_hooks_are_refused(self):
         for key, value in (("revision", "b" * 40), ("revisionKnown", False),
                            ("features", ["vector-search"]),

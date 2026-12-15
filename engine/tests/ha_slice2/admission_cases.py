@@ -43,8 +43,22 @@ class AdmissionCases:
                 # The healthy first group committed once; a refused first group
                 # must not execute the later increment. Never re-send this route.
                 self.assertEqual(api(writer.base, '/1/indexes/docs/counter')['count'], 1)
-                self.assertEqual(json.loads(raw), {'message': 'Index is temporarily unavailable', 'status': 503})
-                self.assertNotIn('x-flapjack-write-ambiguous', {name.lower(): value for name, value in headers.items()})
+                if requests[0]['indexName'] == 'docs':
+                    rows = self.committed_rows()
+                    self.assertEqual(len(rows), 2)
+                    task_id = rows[-1]['payload']['_flapjack_ha_task']['number']
+                    self.assertIsInstance(task_id, int)
+                    self.assertEqual(json.loads(raw), {
+                        'message': 'Earlier index groups committed; later group was refused: Index is temporarily unavailable. Nothing of the refused group was admitted; inspect committedTaskIDs. Do not resend the whole batch.',
+                        'status': 503, 'taskID': task_id, 'committedTaskIDs': {'docs': task_id}})
+                    # true forbids a whole-batch resend because docs committed;
+                    # it does not imply uncertainty about the refused group.
+                    lowered = {name.lower(): value for name, value in headers.items()}
+                    self.assertEqual(lowered.get('x-flapjack-write-ambiguous'), 'true')
+                    self.assertNotIn('retry-after', lowered)
+                else:
+                    self.assertEqual(json.loads(raw), {'message': 'Index is temporarily unavailable', 'status': 503})
+                    self.assertNotIn('x-flapjack-write-ambiguous', {name.lower(): value for name, value in headers.items()})
 
     def test_ha_multi_index_legacy_body_never_claims_non_admission(self):
         writer = self.engine()

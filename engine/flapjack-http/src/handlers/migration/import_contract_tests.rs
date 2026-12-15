@@ -83,6 +83,8 @@ mod import_contract_replica_tests;
 mod import_contract_test_support;
 #[path = "import_native_snapshot_tests.rs"]
 mod import_native_snapshot_tests;
+#[path = "import_resume_engine_tests.rs"]
+mod import_resume_engine_tests;
 use import_contract_test_support::{
     assert_no_retained_accepted_spool_document_artifacts, assert_object_fields,
     assert_preexisting_target_resources, assert_preexisting_target_resources_exactly_absent,
@@ -3129,6 +3131,10 @@ async fn replace_build_does_not_issue_delete_terms_for_unique_input() {
     let observations = Arc::new(Mutex::new(Vec::new()));
     let captured_observations = Arc::clone(&observations);
     let hooks = ImportTestHooks::default().with_after_document_batch_write(move |task| {
+        assert!(matches!(
+            task.status,
+            flapjack::types::TaskStatus::Succeeded
+        ));
         captured_observations
             .lock()
             .unwrap()
@@ -3165,10 +3171,7 @@ async fn replace_build_does_not_issue_delete_terms_for_unique_input() {
                 + observed.document_write_delete_terms,
         },
     );
-    assert!(
-        received_documents > 0,
-        "the proof must observe at least one staged document write"
-    );
+    assert_eq!(received_documents, EXPECTED_DOCUMENTS.len());
     assert_eq!(delete_terms.explicit_delete_actions, 0);
     assert_eq!(
         delete_terms.document_write_delete_terms, 0,
@@ -3176,32 +3179,7 @@ async fn replace_build_does_not_issue_delete_terms_for_unique_input() {
     );
 }
 
-#[test]
-fn bulk_build_uses_insert_action_not_upsert() {
-    let bulk_build_source = include_str!("bulk_build.rs");
-    let manager_write_source = include_str!("../../../../src/index/manager/write.rs");
-    assert_eq!(
-        bulk_build_source
-            .matches(".add_documents_insert_durable(")
-            .count(),
-        1,
-        "the bulk-build writer must use the durable insert API exactly once"
-    );
-    assert_eq!(
-        bulk_build_source.matches(".add_documents_durable(").count(),
-        0,
-        "the bulk-build writer must not use the durable upsert API"
-    );
-
-    let method = manager_write_source
-        .split("pub async fn add_documents_insert_durable")
-        .nth(1)
-        .and_then(|tail| tail.split("/// Delete documents").next())
-        .expect("IndexManager must own the durable insert method beside durable upsert");
-    assert!(method.contains("map(WriteAction::Add)"));
-    assert!(method.contains("WriteAdmissionMode::Durable"));
-    assert!(method.contains("wait_for_write_durable"));
-}
+include!("bulk_build_insert_guard.rs");
 
 #[test]
 fn bulk_build_retry_cap_spans_real_backpressure_recovery_window() {
@@ -5100,4 +5078,38 @@ where
             "unreachable source reader step",
         ))
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_timeout_import_does_not_resend_an_ambiguous_write() {
+    let tmp = TempDir::new().unwrap();
+    let state = TestStateBuilder::new(&tmp).build_shared();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let hooks = ImportTestHooks::default()
+        .with_document_write_retry_cap(Duration::from_millis(1_100))
+        .with_before_document_batch_write(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Err(FlapjackError::WriteAckTimeout)
+        });
+    let job = state
+        .migration_runner
+        .submit_algolia_import_with_test_hooks(
+            valid_request(),
+            |_| Ok(hermetic_source_reader()),
+            hooks,
+        )
+        .await
+        .unwrap()
+        .0;
+    wait_for_terminal_phase(&state, job, MigrationDisposition::Failed).await;
+    wait_for_active_count(&state, 0).await;
+    let phase = read_migration_phase_at(&state.manager.base_path, job);
+    assert_eq!(phase.phase, MigrationPhase::Staging);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "an unknown outcome must not resend non-upsert Add actions"
+    );
+    assert_target_absent_from_disk_and_list(&state, TARGET_INDEX).await;
 }

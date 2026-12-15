@@ -53,11 +53,41 @@ fn published_task_shape_rejects_extra_fields() {
         common::assertions::published_task_shape_error(&json!({
             "status": "published",
             "pendingTask": false,
+            "rejectedCount": 0,
             "taskID": 123
         }))
         .is_some(),
         "published-task assertion must reject extra fields"
     );
+}
+
+#[test]
+fn published_task_shape_requires_present_integer_zero_rejections() {
+    assert!(
+        common::assertions::published_task_shape_error(&json!({
+            "status":"published", "pendingTask":false, "rejectedCount":0
+        }))
+        .is_none(),
+        "a current successful native task has a known zero count"
+    );
+    for count in [
+        None,
+        Some(json!(1)),
+        Some(json!(-1)),
+        Some(json!(0.0)),
+        Some(json!("0")),
+        Some(json!(false)),
+        Some(Value::Null),
+    ] {
+        let mut body = json!({"status":"published", "pendingTask":false});
+        if let Some(count) = count {
+            body["rejectedCount"] = count;
+        }
+        assert!(
+            common::assertions::published_task_shape_error(&body).is_some(),
+            "missing, invalid or nonzero rejection evidence must not pass: {body}"
+        );
+    }
 }
 
 #[test]

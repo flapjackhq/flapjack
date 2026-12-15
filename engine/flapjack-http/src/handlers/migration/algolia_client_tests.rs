@@ -3127,6 +3127,7 @@ fn expected_resolver_hook_symbols_by_owner(
     let permitted: &[(&str, &[usize])] = &[
         ("flapjack-http/src/ai_provider.rs", &[2, 3]),
         ("flapjack-http/src/handlers/chat_tests.rs", &[0, 2]),
+        ("flapjack-http/src/handlers/crawler.rs", &[0]),
         (
             "flapjack-http/src/handlers/migration/algolia_client.rs",
             &[0, 2, 3, 4, 5, 6],

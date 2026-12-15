@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from revision_proof import RevisionProof
 from protocol_cases import ProtocolCases
+from read_frontier_cases import ReadFrontierCases
+from read_frontier_review3_cases import ReadFrontierReview3Cases
 from admission_cases import AdmissionCases
 from pipeline_cases import PipelineCases
 from startup_isolation_cases import StartupIsolationCases
@@ -26,6 +28,7 @@ from promotion_cases import PromotionCases
 from snapshot_policy_cases import SnapshotPolicyCases
 from reliability_cases import ReliabilityCases
 from metadata_cases import MetadataCases
+from second_copy_answer_cases import SecondCopyAnswerCases
 from mutation_cases import MutationCases
 from task_cases import TaskCases
 from retirement_cases import RetirementCases
@@ -41,7 +44,7 @@ class SafetyStop(AssertionError):
     pass
 
 
-class Slice2Proof(StartupReplayCases, AdmissionCases, StartupIsolationCases, PipelineCases, RetirementBarrierCases, ReplaceVectorCases, ReplaceJobCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
+class Slice2Proof(ReadFrontierReview3Cases, ReadFrontierCases, SecondCopyAnswerCases, StartupReplayCases, AdmissionCases, StartupIsolationCases, PipelineCases, RetirementBarrierCases, ReplaceVectorCases, ReplaceJobCases, ReplaceCommitCases, ReplaceStageCases, ReplicaReadCases, EmptyMetadataCases, ReplicaViewCases, RestoreIntegrityCases, SnapshotStageCases, LanguageCases, TaskCases, RetirementCases, MutationCases, MetadataCases, ReliabilityCases, SnapshotPolicyCases, PromotionCases, RegistrationCases, EndCheckCases, MoveBackCases, ProtocolCases, RevisionProof):
 
     safety_stop = None
     preserved_cases = []

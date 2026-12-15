@@ -60,6 +60,20 @@ fn pbv4_crawler_wire_golden_serialization_is_exact() {
     assert_golden_round_trip::<CrawlerRunOutcome>("succeeded_outcome.json");
     assert_golden_round_trip::<CrawlerRunOutcome>("canceled_outcome.json");
     assert_golden_round_trip::<CrawlerRunOutcome>("failed_outcome.json");
+    assert_golden_round_trip::<CrawlerRunOutcome>(
+        "failed_replacement_history_unavailable_outcome.json",
+    );
+    assert_golden_round_trip::<CrawlerRunOutcome>(
+        "failed_replacement_destination_changed_outcome.json",
+    );
+    assert_golden_round_trip::<CrawlerRunOutcome>(
+        "failed_replacement_destination_created_outcome.json",
+    );
+    assert_golden_round_trip::<CrawlerRunOutcome>(
+        "failed_replacement_baseline_unavailable_outcome.json",
+    );
+
+    assert_golden_round_trip::<CrawlerRunOutcome>("failed_replacement_catch_up_busy_outcome.json");
     assert_golden_round_trip::<CrawlerRunCancelResponse>("cancel_response.json");
     assert_golden_round_trip::<CrawlerRunAckResponse>("ack_response.json");
 
@@ -289,7 +303,7 @@ fn unauthenticated_crawler_routes(state: Arc<crate::handlers::AppState>) -> Rout
     crate::router::apply_global_mutation_fence(app, mutation_fence)
 }
 
-fn fresh_run_id() -> String {
+pub(crate) fn fresh_run_id() -> String {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

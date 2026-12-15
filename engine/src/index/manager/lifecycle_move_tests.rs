@@ -226,6 +226,7 @@ async fn replace_index_contents_preserves_destination_target_keyed_sidecars() {
     let expected_sidecars = sidecar_bytes(temp_dir.path(), "destination");
     let staging_baseline = manager
         .capture_replacement_staging_baseline("destination")
+        .await
         .unwrap();
 
     manager

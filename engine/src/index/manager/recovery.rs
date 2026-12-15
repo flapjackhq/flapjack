@@ -385,8 +385,91 @@ impl IndexManager {
         }
     }
 
+    /// Bounded private replay can retain one writer across the whole catch-up
+    /// pass, without cloning or retaining the complete operation window.
+    pub(super) fn replay_replacement_prefix_batch(
+        &self,
+        context: RecoveryDocumentContext<'_>,
+        writer: &mut crate::index::ManagedIndexWriter,
+        ops: &[OpLogEntry],
+        destination_path: &Path,
+    ) -> Result<Vec<OpLogReceipt>> {
+        if self.ha_recovery_enabled(context.tenant_path) {
+            return Err(FlapjackError::InvalidQuery(
+                "HA replacement requires its canonical log owner".into(),
+            ));
+        }
+        // The serving destination is accepting writes during private catch-up.
+        // Startup recovery owns admission cleanup; opening another admission
+        // store here would delete a live writer's temporary record. Replay only
+        // committed canonical proofs (or an exact durable version fallback).
+        // Uncommitted admission intent cannot authorize a committed overlay.
+
+        let versions = crate::index::version_store::VersionStore::open(destination_path)?;
+        let mut receipts = Vec::with_capacity(ops.len());
+        for entry in ops {
+            if matches!(entry.op_type.as_str(), "clear" | "clear_index") {
+                receipts.push(OpLogReceipt {
+                    seq: entry.seq,
+                    object_id: None,
+                    timestamp_ms: entry.timestamp_ms,
+                    node_id: entry.node_id.clone(),
+                    is_tombstone: false,
+                    origin_seq: Some(entry.seq),
+                    effect_digest: None,
+                });
+                continue;
+            }
+            let (id, digest, tombstone) =
+                Self::recovery_document_identity(context.tenant_id, entry)?;
+            let stable =
+                crate::index::oplog::replication_origin_seq(&entry.payload).map_err(|error| {
+                    FlapjackError::Tantivy(format!("invalid replacement origin proof: {error}"))
+                })?;
+            let origin = match stable {
+                Some(origin) => Some(origin),
+                None => versions.get(&id)?.and_then(|version| {
+                    (version.timestamp_ms == entry.timestamp_ms
+                        && version.node_id == entry.node_id
+                        && version.tombstone == tombstone
+                        && version.effect_digest == Some(digest))
+                    .then_some(version.origin_seq)
+                    .flatten()
+                }),
+            }
+            .ok_or_else(|| {
+                FlapjackError::Tantivy(format!(
+                    "missing stable replacement origin proof for {id} at sequence {}",
+                    entry.seq
+                ))
+            })?;
+            receipts.push(OpLogReceipt {
+                seq: entry.seq,
+                object_id: Some(id),
+                timestamp_ms: entry.timestamp_ms,
+                node_id: entry.node_id.clone(),
+                is_tombstone: tombstone,
+                origin_seq: Some(origin),
+                effect_digest: Some(digest),
+            });
+        }
+        let id_field = context.index.inner().schema().get_field("_id").unwrap();
+        let mut replay = RecoveryWriterContext {
+            tenant_id: context.tenant_id,
+            index: context.index,
+            settings: context.settings,
+            writer,
+            id_field,
+        };
+        for entry in ops {
+            self.recover_document_effect(&mut replay, entry)?;
+        }
+        Ok(receipts)
+    }
+
     /// HA applies every canonical row in sequence. Ordinary recovery retains
     /// its durable Tantivy/version/watermark certification order.
+    #[cfg(test)]
     pub(super) fn recover_document_ops(
         &self,
         context: RecoveryDocumentContext<'_>,
@@ -781,6 +864,19 @@ impl IndexManager {
         tenant_path: &Path,
         ops: &[OpLogEntry],
     ) {
+        if let Err(error) = self.rebuild_vector_index_inner(tenant_id, tenant_path, ops, true) {
+            tracing::warn!(%error, tenant_id, "failed to save recovered vectors");
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
+    fn rebuild_vector_index_inner(
+        &self,
+        tenant_id: &str,
+        tenant_path: &Path,
+        ops: &[OpLogEntry],
+        publish_cache: bool,
+    ) -> Result<()> {
         // `ops` is a tail above committed_seq: start from the vectors an
         // ordinary load would publish, or the save below would replace every
         // vector committed before the tail. A tail without vector effects
@@ -799,11 +895,13 @@ impl IndexManager {
         }
 
         if vectors_modified {
-            self.persist_rebuilt_vector_index(tenant_id, tenant_path, vector_index);
-        } else if let Some(loaded) = vector_index.filter(|index| !index.is_empty()) {
+            self.persist_rebuilt_vector_index(tenant_id, tenant_path, vector_index, publish_cache)?;
+        } else if let Some(loaded) = vector_index.filter(|index| publish_cache && !index.is_empty())
+        {
             // Loaded for the tail but unchanged by it: publish it, not read it twice.
             self.set_vector_index(tenant_id, loaded);
         }
+        Ok(())
     }
 
     /// Remove a tenant's persisted vectors folder; a missing one is not an error.
@@ -818,7 +916,7 @@ impl IndexManager {
     }
 
     #[cfg(feature = "vector-search")]
-    fn apply_vector_recovery_entry(
+    pub(super) fn apply_vector_recovery_entry(
         tenant_id: &str,
         entry: &OpLogEntry,
         vector_index: &mut Option<crate::vector::index::VectorIndex>,
@@ -897,7 +995,7 @@ impl IndexManager {
     }
 
     #[cfg(feature = "vector-search")]
-    fn recovery_object_id(entry: &OpLogEntry) -> Option<&str> {
+    pub(super) fn recovery_object_id(entry: &OpLogEntry) -> Option<&str> {
         entry
             .payload
             .get("objectID")
@@ -930,31 +1028,44 @@ impl IndexManager {
     /// Save the rebuilt VectorIndex to the tenant's `vectors/` directory and register
     /// it in the in-memory map. Logs a warning on save failure.
     #[cfg(feature = "vector-search")]
-    fn persist_rebuilt_vector_index(
+    pub(super) fn save_rebuilt_vector_index(
+        tenant_path: &Path,
+        vector_store: &crate::vector::index::VectorIndex,
+    ) -> Result<()> {
+        vector_store
+            .save(&tenant_path.join("vectors"))
+            .map_err(|error| FlapjackError::Io(error.to_string()))
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn persist_rebuilt_vector_index(
         &self,
         tenant_id: &str,
         tenant_path: &Path,
         vector_index: Option<crate::vector::index::VectorIndex>,
-    ) {
+        publish_cache: bool,
+    ) -> Result<()> {
         let Some(vector_store) = vector_index else {
-            return;
+            return Ok(());
         };
 
-        let vectors_dir = tenant_path.join("vectors");
-        if let Err(error) = vector_store.save(&vectors_dir) {
-            tracing::warn!(
-                "[RECOVERY {}] failed to save recovered vector index: {}",
-                tenant_id,
-                error
-            );
+        if let Err(error) = Self::save_rebuilt_vector_index(tenant_path, &vector_store) {
+            if !publish_cache {
+                return Err(FlapjackError::Io(error.to_string()));
+            }
+            // Ordinary recovery retains its existing log-and-publish policy.
+            tracing::warn!(%error, tenant_id, "failed to save recovered vector index");
         }
         let vector_count = vector_store.len();
-        self.set_vector_index(tenant_id, vector_store);
+        if publish_cache {
+            self.set_vector_index(tenant_id, vector_store);
+        }
         tracing::info!(
             "[RECOVERY {}] rebuilt vector index from oplog ({} vectors)",
             tenant_id,
             vector_count
         );
+        Ok(())
     }
 }
 
@@ -1181,6 +1292,72 @@ mod tests {
     #[serial_test::serial]
     async fn ordinary_restart_single_delete_clear_discards_preclear_planned_tombstone() {
         assert_delete_only_clear_restart(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn replacement_prefix_does_not_recover_the_live_admission_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = IndexManager::new(root.path());
+        manager.create_tenant("live").unwrap();
+        let live = root.path().join("live");
+        let admission = live.join(crate::index::write_queue::admission::WRITE_ADMISSION_DIR);
+        std::fs::create_dir_all(&admission).unwrap();
+        let in_flight = admission.join("00000000000000000099.tmp");
+        std::fs::write(&in_flight, b"live writer owns this incomplete admission").unwrap();
+        let private = tempfile::tempdir().unwrap();
+        let index = Arc::new(
+            crate::index::Index::create(
+                private.path(),
+                crate::index::schema::Schema::builder().build(),
+            )
+            .unwrap(),
+        );
+        let mut writer = index.writer().unwrap();
+        let document = crate::types::Document::from_json(&serde_json::json!({
+            "objectID":"committed", "title":"canonical body"
+        }))
+        .unwrap();
+        let log = OpLog::open(&live.join("oplog"), "live", "source").unwrap();
+        log.append_operations_for_task(
+            "committed-task",
+            vec![OpLogOperation::replicated(
+                "upsert",
+                serde_json::json!({"objectID":"committed","body":document.to_json()}),
+                OpLogOrigin::new(5_000, "source").with_origin_seq(91),
+            )],
+        )
+        .unwrap();
+        let rows = log.read_since(0).unwrap();
+        let receipts = manager
+            .replay_replacement_prefix_batch(
+                RecoveryDocumentContext {
+                    tenant_id: "live",
+                    index: &index,
+                    tenant_path: private.path(),
+                    seq_window: RecoverySeqWindow {
+                        committed_seq: 0,
+                        final_seq: 1,
+                        #[cfg(feature = "s3-snapshots")]
+                        row_count: 1,
+                    },
+                    settings: None,
+                },
+                &mut writer,
+                &rows,
+                &live,
+            )
+            .unwrap();
+        assert_eq!(receipts[0].origin_seq, Some(91));
+        assert_eq!(
+            std::fs::read(&in_flight).unwrap(),
+            b"live writer owns this incomplete admission",
+            "private replay must not delete a live writer's admission temp file"
+        );
+        writer.commit().unwrap();
+        index.reload().unwrap().build();
+        assert_eq!(index.reader().searcher().num_docs(), 1);
+        drop(writer);
+        manager.graceful_shutdown().await;
     }
 
     #[test]

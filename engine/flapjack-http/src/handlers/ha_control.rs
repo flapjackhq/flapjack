@@ -24,6 +24,8 @@ pub struct PromoteRequest {
 #[serde(deny_unknown_fields)]
 pub struct StatusQuery {
     tenant_id: String,
+    #[cfg(feature = "fault-injection")]
+    test_wait_read_frontier_requested: Option<u64>,
 }
 
 pub async fn promote(
@@ -101,6 +103,11 @@ pub async fn status(
     };
     if !log.contains_index(&tenant) {
         return Err(HandlerError::not_found("HA identity is not configured"));
+    }
+    #[cfg(feature = "fault-injection")]
+    if let Some(minimum) = query.test_wait_read_frontier_requested {
+        log.wait_read_frontier_requested_for_test(&tenant, minimum)
+            .await?;
     }
     Ok(Json(log.status(&tenant).await?))
 }

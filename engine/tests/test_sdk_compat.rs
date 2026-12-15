@@ -90,10 +90,10 @@ async fn wait_for_local_task_published(app: &axum::Router, task_id: i64) {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = local_response_json(resp).await;
 
-        if body == json!({"status": "published", "pendingTask": false}) {
+        if body == json!({"status": "published", "pendingTask": false, "rejectedCount": 0}) {
             return;
         }
-        if body == json!({"status": "notPublished", "pendingTask": true}) {
+        if body == json!({"status": "notPublished", "pendingTask": true, "rejectedCount": 0}) {
             tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
             continue;
         }
@@ -4024,7 +4024,8 @@ async fn test_task_status_routes_return_algolia_shape_after_publish() {
 
     let expected = json!({
         "status": "published",
-        "pendingTask": false
+        "pendingTask": false,
+        "rejectedCount": 0
     });
 
     for path in [
@@ -4036,8 +4037,11 @@ async fn test_task_status_routes_return_algolia_shape_after_publish() {
 
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = local_response_json(resp).await;
-        assert_eq!(body, expected, "task body must exactly match Algolia shape");
-        assert_eq!(body.as_object().unwrap().len(), 2);
+        assert_eq!(
+            body, expected,
+            "live task body must exactly match its known rejection metadata"
+        );
+        assert_eq!(body.as_object().unwrap().len(), 3);
     }
 }
 
@@ -4087,7 +4091,7 @@ async fn test_task_status_after_durable_http_write_is_published() {
     let body: serde_json::Value = local_response_json(resp).await;
     assert_eq!(
         body,
-        json!({"status": "published", "pendingTask": false}),
+        json!({"status": "published", "pendingTask": false, "rejectedCount": 0}),
         "PL-13: an HTTP batch write must be durable on return, so its task is published immediately"
     );
 }

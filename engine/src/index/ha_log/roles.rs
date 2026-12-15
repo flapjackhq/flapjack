@@ -168,7 +168,7 @@ impl HaLog {
         } else {
             "following"
         };
-        Ok(serde_json::json!({
+        let value = serde_json::json!({
             "identity":registration.identity,"state":state,"snapshots":registration.snapshots,
             "takeover_slot":journal.takeover_slot,
             "role":journal.role,"writable":writable,
@@ -179,7 +179,16 @@ impl HaLog {
             "snapshot_give_ups":upload.snapshot_give_ups(),
             "held":held,"promotion_intent":journal.promotion_intent,
             "end_confirmed_at_ms":upload.end_confirmed_at_ms(),"s3":self.config.traffic.snapshot()
-        }))
+        });
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            let mut value = value;
+            value["test_read_frontier_requested"] =
+                serde_json::json!(upload.read_frontier.requested.load(Ordering::Acquire));
+            Ok(value)
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        Ok(value)
     }
 
     /// Admission persists the intent; the per-index worker owns its effects.
@@ -331,7 +340,19 @@ pub(super) async fn follow_once(
 ) -> Result<bool> {
     follow_group(manager, config, tenant, upload, false)
         .await
-        .map(|(advanced, _)| advanced)
+        .map(|(advanced, _, _)| advanced)
+}
+
+/// A read miss needs a fresh rule-9 End, not the periodic cheap probe cache.
+pub(super) async fn follow_read_once(
+    manager: &Arc<IndexManager>,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+) -> Result<(bool, bool)> {
+    follow_group(manager, config, tenant, upload, true)
+        .await
+        .map(|(advanced, _, checked_end)| (advanced, checked_end))
 }
 
 /// Return this group's first-missing observation, independently of later arrivals.
@@ -341,22 +362,22 @@ async fn follow_group(
     tenant: &str,
     upload: &IndexUpload,
     startup: bool,
-) -> Result<(bool, bool)> {
+) -> Result<(bool, bool, bool)> {
     let _gate = upload.apply_gate.lock().await;
     let mut journal = upload.journal.lock().await.clone();
     if journal.role != Role::Follower
         || journal.pending.is_some()
         || journal.promotion_intent.is_some()
     {
-        return Ok((false, false));
+        return Ok((false, false, false));
     }
     let bytes = match upload.probe_next(config, tenant, &journal, startup).await? {
         Some(NextLogObject::Object(bytes)) => bytes,
         Some(NextLogObject::End) => {
             super::replay::require_committed_end(manager, tenant, upload, &journal)?;
-            return Ok((false, true));
+            return Ok((false, true, true));
         }
-        None => return Ok((false, false)),
+        None => return Ok((false, false, false)),
         Some(NextLogObject::Hole) => return Err(invalid("log hole prevents follower catch-up")),
         Some(NextLogObject::RestoreRequired(_)) => {
             super::rebuild::mark(
@@ -422,12 +443,16 @@ async fn follow_group(
         None
     };
     let reached_missing = group.reached_missing_slot;
+    // A validated consecutive group justifies pending task replies while APPLY
+    // runs, including callers arriving during it. It grants no absence proof.
+    let _pending_tasks = upload.read_frontier.apply_started();
     super::replay::apply_group(manager, tenant, upload, &mut journal, group).await?;
+    let checked_end = end_evidence.is_some();
     if let Some((checked, at_ms)) = end_evidence {
         super::replay::require_committed_end(manager, tenant, upload, &journal)?;
         upload.confirm_applied_end(checked, at_ms);
     }
-    Ok((true, reached_missing))
+    Ok((true, reached_missing, checked_end))
 }
 
 pub(super) async fn validate_confirmed_cursor(
@@ -563,7 +588,7 @@ pub(super) async fn catch_up_on_start(
                 if upload.stopped.load(Ordering::Acquire) {
                     return Err(invalid("startup replay stopped"));
                 }
-                let (advanced, missing) = follow_group(manager, config, tenant, upload, true).await?;
+                let (advanced, missing, _) = follow_group(manager, config, tenant, upload, true).await?;
                 if upload.stopped.load(Ordering::Acquire) {
                     return Err(invalid("startup replay stopped"));
                 }

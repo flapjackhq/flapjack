@@ -21,7 +21,6 @@ WORKFLOWS = (
     ".github/workflows/private-ci.yml",
     ".github/workflows/large-ha-nightly.yml",
     ".github/workflows/ci-red.yml",
-    ".github/workflows/candidate-lifecycle.yml",
     ".github/workflows/rust-tests.yml",
     ".github/workflows/docker.yml",
     ".github/workflows/nightly.yml",
@@ -32,7 +31,6 @@ WORKFLOWS = (
 )
 TOPOLOGY_AUTHORITIES = (
     ".github/workflows/ci.yml",
-    ".github/workflows/candidate-lifecycle.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/union.yml",
     ".github/workflows/release.yml",
@@ -286,20 +284,6 @@ def verify_public_candidate_topology(root=ROOT, texts=None):
     if ("group: ci-${{ " + candidate_push + " && github.ref || github.run_id }}" not in concurrency
             or "cancel-in-progress: ${{ " + candidate_push + " }}" not in concurrency):
         raise ContractError("only superseded candidate pushes may cancel another CI run")
-    lifecycle = texts[".github/workflows/candidate-lifecycle.yml"]
-    if _workflow_events(lifecycle) != {"pull_request_target"}:
-        raise ContractError("candidate cancellation must use trusted base-branch lifecycle events")
-    for fragment in (
-        "types: [opened, ready_for_review, closed]",
-        "ref: ${{ github.event.repository.default_branch }}",
-        "persist-credentials: false",
-        "github.event.pull_request.head.repo.full_name == github.repository",
-        "actions: write",
-        "pull-requests: read",
-        "PR_ACTION: ${{ github.event.action }}",
-    ):
-        if fragment not in lifecycle:
-            raise ContractError(f"trusted candidate cancellation is missing: {fragment}")
     jobs = _jobs_from_workflow(ci)
     ci_check = jobs.get("check-repo", "")
     public_if = re.search(r"^          if (.+)$", ci_check, re.MULTILINE)
@@ -662,11 +646,11 @@ def verify(root=ROOT, manifest_path=MANIFEST_PATH, jobs=None, actual_ignored=Non
     if len(public_clippy) != 2 or clippy_commands(jobs[".github/workflows/private-ci.yml#clippy"]) != public_clippy:
         raise ContractError("private Clippy must match both public commands and all flags")
     private_gate = jobs[".github/workflows/private-ci.yml#check"]
-    if (_job_needs(private_gate) != {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all"}
+    if (_job_needs(private_gate) != {"paths", "candidate", "core", "clippy", "ha-build", "ha", "rust-all", "fenced-first-hop"}
             or "name: Private candidate gate" not in private_gate
             or "if: always()" not in private_gate
             or "python3 .github/scripts/private_gate.py" not in private_gate):
-        raise ContractError("the protected private gate must require routing, candidate build, both core shards, Clippy, shared HA build, HA shards, broad Rust tests")
+        raise ContractError("the protected private gate must require routing, candidate build, both core shards, Clippy, shared HA build, HA shards, broad Rust tests and fenced first hop")
     for fragment in ("id: partitions", "python3 .github/scripts/rust_partitions.py", "RUST_TEST_PARTITIONS: ${{ inputs.partitions }}", "partitions: ${{ steps.partitions.outputs.partitions }}", "partition-count: ${{ steps.partitions.outputs.count }}"):
         if fragment not in archive:
             raise ContractError(f"Rust partition plan is not validated and bound: {fragment}")
@@ -921,24 +905,6 @@ class TestTierContract(unittest.TestCase):
         )
         with self.assertRaisesRegex(ContractError, "only superseded candidate pushes"):
             verify_public_candidate_topology(texts=texts)
-
-    def test_cancellation_cannot_execute_candidate_branch_code(self):
-        texts = self.topology_mutation(
-            ".github/workflows/candidate-lifecycle.yml",
-            "ref: ${{ github.event.repository.default_branch }}",
-            "ref: ${{ github.event.pull_request.head.sha }}",
-        )
-        with self.assertRaisesRegex(ContractError, "trusted candidate cancellation"):
-            verify_public_candidate_topology(texts=texts)
-
-    def test_cancellation_cannot_lose_supersession_or_closed_events(self):
-        for events in ("[opened, ready_for_review]", "[closed]"):
-            texts = self.topology_mutation(
-                ".github/workflows/candidate-lifecycle.yml",
-                "types: [opened, ready_for_review, closed]", f"types: {events}",
-            )
-            with self.assertRaisesRegex(ContractError, "trusted candidate cancellation"):
-                verify_public_candidate_topology(texts=texts)
 
     def test_aggregate_gate_cannot_drop_a_required_job(self):
         texts = self.topology_mutation(

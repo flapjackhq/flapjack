@@ -948,8 +948,6 @@ async fn http_recommend_publication_survives_restart_with_defaults_opt_out_and_a
             ..Default::default()
         },
     );
-    let flush_task = tokio::spawn(Arc::clone(&collector).run_flush_loop());
-    tokio::task::yield_now().await;
 
     let (status, body) = post_recommend(
         &app,
@@ -1015,11 +1013,25 @@ async fn http_recommend_publication_survives_restart_with_defaults_opt_out_and_a
         currency: None,
         interleaving_team: None,
     });
-    tokio::time::advance(std::time::Duration::from_secs(
+    // Start only after ingress is ready, then observe this periodic pass's
+    // completion rather than assuming a scheduler yield completed blocking I/O.
+    let mut completion = collector.subscribe_periodic_flush_completion_for_test();
+    let flush_task = tokio::spawn(Arc::clone(&collector).run_flush_loop());
+    let flush_bound = std::time::Duration::from_secs(
         flapjack::analytics::config::PBV5_MAX_ANALYTICS_FLUSH_INTERVAL_SECS,
-    ))
-    .await;
-    tokio::task::yield_now().await;
+    );
+    tokio::time::timeout(
+        flush_bound,
+        collector.wait_for_periodic_flush_start_for_test(),
+    )
+    .await
+    .expect("periodic timer must be registered before advancing time");
+    tokio::time::advance(flush_bound).await;
+    tokio::time::resume();
+    tokio::time::timeout(flush_bound, completion.changed())
+        .await
+        .expect("periodic analytics flush must complete")
+        .expect("collector stays alive until its flush finishes");
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let (start_ms, end_ms) = recommendation_analytics_bounds(&today, &today).unwrap();
     let published = AnalyticsQueryEngine::new(config.clone())

@@ -494,21 +494,15 @@ pub(crate) async fn clear_index_impl(
         let permit = crate::pause_registry::request_mutation_permit();
         let unit = async move {
             let result = async {
-                clear_single_index_preserving_settings(
-                    &state,
-                    &index_name,
-                    flapjack::index::manager::CreateCause::WriteTarget,
-                )
-                .await
-                .map_err(|error| ("clear the index".to_string(), error))?;
-                replicate_oplog_entry(
-                    &state,
-                    &index_name,
-                    "clear_index",
-                    serde_json::json!({ "index_name": index_name }),
-                )
-                .await
-                .map_err(|error| ("record the clear row".to_string(), error))?;
+                let entry = state
+                    .manager
+                    .clear_index_documents_and_log_with_cause(
+                        &index_name,
+                        flapjack::index::manager::CreateCause::WriteTarget,
+                    )
+                    .await
+                    .map_err(|error| ("clear and record the index".to_string(), error))?;
+                replicate_verified_oplog_entry(&state, &index_name, entry);
                 for replica_name in replica_names {
                     clear_single_index_preserving_settings(
                         &state,

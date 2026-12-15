@@ -242,26 +242,30 @@ impl super::SearchRequest {
     fn apply_geo_param(&mut self, key: &str, value: &str) -> bool {
         match key {
             "aroundLatLng" => {
-                self.around_lat_lng = Some(value.to_string());
+                self.around_lat_lng = (!value.is_empty()).then(|| value.to_owned());
             }
             "aroundRadius" => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.around_radius = Some(v);
+                    self.around_radius = (!v.is_null()).then_some(v);
                 } else if value == "all" {
                     self.around_radius = Some(serde_json::Value::String("all".to_string()));
                 } else if let Ok(n) = value.parse::<u64>() {
                     self.around_radius = Some(serde_json::json!(n));
+                } else {
+                    self.around_radius = Some(serde_json::Value::String(value.to_owned()));
                 }
             }
             "insideBoundingBox" => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.inside_bounding_box = Some(v);
-                }
+                self.inside_bounding_box = normalize_geo_shape(
+                    serde_json::from_str(value)
+                        .unwrap_or_else(|_| serde_json::Value::String(value.to_string())),
+                );
             }
             "insidePolygon" => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.inside_polygon = Some(v);
-                }
+                self.inside_polygon = normalize_geo_shape(
+                    serde_json::from_str(value)
+                        .unwrap_or_else(|_| serde_json::Value::String(value.to_string())),
+                );
             }
             "aroundPrecision" => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
@@ -481,6 +485,40 @@ impl super::SearchRequest {
         true
     }
 
+    /// Validate the active geometry and the supplied radius, preserving shape precedence.
+    pub(super) fn validate_geo_params(&self) -> Result<(), flapjack::error::FlapjackError> {
+        use flapjack::query::geo::{
+            parse_around_lat_lng, parse_around_radius, parse_bounding_boxes, parse_polygons,
+        };
+        let invalid = if let Some(value) = &self.inside_bounding_box {
+            parse_bounding_boxes(value)
+                .is_empty()
+                .then_some("insideBoundingBox")
+        } else if let Some(value) = &self.inside_polygon {
+            parse_polygons(value).is_empty().then_some("insidePolygon")
+        } else {
+            self.around_lat_lng
+                .as_ref()
+                .filter(|value| parse_around_lat_lng(value).is_none())
+                .map(|_| "aroundLatLng")
+        };
+        match invalid {
+            Some(parameter) => Err(flapjack::error::FlapjackError::InvalidQuery(format!(
+                "Invalid {parameter}: expected complete latitude/longitude pairs within [-90,90] and [-180,180]"
+            ))),
+            None => {
+                if let Some(radius) = self.around_radius.as_ref().filter(|value| !value.is_null()) {
+                    if parse_around_radius(radius).is_none() {
+                        return Err(flapjack::error::FlapjackError::InvalidQuery(
+                            "Invalid aroundRadius: expected an integer of at least 1 or \"all\"".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        }
+    }
+
     /// Build `GeoParams` from the request's geo-related fields.
     ///
     /// Bounding box and polygon constraints take priority over `aroundLatLng`. When `aroundLatLng`
@@ -547,4 +585,27 @@ impl super::SearchRequest {
             minimum_around_radius,
         }
     }
+}
+
+// Clearing a shape must also clear its precedence over the other geo parameters.
+fn normalize_geo_shape(value: serde_json::Value) -> Option<serde_json::Value> {
+    match &value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(items) if items.is_empty() => None,
+        serde_json::Value::String(text) if text.is_empty() => None,
+        _ => Some(value),
+    }
+}
+
+pub(super) fn deserialize_geo_shape<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(normalize_geo_shape)
+}
+
+pub(super) fn deserialize_geo_center<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(deserializer)
+        .map(|value| value.filter(|text| !text.is_empty()))
 }

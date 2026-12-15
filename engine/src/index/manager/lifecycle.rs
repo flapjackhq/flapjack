@@ -4,6 +4,7 @@ use super::recovery::{RecoveryDocumentContext, RecoverySeqWindow};
 #[path = "idle_close_test_support.rs"]
 mod idle_close_test_support;
 mod pending_move;
+mod replacement_prefix;
 mod replica_population;
 mod scoped_configuration;
 use super::*;
@@ -23,7 +24,8 @@ use publication::{
     read_strict_committed_seq, PreStagedActivationError, PreStagedPublication,
     PublicationActivationInputs, PublicationArtifactPlan, PublicationFenceEvidence,
     PublicationGenerationEvidence, PublicationPaths, PublicationPhase, PublicationStagingBaseline,
-    PublicationTarget, PublicationTransactionId, PublicationWatermark, TantivyManagedInventory,
+    PublicationTarget, PublicationTransactionId, PublicationWatermark, StagingBaselineIdentity,
+    TantivyManagedInventory,
 };
 use std::error::Error;
 #[cfg(test)]
@@ -88,36 +90,13 @@ enum TenantQuiesceFence {
     Admission {
         _fence: publication::PublicationAdmissionFence,
     },
-    Epoch(publication::PublicationEpochFence),
+    Epoch {
+        _fence: publication::PublicationEpochFence,
+    },
 }
 
 struct ReplacementTenantQuiesce {
-    quiesce: TenantQuiesce,
-}
-
-impl ReplacementTenantQuiesce {
-    fn epoch_fence(&self) -> &publication::PublicationEpochFence {
-        match &self.quiesce._publication_fence {
-            TenantQuiesceFence::Epoch(fence) => fence,
-            TenantQuiesceFence::Admission { .. } => {
-                unreachable!("replacement quiesce always owns an epoch fence")
-            }
-        }
-    }
-}
-
-enum DestinationPublicationFence {
-    Move(publication::PublicationEpochFence),
-    Replacement(ReplacementTenantQuiesce),
-}
-
-impl DestinationPublicationFence {
-    fn epoch_fence(&self) -> &publication::PublicationEpochFence {
-        match self {
-            Self::Move(fence) => fence,
-            Self::Replacement(quiesce) => quiesce.epoch_fence(),
-        }
-    }
+    _quiesce: TenantQuiesce,
 }
 
 impl PublicationArtifactMode {
@@ -496,6 +475,28 @@ impl super::IndexManager {
         tenant_id: &str,
         cause: CreateCause,
     ) -> Result<()> {
+        self.clear_index_documents_inner(tenant_id, cause, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Clear and record the native effect before reopening write admission.
+    pub async fn clear_index_documents_and_log_with_cause(
+        &self,
+        tenant_id: &str,
+        cause: CreateCause,
+    ) -> Result<OpLogEntry> {
+        self.clear_index_documents_inner(tenant_id, cause, true)
+            .await?
+            .ok_or_else(|| FlapjackError::Io("clear did not record its operation".into()))
+    }
+
+    async fn clear_index_documents_inner(
+        &self,
+        tenant_id: &str,
+        cause: CreateCause,
+        record_clear: bool,
+    ) -> Result<Option<OpLogEntry>> {
         validate_index_name(tenant_id)?;
         let tenant = tenant_id.to_string();
         let target = PublicationTarget::new(tenant_id)?;
@@ -560,11 +561,27 @@ impl super::IndexManager {
         self.cache_load_checkpoint(tenant_id, "clear-committed");
         drop(index);
         drop(slot);
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "clear-effect-before-row");
+        let entry = if record_clear {
+            Some(
+                self.append_oplog_while_quiesced(
+                    tenant_id,
+                    "clear_index",
+                    serde_json::json!({"index_name": tenant_id}),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         drop(quiesce);
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "clear-admission-released");
         // Reopen through the normal load owner so counts, readers and the next
         // write queue share the committed empty snapshot and saved tokenizers.
         self.get_or_load(tenant_id)?;
-        Ok(())
+        Ok(entry)
     }
 
     /// Remove a tenant from the loaded cache without touching on-disk state.
@@ -988,15 +1005,49 @@ impl super::IndexManager {
         destination: &str,
         staging_baseline: PublicationStagingBaseline,
     ) -> Result<TaskInfo> {
-        self.move_index_with_publication(
-            source,
-            destination,
-            PublicationArtifactMode::PreserveDestination,
-            Some(staging_baseline),
-            None,
-            None,
-        )
-        .await
+        validate_index_name(source)?;
+        validate_index_name(destination)?;
+        if source == destination {
+            return Err(FlapjackError::InvalidQuery(
+                "Source and destination index names must differ".into(),
+            ));
+        }
+        let source_path = self.base_path.join(source);
+        if !source_path.exists() {
+            return self.make_noop_task(source);
+        }
+        self.drain_target_write_queue(&source.to_owned()).await?;
+        self.clear_tenant_runtime_state(&source.to_owned());
+        let publication =
+            PreStagedPublication::prepare(&self.base_path, PublicationTarget::new(destination)?)?;
+        if let Err(error) = crate::index::utils::stage_index_tree_linking_segments(
+            &source_path,
+            &publication.paths().staging,
+        ) {
+            if let Err(cleanup) = publication.abort() {
+                tracing::error!(%cleanup,"failed to abort replacement copy");
+            }
+            return Err(error);
+        }
+        let journal = self
+            .publish_prepared_replacement(
+                publication,
+                destination,
+                staging_baseline,
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await?;
+        if journal.is_none() {
+            return self.make_noop_task(source);
+        }
+        // Keep the existing source retirement/task owner. The potentially large
+        // copy and catch-up above ran before destination admission was closed.
+        let retired = self.remove_moved_source(source, None, None).await?;
+        self.clear_tenant_runtime_state(&source.to_owned());
+        let task = self.make_operation_task(source, destination);
+        self.erase_moved_source(source, retired);
+        task
     }
 
     pub async fn replace_index_contents_from_pre_staged(
@@ -1027,26 +1078,15 @@ impl super::IndexManager {
         staging_baseline: PublicationStagingBaseline,
         task: TaskInfo,
     ) -> Result<TaskInfo> {
-        validate_index_name(destination)?;
-        if self.base_path.join(destination).exists() {
-            return self
-                .replace_index_contents_from_pre_staged_inner(
-                    publication,
-                    destination,
-                    staging_baseline,
-                    Some(task),
-                    #[cfg(feature = "test-support")]
-                    None,
-                )
-                .await;
-        }
-
-        let journal = publication
-            .activate_create_only()
-            .map_err(pre_staged_activation_error)?;
-        ensure_committed_move(&journal)?;
-        self.clear_tenant_runtime_state(&destination.to_string());
-        Ok(self.commit_reserved_noop_task(destination, task))
+        self.replace_index_contents_from_pre_staged_inner(
+            publication,
+            destination,
+            staging_baseline,
+            Some(task),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
     }
 
     #[cfg(feature = "test-support")]
@@ -1075,69 +1115,267 @@ impl super::IndexManager {
         reserved_task: Option<TaskInfo>,
         #[cfg(feature = "test-support")] publication_fault: Option<PublicationFaultPoint>,
     ) -> Result<TaskInfo> {
-        validate_index_name(destination)?;
-        let source_path = publication.paths().staging.clone();
-        if !source_path.exists() {
-            return match reserved_task {
-                Some(task) => Ok(self.commit_reserved_noop_task(destination, task)),
-                None => self.make_noop_task(destination),
-            };
-        }
-        let target = PublicationTarget::new(destination)?;
-        let replacement_quiesce = self
-            .quiesce_replacement_tenant(destination, &target)
-            .await?;
-        let destination_path = self.base_path.join(destination);
-        let watermark = self.stage_replacement_from_drained_destination(
-            "staging",
+        self.publish_prepared_replacement(
+            publication,
             destination,
-            &source_path,
-            &destination_path,
             staging_baseline,
-        )?;
-        let fence_evidence = PublicationFenceEvidence::new(
-            replacement_quiesce.epoch_fence().previous(),
-            replacement_quiesce.epoch_fence().advanced(),
-            staging_baseline,
-            PublicationWatermark::new(watermark),
-        )?;
-
-        #[cfg(any(debug_assertions, feature = "test-support"))]
-        crate::index::write_queue::record_writer_lifecycle_publication_checkpoint(
-            destination,
-            "manager_replace_publication",
-        );
-        #[cfg(feature = "test-support")]
-        let activation = match publication_fault {
-            Some(fault) => publication
-                .activate_with_fence_and_checkpoint_panic_for_test_support(fence_evidence, fault),
-            None => publication.activate_with_fence(fence_evidence),
-        };
-        #[cfg(not(feature = "test-support"))]
-        let activation = publication.activate_with_fence(fence_evidence);
-        let mut journal = activation.map_err(pre_staged_activation_error)?;
-        ensure_committed_move(&journal)?;
-        self.clear_tenant_runtime_state(&destination.to_string());
-        self.run_replacement_reopen_proof_hook(destination, &mut journal);
-        self.certify_and_adopt_replacement(
-            destination,
-            PublicationArtifactMode::PreserveDestination,
-            &journal,
-        )?;
+            #[cfg(feature = "test-support")]
+            publication_fault,
+        )
+        .await?;
         match reserved_task {
             Some(task) => Ok(self.commit_reserved_noop_task(destination, task)),
             None => self.make_noop_task(destination),
         }
     }
 
-    pub fn capture_replacement_staging_baseline(
+    async fn publish_prepared_replacement(
+        &self,
+        publication: PreStagedPublication,
+        destination: &str,
+        staging_baseline: PublicationStagingBaseline,
+        #[cfg(feature = "test-support")] publication_fault: Option<PublicationFaultPoint>,
+    ) -> Result<Option<publication::PublicationJournal>> {
+        validate_index_name(destination)?;
+        let target = PublicationTarget::new(destination)?;
+        let paths = publication.paths().clone();
+        let transaction = publication.transaction_id().clone();
+        let result = async {
+            let source_path = publication.paths().staging.clone();
+            if !source_path.exists() {
+                return Ok(None);
+            }
+            if staging_baseline.destination_was_absent() {
+                // The create-only activation holds the same target fence as
+                // a replacement. A target created since the cut is refused;
+                // every error still reaches the common private-stage abort.
+                let journal = publication.activate_create_only().map_err(|error| {
+                    if error
+                        .source()
+                        .and_then(|source| source.downcast_ref::<FlapjackError>())
+                        .is_some_and(|source| {
+                            matches!(source, FlapjackError::IndexAlreadyExists(_))
+                        })
+                    {
+                        FlapjackError::ReplacementDestinationCreated
+                    } else {
+                        pre_staged_activation_error(error)
+                    }
+                })?;
+                ensure_committed_move(&journal)?;
+                self.clear_tenant_runtime_state(&destination.to_string());
+                return Ok(Some(journal));
+            }
+            let mut prefix = self
+                .prepare_replacement_prefix_async(
+                    "staging",
+                    destination,
+                    &source_path,
+                    staging_baseline,
+                )
+                .await?;
+            for pass in 1..=replacement_prefix::MAX_PREFIX_PASSES {
+                let epoch = read_publication_epoch(&self.base_path, &target)
+                    .map_err(|_| FlapjackError::ReplacementBaselineUnavailable)?;
+                // Inspect committed work before draining any writer. A large
+                // suffix stays entirely in private, open-admission catch-up.
+                if self
+                    .replacement_prefix_tail(destination, staging_baseline, epoch, &prefix, false)?
+                    .is_none()
+                {
+                    if pass == replacement_prefix::MAX_PREFIX_PASSES {
+                        return Err(FlapjackError::ReplacementCatchUpBusy);
+                    }
+                    prefix = self
+                        .continue_replacement_prefix_async(
+                            "staging",
+                            destination,
+                            &source_path,
+                            staging_baseline,
+                            prefix,
+                        )
+                        .await?;
+                    continue;
+                }
+                let admission = self
+                    .fence_quiesce_publication_admission(
+                        &destination.to_owned(),
+                        target.clone(),
+                        false,
+                    )
+                    .await?;
+                let replacement_quiesce = self
+                    .finish_tenant_quiesce_preserving_runtime(
+                        &destination.to_owned(),
+                        TenantQuiesceFence::Admission { _fence: admission },
+                    )
+                    .await?;
+                let epoch = read_publication_epoch(&self.base_path, &target)
+                    .map_err(|_| FlapjackError::ReplacementBaselineUnavailable)?;
+                let (tail, watermark) = match self.replacement_prefix_tail(
+                    destination,
+                    staging_baseline,
+                    epoch,
+                    &prefix,
+                    true,
+                )? {
+                    Some(tail) => tail,
+                    None => {
+                        drop(replacement_quiesce);
+                        if pass == replacement_prefix::MAX_PREFIX_PASSES {
+                            return Err(FlapjackError::ReplacementCatchUpBusy);
+                        }
+                        prefix = self
+                            .continue_replacement_prefix_async(
+                                "staging",
+                                destination,
+                                &source_path,
+                                staging_baseline,
+                                prefix,
+                            )
+                            .await?;
+                        continue;
+                    }
+                };
+                self.finish_replacement_prefix(
+                    "staging",
+                    destination,
+                    &source_path,
+                    prefix,
+                    &tail,
+                    watermark,
+                )?;
+                let (previous, advanced) = match &replacement_quiesce._publication_fence {
+                    TenantQuiesceFence::Admission { _fence } => {
+                        _fence.advance_epoch(&self.base_path, &target, epoch)
+                    }
+                    TenantQuiesceFence::Epoch { .. } => {
+                        unreachable!("catch-up uses non-advancing admission")
+                    }
+                }
+                .map_err(|error| {
+                    FlapjackError::Io(format!("replacement publication epoch advance: {error}"))
+                })?;
+                let fence_evidence = PublicationFenceEvidence::new(
+                    previous,
+                    advanced,
+                    staging_baseline,
+                    PublicationWatermark::new(watermark),
+                )?;
+
+                #[cfg(any(debug_assertions, feature = "test-support"))]
+                crate::index::write_queue::record_writer_lifecycle_publication_checkpoint(
+                    destination,
+                    "manager_replace_publication",
+                );
+                let mut journal = self.activate_prepared_replacement(
+                    publication,
+                    fence_evidence,
+                    #[cfg(feature = "test-support")]
+                    publication_fault,
+                )?;
+                ensure_committed_move(&journal)?;
+                self.clear_tenant_runtime_state(&destination.to_string());
+                self.run_replacement_reopen_proof_hook(destination, &mut journal);
+                self.certify_and_adopt_replacement(
+                    destination,
+                    PublicationArtifactMode::PreserveDestination,
+                    &journal,
+                )?;
+                return Ok(Some(journal));
+            }
+            unreachable!("each bounded pass publishes, continues or refuses")
+        }
+        .await;
+        if result.is_err() {
+            // Only intact, unactivated private work belongs to this abort.
+            // Journaled or uncertain activation remains owned by repair.
+            let cleanup = (|| -> Result<()> {
+                if !paths.journal.try_exists()?
+                    && !paths.backup.try_exists()?
+                    && paths.staging.is_dir()
+                {
+                    publication::abort_unjournaled_publication(
+                        &self.base_path,
+                        target,
+                        &transaction,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = cleanup {
+                tracing::error!(%error, destination, "replacement staging cleanup failed");
+            }
+        }
+        result
+    }
+
+    fn activate_prepared_replacement(
+        &self,
+        publication: PreStagedPublication,
+        fence: PublicationFenceEvidence,
+        #[cfg(feature = "test-support")] fault: Option<PublicationFaultPoint>,
+    ) -> Result<publication::PublicationJournal> {
+        #[cfg(feature = "test-support")]
+        if let Some(fault) = fault {
+            return publication
+                .activate_with_fence_and_checkpoint_panic_for_test_support(fence, fault)
+                .map_err(pre_staged_activation_error);
+        }
+        #[cfg(test)]
+        if let Some(hook) = publication::publication_hook_for_test(&self.base_path) {
+            return publication
+                .activate_with_fence_and_faults_for_test(fence, &*hook)
+                .map_err(pre_staged_activation_error);
+        }
+        publication
+            .activate_with_fence(fence)
+            .map_err(pre_staged_activation_error)
+    }
+
+    /// Establish the build cut only after already admitted work has settled.
+    /// Admission reopens for staging; the final replacement drains again at W.
+    pub async fn capture_replacement_staging_baseline(
         &self,
         destination: &str,
     ) -> Result<PublicationStagingBaseline> {
         validate_index_name(destination)?;
-        Ok(PublicationStagingBaseline::new(read_committed_seq(
-            &self.base_path.join(destination),
-        )))
+        let path = self.base_path.join(destination);
+        if !path.exists() {
+            return Ok(
+                PublicationStagingBaseline::new(0).with_identity(StagingBaselineIdentity::Absent)
+            );
+        }
+        let target = PublicationTarget::new(destination)?;
+        let _fence = self
+            .fence_quiesce_publication_admission(&destination.to_string(), target.clone(), false)
+            .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(destination, "overlay-baseline-draining");
+        self.drain_until_no_live_writer(&destination.to_string())
+            .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(destination, "overlay-baseline-drained");
+        // Recheck under the fence: retirement can win after the first path probe.
+        if !path.try_exists()? {
+            return Ok(
+                PublicationStagingBaseline::new(0).with_identity(StagingBaselineIdentity::Absent)
+            );
+        }
+        let cut = read_committed_seq(&path);
+        let identity = if cut == 0 {
+            StagingBaselineIdentity::EmptyExisting(
+                read_publication_epoch(&self.base_path, &target)
+                    .map_err(|_| FlapjackError::ReplacementBaselineUnavailable)?,
+            )
+        } else {
+            let row = self
+                .get_or_create_oplog_result(destination)?
+                .read_retained_row(cut)?
+                .ok_or(FlapjackError::ReplacementHistoryUnavailable)?;
+            StagingBaselineIdentity::CommittedRow(PublicationStagingBaseline::row_identity(&row)?)
+        };
+        Ok(PublicationStagingBaseline::new(cut).with_identity(identity))
     }
 
     #[cfg(test)]
@@ -1178,6 +1416,18 @@ impl super::IndexManager {
                 "Source and destination index names must differ".into(),
             ));
         }
+        if artifact_mode == PublicationArtifactMode::PreserveDestination {
+            let baseline = staging_baseline
+                .ok_or_else(|| invalid_publication("replacement requires its original baseline"))?;
+            return self
+                .replace_index_contents(source, destination, baseline)
+                .await;
+        }
+        if staging_baseline.is_some() {
+            return Err(invalid_publication(
+                "ordinary move cannot carry a replacement baseline",
+            ));
+        }
         let src_path = self.base_path.join(source);
         if !src_path.exists() {
             return self.make_noop_task(source);
@@ -1192,17 +1442,8 @@ impl super::IndexManager {
             source_quiesce = Some(self.quiesce_tenant(&source.to_string()).await?);
         }
         let target = PublicationTarget::new(destination)?;
-        let destination_publication_fence = match artifact_mode {
-            PublicationArtifactMode::MoveWithSource => DestinationPublicationFence::Move(
-                self.advance_destination_publication_epoch(destination, &target)?,
-            ),
-            PublicationArtifactMode::PreserveDestination => {
-                DestinationPublicationFence::Replacement(
-                    self.quiesce_replacement_tenant(destination, &target)
-                        .await?,
-                )
-            }
-        };
+        let destination_publication_fence =
+            self.advance_destination_publication_epoch(destination, &target)?;
 
         if artifact_mode == PublicationArtifactMode::MoveWithSource && source_quiesce.is_none() {
             source_quiesce = Some(self.quiesce_tenant(&source.to_string()).await?);
@@ -1233,17 +1474,9 @@ impl super::IndexManager {
         if let Some(signal) = pending.as_ref().and_then(|pending| pending.signal.as_ref()) {
             signal.send_replace(MoveSignal::Fenced);
         }
-        // After the target drain, no old-epoch mutation can still transition to
-        // succeeded. Stage 3 proves the strict `committed_seq = W` replacement
-        // contract against the quiesced destination and carries the resulting
-        // fence evidence into activation, all before any live-target mutation.
-        let fence_evidence = self.stage_replacement_fence_evidence(
-            source,
-            destination,
-            artifact_mode,
-            staging_baseline,
-            destination_publication_fence.epoch_fence(),
-        )?;
+        // Replacement callers use the private catch-up owner above. An ordinary
+        // move has no replacement baseline or replacement watermark evidence.
+        let fence_evidence = None;
         if artifact_mode == PublicationArtifactMode::MoveWithSource {
             self.invalidate_facet_cache(destination);
             self.clear_tenant_runtime_state(&destination.to_string());
@@ -1485,85 +1718,100 @@ impl super::IndexManager {
         Ok((paths, inventory))
     }
 
-    /// Prove and stage the strict replacement watermark contract for one
-    /// destination that has already been drained. Returns the fence evidence to
-    /// carry into activation: `None` for a plain move (no destination replay),
-    /// `Some` for a replacement that proved `committed_seq = W`.
-    fn stage_replacement_fence_evidence(
+    /// Validate an import's original cut before resuming source work. This
+    /// drains under a brief admission fence but never captures a new baseline.
+    pub async fn validate_replacement_staging_baseline(
         &self,
-        source: &str,
         destination: &str,
-        artifact_mode: PublicationArtifactMode,
-        staging_baseline: Option<PublicationStagingBaseline>,
-        publication_epoch_fence: &publication::PublicationEpochFence,
-    ) -> Result<Option<PublicationFenceEvidence>> {
-        match (artifact_mode, staging_baseline) {
-            (PublicationArtifactMode::MoveWithSource, None) => Ok(None),
-            (PublicationArtifactMode::PreserveDestination, Some(staging_baseline)) => {
-                let watermark = self.stage_replacement_from_drained_destination(
-                    source,
-                    destination,
-                    &self.base_path.join(source),
-                    &self.base_path.join(destination),
-                    staging_baseline,
-                )?;
-                let fence = PublicationFenceEvidence::new(
-                    publication_epoch_fence.previous(),
-                    publication_epoch_fence.advanced(),
-                    staging_baseline,
-                    PublicationWatermark::new(watermark),
-                )?;
-                Ok(Some(fence))
-            }
-            _ => Err(invalid_publication(
-                "replacement publication requires exactly one staging baseline",
-            )),
+        baseline: PublicationStagingBaseline,
+    ) -> Result<()> {
+        validate_index_name(destination)?;
+        let target = PublicationTarget::new(destination)?;
+        let _fence = self
+            .fence_quiesce_publication_admission(&destination.to_string(), target.clone(), false)
+            .await?;
+        self.drain_until_no_live_writer(&destination.to_string())
+            .await?;
+        if baseline.destination_was_absent() {
+            return if self.base_path.join(destination).try_exists()? {
+                Err(FlapjackError::ReplacementDestinationCreated)
+            } else {
+                Ok(())
+            };
         }
+        let epoch = read_publication_epoch(&self.base_path, &target)
+            .map_err(|_| FlapjackError::ReplacementBaselineUnavailable)?;
+        self.validate_replacement_staging_origin(destination, baseline, epoch)?;
+        Ok(())
     }
 
-    /// Prove `committed_seq = W` against the drained destination, replay the
-    /// acknowledged `(baseline, W]` delta into the staged tree, align the staged
-    /// oplog to the destination sequence domain, and strictly re-read the staged
-    /// evidence. Returns the proven watermark `W` on success; any missing,
-    /// malformed, non-contiguous, or mismatched evidence aborts before activation.
-    fn stage_replacement_from_drained_destination(
+    fn validate_replacement_staging_origin(
         &self,
-        source: &str,
         destination: &str,
-        source_path: &Path,
-        destination_path: &Path,
         staging_baseline: PublicationStagingBaseline,
-    ) -> Result<u64> {
+        previous_epoch: publication::PublicationEpoch,
+    ) -> Result<(Arc<OpLog>, u64)> {
+        self.validate_replacement_origin_at_watermark(
+            destination,
+            staging_baseline,
+            previous_epoch,
+            true,
+        )
+    }
+
+    fn validate_replacement_origin_at_watermark(
+        &self,
+        destination: &str,
+        staging_baseline: PublicationStagingBaseline,
+        previous_epoch: publication::PublicationEpoch,
+        drained: bool,
+    ) -> Result<(Arc<OpLog>, u64)> {
+        let destination_path = self.base_path.join(destination);
         let baseline = staging_baseline.value();
 
-        let watermark = self.prove_drained_destination_watermark(destination, destination_path)?;
+        if staging_baseline.identity().is_none() {
+            return Err(FlapjackError::ReplacementBaselineUnavailable);
+        }
+        if !destination_path.try_exists()? {
+            return Err(FlapjackError::ReplacementDestinationChanged);
+        }
+        let oplog = self.get_or_create_oplog_result(destination)?;
+        let watermark = if drained {
+            self.prove_drained_destination_watermark(destination, &destination_path)?
+        } else {
+            // A nonempty cut cannot turn a missing sidecar into zero and
+            // misreport a generation change during the open-admission pass.
+            // The drained owner still requires exact equality at the final W.
+            if baseline > 0 {
+                read_strict_committed_seq(&destination_path)?;
+            }
+            oplog.committed_read_ceiling()?
+        };
         if baseline > watermark {
-            return Err(invalid_publication(format!(
-                "replacement staging baseline {baseline} exceeds drained watermark {watermark}"
-            )));
+            tracing::warn!(
+                baseline,
+                watermark,
+                "replacement destination sequence domain regressed"
+            );
+            return Err(FlapjackError::ReplacementDestinationChanged);
         }
 
-        let delta = self
-            .get_or_create_oplog_result(destination)?
-            .read_since(baseline)?;
-        Self::require_contiguous_delta(&delta, baseline, watermark)?;
-
-        // Resolve staged legacy rows while their original oplog and committed
-        // sequence still identify them. Replay may otherwise encounter an
-        // ambiguous equal tuple, and alignment replaces this sequence domain.
-        Self::resolve_legacy_version_proofs(source_path)?;
-
-        self.replay_delta_into_staged_tree(
-            source,
-            destination,
-            source_path,
-            &delta,
-            baseline,
-            watermark,
-        )?;
-        self.align_staged_oplog_to_destination(source, source_path, destination_path, watermark)?;
-        self.verify_staged_watermark(source, source_path, watermark)?;
-        Ok(watermark)
+        match staging_baseline.identity() {
+            Some(StagingBaselineIdentity::CommittedRow(expected)) => {
+                let row = oplog
+                    .read_retained_row(baseline)?
+                    .ok_or(FlapjackError::ReplacementHistoryUnavailable)?;
+                if PublicationStagingBaseline::row_identity(&row)? != expected {
+                    return Err(FlapjackError::ReplacementDestinationChanged);
+                }
+            }
+            Some(StagingBaselineIdentity::EmptyExisting(epoch)) if epoch == previous_epoch => {}
+            Some(StagingBaselineIdentity::Absent) => {
+                return Err(FlapjackError::ReplacementDestinationCreated)
+            }
+            _ => return Err(FlapjackError::ReplacementBaselineUnavailable),
+        }
+        Ok((oplog, watermark))
     }
 
     fn resolve_legacy_version_proofs(generation_path: &Path) -> Result<()> {
@@ -1612,128 +1860,25 @@ impl super::IndexManager {
     fn require_contiguous_delta(delta: &[OpLogEntry], baseline: u64, watermark: u64) -> Result<()> {
         let expected_len = (watermark - baseline) as usize;
         if delta.len() != expected_len {
-            return Err(invalid_publication(format!(
-                "retained destination delta covers {} entries but (baseline {baseline}, watermark {watermark}] requires {expected_len}",
-                delta.len()
-            )));
+            tracing::warn!(
+                baseline,
+                watermark,
+                retained = delta.len(),
+                required = expected_len,
+                "replacement operation-log tail is incomplete"
+            );
+            return Err(FlapjackError::ReplacementHistoryUnavailable);
         }
         for (offset, entry) in delta.iter().enumerate() {
             let expected_seq = baseline + 1 + offset as u64;
             if entry.seq != expected_seq {
-                return Err(invalid_publication(format!(
-                    "retained destination delta is not contiguous: expected seq {expected_seq}, found {}",
-                    entry.seq
-                )));
+                tracing::warn!(
+                    expected_seq,
+                    actual_seq = entry.seq,
+                    "replacement operation-log tail has a gap"
+                );
+                return Err(FlapjackError::ReplacementHistoryUnavailable);
             }
-        }
-        Ok(())
-    }
-
-    /// Replay the acknowledged `(baseline, W]` document effects into the staged
-    /// Tantivy tree using the one recovery-owned replay path, so the staged
-    /// generation carries every drained write. Vector effects are rebuilt over the
-    /// staged history plus the delta when the feature is enabled.
-    fn replay_delta_into_staged_tree(
-        &self,
-        source: &str,
-        destination: &str,
-        source_path: &Path,
-        delta: &[OpLogEntry],
-        baseline: u64,
-        watermark: u64,
-    ) -> Result<()> {
-        let document_ops = delta
-            .iter()
-            .filter(|entry| Self::is_document_recovery_op(entry.op_type.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        if document_ops.is_empty() {
-            return Ok(());
-        }
-        let source_index = self.open_tenant_index_without_write_queue(source_path)?;
-        let settings = self.load_settings_after_config(source, source_path)?;
-        self.recover_document_ops(
-            RecoveryDocumentContext {
-                tenant_id: destination,
-                index: &source_index,
-                tenant_path: source_path,
-                seq_window: RecoverySeqWindow {
-                    committed_seq: baseline,
-                    final_seq: watermark,
-                    #[cfg(feature = "s3-snapshots")]
-                    row_count: delta.len(),
-                },
-                settings: settings.as_ref(),
-            },
-            &document_ops,
-        )?;
-        #[cfg(feature = "vector-search")]
-        {
-            let staged_ops =
-                OpLog::open(&source_path.join(OPLOG_DIR), source, "local")?.read_since(0)?;
-            let combined = staged_ops
-                .into_iter()
-                .chain(delta.iter().cloned())
-                .collect::<Vec<_>>();
-            self.rebuild_vector_index(source, source_path, &combined);
-        }
-        Ok(())
-    }
-
-    /// Replace the staged oplog with the drained destination oplog so the staged
-    /// tree's high-water mark is exactly `W` in the destination sequence domain,
-    /// then persist staged `committed_seq = W`. This is why `W` cannot be certified
-    /// by overwriting the sidecar on an independently numbered staged oplog.
-    fn align_staged_oplog_to_destination(
-        &self,
-        source: &str,
-        source_path: &Path,
-        destination_path: &Path,
-        watermark: u64,
-    ) -> Result<()> {
-        self.oplogs.remove(source);
-        let staged_oplog_dir = source_path.join(OPLOG_DIR);
-        let source_version_store_dir = source_path.join(VERSION_STORE_DIR);
-        let destination_version_store_dir = destination_path.join(VERSION_STORE_DIR);
-        replace_directory(&destination_path.join(OPLOG_DIR), &staged_oplog_dir)?;
-
-        if source_version_store_dir.exists() || destination_version_store_dir.exists() {
-            let staged_store =
-                VersionStore::open(source_path).map_err(version_store_alignment_error)?;
-            let destination_store =
-                VersionStore::open(destination_path).map_err(version_store_alignment_error)?;
-            staged_store
-                .merge_destination_evidence(&destination_store, watermark)
-                .map_err(version_store_alignment_error)?;
-        }
-        write_committed_seq(source_path, watermark)?;
-        Ok(())
-    }
-
-    /// Strictly re-read the staged evidence and require both the durable
-    /// `committed_seq` sidecar and the staged oplog maximum to equal `W`. Evicts
-    /// the replay/alignment-opened staged oplog handle so a reused staging tenant
-    /// reopens from the promoted-domain files.
-    fn verify_staged_watermark(
-        &self,
-        source: &str,
-        source_path: &Path,
-        watermark: u64,
-    ) -> Result<()> {
-        let staged_committed = read_strict_committed_seq(source_path)?;
-        if staged_committed != watermark {
-            self.oplogs.remove(source);
-            return Err(invalid_publication(format!(
-                "staged committed_seq {staged_committed} does not equal watermark {watermark}"
-            )));
-        }
-        let staged_current =
-            OpLog::open(&source_path.join(OPLOG_DIR), source, "local")?.current_seq();
-        self.oplogs.remove(source);
-        if staged_current != watermark {
-            return Err(invalid_publication(format!(
-                "staged oplog maximum {staged_current} does not equal watermark {watermark}"
-            )));
         }
         Ok(())
     }
@@ -2105,10 +2250,12 @@ impl super::IndexManager {
         let quiesce = self
             .finish_tenant_quiesce_preserving_runtime(
                 &tenant_id,
-                TenantQuiesceFence::Epoch(epoch_fence),
+                TenantQuiesceFence::Epoch {
+                    _fence: epoch_fence,
+                },
             )
             .await?;
-        Ok(ReplacementTenantQuiesce { quiesce })
+        Ok(ReplacementTenantQuiesce { _quiesce: quiesce })
     }
 
     async fn finish_tenant_quiesce(
@@ -2139,7 +2286,11 @@ impl super::IndexManager {
         publication_fence: TenantQuiesceFence,
     ) -> Result<TenantQuiesce> {
         self.invalidate_facet_cache(tenant_id);
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "overlay-fence-draining");
         self.drain_until_no_live_writer(tenant_id).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.cache_load_checkpoint(tenant_id, "overlay-fence-drained");
         #[cfg(any(debug_assertions, feature = "test-support"))]
         crate::index::write_queue::record_writer_lifecycle_publication_checkpoint(
             tenant_id,
@@ -2265,13 +2416,6 @@ fn apply_scoped_index_copy(source: Option<&Path>, staging: &Path, scopes: &[Stri
         }
     }
     Ok(())
-}
-
-fn replace_directory(source: &Path, destination: &Path) -> Result<()> {
-    if destination.exists() {
-        std::fs::remove_dir_all(destination)?;
-    }
-    copy_dir_recursive(source, destination)
 }
 
 fn version_store_alignment_error(error: VersionStoreError) -> FlapjackError {

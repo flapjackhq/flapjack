@@ -75,6 +75,10 @@ jobs:
       - name: Docker release scheduling contract
         run: python3 engine/tests/test_release_pipeline_scheduling.py
 
+      - name: Release feature packaging contract
+        run: |
+          python3 engine/tests/test_release_feature_check.py
+          bash engine/tests/build_release_artifact_contract.sh
       - name: Rosetta release packaging contract
         run: bash engine/tests/build_identity_package_contract.sh --rosetta-only
 
@@ -227,7 +231,7 @@ jobs:
   ha-build:
     name: Build shared HA fault engine
     needs: paths
-    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name != 'merge_group' && needs.paths.outputs.rust-needed == 'true'
+    if: github.repository == 'gridl-dev/flapjack_dev' && needs.paths.outputs.rust-needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -278,13 +282,20 @@ jobs:
         working-directory: engine
         run: |
           mkdir -p dashboard/dist/assets
-          echo '<html></html>' > dashboard/dist/index.html
+          test -f dashboard/dist/index.html
           cargo build --locked --profile test -p flapjack-server --features fault-injection,vector-search
           mkdir -p "$RUNNER_TEMP/ha-engine"
           cp target/debug/flapjack "$RUNNER_TEMP/ha-engine/flapjack"
           python3 tests/verify_ha_artifact.py "$RUNNER_TEMP/ha-engine" "$GITHUB_SHA" --record
+      - name: Check real candidate against release packaging features
+        working-directory: engine
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/ha-engine/flapjack" build-info --json | package/build_release_artifact --check-build-features public-all x86_64-unknown-linux-musl --fault-test
+      - name: Fence settle router contracts
+        working-directory: engine
+        run: cargo test --locked -p flapjack-http --lib --features vector-search,fault-injection -- fence_settle_tests
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name != 'push'
         with:
           name: ha-fault-engine
           path: ${{ runner.temp }}/ha-engine
@@ -292,10 +303,31 @@ jobs:
           compression-level: 1
           retention-days: 1
 
+  fenced-first-hop:
+    name: Published 1.0.36 fenced HA first hop
+    needs: [paths, ha-build]
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name != 'push' && needs.paths.outputs.rust-needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ha-fault-engine
+          path: ${{ runner.temp }}/first-hop-candidate
+      - name: Prove the pinned fenced first hop
+        uses: ./.github/actions/fenced-first-hop
+
   ha:
     name: HA local protocol suite (${{ matrix.shard }}/8)
     needs: [paths, ha-build]
-    if: github.repository == 'gridl-dev/flapjack_dev' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.paths.outputs.rust-needed == 'true'
+    if: github.repository == 'gridl-dev/flapjack_dev' && github.event_name != 'merge_group' && needs.paths.outputs.rust-needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -317,25 +349,52 @@ jobs:
           echo "HA_TEST_BINARY=$RUNNER_TEMP/ha-engine/flapjack" >> "$GITHUB_ENV"
           chmod +x "$RUNNER_TEMP/ha-engine/flapjack"
           python3 engine/tests/verify_ha_artifact.py "$RUNNER_TEMP/ha-engine" "${{ github.sha }}"
+      - name: Install protocol harness dependencies
+        run: python3 -m pip install -r engine/tests/ha_slice1/requirements-s3.txt
+      - name: Delayed old append across takeover and named rebuild restart
+        if: matrix.shard == 1
+        run: >-
+          python3 engine/tests/ha_slice2/delayed_old_append.py "$HA_TEST_BINARY"
+          --reference-sha "${{ github.sha }}"
+          --output "$RUNNER_TEMP/ha-protocol-evidence/delayed-takeover"
+          --work-dir "$RUNNER_TEMP/ha-delayed-takeover-work"
+      - name: Startup discovery exits once and supervised restart rebuilds
+        if: matrix.shard == 1
+        run: >-
+          python3 engine/tests/ha_slice2/startup_exit_probe.py "$HA_TEST_BINARY"
+          --output "$RUNNER_TEMP/ha-protocol-evidence/startup-exit"
+          --work-dir "$RUNNER_TEMP/ha-startup-exit-work"
       - name: Restore dashboard runtime fixture
         # Debug rust-embed reads the same fixture used by the shared builder.
         run: |
           mkdir -p engine/dashboard/dist/assets
           echo '<html></html>' > engine/dashboard/dist/index.html
-      - name: Install protocol harness dependencies
-        run: python3 -m pip install -r engine/tests/ha_slice1/requirements-s3.txt
       - name: Offline transport regressions
         if: matrix.shard == 1
         run: |
           python3 engine/tests/ha_slice1/test_support.py
           python3 engine/tests/ha_slice1/test_handoff.py
           python3 engine/tests/ha_slice2/test_support.py
+      - name: Geo oracle and format refusal gates
+        if: matrix.shard == 1
+        run: python3 engine/tests/run_geo_test_gates.py --binary "$HA_TEST_BINARY" --evidence "$RUNNER_TEMP/geo-test-gates"
+      - name: Enabled HTTP geo oracle with certified-path proof
+        timeout-minutes: 3
+        if: matrix.shard == 1
+        run: python3 engine/tests/geo_scan_oracle.py --binary "$HA_TEST_BINARY" --geo-cell-acceleration --evidence "$RUNNER_TEMP/geo-test-gates/geo-enabled"
+      - name: Upload geo and format receipts
+        if: always() && matrix.shard == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: geo-test-gates-private
+          path: ${{ runner.temp }}/geo-test-gates/**/receipt.json
+          retention-days: 7
       - name: Complete HA HTTP suite on the local store
         working-directory: engine
         run: >-
           python3 tests/ha_slice2/run.py "$HA_TEST_BINARY"
           --shard "${{ matrix.shard }}/8"
-          --output "$RUNNER_TEMP/ha-protocol-evidence"
+          --output "$RUNNER_TEMP/ha-protocol-evidence/http-suite"
           --work-dir "$RUNNER_TEMP/ha-protocol-work"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -363,7 +422,7 @@ jobs:
   check:
     name: Private candidate gate
     if: always() && github.repository == 'gridl-dev/flapjack_dev'
-    needs: [paths, candidate, core, clippy, ha-build, ha, rust-all]
+    needs: [paths, candidate, core, clippy, ha-build, ha, rust-all, fenced-first-hop]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

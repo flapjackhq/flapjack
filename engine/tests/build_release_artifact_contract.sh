@@ -264,6 +264,7 @@ embedded_features = [
     "analytics",
     "axum-support",
     "decompound",
+    "fence_control_settle",
     "memory-stats",
     "openapi",
     "s3-snapshots",
@@ -364,7 +365,7 @@ build = {
     "schemaVersion": 1, "version": "1.0.17", "revision": sys.argv[3],
     "revisionKnown": True, "dirty": None, "dirtyKnown": False,
     "workspaceDigest": "2" * 64, "profile": "release", "target": sys.argv[2],
-    "features": ["analytics", "axum-support", "decompound", "memory-stats", "openapi", "s3-snapshots"],
+    "features": ["analytics", "axum-support", "decompound", "fence_control_settle", "memory-stats", "openapi", "s3-snapshots"],
     "capabilities": {"vectorSearch": False, "vectorSearchLocal": False},
 }
 pathlib.Path(sys.argv[1]).write_bytes(

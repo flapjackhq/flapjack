@@ -34,6 +34,7 @@ pub(crate) mod ssl_background;
 pub(crate) mod ssl_startup;
 pub mod startup;
 pub mod startup_catchup;
+pub mod startup_rebuild;
 pub(crate) mod tenant_dirs;
 pub mod tls_serve;
 

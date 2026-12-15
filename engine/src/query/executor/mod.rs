@@ -42,6 +42,7 @@ mod field_sort_collector;
 #[cfg(test)]
 mod field_sort_collector_tests;
 mod geo;
+pub(crate) use geo::{GeoSelections, SelectedGeo};
 mod metrics;
 #[cfg(test)]
 mod metrics_tests;
@@ -128,6 +129,9 @@ pub struct QueryExecutor {
     pub(crate) tantivy_schema: tantivy::schema::Schema,
     pub(crate) settings: SettingsRef,
     pub(crate) geo: Option<crate::query::geo::GeoParams>,
+    pub(crate) geo_acceleration: bool,
+    #[cfg(test)]
+    pub(crate) geo_skip_candidate: bool,
     pub(crate) global_ranking: Option<Arc<crate::index::manager::GlobalRankingPlan>>,
     pub(crate) json_search_field: tantivy::schema::Field,
     pub(crate) searchable_paths: Vec<String>,
@@ -155,6 +159,9 @@ impl QueryExecutor {
             global_ranking: None,
             tagged: None,
             geo: None,
+            geo_acceleration: crate::query::geo_acceleration::enabled(),
+            #[cfg(test)]
+            geo_skip_candidate: false,
             json_search_field,
             searchable_paths: vec![],
             unordered_paths: HashSet::new(),

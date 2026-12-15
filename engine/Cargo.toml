@@ -10,7 +10,7 @@ members = [
 
 [package]
 name = "flapjack"
-version = "1.0.37"
+version = "1.0.38"
 edition = "2021"
 build = "build.rs"
 description = "Full-text search engine library with typo tolerance, faceting, and Algolia-compatible conventions"
@@ -138,3 +138,8 @@ harness = false
 [[bench]]
 name = "regression_guards"
 harness = false
+
+[[bench]]
+name = "replacement_overlay"
+harness = false
+required-features = ["vector-search"]

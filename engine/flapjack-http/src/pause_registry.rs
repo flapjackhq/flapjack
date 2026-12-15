@@ -12,6 +12,10 @@ use thiserror::Error;
 const GLOBAL_FENCE_FILE: &str = "release-write-fence.json";
 const GLOBAL_FENCE_KIND: &str = "flapjack_global_mutation_fence";
 
+#[allow(dead_code)] // Foundation only; no runtime caller until protocol enablement.
+mod handover;
+pub(crate) use handover::IntentState;
+
 /// Builds the hidden sibling name `.<data_root_name>.<suffix>` that release
 /// state files use next to a data root, preserving the raw (possibly
 /// non-UTF-8) bytes of the data-root name.
@@ -31,6 +35,8 @@ struct PersistedGlobalFence {
     kind: String,
     transaction_id: String,
     active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover: Option<handover::IncompleteIntent>,
 }
 
 impl<'de> Deserialize<'de> for PersistedGlobalFence {
@@ -80,6 +86,7 @@ impl<'de> Deserialize<'de> for PersistedGlobalFence {
                     transaction_id: transaction_id
                         .ok_or_else(|| de::Error::missing_field("transactionId"))?,
                     active: active.ok_or_else(|| de::Error::missing_field("active"))?,
+                    handover: None,
                 })
             }
         }
@@ -92,6 +99,8 @@ impl<'de> Deserialize<'de> for PersistedGlobalFence {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GlobalMutationFenceStatus {
     pub(crate) transaction_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) handover_state: Option<IntentState>,
 }
 
 #[derive(Clone)]
@@ -128,12 +137,28 @@ pub(crate) enum MutationFenceError {
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct GlobalMutationFence {
+    data_root: Arc<PathBuf>,
     state_path: Arc<PathBuf>,
     state: Arc<tokio::sync::RwLock<Option<PersistedGlobalFence>>>,
 }
 
 impl GlobalMutationFence {
     pub fn open(data_root: &Path) -> std::io::Result<Self> {
+        // The default path decodes only the unchanged legacy record. In
+        // particular it never enters the disabled handover decoder.
+        Self::open_with(data_root, None, |bytes| {
+            let record = serde_json::from_slice(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            validate_persisted_fence(&record)?;
+            Ok(record)
+        })
+    }
+
+    fn open_with(
+        data_root: &Path,
+        max_bytes: Option<usize>,
+        decode: impl FnOnce(&[u8]) -> std::io::Result<PersistedGlobalFence>,
+    ) -> std::io::Result<Self> {
         let canonical_data_root = data_root.canonicalize()?;
         let parent = canonical_data_root.parent().ok_or_else(|| {
             std::io::Error::new(
@@ -161,16 +186,29 @@ impl GlobalMutationFence {
                         "global mutation fence state must be a regular non-symlink file",
                     ));
                 }
-                let bytes = std::fs::read(&state_path)?;
-                let record: PersistedGlobalFence = serde_json::from_slice(&bytes)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                validate_persisted_fence(&record)?;
-                Some(record)
+                let bytes = if let Some(limit) = max_bytes {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&state_path)?
+                        .take(limit as u64 + 1)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > limit {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "planned fence record exceeds its byte limit",
+                        ));
+                    }
+                    bytes
+                } else {
+                    std::fs::read(&state_path)?
+                };
+                Some(decode(&bytes)?)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         Ok(Self {
+            data_root: Arc::new(canonical_data_root),
             state_path: Arc::new(state_path),
             state: Arc::new(tokio::sync::RwLock::new(persisted)),
         })
@@ -203,10 +241,14 @@ impl GlobalMutationFence {
         validate_transaction_id(transaction_id)?;
         let mut state = self.state.write().await;
         if let Some(record) = state.as_ref() {
+            if record.handover.is_some() {
+                return Err(MutationFenceError::Conflict);
+            }
             if record.active {
                 if record.transaction_id == transaction_id {
                     return Ok(GlobalMutationFenceStatus {
                         transaction_id: transaction_id.to_string(),
+                        handover_state: None,
                     });
                 }
                 return Err(MutationFenceError::Conflict);
@@ -217,11 +259,13 @@ impl GlobalMutationFence {
             kind: GLOBAL_FENCE_KIND.to_string(),
             transaction_id: transaction_id.to_string(),
             active: true,
+            handover: None,
         };
         persist_fence(&self.state_path, &record)?;
         *state = Some(record);
         Ok(GlobalMutationFenceStatus {
             transaction_id: transaction_id.to_string(),
+            handover_state: None,
         })
     }
 
@@ -229,7 +273,7 @@ impl GlobalMutationFence {
         validate_transaction_id(transaction_id)?;
         let mut state = self.state.write().await;
         let record = state.as_ref().ok_or(MutationFenceError::Conflict)?;
-        if record.transaction_id != transaction_id {
+        if record.handover.is_some() || record.transaction_id != transaction_id {
             return Err(MutationFenceError::Conflict);
         }
         if !record.active {
@@ -248,6 +292,7 @@ impl GlobalMutationFence {
         self.state.read().await.as_ref().and_then(|record| {
             record.active.then(|| GlobalMutationFenceStatus {
                 transaction_id: record.transaction_id.clone(),
+                handover_state: record.handover.as_ref().map(|intent| intent.state),
             })
         })
     }

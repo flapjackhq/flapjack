@@ -296,13 +296,25 @@ pub struct SearchRequest {
     pub get_ranking_info: Option<bool>,
     #[serde(default, rename = "responseFields")]
     pub response_fields: Option<Vec<String>>,
-    #[serde(default, rename = "aroundLatLng")]
+    #[serde(
+        default,
+        rename = "aroundLatLng",
+        deserialize_with = "request_params::deserialize_geo_center"
+    )]
     pub around_lat_lng: Option<String>,
     #[serde(default, rename = "aroundRadius")]
     pub around_radius: Option<serde_json::Value>,
-    #[serde(default, rename = "insideBoundingBox")]
+    #[serde(
+        default,
+        rename = "insideBoundingBox",
+        deserialize_with = "request_params::deserialize_geo_shape"
+    )]
     pub inside_bounding_box: Option<serde_json::Value>,
-    #[serde(default, rename = "insidePolygon")]
+    #[serde(
+        default,
+        rename = "insidePolygon",
+        deserialize_with = "request_params::deserialize_geo_shape"
+    )]
     pub inside_polygon: Option<serde_json::Value>,
     #[serde(default, rename = "aroundPrecision")]
     pub around_precision: Option<serde_json::Value>,
@@ -398,6 +410,7 @@ impl SearchRequest {
         self.validate_request_limits()?;
         self.validate_federation_options()?;
         self.validate_structural_params()?;
+        self.validate_geo_params()?;
         Ok(())
     }
 

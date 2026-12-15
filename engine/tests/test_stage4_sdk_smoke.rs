@@ -151,9 +151,14 @@ async fn wait_for_task_published(app: &Router, task_id: i64) {
         let resp = send_json(app, Method::GET, &format!("/1/tasks/{task_id}"), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_json(resp).await;
-        if body == json!({"status": "published", "pendingTask": false}) {
+        if body == json!({"status": "published", "pendingTask": false, "rejectedCount": 0}) {
             return;
         }
+        assert_eq!(
+            body,
+            json!({"status":"notPublished", "pendingTask":true, "rejectedCount":0}),
+            "unexpected native pending-task payload"
+        );
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     }
     panic!("task {task_id} did not reach published");

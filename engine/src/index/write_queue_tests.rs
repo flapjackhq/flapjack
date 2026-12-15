@@ -1033,12 +1033,20 @@ async fn assert_public_timeout_retries_compensation() {
     assert_eq!(oplog.current_seq(), blocked_tail);
     assert_eq!(oplog.committed_seq().unwrap(), blocked_watermark);
 
+    assert!(
+        !matches!(
+            manager.get_task(&task.id).map(|task| task.status),
+            Ok(crate::types::TaskStatus::Failed(_))
+        ),
+        "a batch whose retraction failed must NOT be certified terminal Failed"
+    );
+
     let durable_result = manager
         .wait_for_write_durable_with_timeout_for_test(&task.id, Duration::from_millis(25))
         .await;
     assert!(
-        matches!(durable_result, Err(FlapjackError::WriteAckTimeout)),
-        "the bounded public waiter must surface its client error path, got {durable_result:?}"
+        matches!(durable_result, Err(FlapjackError::WriteNotApplied)),
+        "successful compensation must report its known no-apply outcome, got {durable_result:?}"
     );
     // The waiter's deadline is what runs the retried compensation; nothing moves
     // the stopped task, so a short deadline reaches the same path as the 30 s
@@ -1047,16 +1055,22 @@ async fn assert_public_timeout_retries_compensation() {
         .wait_for_write_durable_with_timeout_for_test(&task.id, Duration::from_millis(25))
         .await;
     assert!(
-        matches!(post_stop_result, Err(FlapjackError::WriteAckTimeout)),
-        "a stopped task whose replay routes are cleaned up must remain a retryable public timeout, got {post_stop_result:?}"
+        matches!(post_stop_result, Err(FlapjackError::WriteNotApplied)),
+        "a stopped task whose replay routes are cleaned up must retain its known no-apply outcome, got {post_stop_result:?}"
     );
 
-    assert!(
-        !matches!(
-            manager.get_task(&task.id).map(|task| task.status),
-            Ok(crate::types::TaskStatus::Failed(_))
-        ),
-        "a batch whose retraction failed must NOT be certified terminal Failed"
+    let terminal = manager.get_task(&task.id).unwrap();
+    assert!(matches!(
+        terminal.status,
+        crate::types::TaskStatus::Failed(_)
+    ));
+    assert_eq!(
+        manager
+            .get_task(&task.numeric_id.to_string())
+            .unwrap()
+            .status,
+        terminal.status,
+        "successful compensation must finish both task identities"
     );
 
     wait_for_task_replay_routes_absent(&manager, temp_dir.path(), tenant_id, &task.id).await;
@@ -1188,8 +1202,8 @@ async fn durable_wait_deadline_is_reset_by_observable_task_progress() {
         .wait_for_write_durable_with_timeout_for_test(&stalled_task_id, PROGRESS_CONTRACT_WINDOW)
         .await;
     assert!(
-        matches!(stalled, Err(FlapjackError::WriteAckTimeout)),
-        "a non-terminal task with no observed progress inside the durable window must fail closed, got {stalled:?}"
+        matches!(stalled, Err(FlapjackError::WriteNotApplied)),
+        "a stalled task with no worker and successful cleanup must report known no-apply, got {stalled:?}"
     );
 
     let progressing_task_id = "task_progress_contract_progressing_2".to_string();
