@@ -55,6 +55,10 @@ def group(name, command):
 
 
 def run(executable, shard=None):
+    value = os.environ.get("CANDIDATE_MAIN_HALF") or "0"
+    if value not in ("0", "1", "2"): raise ValueError("CANDIDATE_MAIN_HALF must be 0, 1 or 2")
+    main_half = int(value)
+    if main_half and shard is not None: raise ValueError("CANDIDATE_MAIN_HALF cannot combine with a PR shard")
     if shard not in (None, 1, 2):
         raise ValueError("candidate shard must be 1 or 2")
     inventory = subprocess.run(
@@ -76,16 +80,27 @@ def run(executable, shard=None):
     if len(names) != len(set(names)):
         raise ValueError("duplicate core test inventory entry")
     ordinary_command = [executable, "--skip", TIMING_FAMILY, "--skip", JOURNAL_GUARD, "--skip", BOUNDED_FAMILY, "--skip", slot_contract, "--nocapture"]
-    if shard is not None:
+    if shard is not None or main_half:
         ordinary_names = [name for name in names if name not in (JOURNAL_GUARD, slot_contract)
                           and not name.startswith((TIMING_FAMILY, BOUNDED_FAMILY))]
-        selected = [name for name in ordinary_names
-                    if int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big") % 2 + 1 == shard]
-        print(f"candidate ordinary shard {shard}/2: {len(selected)} of {len(ordinary_names)} tests", flush=True)
+        if main_half:
+            # Match libtest --skip substring semantics, including future names.
+            excluded = (TIMING_FAMILY, JOURNAL_GUARD, BOUNDED_FAMILY, slot_contract)
+            ordinary_names = [name for name in names if not any(skip in name for skip in excluded)]
+            from candidate_main_balance import balanced_halves
+            selected = balanced_halves(ordinary_names)[main_half-1]
+            if not selected:
+                raise ValueError(f"empty main half {main_half}/2: no ordinary tests selected")
+            digest = hashlib.sha256("\n".join(sorted(ordinary_names)).encode()).hexdigest()
+            print(f"candidate main half {main_half}/2: {len(selected)} of {len(ordinary_names)} tests inventory={digest}", flush=True)
+        else:
+            selected = [name for name in ordinary_names
+                        if int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big") % 2 + 1 == shard]
+            print(f"candidate ordinary shard {shard}/2: {len(selected)} of {len(ordinary_names)} tests", flush=True)
         # Exact names are OR filters in libtest. Never issue an empty filter set:
         # that would select the whole executable instead of an empty shard.
         ordinary_command = [executable, "--exact", *selected, "--nocapture"] if selected else None
-        if shard == 2:
+        if shard == 2 or main_half == 2:
             return group("ordinary", ordinary_command)
 
     # The journal guard has a strict two-second worker deadline and mutates

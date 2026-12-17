@@ -22,22 +22,24 @@ class HarnessTests(unittest.TestCase):
     def image_pull_case(self, failures, *, run_failure=False):
         import contextlib
         from run import IMAGE, local_store
-        calls, sleeps = [], []
+        mirror = 'mirror.gcr.io/' + IMAGE
+        calls, sleeps, pulled = [], [], []
         output = io.StringIO()
         failures = iter(failures)
 
         def docker(command, **kwargs):
             calls.append(command)
             if command[:2] == ['docker', 'pull']:
-                self.assertEqual(command, ['docker', 'pull', IMAGE])
-                self.assertIn('@sha256:', command[2])
+                self.assertIn(command[2], (mirror, IMAGE))
+                self.assertEqual(command[2].split('@')[1], IMAGE.split('@')[1])
                 self.assertNotIn('timeout', kwargs)
                 result = next(failures, None)
+                if not result:
+                    pulled.append(command[2])
                 return subprocess.CompletedProcess(command, 1 if result else 0, result or 'pulled digest\n')
             if command[:2] == ['docker', 'run']:
-                self.assertTrue(any(c[:2] == ['docker', 'pull'] for c in calls[:-1]),
-                                'pull the pinned image before docker run')
-                self.assertEqual(command[command.index(IMAGE)], IMAGE)
+                self.assertEqual(len(pulled), 1, 'pull before starting a container')
+                self.assertIn(pulled[0], command, 'run the successful digest-pinned reference')
                 if run_failure:
                     raise subprocess.CalledProcessError(125, command, output='container runtime failed')
             return subprocess.CompletedProcess(command, 0)
@@ -53,60 +55,105 @@ class HarnessTests(unittest.TestCase):
                     pass
             except subprocess.CalledProcessError as caught:
                 error = caught
-        return calls, sleeps, output.getvalue(), error
+        pulls = [c[2] for c in calls if c[:2] == ['docker', 'pull']]
+        return pulls, calls, sleeps, output.getvalue(), error
 
-    def test_pinned_image_pull_precedes_run_without_a_retry_on_success(self):
-        calls, sleeps, _, error = self.image_pull_case([])
+    def test_mirror_digest_is_pulled_and_run_without_touching_hub(self):
+        from run import IMAGE
+        pulls, calls, sleeps, _, error = self.image_pull_case([])
         self.assertIsNone(error)
+        self.assertEqual(pulls, ['mirror.gcr.io/' + IMAGE])
         self.assertEqual([c[1] for c in calls], ['pull', 'run', 'rm'])
         self.assertEqual(sleeps, [])
 
-    def test_pinned_image_pull_recovers_registry_and_transport_errors(self):
-        failures = [
-            'failed to copy: unexpected status from GET request to https://registry-1.docker.io/v2/blobs/sha256:abc: 502 Bad Gateway\n',
-            'net/http: TLS handshake timeout\n',
-        ]
-        calls, sleeps, output, error = self.image_pull_case(failures)
+    def test_missing_mirror_digest_falls_back_to_same_digest_on_hub(self):
+        from run import IMAGE
+        pulls, calls, sleeps, output, error = self.image_pull_case(['manifest unknown\n'])
         self.assertIsNone(error)
-        self.assertEqual([c[1] for c in calls], ['pull', 'pull', 'pull', 'run', 'rm'])
-        self.assertEqual(sleeps, [1, 2])
-        for failure in failures:
-            self.assertIn(failure, output)
+        self.assertEqual(pulls, ['mirror.gcr.io/' + IMAGE, IMAGE])
+        self.assertEqual([c[1] for c in calls], ['pull', 'pull', 'run', 'rm'])
+        self.assertEqual(sleeps, [])
+        self.assertIn('manifest unknown', output)
 
-    def test_pinned_image_pull_third_failure_stops_before_run_with_real_output(self):
-        failure = 'failed to copy: unexpected EOF\n'
-        calls, sleeps, output, error = self.image_pull_case([failure] * 3)
-        self.assertEqual([c[1] for c in calls], ['pull'] * 3)
-        self.assertEqual(sleeps, [1, 2])
-        self.assertIsNotNone(error)
-        self.assertEqual(error.returncode, 1)
-        self.assertEqual(error.output, failure)
-        self.assertEqual(output.count(failure), 3)
-
-    def test_pinned_image_pull_does_not_retry_nontransport_failures(self):
-        for failure in ['unauthorized: authentication required\n',
-                        'manifest unknown\n', 'no space left on device\n',
-                        'Cannot connect to the Docker daemon\n',
-                        'unrecognized failure\n']:
+    def test_registry_permission_denial_falls_back_once_without_retry(self):
+        from run import IMAGE
+        for failure in ['denied: Permission denied for repository\n',
+                        'Error response from daemon: denied: Permission denied for repository\n',
+                        'permission denied\n']:
             with self.subTest(failure=failure):
-                calls, sleeps, output, error = self.image_pull_case([failure])
-                self.assertEqual([c[1] for c in calls], ['pull'])
+                pulls, calls, sleeps, output, error = self.image_pull_case([failure])
+                self.assertIsNone(error)
+                self.assertEqual(pulls, ['mirror.gcr.io/' + IMAGE, IMAGE])
+                self.assertEqual([c[1] for c in calls], ['pull', 'pull', 'run', 'rm'])
+                self.assertEqual(sleeps, [])
+                self.assertIn(failure, output)
+
+    def test_only_429_retries_have_bounded_backoff_then_stop_before_run(self):
+        from run import IMAGE
+        for failure in ['unexpected status from GET request: 429 Too Many Requests\n',
+                        'toomanyrequests: You have reached your unauthenticated pull rate limit\n']:
+            with self.subTest(failure=failure):
+                mirror_failure = 'mirror: ' + failure
+                hub_failure = 'hub: ' + failure
+                pulls, calls, sleeps, output, error = self.image_pull_case(
+                    [mirror_failure] * 3 + [hub_failure] * 3)
+                self.assertEqual(pulls, ['mirror.gcr.io/' + IMAGE] * 3 + [IMAGE] * 3)
+                self.assertEqual(sleeps, [1, 2, 1, 2])
+                self.assertIsNotNone(error)
+                self.assertEqual(error.returncode, 1)
+                self.assertEqual(error.output, hub_failure)
+                self.assertEqual(error.cmd, ['docker', 'pull', IMAGE])
+                self.assertEqual(output.count(mirror_failure), 3)
+                self.assertEqual(output.count(hub_failure), 3)
+                self.assertTrue(all(c[1] == 'pull' for c in calls))
+
+    def test_last_allowed_429_attempt_can_succeed_on_either_registry(self):
+        from run import IMAGE
+        for prefix in ([], ['manifest unknown\n']):
+            with self.subTest(hub=bool(prefix)):
+                pulls, _, sleeps, _, error = self.image_pull_case(prefix + ['429 Too Many Requests\n'] * 2)
+                self.assertIsNone(error)
+                self.assertEqual(pulls, (['mirror.gcr.io/' + IMAGE] if prefix else []) +
+                                 [IMAGE if prefix else 'mirror.gcr.io/' + IMAGE] * 3)
+                self.assertEqual(sleeps, [1, 2])
+
+    def test_hub_429_recovers_with_same_digest(self):
+        from run import IMAGE
+        pulls, _, sleeps, _, error = self.image_pull_case([
+            'manifest unknown\n', '429 Too Many Requests\n'])
+        self.assertIsNone(error)
+        self.assertEqual(pulls, ['mirror.gcr.io/' + IMAGE, IMAGE, IMAGE])
+        self.assertEqual(sleeps, [1])
+
+    def test_non_429_registry_and_transport_errors_do_not_retry(self):
+        from run import IMAGE
+        for failure in ['502 Bad Gateway\n', 'net/http: TLS handshake timeout\n',
+                        'unexpected EOF\n', 'unauthorized: authentication required\n',
+                        'manifest unknown\n', 'unrecognized failure\n']:
+            with self.subTest(failure=failure):
+                pulls, _, sleeps, _, error = self.image_pull_case([failure] * 2)
+                self.assertEqual(pulls, ['mirror.gcr.io/' + IMAGE, IMAGE])
                 self.assertEqual(sleeps, [])
                 self.assertIsNotNone(error)
                 self.assertEqual(error.output, failure)
-                self.assertIn(failure, output)
 
-    def test_pinned_image_pull_stops_on_permanent_failure_after_transport_error(self):
-        failures = ['net/http: TLS handshake timeout\n', 'no space left on device\n']
-        calls, sleeps, output, error = self.image_pull_case(failures)
-        self.assertEqual([c[1] for c in calls], ['pull', 'pull'])
-        self.assertEqual(sleeps, [1])
-        self.assertEqual(error.output, failures[1])
-        for failure in failures:
-            self.assertIn(failure, output)
+    def test_local_failures_stop_without_registry_fallback_or_retry(self):
+        for failure in ['no space left on device\n',
+                        'permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock\n',
+                        'dial unix /var/run/docker.sock: connect: permission denied\n',
+                        'Cannot connect to the Docker daemon\n']:
+            with self.subTest(failure=failure):
+                pulls, calls, sleeps, _, error = self.image_pull_case([failure])
+                self.assertEqual(len(pulls), 1)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(sleeps, [])
+                self.assertIsNotNone(error)
+                self.assertEqual(error.returncode, 1)
+                self.assertEqual(error.output, failure)
+                self.assertEqual(error.cmd, calls[0])
 
     def test_pinned_image_pull_does_not_retry_container_start_failure(self):
-        calls, sleeps, _, error = self.image_pull_case([], run_failure=True)
+        _, calls, sleeps, _, error = self.image_pull_case([], run_failure=True)
         self.assertEqual([c[1] for c in calls], ['pull', 'run', 'rm'])
         self.assertEqual(sleeps, [])
         self.assertIsNotNone(error)

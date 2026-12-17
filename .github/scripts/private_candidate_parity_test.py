@@ -26,6 +26,9 @@ class CandidateParity(unittest.TestCase):
     def setUp(self):
         self.ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.jobs = parser._jobs_from_workflow(self.ci)
+        self.receipts = tempfile.TemporaryDirectory(); self.addCleanup(self.receipts.cleanup)
+        for half in (1, 2):
+            target = Path(self.receipts.name)/"rust-fast-ok"/f"rust-fast-ok-{half}"; target.mkdir(parents=True); (target/"rust-toolchain.toml").touch()
 
     def test_citation_oracle_selects_the_existing_mode_for_each_repository(self):
         step = re.search(
@@ -73,7 +76,19 @@ class CandidateParity(unittest.TestCase):
         env = dict(os.environ, ACTUAL_REPOSITORY=repository, ACTUAL_EVENT=name,
                    ACTUAL_REF=ref, PRIVATE_MAIN=str(private_main).lower(), NEEDS_JSON=json.dumps(results), RUST_NEEDED=rust_needed)
         return subprocess.run([sys.executable, "-c", textwrap.dedent(body[1])],
-                              env=env, capture_output=True, text=True).returncode == 0
+                              env=env, cwd=self.receipts.name, capture_output=True, text=True).returncode == 0
+
+    def test_private_halves_need_success_receipts(self):
+        upload = self.jobs["rust-tests-fast"].rsplit("      - ", 1)[1]
+        condition = re.search(r"^if: (.+)$", upload, re.MULTILINE)[1]
+        for success, half in ((False, 1), (False, 2), (True, 0), (True, 1), (True, 2)):
+            expression = condition.replace("success()", str(success)).replace("always()", "True").replace("matrix.half", str(half)).replace("&&", " and ")
+            self.assertEqual(eval(expression, {"__builtins__": {}}), success and half in (1, 2))
+        context = ("gridl-dev/flapjack_dev", "push", "refs/heads/main", True)
+        results = {name: {"result": "success"} for name in parser._job_needs(self.jobs["public-candidate-gate"])}
+        for half in (1, 2):
+            receipt = Path(self.receipts.name)/"rust-fast-ok"/f"rust-fast-ok-{half}"/"rust-toolchain.toml"
+            receipt.unlink(); self.assertFalse(self.public_gate(context, results)); receipt.touch()
 
     def test_only_trusted_public_pushes_and_private_main_calls_run_candidate_jobs(self):
         for repository, event, ref, private_main, expected in [

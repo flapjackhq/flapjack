@@ -112,8 +112,26 @@ class MetadataCases:
             self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
         self.assertEqual(api(writer.base,'/1/indexes/docs/settings'),before)
 
+    def wait_metadata_snapshot_ready(self, follower):
+        # Pre-serve repair unloads the HA-opened index. Join its cold load,
+        # then its first idle observation; both can write independently of HTTP.
+        self.assertEqual(api(follower.base,'/1/indexes/docs/query','POST',
+            {'query':'','hitsPerPage':0})['nbHits'],0)
+        artifact=self.root/'data/docs/write_backpressure_pause.json'
+        deadline=time.monotonic()+10
+        while True:
+            try:sample=json.loads(artifact.read_text())['observations'][-1]['sampled_at_ms']
+            except FileNotFoundError:sample=None
+            # Samples are at least30s apart. A fresh completed sample plus the
+            # bounded10s comparison below excludes the next unrelated rewrite.
+            if sample is not None and 0 <= time.time()*1000-sample < 5000:return
+            self.assertLess(time.monotonic(),deadline,'first idle observation did not finish')
+            time.sleep(.02)
+
     def test_ha_metadata_follower_and_retired_admission_creates_no_files(self):
         follower=self.engine(promote=False)
+        self.wait_metadata_snapshot_ready(follower)
+        comparison_deadline=time.monotonic()+10
         routes=[('PUT','settings',{'hitsPerPage':7}),('POST','settings',{'hitsPerPage':8}),
             ('PUT','rules/r',{'objectID':'r','consequence':{}}),('DELETE','rules/r',None),
             ('POST','rules/batch?clearExistingRules=true',[{'objectID':'r','consequence':{}}]),('POST','rules/clear',{}),
@@ -130,6 +148,8 @@ class MetadataCases:
                 self.assertNotEqual(code,200,raw)
                 self.assertNotEqual(code,202,raw)
                 self.assertEqual(tree(),before,(retired,method,suffix))
+                self.assertLess(time.monotonic(),comparison_deadline,
+                    'admission comparison exceeded its quiet observation window')
             if retired:self.assertFalse((self.root/'data/docs').exists())
 
     def test_ha_queued_partial_settings_merge_before_any_upload_confirmation(self):

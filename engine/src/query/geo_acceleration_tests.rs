@@ -4,6 +4,135 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
+fn merged_location_fixture(records: usize, distinct: usize) -> (TempDir, Index) {
+    let root = TempDir::new().unwrap();
+    let index = Index::create_in_dir(root.path()).unwrap();
+    let docs = (0..records)
+        .map(|id| {
+            json!({"objectID":id.to_string(), "_geoloc":if distinct > 0 {
+                (0..distinct).map(|lng| json!({"lat":id as f64 * 1e-7,"lng":lng})).collect::<Vec<_>>()
+            } else { vec![json!({"lat":0,"lng":0});110] }})
+        })
+        .collect::<Vec<_>>();
+    index.add_documents_simple(&docs).unwrap();
+    let ids = index.inner().searchable_segment_ids().unwrap();
+    let mut writer = index.writer().unwrap();
+    writer.merge(&ids).wait().unwrap();
+    drop(writer);
+    (root, index)
+}
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_ready_repeated_exact_location_lists_fit_the_existing_budget() {
+    let (_root, index) = merged_location_fixture(5000, 0);
+    index.reload().unwrap().build();
+    assert_eq!(index.reader().searcher().segment_readers().len(), 1);
+    for reader in index.reader().searcher().segment_readers() {
+        let coverage = audit(reader, &index.converter(), Instant::now() + AUDIT_TIME)
+            .expect("repeated exact location lists must share coordinates within 8 MiB");
+        assert!(coverage.bytes() <= SEGMENT_BYTES);
+        assert!((0..reader.max_doc()).all(|id| coverage.locations(id).len() == 110));
+    }
+    wait_for_certificate(&index);
+    QUERY_STATS.with(|s| s.set((0, 0, 0)));
+    assert_eq!(geo_ids(&index, true, false).len(), 10);
+    let (certified, stored, _) = QUERY_STATS.with(|s| s.get());
+    assert!(certified > 0);
+    assert_eq!(stored, 0);
+}
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_review_open_reload_neither_waits_for_audit_nor_leaks_threads() {
+    use std::process::Command;
+    if std::env::var_os("FJ_GEO_CHURN_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "query::geo_acceleration::tests::geo_review_open_reload_neither_waits_for_audit_nor_leaks_threads", "--nocapture"])
+            .env("FJ_GEO_CHURN_CHILD", "1").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let _on = SettingGuard::set(Some("1"));
+    let root = TempDir::new().unwrap();
+    let index = Index::create_in_dir(root.path()).unwrap();
+    index
+        .add_documents_simple(&[json!({"objectID":"one","_geoloc":{"lat":0,"lng":0}})])
+        .unwrap();
+    index.reload().unwrap().build();
+    let flag = ["-L", "-M"][usize::from(cfg!(target_os = "macos"))];
+    let pid = std::process::id().to_string();
+    let threads = || {
+        let output = Command::new("ps")
+            .args([flag, "-p", &pid, "-o", "comm="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().lines().count()
+    };
+    let before = threads();
+    let busy = STATE.get().unwrap().cache.lock().unwrap();
+    let path = root.path().to_path_buf();
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..16 {
+            Index::open(&path).unwrap().reload().unwrap().build();
+        }
+        send.send(()).unwrap();
+    });
+    let progressed = receive.recv_timeout(Duration::from_secs(1)).is_ok();
+    drop(busy);
+    worker.join().unwrap();
+    let after = threads();
+    assert!(progressed && after <= before + 1);
+}
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_review_distinct_segments_retain_main_capacity() {
+    let _off = SettingGuard::set(Some("0"));
+    for (records, distinct) in [(200_000, 1), (100_000, 2)] {
+        let (_root, index) = merged_location_fixture(records, distinct);
+        index.reload().unwrap().build();
+        let searcher = index.reader().searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let reader = &searcher.segment_readers()[0];
+        let coverage = audit(reader, &index.converter(), Deadline(None))
+            .expect("main admits distinct one/two-point records within8MiB");
+        assert!(coverage.bytes() <= SEGMENT_BYTES);
+        assert!((0..reader.max_doc()).all(|id| coverage.locations(id).len() == distinct));
+    }
+}
+
+#[test]
+fn geo_audit_does_not_reconstruct_unrelated_fields() {
+    for has_geo in [false, true] {
+        let root = TempDir::new().unwrap();
+        let index = Index::create_in_dir(root.path()).unwrap();
+        let docs = (0..64)
+            .map(|id| {
+                let mut doc = json!({"objectID":id.to_string(),
+                "payload":{"nested":vec!["irrelevant".repeat(64);8]}});
+                if has_geo {
+                    doc["_geoloc"] = json!([{"lat":45,"lng":90},{"lat":-45,"lng":-90}]);
+                }
+                doc
+            })
+            .collect::<Vec<_>>();
+        index.add_documents_simple(&docs).unwrap();
+        let converter = DocumentConverter::new(index.schema(), &index.inner().schema()).unwrap();
+        for reader in index.reader().searcher().segment_readers() {
+            let coverage =
+                audit(reader, &converter, Instant::now() + Duration::from_secs(2)).unwrap();
+            for id in 0..reader.max_doc() {
+                assert_eq!(coverage.locations(id).len(), if has_geo { 2 } else { 0 });
+            }
+        }
+        assert_eq!(
+            converter.decoded_document_count(),
+            0,
+            "coverage auditing must project coordinates, not reconstruct every full record"
+        );
+    }
+}
 
 #[test]
 fn geo_audit_certifies_every_accepted_location() {
@@ -216,10 +345,141 @@ impl Drop for SettingGuard {
 
 #[test]
 #[serial_test::serial(geo_acceleration_setting)]
-fn geo_audit_default_off_then_open_and_reload_schedule_background_work() {
+fn geo_page_default_does_not_decode_every_nearby_record() {
+    assert_geo_page_decode_bound(None, false, false, false);
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_page_certified_does_not_rank_every_nearby_record() {
+    assert_geo_page_decode_bound(Some("1"), false, false, false);
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_page_pruning_preserves_earlier_custom_rank_and_distance_ties() {
+    assert_geo_page_decode_bound(Some("1"), true, false, false);
+    assert_geo_page_decode_bound(Some("1"), false, true, false);
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_ready_equal_distance_page_decodes_only_retained_hits() {
+    assert_geo_page_decode_bound(Some("1"), false, false, true);
+    assert_geo_page_decode_bound(Some("1"), false, true, true);
+}
+
+fn assert_geo_page_decode_bound(
+    setting: Option<&str>,
+    custom_first: bool,
+    bucketed: bool,
+    tied: bool,
+) {
+    use crate::index::manager::GlobalRankingPlan;
+    use crate::index::settings::IndexSettings;
+    use crate::query::executor::FacetSearchParams;
+    use crate::query::geo::{AroundRadius, GeoParams, GeoPoint};
+    let _setting = SettingGuard::set(setting);
+    let root = TempDir::new().unwrap();
+    let index = Index::create_in_dir(root.path()).unwrap();
+    let docs = (0..512)
+        .map(|n| {
+            json!({"objectID":format!("point_{n:04}"),
+        "price":512-n,"payload":"irrelevant ".repeat(128),
+        "_geoloc":{"lat":if tied { 45. + n as f64 * 1e-9 } else { n as f64 / 10000. },"lng":0}})
+        })
+        .collect::<Vec<_>>();
+    index.add_documents_simple(&docs).unwrap();
+    enqueue(index.reader().searcher(), index.converter());
+    wait_for_certificate(&index);
+    let settings = Arc::new(IndexSettings {
+        ranking: Some(if custom_first {
+            vec!["custom".into(), "geo".into()]
+        } else {
+            vec!["typo".into(), "geo".into(), "custom".into()]
+        }),
+        custom_ranking: Some(vec!["asc(price)".into()]),
+        ..Default::default()
+    });
+    let geo = GeoParams {
+        around: Some(GeoPoint { lat: 0., lng: 0. }),
+        around_radius: Some(if tied {
+            AroundRadius::Meters(6_000_000)
+        } else {
+            AroundRadius::Meters(100_000)
+        }),
+        around_precision: crate::query::geo::AroundPrecisionConfig {
+            fixed: bucketed.then_some(100_000),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // The independent converter excludes background-audit work from the count.
+    let converter =
+        Arc::new(DocumentConverter::new(index.schema(), &index.inner().schema()).unwrap());
+    let mut plan = GlobalRankingPlan::basic("", &[], Some(&settings)).with_geo(Some(geo.clone()));
+    if tied {
+        let cache = Arc::new(crate::index::manager::RankingColumnsCache::default());
+        let budget = crate::MemoryObserver::global();
+        cache.build_unseen(index.reader(), &["price".into()], "geo-page", budget, None);
+        plan = plan.with_column_cache(cache);
+    }
+    let executor = crate::QueryExecutor::new(converter.clone(), index.inner().schema())
+        .with_settings(Some(settings))
+        .with_geo(Some(geo))
+        .with_global_ranking(Some(Arc::new(plan)));
+    QUERY_STATS.with(|stats| stats.set((0, 0, 0)));
+    let result = executor
+        .execute_with_facets(
+            &index.reader().searcher(),
+            Box::new(tantivy::query::AllQuery),
+            None,
+            &FacetSearchParams {
+                sort: None,
+                limit: 20,
+                offset: 7,
+                has_text_query: false,
+                facet_requests: None,
+                distinct_count: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(result.total, 512);
+    assert_eq!(
+        result
+            .documents
+            .iter()
+            .map(|h| h.document.id.clone())
+            .collect::<Vec<_>>(),
+        (7..27)
+            .map(|n| format!(
+                "point_{:04}",
+                if custom_first || bucketed { 511 - n } else { n }
+            ))
+            .collect::<Vec<_>>()
+    );
+    let (certified, stored, _) = QUERY_STATS.with(|stats| stats.get());
+    assert!(
+        certified > 0,
+        "default geo page must use its verified coverage"
+    );
+    assert_eq!(stored, 0, "eligibility must not read every stored record");
+    if !custom_first && !bucketed {
+        assert!(
+            converter.decoded_document_count()
+                <= 27 * index.reader().searcher().segment_readers().len(),
+            "ranking decoded {} records for a 27-record window",
+            converter.decoded_document_count()
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_audit_explicit_off_then_default_open_and_reload_schedule_background_work() {
     let root = TempDir::new().unwrap();
     {
-        let _off = SettingGuard::set(None);
+        let _off = SettingGuard::set(Some("0"));
         let index = Index::create_in_dir(root.path()).unwrap();
         index
             .add_documents_simple(&[json!({"objectID":"first", "_geoloc":{"lat":0,"lng":0}})])
@@ -232,7 +492,7 @@ fn geo_audit_default_off_then_open_and_reload_schedule_background_work() {
             .iter()
             .all(|reader| certificate(reader).is_none()));
     }
-    let _on = SettingGuard::set(Some("1"));
+    let _on = SettingGuard::set(None);
     let index = Index::open(root.path()).unwrap();
     wait_for_certificate(&index);
     index
@@ -257,7 +517,7 @@ fn geo_audit_corrupt_declared_array_is_refused_before_decoder_allocation_and_sca
             Ok(Self)
         }
     }
-    let _off = SettingGuard::set(None);
+    let _off = SettingGuard::set(Some("0"));
     let root = TempDir::new().unwrap();
     let store_name;
     let live;
@@ -361,4 +621,13 @@ fn geo_audit_corrupt_declared_array_is_refused_before_decoder_allocation_and_sca
         decoded > 0,
         "uncertified live segment must retain the exact scan"
     );
+}
+
+#[test]
+fn geo_audit_expired_deadline_refuses_coverage() {
+    let (_root, index) = merged_location_fixture(1, 1);
+    let searcher = index.reader().searcher();
+    let reader = &searcher.segment_readers()[0];
+    assert!(audit(reader, &index.converter(), Instant::now()).is_none());
+    assert!(audit(reader, &index.converter(), Deadline(None)).is_some());
 }

@@ -529,17 +529,7 @@ impl GlobalRankingPlan {
                         params.distance_from_center(lat, lng)
                     }
                 };
-                distance.map(|distance| {
-                    if params.around_precision.fixed.is_none()
-                        && params.around_precision.ranges.is_empty()
-                    {
-                        // Positive f64 bits preserve the existing unbucketed
-                        // distance order, including sub-meter differences.
-                        distance.to_bits()
-                    } else {
-                        params.around_precision.bucket_distance(distance)
-                    }
-                })
+                distance.map(|distance| geo_distance_rank(params, distance))
             })
             .unwrap_or(0);
         RankedDoc {
@@ -586,6 +576,15 @@ impl GlobalRankingPlan {
         (1..100)
             .contains(&self.strictness)
             .then_some(self.strictness as f32 / 100.0)
+    }
+}
+
+fn geo_distance_rank(params: &crate::query::geo::GeoParams, distance: f64) -> u64 {
+    if params.around_precision.fixed.is_none() && params.around_precision.ranges.is_empty() {
+        // Positive f64 bits preserve the unbucketed order, including sub-meter differences.
+        distance.to_bits()
+    } else {
+        params.around_precision.bucket_distance(distance)
     }
 }
 

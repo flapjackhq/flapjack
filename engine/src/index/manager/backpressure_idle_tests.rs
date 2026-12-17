@@ -809,6 +809,28 @@ async fn compaction_whose_merge_fails_keeps_the_write_worker() {
 #[serial_test::serial]
 async fn reader_pieces_real_commit_merge_idle_close_preserves_the_reader_gap() {
     use crate::index::write_queue::gather_write_queue_phase_metric_families;
+    if std::env::var_os("FJ_READER_GAP_CHILD").is_none() {
+        // This tests reader/merge ownership, not the selected 30s idle policy.
+        // A child keeps its short idle interval independent of other tests'
+        // process-wide overrides; default policy has its own runtime controls.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "index::manager::tests::idle_write_tests::reader_pieces_real_commit_merge_idle_close_preserves_the_reader_gap",
+                "--nocapture",
+            ])
+            .env("FJ_READER_GAP_CHILD", "1")
+            .env("FLAPJACK_WRITE_QUEUE_WRITER_IDLE_TIMEOUT_MS", "100")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    }
     let root = TempDir::new().unwrap();
     let tenant = format!("reader_idle_{}", uuid::Uuid::new_v4().simple());
     let path = root.path().join(&tenant);
@@ -881,7 +903,7 @@ async fn reader_pieces_real_commit_merge_idle_close_preserves_the_reader_gap() {
         }
     })
     .await
-    .expect("default idle close must finish after the real merge");
+    .expect("configured idle close must finish after the real merge");
     let disk = index.inner().searchable_segment_metas().unwrap().len();
     assert!(disk < before.segment_readers().len());
     assert_eq!(metric("flapjack_write_queue_live_segments"), disk as f64);

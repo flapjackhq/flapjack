@@ -135,7 +135,7 @@ pub(crate) fn ranking_route(plan: &GlobalRankingPlan, request: RouteRequest) -> 
         Some(CountOnly)
     } else if plan.column_cache.is_none() {
         Some(NoColumnCache)
-    } else if plan.geo.is_some() {
+    } else if plan.geo.is_some() && !plan.query_terms.is_empty() {
         Some(Geo)
     } else if plan.strictness != 100 {
         Some(Strictness)

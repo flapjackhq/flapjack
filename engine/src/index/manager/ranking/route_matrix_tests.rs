@@ -604,7 +604,7 @@ expect: &["fast"],
                     },
                 )
             },
-            expect: &["collector:geo"],
+            expect: &["fast"],
             ..BASE
         },
         Case {

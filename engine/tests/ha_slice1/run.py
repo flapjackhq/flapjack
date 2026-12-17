@@ -21,39 +21,44 @@ IMAGE = "chrislusf/seaweedfs@sha256:ccad23e18639c8b98cee17e7100b95830a06077b56d8
 
 
 def pull_local_store_image():
-    """Bound registry/transport retries; never retry container or local failures."""
-    transient = re.compile(
-        r"unexpected (?:status from (?:GET|HEAD) request[^\n]*|HTTP status:) "
-        r"(?:429|500|502|503|504)\b|"
-        r"net/http: (?:TLS handshake timeout|request canceled[^\n]*timeout)|"
-        r"dial tcp[^\n]*(?:i/o timeout|connection refused|network is unreachable)|"
-        r"connection reset by peer|unexpected EOF|temporary failure in name resolution",
+    """Try the pull-through mirror, then Hub; back off only on rate limiting.
+
+    Each registry gets at most three attempts (1s then 2s). Local failures
+    stop immediately. Return the successful pinned reference so docker run
+    cannot trigger another anonymous Hub pull after a mirror success.
+    """
+    rate_limited = re.compile(r"\b429\b|toomanyrequests|too many requests", re.IGNORECASE)
+    # A registry may also say "permission denied"; require local socket context.
+    local_failure = re.compile(
+        r"no space left on device|cannot connect to the docker daemon|"
+        r"permission denied while trying to connect to the docker daemon|"
+        r"dial unix [^\n]*: (?:connect: )?permission denied",
         re.IGNORECASE,
     )
-    permanent = re.compile(
-        r"unauthorized|authentication required|denied:|manifest unknown|"
-        r"no space left on device|permission denied|cannot connect to the docker daemon",
-        re.IGNORECASE,
-    )
-    for attempt in range(3):
-        result = subprocess.run(['docker', 'pull', IMAGE], stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        print(result.stdout, end='', flush=True)
-        if result.returncode == 0:
-            return
-        if attempt == 2 or permanent.search(result.stdout) or not transient.search(result.stdout):
-            raise subprocess.CalledProcessError(result.returncode, result.args, output=result.stdout)
-        time.sleep(attempt + 1)
+    for image in ('mirror.gcr.io/' + IMAGE, IMAGE):
+        for attempt in range(3):
+            result = subprocess.run(['docker', 'pull', image], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            print(result.stdout, end='', flush=True)
+            if result.returncode == 0:
+                return image
+            error = subprocess.CalledProcessError(result.returncode, result.args, output=result.stdout)
+            if local_failure.search(result.stdout):
+                raise error
+            if attempt == 2 or not rate_limited.search(result.stdout):
+                break
+            time.sleep(attempt + 1)
+    raise error
 
 
 @contextlib.contextmanager
 def local_store(run_id, output=None, network=None):
     name = "fj-ha-slice1-" + run_id
-    pull_local_store_image()
+    image = pull_local_store_image()
     try:
         subprocess.run(["docker", "run", "-d", "--name", name, "-p", "127.0.0.1::8333",
             *(["--network",network,"--network-alias","ha-local-store"] if network else []),
-            "-e", "WEED_S3_SSE_KEY=ha-slice1-local-throwaway-key", IMAGE, "server", "-s3", "-dir=/data",
+            "-e", "WEED_S3_SSE_KEY=ha-slice1-local-throwaway-key", image, "server", "-s3", "-dir=/data",
             "-volume.max=1024", "-master.volumeSizeLimitMB=2048", "-master.telemetry=false",
             "-s3.port.iceberg=0", "-s3.port.lance=0", "-ip=127.0.0.1", "-ip.bind=0.0.0.0", "-s3.ip.bind=0.0.0.0"],
             check=True, stdout=subprocess.DEVNULL)

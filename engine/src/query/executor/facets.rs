@@ -227,10 +227,7 @@ impl QueryExecutor {
         })()?;
         result.geo = geo_info;
         result.exhaustive_nb_hits &= groups.is_none_or(|groups| groups.exhaustive())
-            && self
-                .tagged
-                .as_ref()
-                .is_none_or(|r| r.count.estimated_total().is_none());
+            && self.tagged.as_ref().is_none_or(|r| r.count.exhaustive());
         Ok((result, matching_rule_ids))
     }
 

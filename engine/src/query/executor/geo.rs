@@ -58,6 +58,13 @@ impl QueryExecutor {
             let coverage = cells
                 .as_ref()
                 .and_then(|_| crate::query::geo_acceleration::certificate(reader));
+            let mut choices = HashMap::new();
+            let select = |locations: &[(f64, f64)]| {
+                best_geoloc_for_filter(locations, &params).map(|point| SelectedGeo {
+                    point,
+                    distance: params.distance_from_center(point.0, point.1),
+                })
+            };
             let store = if coverage.is_none() {
                 Some(reader.get_store_reader(8)?)
             } else {
@@ -84,35 +91,41 @@ impl QueryExecutor {
                     {
                         examined += 1;
                     }
-                    let owned_locations;
-                    let locations = match &coverage {
-                        Some(coverage) => coverage.locations(id),
-                        None => {
+                    let selected = match &coverage {
+                        Some(coverage) => match coverage.location_key(id) {
+                            Some(key) => *choices
+                                .entry(key)
+                                .or_insert_with(|| select(coverage.locations(id))),
+                            None => select(coverage.locations(id)),
+                        },
+                        _ => {
                             #[cfg(test)]
                             crate::query::geo_acceleration::note_query(0, 1, 0);
                             let stored: TantivyDocument =
                                 store.as_ref().expect("fallback store").get(id)?;
-                            owned_locations = self.converter.geolocs_from_tantivy(&stored)?;
-                            &owned_locations
+                            let locations = self.converter.geolocs_from_tantivy(&stored)?;
+                            select(&locations)
                         }
                     };
-                    if let Some(point) = best_geoloc_for_filter(locations, &params) {
+                    if let Some(selected) = selected {
+                        let distance = selected.distance;
                         #[cfg(test)]
                         if coverage.is_some() && self.geo_skip_candidate && !skipped {
                             skipped = true;
                             scorer.advance();
                             continue;
                         }
-                        let distance = params.distance_from_center(point.0, point.1);
                         if automatic {
                             nearest.push(distance.unwrap_or(0.0) as u64);
                             if nearest.len() > 1000 {
                                 nearest.pop();
                             }
                         }
-                        points.push((id, distance.unwrap_or(0.0)));
+                        if cached.is_none() {
+                            points.push((id, distance.unwrap_or(0.0)));
+                        }
                         if let Some(cached) = &mut cached {
-                            cached.push((id, SelectedGeo { point, distance }));
+                            cached.push((id, selected));
                         }
                     }
                 }
@@ -126,6 +139,8 @@ impl QueryExecutor {
                     (reader.num_docs() as usize).saturating_sub(examined),
                 );
             }
+            #[cfg(test)]
+            assert!(cached.is_none() || points.capacity() == 0);
             if let (Some(chosen), Some(cached)) = (&mut chosen, cached) {
                 chosen.insert(reader.segment_id(), cached);
             }
@@ -144,7 +159,7 @@ impl QueryExecutor {
         }
         let inside =
             |distance: f64| automatic_radius.is_none_or(|radius| distance <= radius as f64 + 1.0);
-        let eligible = matches
+        let mut eligible: HashMap<_, _> = matches
             .into_iter()
             .map(|(segment, matches)| {
                 let ids = matches
@@ -161,6 +176,7 @@ impl QueryExecutor {
                     .into_iter()
                     .map(|(segment, mut matches)| {
                         matches.retain(|(_, selected)| inside(selected.distance.unwrap_or(0.0)));
+                        eligible.insert(segment, Arc::new(matches.iter().map(|p| p.0).collect()));
                         (segment, Arc::new(matches))
                     })
                     .collect(),
@@ -284,7 +300,7 @@ mod setting_tests {
             assert_eq!(
                 selections(query.as_ref()).is_some(),
                 enabled,
-                "the single default-off setting must also gate request-local geo memoization"
+                "the single setting must also gate request-local geo memoization"
             );
         }
     }

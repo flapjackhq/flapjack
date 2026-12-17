@@ -272,16 +272,25 @@ pub(super) async fn ha_client_task_after_restart(
         read
     } else {
         let deadline = flapjack::index::ha_log::HaLog::read_miss_deadline();
+        let history_proof = log.task_history_read_proof(index_name, deadline);
         let (mut read, pending_apply) = match tokio::time::timeout_at(deadline, history).await {
             Ok(read) => (read, false),
             Err(_) if log.task_apply_pending(index_name) => (HaTaskRead::NotPublished, true),
             Err(_) => return Err(FlapjackError::IndexPaused(index_name.into()).into()),
         };
+        #[cfg(test)]
+        super::read_frontier_tests::at(state, "task-history-ready", 0).await;
         if read == HaTaskRead::NotPublished && (pending_apply || log.task_apply_pending(index_name))
         {
             return frontier::pending_after_apply(state, index_name, &number, deadline).await;
         }
-        if tokio::time::Instant::now() >= deadline {
+        // A published row already proves both applied and confirmed coverage.
+        // The miss budget bounds absence work, not that positive evidence.
+        if matches!(read, HaTaskRead::Published(_)) {
+            history_proof
+                .ok_or_else(|| FlapjackError::IndexPaused(index_name.into()))?
+                .check_current(log)?;
+        } else if tokio::time::Instant::now() >= deadline {
             return Err(FlapjackError::IndexPaused(index_name.into()).into());
         }
         if read == HaTaskRead::NotPublished {
@@ -298,7 +307,13 @@ pub(super) async fn ha_client_task_after_restart(
                     )
                     .await
                     .map_err(|_| FlapjackError::IndexPaused(index_name.into()))?;
-                    proof.check(log)?;
+                    #[cfg(test)]
+                    super::read_frontier_tests::at(state, "task-frontier-history-ready", 0).await;
+                    if matches!(read, HaTaskRead::Published(_)) {
+                        proof.check_current(log)?;
+                    } else {
+                        proof.check(log)?;
+                    }
                 }
                 flapjack::index::ha_log::TaskReadFrontier::Writer => {
                     let proof = log

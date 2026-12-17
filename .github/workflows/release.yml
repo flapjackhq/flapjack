@@ -6,10 +6,18 @@ on:
       version:
         description: "Release version (e.g. 0.1.0)"
         required: true
+      expected_source:
+        description: "Exact accepted public-main commit"
+        required: true
+      dispatch_token:
+        description: "Unique one-use dispatch identity"
+        required: true
       acknowledged_ci_failure_run_id:
         description: "Exact failed push-CI run ID being acknowledged"
         required: false
         default: ""
+
+run-name: Release ${{ inputs.version }} [${{ inputs.dispatch_token }}]
 
 permissions:
   contents: read
@@ -27,7 +35,20 @@ jobs:
     name: Validate requested release version
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse unaccepted release source
+        env:
+          EXPECTED_SOURCE: ${{ github.event.inputs.expected_source }}
+          ACTUAL_SOURCE: ${{ github.sha }}
+          DISPATCH_TOKEN: ${{ github.event.inputs.dispatch_token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SOURCE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$ACTUAL_SOURCE" == "$EXPECTED_SOURCE" ]] || exit 1
+          [[ "$DISPATCH_TOKEN" =~ ^[0-9a-f]{32}$ ]] || exit 1
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Verify requested version matches checked-in release files
         env:
@@ -86,6 +107,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Prove the release credential can push to the release image repository
         working-directory: engine
@@ -104,6 +127,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Require terminal push CI success or an exact failed-run acknowledgement
         working-directory: engine
@@ -121,6 +146,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - name: Select previous three stable releases and exact manifest coordinates
         env:
           GH_TOKEN: ${{ github.token }}
@@ -149,6 +176,8 @@ jobs:
 
     steps: &release_build_steps
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: release-predecessors
@@ -285,6 +314,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -317,6 +347,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       # The release already uses this repository-owned QEMU/binfmt authority
       # for arm64 Docker fallback. Register only the arm64 interpreter here so
@@ -499,6 +531,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -583,6 +617,8 @@ jobs:
       TARGET: x86_64-apple-darwin
     steps: &attach_release_steps
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: flapjack-${{ env.TARGET }}
@@ -672,6 +708,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - uses: docker/setup-buildx-action@v3
 
@@ -710,6 +748,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - uses: docker/setup-buildx-action@v3
 
@@ -752,6 +792,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
         with:

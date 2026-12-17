@@ -565,3 +565,12 @@ fn side_work(pool: &BuildPool, side: Side, mut job: SideBuild) {
         }
     }
 }
+
+impl crate::IndexManager {
+    /// Offer idle startup work only after search-triggered builds and side workers.
+    pub fn startup_warmup_ready(&self) -> bool {
+        server_pool().state.lock().is_ok_and(|s| {
+            s.running == 0 && s.waiting.is_empty() && !s.catalogs.running && !s.facet_tables.running
+        })
+    }
+}

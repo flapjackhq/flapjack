@@ -582,6 +582,7 @@ fn routed_records(
             states,
             reader,
             plan.effective_min_proximity,
+            None,
         )
         .unwrap();
         for doc in reader.doc_ids_alive() {
@@ -599,7 +600,7 @@ fn routed_records(
             let by_path = indexed_tokens_by_path(&document, &plan.searchable_paths, &mut analyzer);
             let text = super::tagged_word::text_from_tags(plan, &tag);
             let proximity = if states.len() > 1 {
-                positions.proximity(doc).unwrap()
+                positions.proximity(doc, None).unwrap()
             } else {
                 0
             };

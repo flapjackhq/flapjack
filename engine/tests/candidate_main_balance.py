@@ -1,0 +1,237 @@
+"""Private-main scheduling weights, never an inclusion list.
+
+FASTSUITE2: 189 actual nextest times at82b2d558f72c; scale summed ranking
+elapsed318.664s to two-worker CI completion span215.9s (run49935946699).
+Other weights are twice that run's20 largest non-ranking completion gaps:
+these are scheduling proxies, NOT claimed individual test durations.
+Unknown/current/future tests get0.20s; every live inventory name is assigned.
+"""
+RANKING = "index::manager::ranking::"
+RANK_SECONDS = """
+1.956 background_build_tests::a_build_ending_without_arrays_wakes_its_waiting_searches
+1.303 background_build_tests::a_busy_index_gives_up_its_slot_between_passes
+1.604 background_build_tests::a_failed_build_is_kept_and_a_panicked_build_is_retried_by_the_next_commit
+0.582 background_build_tests::a_missing_array_names_its_cause
+0.958 background_build_tests::a_queued_job_of_a_closed_index_is_dropped_unrun
+0.745 background_build_tests::a_refused_segment_is_built_by_the_next_commit_once_memory_is_free
+1.229 background_build_tests::a_request_waits_no_longer_than_its_bound
+0.566 background_build_tests::a_search_waits_for_a_running_build_then_takes_the_fast_route
+1.111 background_build_tests::a_search_waits_only_for_a_build_that_holds_a_slot
+0.476 background_build_tests::a_search_without_an_arrival_time_never_waits
+0.010 background_build_tests::a_server_shares_one_pool_of_half_the_cpus
+0.766 background_build_tests::a_write_is_not_delayed_by_searches_waiting_for_a_build
+1.083 background_build_tests::after_a_job_panics_its_slot_runs_the_next_job
+10.884 background_build_tests::commits_during_a_running_build_start_no_build_thread
+0.010 background_build_tests::every_index_has_its_own_pool_in_tests
+2.197 background_build_tests::indexes_sharing_a_pool_build_at_most_its_slot_count_at_once
+0.467 background_build_tests::twenty_waiting_searches_share_one_build
+0.172 collector::tests::geo_page_pruning_preserves_zero_strictness_custom_order
+0.011 comparison::tests::extract_custom_ranking_value_maps_bool_to_integer_sort_value
+0.010 comparison::tests::numeric_sort_stage2_compares_mixed_values_by_magnitude
+0.010 comparison::tests::optional_filter_value_matching_supports_bool_fields
+0.733 count_rank_tests::a_small_stopped_sample_keeps_the_exact_fallback
+14.149 count_rank_tests::count_then_rank_equals_the_tags
+0.927 count_rank_tests::deleted_matches_leave_the_count_and_the_page
+7.222 count_rank_tests::estimate::a_beaten_aborted_segment_does_not_force_other_segments_to_spend_the_budget
+6.993 count_rank_tests::estimate::a_beaten_segment_is_skipped_before_its_allowance_runs_out
+0.388 count_rank_tests::estimate::a_contiguous_half_keeps_the_estimate_within_twenty_percent
+0.649 count_rank_tests::estimate::a_deleted_match_in_a_skipped_range_never_enters_the_page
+0.460 count_rank_tests::estimate::a_head_only_count_never_estimates_a_clustered_import
+0.314 count_rank_tests::estimate::a_proven_fit_count_opens_no_extra_lists
+0.889 count_rank_tests::estimate::a_segment_with_zero_sample_matches_can_hold_the_first_hit
+0.210 count_rank_tests::estimate::a_selective_filter_is_a_proven_fit_without_extra_list_opens
+7.195 count_rank_tests::estimate::a_short_partly_covered_segment_gets_spread_chunks_not_just_its_head
+5.490 count_rank_tests::estimate::a_small_last_segment_keeps_its_exact_twenty_best_matches
+7.248 count_rank_tests::estimate::a_sparse_small_segment_does_not_stop_the_large_segments_page
+2.425 count_rank_tests::estimate::a_text_source_smaller_than_the_page_keeps_fill_funded
+7.008 count_rank_tests::estimate::an_aborted_sparse_newer_segment_keeps_the_exact_first_page
+7.297 count_rank_tests::estimate::an_exact_budget_landing_cannot_publish_an_unproved_best_segment
+0.407 count_rank_tests::estimate::an_unproved_budget_stop_uses_an_exact_full_page
+1.119 count_rank_tests::estimate::an_unproved_wide_prefix_uses_an_exact_page_with_the_estimate
+0.480 count_rank_tests::estimate::best_static_record_in_an_uncounted_chunk_is_first
+0.255 count_rank_tests::estimate::browse_cursor_returns_every_match_once_under_sample_limits
+0.162 count_rank_tests::estimate::completed_count_with_budget_stopped_page_is_not_exhaustive
+0.511 count_rank_tests::estimate::count_only_first_second_and_deep_pages_share_the_estimate
+0.542 count_rank_tests::estimate::delete_by_query_exact_cursor_leaves_zero_matches_under_sample_limits
+7.629 count_rank_tests::estimate::estimates_200000_of_600000_and_ranks_fewer_than_2000_records
+0.374 count_rank_tests::estimate::fallback_reasons_report_a_cold_order_without_changing_the_page
+0.350 count_rank_tests::estimate::fallback_reasons_report_a_page_reservation_over_the_allowance
+0.317 count_rank_tests::estimate::fallback_reasons_report_facets_for_text_and_filtered_empty_queries
+0.472 count_rank_tests::estimate::fewer_sample_matches_than_pagination_cap_stays_exact_for_deep_pages
+0.457 count_rank_tests::estimate::first_letter_over_many_lists_returns_a_full_bounded_page
+0.723 count_rank_tests::estimate::global_frontier_keeps_exact_pages_behind_nonmatching_static_prefixes
+0.481 count_rank_tests::estimate::prefix_and_typo_membership_match_the_real_query_outside_counted_ranges
+1.242 count_rank_tests::estimate::r21d_finished_segments_release_their_probes
+0.144 count_rank_tests::estimate::r21d_no_proximity_opens_no_frequency_lists
+0.393 count_rank_tests::estimate::r21d_sampled_walk_charges_only_actual_opens
+0.532 count_rank_tests::estimate::reversed_half_range_uses_charged_column_reads_across_rounds
+1.368 count_rank_tests::estimate::selective_thousand_candidates_finish_despite_large_planned_entries
+0.303 count_rank_tests::estimate::speed2_losing_candidates_skip_positions
+1.257 count_rank_tests::estimate::speed2_pair_frontier_checks_proof_before_overshooting
+0.414 count_rank_tests::estimate::speed2_redundant_tag_lists_do_not_seek
+0.464 count_rank_tests::estimate::speed_exact_facet_page_uses_attainable_text_tiers
+0.618 count_rank_tests::estimate::speed_global_batches_amortize_position_rewinds
+1.184 count_rank_tests::estimate::text_candidates_keep_the_wireless_page_behind_better_static_ranks
+0.458 count_rank_tests::estimate::the_configured_static_order_is_ready_before_the_first_sampled_query
+0.479 count_rank_tests::estimate::twenty_five_joint_matches_remain_exact_after_entry_limit
+7.419 count_rank_tests::estimate::unequal_segments_keep_their_own_sample_fractions
+0.589 count_rank_tests::filters_as_count_clauses_match_the_tags
+0.780 count_rank_tests::matches_over_the_work_walk
+0.517 count_rank_tests::record_order_opens_each_list_and_filter_once
+0.496 count_rank_tests::samsung_kettle_60_answers_from_the_count
+0.500 count_rank_tests::samsung_toaster
+0.542 count_rank_tests::seek_and_decode_branches_match_the_tags
+0.532 count_rank_tests::the_probes_list_opens_count_in_the_work
+0.677 count_rank_tests::white_table_lamp_3000
+0.140 facet_table_tests::capped_build_stops_before_materializing_the_whole_attribute
+0.278 facet_table_tests::caps_leave_attributes_out_whole
+0.309 facet_table_tests::commit_is_counted_until_its_table_is_built
+0.223 facet_table_tests::custom_ranked_page_and_scores_match_the_collector_after_deleting_the_top
+0.259 facet_table_tests::empty_query_facets_read_the_table_across_segments
+0.278 facet_table_tests::late_old_reader_cache_fill_cannot_replace_current_facet_counts
+0.206 facet_table_tests::multi_valued_and_nested_values_match_today
+0.334 facet_table_tests::older_searcher_never_reads_a_newer_table
+0.239 facet_table_tests::retained_table_and_temporary_peak_are_charged_then_released
+0.384 facet_table_tests::settings_change_does_not_serve_a_now_filter_only_attribute
+0.335 facet_table_tests::stats_and_top_values_match_today_past_a_thousand_values
+0.318 facet_table_tests::table_counts_follow_deletes_without_a_merge
+0.411 facet_table_tests::table_of_other_data_with_the_same_generation_id_is_never_read
+0.291 facet_table_tests::table_releases_capacity_above_its_retained_value_limit
+0.209 facet_table_tests::temporary_byte_cap_omits_an_attribute_before_copying_all_values
+0.413 fast::lazy_id_tests::lazy_ids_cross_segment_ties_read_each_key_once
+0.398 fast::lazy_id_tests::lazy_ids_deferred_failure_reaches_ranking_error_channel
+0.409 fast::lazy_id_tests::lazy_ids_failed_decode_keeps_total_order
+0.419 fast::lazy_id_tests::lazy_ids_same_segment_compare_existing_ordinals
+0.406 fast::lazy_id_tests::lazy_ids_skip_reads_for_untied_keys
+0.413 fast::lazy_id_tests::lazy_ids_unicode_prefix_ties_keep_exact_offset_page
+0.337 object_id_tests::custom_ranking_by_object_id_orders_numeric_ids_on_both_rankers
+0.338 object_id_tests::distinct_on_object_id_keeps_every_record
+0.364 object_id_tests::object_id_optional_filter_boosts_the_same_on_both_rankers
+0.589 performance_tests::a_full_order_cache_starts_no_sort
+0.695 performance_tests::a_held_order_lock_is_a_miss
+0.618 performance_tests::alternating_static_formulas_reuse_bounded_complete_orders
+0.861 performance_tests::batched_ranking_matches_the_complete_ranker_across_batch_edges
+0.332 performance_tests::cold_ranking_without_custom_fields_decodes_only_the_returned_window
+0.173 performance_tests::fast_keys_match_the_complete_ranker_across_formulas_and_segments
+6.710 performance_tests::fast_keys_match_the_complete_ranker_on_random_corpora
+0.414 performance_tests::fast_text_defers_nested_and_multivalued_paths_to_the_exact_ranker
+0.325 performance_tests::long_ids_sharing_a_prefix_keep_bytewise_order
+1.565 performance_tests::multiword_optional_and_sparse_ranking_use_exact_fast_fields
+7.269 performance_tests::multiword_queries_keep_fast_keys_past_the_whole_dictionary_bound
+0.633 performance_tests::optional_numeric_boosts_preserve_stored_integer_and_float_coercion
+0.410 performance_tests::over_the_sort_cap_a_miss_starts_nothing
+0.372 performance_tests::ranking_cache_keeps_no_columns_for_segments_the_reader_dropped
+0.191 performance_tests::ranking_columns_merge_canonical_mixed_values_across_segments
+0.211 performance_tests::ranking_warm_queries_decode_only_the_retained_window
+0.312 performance_tests::saturated_attribute_proximity_keeps_the_matching_path
+0.413 performance_tests::sparse_multiword_and_boosted_queries_decode_only_retained_hits
+0.472 performance_tests::text_ranks_cover_only_values_that_matching_records_hold
+0.010 performance_tests::unordered_attributes_keep_inter_term_proximity
+0.780 prepared::background::wake_tests::a_pass_that_panicked_wakes_its_waiting_searches
+0.735 prepared::background::wake_tests::a_pass_without_the_segment_wakes_its_waiting_searches
+27.787 route_matrix_tests::route_matrix
+0.386 static_ranks_tests::budget_refusal_leaves_the_segment_on_the_exact_ranker
+1.052 static_ranks_tests::commit_builds_only_new_segments
+0.009 static_ranks_tests::discarded_reload_results_are_recognised
+0.665 static_ranks_tests::every_load_path_starts_the_rank_build
+0.186 static_ranks_tests::every_reader_reload_goes_through_the_owner
+0.364 static_ranks_tests::first_query_after_reload_builds_nothing
+0.336 static_ranks_tests::integers_beyond_float_precision_take_the_existing_path
+0.345 static_ranks_tests::one_element_array_ranks_as_its_element
+0.684 static_ranks_tests::overlapping_builds_give_a_new_attribute_arrays_on_every_segment
+0.368 static_ranks_tests::reload_survives_a_failed_rank_build
+0.737 static_ranks_tests::search_is_not_blocked_by_a_rank_build
+0.368 static_ranks_tests::several_values_take_the_existing_path_and_rank_as_missing
+1.182 static_ranks_tests::static_ranks_match_brute_force_through_segment_changes
+1.049 static_ranks_tests::writes_never_wait_for_a_large_segment_build
+2.104 tagged_parity_tests::joined_and_object_tags_equal_the_ranker_over_indexed_tokens
+0.299 tagged_parity_tests::nested_leaf_under_a_disabled_parent_ranks_as_today
+14.527 tagged_parity_tests::tagged_word_matches_todays_path
+5.718 tagged_parity_tests::word_groups_against_an_index_without_arrays
+0.669 tagged_route_tests::attributes_named_like_tag_keys_change_no_route_and_no_rank
+0.898 tagged_route_tests::deleted_unstamped_records_do_not_keep_todays_path
+0.345 tagged_route_tests::facet_cache_entries_follow_the_route
+0.468 tagged_route_tests::multi_query_over_the_budget_completes_with_every_answer_correct
+4.035 tagged_route_tests::route_allowance_covers_the_typo_walk_map
+5.601 tagged_route_tests::route_cases
+0.009 tagged_route_tests::route_function_rows
+0.332 tagged_route_tests::tag_budget_returns_to_zero_and_reports_layouts
+0.444 tagged_route_tests::tag_budget_wait_is_bounded_then_503
+2.959 tagged_route_tests::tagged_word_under_commit_and_merge
+0.693 tagged_route_tests::unstamped_segments_keep_todays_path_until_fully_stamped
+0.675 tagged_word::short_prefix_tests::cached_prefix_tags_equal_the_original_scan_and_see_commits
+0.221 tagged_word::short_prefix_tests::catalog_work_cannot_make_another_index_skip_its_rank_wait
+0.405 tagged_word::short_prefix_tests::every_catalog_list_equals_the_dictionary_and_multiword_positions_survive
+0.840 tagged_word::short_prefix_tests::facet_rebuild_publishes_without_waiting_for_its_catalog
+0.375 tagged_word::short_prefix_tests::held_catalog_does_not_delay_arrays_or_the_writer
+0.349 tagged_word::short_prefix_tests::prefix_catalog_respects_the_existing_memory_admission
+1.872 tagged_word::short_prefix_tests::short_prefix_planning_does_not_walk_fifty_thousand_words
+0.715 tagged_words_tests::a_filter_leaving_few_records_takes_todays_path
+0.724 tagged_words_tests::a_full_budget_never_answers_503_for_a_search_on_todays_path
+0.646 tagged_words_tests::a_search_that_ends_on_todays_path_never_waits_for_tags
+0.290 tagged_words_tests::every_page_of_a_query_takes_one_path
+0.719 tagged_words_tests::m1_r3_allowance_is_tried_before_waiting_for_a_rare_query
+0.361 tagged_words_tests::m1_r3_one_word_queries_do_no_multiword_work
+0.337 tagged_words_tests::several_word_executions_and_position_reads_are_counted
+0.009 tagged_words_tests::several_word_prefix_flag_row
+0.678 tagged_words_tests::several_word_route_rows
+22.481 tagged_words_tests::several_word_shapes_match_todays_path
+0.378 tagged_words_tests::several_words_charge_at_most_a_quarter_of_the_budget
+0.706 tagged_words_tests::several_words_route_and_decode_only_the_hits
+0.301 tagged_words_tests::typo_words_read_no_positions
+0.520 walk_tests::a_budget_stop_still_fills_the_page
+0.502 walk_tests::an_unconfigured_order_takes_the_tags_and_sorts_in_the_background
+1.241 walk_tests::budget_pages_are_prefixes_of_one_order
+0.743 walk_tests::cold_facets_keep_exact_counts_without_ranking_every_match
+1.347 walk_tests::native_page_reuses_the_complete_membership
+1.094 walk_tests::r21e_facet_fallback_reuses_membership_after_decline_and_budget_stop
+1.079 walk_tests::r21e_facet_walk_handles_segment_order_ties_and_offset
+1.187 walk_tests::r21e_segment_winners_keep_exact_tied_offset_pages
+1.457 walk_tests::t_marking_never_stops_a_count
+0.527 walk_tests::the_walk_budget_ignores_the_window
+1.486 walk_tests::the_walk_declines_one_common_word
+3.231 walk_tests::the_walk_declines_the_density_corpus
+0.594 walk_tests::the_walk_reads_membership_from_the_count
+7.113 walk_tests::the_walk_runs_only_when_the_tags_cost_more
+1.533 walk_tests::walk_decodes_global_keys_only_for_local_winners
+21.290 walk_tests::walk_equals_the_tags_when_proved
+1.643 walk_tests::walk_reuses_one_ranker_per_segment_across_rounds
+1.641 walk_tests::white_table_lamp_8000_ranks_the_top_bucket_first
+"""
+OTHER_GAPS = """
+16.413737 index::write_queue::tests::write_queue_env_overrides_restore_batch_and_merge_policy_after_panic
+14.751855 index::ha_log::pipeline_tests::concurrent_wake_tests::pipeline_more_concurrent_indexes_than_rejected_pool_all_complete
+12.383241 query::geo_acceleration::tests::geo_review_distinct_segments_retain_main_capacity
+10.202349 index::manager::write::one_index_copy_tests::scoped_settings_copy_then_concurrent_write_and_search_keep_writes_readable
+9.541058 index::manager::tests::writer_slot_timeout_tests::compaction_and_facet_rebuild_wait_their_own_bound
+8.591126 index::ha_log::poison_record_tests::poison_upsert_on_ha_writer_is_refused_and_the_follower_matches
+7.459609 index::write_queue::tests::steady_policy_no_candidate_five_windows_and_natural_merge
+5.424283 index::manager::tests::link_staging_tests::copy_shares_segment_files_and_leaves_both_names_independent
+5.056403 index::ha_log::pipeline_tests::reservation_tests::pipeline5_review_background_metadata_capacity_has_a_deadline
+5.056317 index::ha_log::pipeline_tests::reservation_tests::pipeline5_review2_accepted_settings_retries_keep_one_deadline
+5.056165 index::ha_log::pipeline_tests::reservation_tests::pipeline5_review2_accepted_replace_retries_keep_one_deadline
+5.011581 index::manager::tests::delete_retirement_policy_read_cannot_open_half_of_a_retired_name
+4.798738 index::manager::tests::idle_write_tests::idle_write_held_large_merge_effective_backlog_admits_without_pause
+4.622696 index::ha_log::uploader_wake_tests::uncertain_upload_keeps_retry_deadline_then_returns_to_idle
+4.463249 index::manager::tests::writer_budget_tests::another_managers_full_writer_budget_does_not_refuse_this_managers_clear
+4.287055 index::write_queue::tests::test_batch_flush_decision_uses_resolved_batch_size_snapshot
+4.228048 index::ha_log::uploader_wake_tests::idle_uploader_has_no_store_calls_or_wakes_for_two_seconds
+4.176447 index::manager::tests::idle_write_tests::idle_write_resamples_a_completed_merge_before_its_first_refusal
+4.029571 index::write_queue::tests::bulk_scale_build_settles_within_selected_segment_band
+3.721431 index::manager::tests::idle_write_tests::compaction_racing_a_background_merge_keeps_the_write_worker
+"""
+WEIGHTS = {RANKING+n: float(t)*431.8/318.664 for t,n in
+           (line.split() for line in RANK_SECONDS.splitlines() if line)}
+WEIGHTS.update({n: float(t)*2 for t,n in
+                (line.split() for line in OTHER_GAPS.splitlines() if line)})
+
+
+def balanced_halves(names):
+    if len(names) != len(set(names)):
+        raise ValueError("duplicate main candidate inventory")
+    halves, loads = [[], []], [12.0, 0.0]  # half1 also owns the unchanged isolated groups
+    for name in sorted(names, key=lambda n: (-WEIGHTS.get(n, 0.20), n)):
+        side = min(range(2), key=lambda i: (loads[i], len(halves[i]), i))
+        halves[side].append(name)
+        loads[side] += WEIGHTS.get(name, 0.20)
+    return halves

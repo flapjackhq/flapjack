@@ -1,4 +1,4 @@
-use super::{tune_bm25_score_for_short_fields, GlobalRankingPlan, RankedDoc};
+use super::{tune_bm25_score_for_short_fields, GlobalRankingPlan, RankedDoc, RankingCriterion};
 use crate::index::document::DocumentConverter;
 use crate::query::executor::distinct::{DistinctGroups, GroupTop, HitKeys, LocalKey};
 use crate::types::ScoredDocument;
@@ -126,24 +126,38 @@ pub(crate) struct RankingSegment {
     groups: Option<(HitKeys, GroupTop<Hit, LocalKey>)>,
     error: Option<tantivy::TantivyError>,
     geo: Option<Arc<Vec<(DocId, crate::query::executor::SelectedGeo)>>>,
+    geo_leads: bool,
 }
 impl RankingSegment {
     fn collect_document(&mut self, id: DocId, score: Score) -> tantivy::Result<()> {
-        let stored: TantivyDocument = self.store.get(id)?;
-        let document = self
-            .converter
-            .from_tantivy(stored, &self.schema, String::new())
-            .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
         let selected = self.geo.as_ref().and_then(|points| {
             points
                 .binary_search_by_key(&id, |(id, _)| *id)
                 .ok()
                 .map(|position| points[position].1)
         });
+        self.fruit.count += 1;
+        if self.geo_leads && self.fruit.heap.len() == self.mode.window() {
+            if let (Some(params), Some(distance), Some(worst)) = (
+                self.plan.geo.as_ref(),
+                selected.and_then(|selected| selected.distance),
+                self.fruit.heap.peek(),
+            ) {
+                // The exact leading key already loses. Ties must still consult
+                // custom ranking and objectID; never round coordinates here.
+                if super::geo_distance_rank(params, distance) > worst.key.geo_distance {
+                    return Ok(());
+                }
+            }
+        }
+        let stored: TantivyDocument = self.store.get(id)?;
+        let document = self
+            .converter
+            .from_tantivy(stored, &self.schema, String::new())
+            .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
         let mut key = self
             .plan
             .key_with_geo(ScoredDocument { document, score }, selected);
-        self.fruit.count += 1;
         match self.mode {
             RankingCollectionMode::Lengths => self.fruit.length_sum += key.doc_len_tokens as u64,
             RankingCollectionMode::Maximum { average } => {
@@ -226,6 +240,27 @@ impl Collector for GlobalRankingCollector {
                 _ => None,
             },
             error: None,
+            geo_leads: self.groups.is_none()
+                && self.plan.strictness == 100
+                && matches!(
+                    self.mode,
+                    RankingCollectionMode::Top {
+                        window: 1..,
+                        threshold: None,
+                        ..
+                    }
+                )
+                && self.plan.query_terms.is_empty()
+                && matches!(
+                    self.plan
+                        .ranking_criteria
+                        .iter()
+                        .find(|criterion| !matches!(
+                            criterion,
+                            RankingCriterion::Typo | RankingCriterion::Words
+                        )),
+                    Some(RankingCriterion::Geo)
+                ),
             geo: self
                 .geo
                 .as_ref()
@@ -268,5 +303,73 @@ impl Collector for GlobalRankingCollector {
             length_sum,
             maximum,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::settings::IndexSettings;
+    use crate::query::executor::FacetSearchParams;
+    use crate::query::geo::{AroundRadius, GeoParams, GeoPoint};
+
+    #[test]
+    fn geo_page_pruning_preserves_zero_strictness_custom_order() {
+        let root = tempfile::tempdir().unwrap();
+        let index = crate::index::Index::create_in_dir(root.path()).unwrap();
+        let docs = (0..64)
+            .map(|n| {
+                serde_json::json!({
+                    "objectID":format!("point_{n:04}"), "price":64-n,
+                    "_geoloc":{"lat":n as f64 / 10000.,"lng":0}
+                })
+            })
+            .collect::<Vec<_>>();
+        index.add_documents_simple(&docs).unwrap();
+        let settings = Arc::new(IndexSettings {
+            ranking: Some(vec!["geo".into(), "custom".into()]),
+            custom_ranking: Some(vec!["asc(price)".into()]),
+            ..Default::default()
+        });
+        let geo = GeoParams {
+            around: Some(GeoPoint { lat: 0., lng: 0. }),
+            around_radius: Some(AroundRadius::All),
+            ..Default::default()
+        };
+        let mut plan =
+            GlobalRankingPlan::basic("", &[], Some(&settings)).with_geo(Some(geo.clone()));
+        plan.strictness = 0;
+        let mut executor = crate::QueryExecutor::new(index.converter(), index.inner().schema())
+            .with_settings(Some(settings))
+            .with_geo(Some(geo))
+            .with_global_ranking(Some(Arc::new(plan)));
+        executor.geo_acceleration = true;
+        let result = executor
+            .execute_with_facets(
+                &index.reader().searcher(),
+                Box::new(tantivy::query::AllQuery),
+                None,
+                &FacetSearchParams {
+                    sort: None,
+                    limit: 20,
+                    offset: 0,
+                    has_text_query: false,
+                    facet_requests: None,
+                    distinct_count: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(result.total, 64);
+        assert_eq!(
+            result
+                .documents
+                .iter()
+                .map(|hit| hit.document.id.clone())
+                .collect::<Vec<_>>(),
+            (44..64)
+                .rev()
+                .map(|n| format!("point_{n:04}"))
+                .collect::<Vec<_>>()
+        );
     }
 }

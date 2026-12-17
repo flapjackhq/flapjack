@@ -98,7 +98,17 @@ fn run(index: &Index, geo: &GeoParams, accelerated: bool, filtered: bool) -> Sea
         custom_ranking: Some(vec!["asc(price)".into()]),
         ..Default::default()
     });
+    let cache = Arc::new(crate::index::manager::RankingColumnsCache::default());
+    let budget = crate::MemoryObserver::global();
+    cache.build_unseen(
+        index.reader(),
+        &["price".into()],
+        "geo-oracle",
+        budget,
+        None,
+    );
     let plan = crate::index::manager::GlobalRankingPlan::basic("", &[], Some(&settings))
+        .with_column_cache(cache)
         .with_geo(Some(geo.clone()));
     let mut executor = crate::QueryExecutor::new(index.converter(), index.inner().schema())
         .with_settings(Some(settings))
