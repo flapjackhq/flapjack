@@ -878,6 +878,8 @@ pub(crate) static SORTS: AtomicUsize = AtomicUsize::new(0);
 // this thread's cap on background sorts.
 #[cfg(test)]
 thread_local! {
+    pub(super) static ID_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FAIL_ID_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SORTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static MISSED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static SORT_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_SORTS) };
@@ -901,6 +903,15 @@ impl SegmentIds {
     }
 
     pub(super) fn get(&self, doc: DocId) -> tantivy::Result<String> {
+        #[cfg(test)]
+        {
+            ID_READS.with(|n| n.set(n.get() + 1));
+            if FAIL_ID_READS.with(std::cell::Cell::get) {
+                return Err(tantivy::TantivyError::InvalidArgument(
+                    "injected objectID read failure".into(),
+                ));
+            }
+        }
         let mut id = String::new();
         let found = match self.0.ords().first(doc) {
             Some(ord) => self.0.ord_to_str(ord, &mut id)?,

@@ -15,6 +15,168 @@ from test_startup_replay_fixtures import StartupReplayFixtureTest
 from test_isolation_budgets import IsolationBudgetTests
 from test_held_vector_waiter import HeldVectorWaiterTests
 
+
+class MetadataAdmissionSnapshotTests(unittest.TestCase):
+    def exercise(self, admission_creates_journal=False, *, mutations=False):
+        import contextlib
+        import shutil
+        import sqlite3
+        import tempfile
+        import threading
+        from types import SimpleNamespace
+        from metadata_cases import MetadataCases
+        from mutation_cases import MutationCases
+        from registration_cases import RegistrationCases
+
+        class Fixture(MutationCases, MetadataCases, RegistrationCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix='metadata-admission-snapshot-') as temp:
+            fixture = Fixture()
+            fixture.root = Path(temp)
+            folder = fixture.root/'data/docs/version_store'
+            folder.mkdir(parents=True)
+            database = folder/'versions.sqlite3'
+            journal = folder/'versions.sqlite3-journal'
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute('CREATE TABLE finalized_write_tasks (task_id TEXT PRIMARY KEY NOT NULL)')
+            begin, writing, finish, loaded, sample = (threading.Event() for _ in range(5))
+            artifact = folder.parent/'write_backpressure_pause.json'
+            errors = []
+
+            def reconcile():
+                try:
+                    self.assertTrue(begin.wait(2), 'cold load was never scheduled')
+                    with contextlib.closing(sqlite3.connect(database)) as connection:
+                        connection.execute('BEGIN IMMEDIATE')
+                        connection.execute('DELETE FROM finalized_write_tasks')
+                        self.assertTrue(journal.exists(), 'fixture needs a real SQLite journal')
+                        writing.set()
+                        self.assertTrue(finish.wait(2), 'cold load transaction was not released')
+                        connection.commit()
+                    loaded.set()
+                    self.assertTrue(sample.wait(2), 'first idle observation was not joined')
+                    artifact.write_text(json.dumps({'observations': [{'sampled_at_ms': __import__('time').time()*1000}]}))
+                except BaseException as error:
+                    errors.append(error)
+                    writing.set()
+
+            worker = threading.Thread(target=reconcile)
+            worker.start()
+            engine = SimpleNamespace(base='http://fixture-only')
+            fixture.engine = Mock(return_value=engine)
+
+            def scheduled():
+                begin.set()
+                self.assertTrue(writing.wait(2), 'cold load transaction did not start')
+                if errors:
+                    raise errors[0]
+
+            def load(_base, _path, _method, body):
+                self.assertEqual(body, {'query': '', 'hitsPerPage': 0})
+                scheduled()
+                finish.set()
+                self.assertTrue(loaded.wait(2), 'cold load connection is still open')
+                if errors:
+                    raise errors[0]
+                self.assertFalse(journal.exists(), 'committed cold load left a journal')
+                return {'nbHits': 0}
+
+            def observe():
+                sample.set()
+                worker.join(2)
+                self.assertFalse(worker.is_alive(), 'first idle observation did not finish')
+                if errors:
+                    raise errors[0]
+
+            read_text = Path.read_text
+            def read_observation(path, *args, **kwargs):
+                if path == artifact:
+                    observe()
+                return read_text(path, *args, **kwargs)
+
+            def refused(*args):
+                # Without either join, unrelated initialization overlaps the
+                # before/after pair; the admission itself still writes nothing.
+                scheduled()
+                if loaded.is_set():
+                    observe()
+                if admission_creates_journal and folder.is_dir():
+                    journal.write_bytes(b'admission must not create this file')
+                if mutations:
+                    _url, _method, body = args
+                    delete = isinstance(body, dict) and body.get('requests', [{}])[0].get('action') == 'delete'
+                    status = 400 if delete else 503 if folder.exists() else 403
+                    message = ("Batch action 'delete' deletes an index and is not supported; use DELETE /1/indexes/{indexName}"
+                               if delete else 'not admitted')
+                    return status, json.dumps({'message': message}).encode(), {}
+                return 503, b'not admitted', {}
+
+            def retire(_engine):
+                shutil.rmtree(fixture.root/'data/docs')
+                return 200, b'{}', {}
+
+            # HA readiness can already be true while warm-up opens a cold index.
+            fixture.registered_status = Mock(return_value={'state': 'following', 'end_confirmed_at_ms': 1})
+            fixture.remove_registration = retire
+            try:
+                with patch('metadata_cases.request', side_effect=refused), \
+                     patch('mutation_cases.request', side_effect=refused), \
+                     patch('metadata_cases.api', side_effect=load), \
+                     patch.object(Path, 'read_text', read_observation):
+                    if mutations:
+                        fixture.test_ha_new_document_mutations_refuse_follower_and_retired_without_effect()
+                    else:
+                        fixture.test_ha_metadata_follower_and_retired_admission_creates_no_files()
+            finally:
+                begin.set()
+                finish.set()
+                sample.set()
+                worker.join(2)
+                self.assertFalse(worker.is_alive(), 'fixture leaked its SQLite writer')
+            if errors:
+                raise errors[0]
+
+    def test_snapshot_waits_for_background_index_load_to_finish(self):
+        self.exercise()
+
+    def test_journal_created_by_refused_admission_is_still_a_failure(self):
+        with self.assertRaisesRegex(AssertionError, 'versions.sqlite3-journal'):
+            self.exercise(admission_creates_journal=True)
+
+    def test_document_snapshot_waits_for_background_index_load_to_finish(self):
+        self.exercise(mutations=True)
+
+    def test_document_admission_journal_is_still_a_failure(self):
+        with self.assertRaisesRegex(AssertionError, 'versions.sqlite3-journal'):
+            self.exercise(admission_creates_journal=True, mutations=True)
+
+    def test_snapshot_refuses_malformed_expired_and_future_observations(self):
+        import tempfile
+        from metadata_cases import MetadataCases
+
+        class Fixture(MetadataCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix='metadata-observation-boundary-') as temp:
+            fixture = Fixture()
+            fixture.root = Path(temp)
+            artifact = fixture.root/'data/docs/write_backpressure_pause.json'
+            artifact.parent.mkdir(parents=True)
+            for payload, error in [('{', json.JSONDecodeError),
+                    (json.dumps({'observations': [{'sampled_at_ms': 0}]}), AssertionError),
+                    (json.dumps({'observations': [{'sampled_at_ms': 5001}]}), AssertionError)]:
+                with self.subTest(payload=payload):
+                    artifact.write_text(payload)
+                    with patch('metadata_cases.api', return_value={'nbHits': 0}), \
+                         patch('metadata_cases.time.time', return_value=5), \
+                         patch('metadata_cases.time.monotonic', side_effect=[0, 11]), \
+                         self.assertRaises(error):
+                        fixture.wait_metadata_snapshot_ready(type('Engine', (), {'base': 'http://fixture-only'})())
+
+
 class MutationPublicationTests(unittest.TestCase):
     def test_successful_delete_query_publishes_before_reading_primary_or_restore(self):
         from mutation_cases import MutationCases

@@ -9,15 +9,16 @@
 //! unknown records directly. Complete counts still use the existing rank/walk.
 pub(super) mod membership;
 
-use super::fast::GlobalRankKey;
+use super::fast::{GlobalRankKey, TextFloor};
 use super::tagged_route::Routed;
 use super::tagged_word::{merge, TagState, TaggedWordQuery};
 use crate::error::Result;
 use crate::query::executor::CollectorFallback;
 use crate::types::TagExecution;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tantivy::postings::{BlockSegmentPostings, SegmentPostings, TermInfo};
+use tantivy::postings::{BlockSegmentPostings, Postings, SegmentPostings, TermInfo};
 use tantivy::query::{BitSetDocSet, BooleanQuery, EnableScoring, Occur, Query, Scorer, Weight};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{
@@ -109,6 +110,7 @@ thread_local! {
     /// Searches on this thread whose count finished over the work walk,
     /// whatever the tags' path would cost: tests of the walk itself.
     pub(crate) static WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static NATIVE_REUSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Counts on this thread mark no T.
     pub(crate) static NO_TOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Sample-walk work, numeric column reads, and full keys ranked (test seam).
@@ -140,6 +142,17 @@ impl CountStats {
         let total = self.estimate.load(Ordering::Relaxed);
         (total > 0).then_some(total as usize)
     }
+    /// An exact count does not prove a page returned after the walk's cutoff.
+    pub(crate) fn exhaustive(&self) -> bool {
+        self.estimated_total().is_none()
+            && (self.walk_stop.load(Ordering::Relaxed) != super::walk::Stop::Budget as u64 + 1
+                || self.ranked_all.load(Ordering::Relaxed) != 0)
+    }
+
+    pub(crate) fn exact_page(&self) {
+        self.ranked_all.store(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn report(&self, words: TagExecution) -> TagExecution {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         TagExecution {
@@ -159,7 +172,8 @@ impl CountStats {
     }
 }
 
-type Ranked = (usize, Vec<(GlobalRankKey, DocAddress)>);
+type RankedPage = Vec<(GlobalRankKey, DocAddress)>;
+type Ranked = (usize, RankedPage);
 
 impl Routed {
     /// Count, then rank every match when that is cheap: the match count and
@@ -269,7 +283,13 @@ impl Routed {
             let forced = false;
             if counted.tags <= budget && !forced {
                 CollectorFallback::NativeTagsCheaper.record();
-                return Ok(None);
+                #[cfg(test)]
+                NATIVE_REUSES.with(|v| v.set(v.get() + 1));
+                // Reuse M rather than executing filter/deletion scorers again.
+                let ranked =
+                    self.computer
+                        .rank_counted(searcher, window, counted.matches, |_| Ok(None))?;
+                return Ok(Some((records, ranked)));
             }
             #[cfg(test)]
             let started = std::time::Instant::now();
@@ -284,12 +304,145 @@ impl Routed {
         let ranked = self
             .computer
             .rank_counted(searcher, window, matches, |reader| {
-                Probe::open(&self.states, reader, Arc::clone(&self.count))
+                Probe::open(
+                    &self.states,
+                    reader,
+                    Arc::clone(&self.count),
+                    self.computer.tag_proximity(),
+                )
+                .map(Some)
             })?;
         #[cfg(test)]
         super::tagged_route::note_time("rank", started);
         self.count.ranked_all.store(1, Ordering::Relaxed);
         Ok(Some((records, ranked)))
+    }
+
+    pub(crate) fn facet_floors(&self, searcher: &Searcher) -> Result<Option<Vec<TextFloor>>> {
+        if self.states.len() != 1 || !self.computer.walks() {
+            return Ok(None);
+        }
+        Ok(Some(
+            searcher
+                .segment_readers()
+                .iter()
+                .map(|r| self.floor(r))
+                .collect::<tantivy::Result<_>>()?,
+        ))
+    }
+
+    pub(crate) fn facet_window(
+        &self,
+        searcher: &Searcher,
+        window: usize,
+        matches: Vec<BitSet>,
+        floors: Vec<TextFloor>,
+    ) -> Result<(Option<RankedPage>, Vec<BitSet>)> {
+        let mut candidates = matches.clone();
+        let mut floors = floors;
+        let mut work = membership::Budget {
+            limit: Limits::current().work.min(WALK_WORK),
+            ..Default::default()
+        };
+        self.facet_tiers(searcher, window, &mut candidates, &mut floors, &mut work)?;
+        let counted = Counted {
+            tag_keys: true,
+            floors: Some(floors),
+            // Preserve the exact facet pass's membership if the walk declines
+            // or spends its allowance. One bitmap copy; never execute the query twice.
+            matches: candidates,
+            tops: searcher
+                .segment_readers()
+                .iter()
+                .map(|r| BitSet::with_max_value(r.max_doc().max(1)))
+                .collect(),
+            costs: vec![(MATCH_UNITS, 0); searcher.segment_readers().len()],
+            finished: true,
+            ..Default::default()
+        };
+        let ranked = self.top_then_walk(searcher, window, counted, work.limit - work.spent)?;
+        let page = ranked.filter(|_| {
+            self.count.walk_stop.load(Ordering::Relaxed) != super::walk::Stop::Budget as u64 + 1
+        });
+        Ok((page, matches))
+    }
+
+    /// With text before static order, a segment's whole window of best-text
+    /// matches excludes every worse tier from the page, including offsets.
+    /// Counts keep the original membership; scratch and scalar work are bounded.
+    fn facet_tiers(
+        &self,
+        searcher: &Searcher,
+        window: usize,
+        matches: &mut [BitSet],
+        floors: &mut [TextFloor],
+        work: &mut membership::Budget,
+    ) -> tantivy::Result<()> {
+        use super::fast::{key_parts, Part, KEY_WIDTH};
+        if self.states.len() != 1 {
+            return Ok(());
+        }
+        let plan = self.computer.plan();
+        let (_, parts) = key_parts(plan);
+        let at = parts
+            .iter()
+            .position(Part::is_static)
+            .unwrap_or(parts.len());
+        if !parts[at..].iter().all(Part::is_static) {
+            return Ok(());
+        }
+        for ((reader, members), floor) in searcher.segment_readers().iter().zip(matches).zip(floors)
+        {
+            if members.len() == 0 {
+                continue;
+            }
+            let words = u64::from(reader.max_doc()).div_ceil(64);
+            let units = members.len() as u64 * (parts.len() as u64 + 1) + words * 4;
+            let bytes = members.len() * std::mem::size_of::<DocId>() + words as usize * 8;
+            let Some(_scratch) = crate::MemoryObserver::global().reserve_cache(bytes) else {
+                continue;
+            };
+            if !work.charge(units) {
+                continue;
+            }
+            let tags = self.states[0].segment(reader)?;
+            let mut docs = BitSetDocSet::from(members.clone());
+            let mut best = [u32::MAX; KEY_WIDTH];
+            let mut kept = Vec::with_capacity(members.len());
+            while docs.doc() != TERMINATED {
+                let text = super::tagged_word::text_from_tag(plan, tags.get(docs.doc()));
+                let mut key = [0; KEY_WIDTH];
+                for (i, part) in parts.iter().enumerate() {
+                    key[i] = match part {
+                        Part::Typo => u32::from(text.typo),
+                        Part::Attribute => text.attribute,
+                        Part::Exact => u32::from(text.exact),
+                        _ => 0,
+                    };
+                }
+                if key < best {
+                    best = key;
+                    kept.clear();
+                    *floor = TextFloor {
+                        typo: u32::from(text.typo),
+                        proximity: 0,
+                        attribute: text.attribute,
+                        exact: u32::from(text.exact),
+                    };
+                }
+                if key == best {
+                    kept.push(docs.doc());
+                }
+                docs.advance();
+            }
+            if kept.len() >= window {
+                *members = BitSet::with_max_value(reader.max_doc().max(1));
+                for doc in kept {
+                    members.insert(doc);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -784,7 +937,10 @@ fn listed(
 
 /// Phase A's result: every segment's M and T, whether A visited every
 /// chunk, the entries it decoded and the work of ranking every match.
+#[derive(Default)]
 pub(super) struct Counted {
+    pub(super) tag_keys: bool,
+    pub(super) floors: Option<Vec<TextFloor>>,
     pub(super) matches: Vec<BitSet>,
     pub(super) tops: Vec<BitSet>,
     /// Per segment: c_m, and the lists a ranker opens (`SegmentCount`).
@@ -946,6 +1102,8 @@ fn count(
     });
     let tags = (tag_parts[0] * TAG_ENTRY_MILLIUNITS + tag_parts[1] * TAG_KEY_MILLIUNITS) / 1_000;
     Ok(Counted {
+        tag_keys: false,
+        floors: None,
         opens,
         seek_tests: seeks,
         costs: segments
@@ -977,51 +1135,217 @@ fn count(
     })
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static PROBE_LIVE: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) }; }
+
 /// Membership and tag bits of a counted match, per word, from its lists
 /// directly: one seek per list, records asked in rising order. No tag is
 /// built.
 pub(crate) struct Probe {
     /// Per word: every planned list (matching and label-only) and its bits.
     words: Vec<Vec<(SegmentPostings, u32)>>,
+    initial: Vec<Vec<SegmentPostings>>,
+    positions: Vec<Vec<Vec<usize>>>,
+    asked: DocId,
     seeks: u64,
     stats: Arc<CountStats>,
 }
 
 impl Probe {
+    /// A cheap text-quality source: every word occurs on the same path.
+    /// Prefer the least common such path, without decoding any positions.
+    /// This only changes candidate order; it never removes other matches.
+    pub(super) fn candidates(
+        &mut self,
+        matches: &BitSet,
+        work: &mut membership::Budget,
+    ) -> Option<BitSet> {
+        let path = (0..self.positions.first()?.len())
+            .filter_map(|path| {
+                let mut bound = u64::MAX;
+                for (word, paths) in self.positions.iter().enumerate() {
+                    if paths[path].is_empty() {
+                        return None;
+                    }
+                    let frequency = paths[path]
+                        .iter()
+                        .map(|&i| u64::from(self.words[word][i].0.doc_freq()))
+                        .sum::<u64>();
+                    bound = bound.min(frequency);
+                }
+                Some((bound, path))
+            })
+            .min()?
+            .1;
+        self.asked = TERMINATED;
+        let words = u64::from(matches.max_value()).div_ceil(64);
+        if !work.charge(words * 4) {
+            return None;
+        }
+        let mut candidates = matches.clone();
+        for (word, paths) in self.positions.iter().enumerate() {
+            if !work.charge(words * 4) {
+                return None;
+            }
+            let mut found = BitSet::with_max_value(matches.max_value());
+            for &list in &paths[path] {
+                let postings = &mut self.words[word][list].0;
+                while postings.doc() != TERMINATED {
+                    if !work.charge(2) {
+                        self.asked = TERMINATED;
+                        return None;
+                    }
+                    if matches.contains(postings.doc()) {
+                        found.insert(postings.doc());
+                    }
+                    postings.advance();
+                }
+            }
+            let mut both = BitSet::with_max_value(matches.max_value());
+            for bucket in 0..words as u32 {
+                for bit in candidates.tinyset(bucket).intersect(found.tinyset(bucket)) {
+                    if !work.charge(1) {
+                        return None;
+                    }
+                    both.insert(bucket * 64 + bit);
+                }
+            }
+            candidates = both;
+        }
+        // The page ranker reuses these same opened lists. Its next tags()
+        // call rewinds them through the ordinary backwards-doc mechanism.
+        self.asked = TERMINATED;
+        Some(candidates)
+    }
+
     pub(super) fn open(
         states: &[Arc<TagState>],
         reader: &SegmentReader,
         stats: Arc<CountStats>,
+        tag_proximity: bool,
     ) -> tantivy::Result<Self> {
         let mut words = Vec::with_capacity(states.len());
+        let mut positions = Vec::with_capacity(states.len());
         for state in states {
             let planned = state.planned_lists(reader).ok_or_else(|| {
                 tantivy::TantivyError::InvalidArgument("probe: word plan already consumed".into())
             })?;
             let search = reader.inverted_index(state.spec.search_field)?;
             let exact = reader.inverted_index(state.spec.exact_field)?;
+            let positional = if tag_proximity {
+                state.positions(reader)?
+            } else {
+                Arc::new(Vec::new())
+            };
+            let identity = |search, info: &TermInfo| {
+                (
+                    search,
+                    info.postings_range.clone(),
+                    info.positions_range.clone(),
+                    info.doc_freq,
+                )
+            };
+            let mut by_list = HashMap::new();
+            for list in positional.iter() {
+                by_list
+                    .entry(identity(list.on_search, &list.info))
+                    .or_insert_with(Vec::new)
+                    .push(list.path);
+            }
+            let mut by_path = vec![Vec::new(); state.spec.paths.len()];
             let mut lists = Vec::with_capacity(planned.len());
             for (on_search, info, bits, _) in planned {
                 let index = if on_search { &search } else { &exact };
-                lists.push((
-                    index.read_postings_from_terminfo(&info, IndexRecordOption::Basic)?,
-                    bits,
+                let paths = by_list
+                    .remove(&identity(on_search, &info))
+                    .unwrap_or_default();
+                let option = if tag_proximity && !paths.is_empty() {
+                    for path in paths {
+                        by_path[path].push(lists.len());
+                    }
+                    #[cfg(test)]
+                    PROBE_LIVE.with(|v| {
+                        let (live, peak, pos) = v.get();
+                        v.set((live, peak, pos + 1));
+                    });
+                    IndexRecordOption::WithFreqsAndPositions
+                } else {
+                    IndexRecordOption::Basic
+                };
+                lists.push((index.read_postings_from_terminfo(&info, option)?, bits));
+            }
+            if tag_proximity && by_path.iter().map(Vec::len).sum::<usize>() != positional.len() {
+                return Err(tantivy::TantivyError::InvalidArgument(
+                    "probe position list missing from tag plan".into(),
                 ));
             }
             words.push(lists);
+            positions.push(by_path);
         }
+        let initial = words
+            .iter()
+            .map(|word| word.iter().map(|(p, _)| p.clone()).collect())
+            .collect();
+        #[cfg(test)]
+        PROBE_LIVE.with(|v| {
+            let (live, peak, pos) = v.get();
+            v.set((live + 1, peak.max(live + 1), pos));
+        });
         Ok(Probe {
             words,
+            initial,
+            positions,
+            asked: 0,
             seeks: 0,
             stats,
         })
     }
 
+    pub(super) fn position_lists(&self, word: usize) -> &[Vec<usize>] {
+        &self.positions[word]
+    }
+
+    pub(super) fn positions(
+        &mut self,
+        word: usize,
+        list: usize,
+        doc: DocId,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        debug_assert_eq!(self.asked, doc);
+        let postings = &mut self.words[word][list].0;
+        // A tag may already be final without advancing this position list.
+        // Reuse the same cursor, seeking it only when positions are needed.
+        if postings.doc() < doc {
+            postings.seek(doc);
+            self.seeks += 1;
+        }
+        if postings.doc() != doc {
+            return false;
+        }
+        postings.append_positions_with_offset(0, out);
+        true
+    }
+
     /// Each word's tag for `doc`, into `tags`, as the tag build would give.
     pub(crate) fn tags(&mut self, doc: DocId, tags: &mut [u32]) {
+        if doc < self.asked {
+            for (word, initial) in self.words.iter_mut().zip(&self.initial) {
+                for ((postings, _), start) in word.iter_mut().zip(initial) {
+                    postings.clone_from(start);
+                }
+            }
+        }
+        self.asked = doc;
         for (tag, lists) in tags.iter_mut().zip(&mut self.words) {
             *tag = 0;
             for (postings, bits) in lists.iter_mut() {
+                // Even a match cannot change the complete packed tag. This
+                // preserves all typo lanes and exactness flags, not just the
+                // winning text tier. Positions advance independently below.
+                if merge(*tag, *bits) == *tag {
+                    continue;
+                }
                 if postings.doc() < doc {
                     postings.seek(doc);
                     self.seeks += 1;
@@ -1036,6 +1360,11 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
+        #[cfg(test)]
+        PROBE_LIVE.with(|v| {
+            let (live, peak, pos) = v.get();
+            v.set((live - 1, peak, pos));
+        });
         self.stats.seeks.fetch_add(self.seeks, Ordering::Relaxed);
     }
 }

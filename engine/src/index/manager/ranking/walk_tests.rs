@@ -379,6 +379,7 @@ async fn a_budget_stop_still_fills_the_page() {
         work: 20_000,
         ..Limits::DESIGN
     };
+    super::walk::RANKER_OPENS.with(|n| n.set(0));
     let (new, _) = walking(|| with_limits(limits, || run(&m, "samsung toaster", &opts)));
     assert_eq!(stop(&first(&new)), "budget", "{:?}", first(&new));
     assert_eq!((ids(&new).len(), new.total), (100, 1_006));
@@ -387,6 +388,11 @@ async fn a_budget_stop_still_fills_the_page() {
     };
     assert!(segment.walked > segment.budget, "{segment:?}");
     assert_eq!(segment.ranked, 100, "{segment:?}");
+    assert_eq!(
+        super::walk::RANKER_OPENS.with(std::cell::Cell::get),
+        1,
+        "page fill must retain the full probe opened before the budget stop"
+    );
 }
 
 /// Red (e): the count opens every list cursor and filter scorer at most
@@ -652,4 +658,440 @@ async fn the_walk_declines_the_density_corpus() {
         ..Limits::DESIGN
     };
     declines(&m, "ivory desk light", limits, 800);
+}
+
+#[tokio::test]
+async fn walk_reuses_one_ranker_per_segment_across_rounds() {
+    let (_t, m) = lamp_fixture().await;
+    let opts = SearchOptions {
+        limit: 200,
+        ..Default::default()
+    };
+    // Complete membership, but no top bucket: exercise several static batches.
+    NO_TOP.with(|v| v.set(true));
+    let _ = walking(|| run(&m, "white table lamp", &opts));
+    super::walk::RANKER_OPENS.with(|n| n.set(0));
+    super::tagged_proximity::POSITION_WORK.with(|n| n.set((0, 0)));
+    let (new, _) = walking(|| run(&m, "white table lamp", &opts));
+    NO_TOP.with(|v| v.set(false));
+    let execution = first(&new);
+    assert!(execution.walk_rounds > 2, "{execution:?}");
+    let opens = super::walk::RANKER_OPENS.with(std::cell::Cell::get);
+    assert!(opens <= walked().len() as u64, "{opens}");
+    let position_work = super::tagged_proximity::POSITION_WORK.with(std::cell::Cell::get);
+    assert_eq!(position_work.0, 0, "duplicate position seeks");
+    assert!(position_work.1 > 0, "exercise shared position decoding");
+    let (reference, _) = tags_only(&m, "white table lamp", &opts);
+    let flags = |r| {
+        let (_, count, hits, facets, rules) = super::count_rank_tests::page(r);
+        (count, hits, facets, rules)
+    };
+    let mut expected_flags = flags(&reference);
+    expected_flags.1 &= execution.stop_budget == 0;
+    assert_eq!(flags(&new), expected_flags);
+    // Every retained key must keep the scalar comparator's order, even on a
+    // bounded page; proved pages must also keep exactly the same records.
+    let expected = ids(&reference);
+    let actual = ids(&new);
+    if execution.stop_budget == 0 {
+        assert_eq!(actual, expected);
+    }
+    let all = tags_only(
+        &m,
+        "white table lamp",
+        &SearchOptions {
+            limit: 8_000,
+            ..Default::default()
+        },
+    )
+    .0;
+    let mut remaining = ids(&all).into_iter();
+    assert!(actual.iter().all(|id| remaining.any(|next| next == *id)));
+}
+
+#[tokio::test]
+async fn walk_decodes_global_keys_only_for_local_winners() {
+    use super::fast::{ALL_KEYS, GLOBAL_KEYS};
+    let (_t, m) = lamp_fixture().await;
+    let opts = SearchOptions {
+        limit: 20,
+        ..Default::default()
+    };
+    NO_TOP.with(|v| v.set(true));
+    let _ = walking(|| run(&m, "white table lamp", &opts));
+    GLOBAL_KEYS.with(|n| n.set(0));
+    let (new, _) = walking(|| run(&m, "white table lamp", &opts));
+    let ranked: u64 = walked().iter().map(|w| w.ranked).sum();
+    let converted = GLOBAL_KEYS.with(std::cell::Cell::get);
+    assert!(ranked > 1000);
+    assert!(
+        converted < ranked as usize / 4,
+        "decoded {converted} global keys for {ranked} candidates"
+    );
+    ALL_KEYS.with(|v| v.set(true));
+    let (old, _) = walking(|| run(&m, "white table lamp", &opts));
+    ALL_KEYS.with(|v| v.set(false));
+    NO_TOP.with(|v| v.set(false));
+    assert_eq!(
+        super::count_rank_tests::page(&new),
+        super::count_rank_tests::page(&old)
+    );
+}
+
+#[tokio::test]
+async fn cold_facets_keep_exact_counts_without_ranking_every_match() {
+    use crate::types::{FacetRequest, FieldValue};
+    let settings = IndexSettings {
+        attributes_for_faceting: vec!["brand".into(), "tags".into(), "price".into()],
+        attribute_for_distinct: Some("brand".into()),
+        ..custom("sales")
+    };
+    let records = (0..5000)
+        .map(|i| {
+            json!({
+                "objectID": format!("r{i:04}"), "title": "lamp product",
+                "sales": (i*7919)%10000,
+                "price": if i%5==0 { Value::Null } else { json!(i%17) },
+                "brand": if i%2==0 { "A" } else { "B" },
+                "tags": ["blue", "blue", "green"]
+            })
+        })
+        .collect();
+    let (_t, m) = fixture(settings, records).await;
+    let index = m.get_or_load("t").unwrap();
+    index.reload().unwrap().build();
+    let converter = index.converter();
+    let facets: Vec<_> = ["brand", "tags", "price"]
+        .map(|field| FacetRequest {
+            field: field.into(),
+            path: format!("/{field}"),
+            value_query: None,
+        })
+        .into();
+    let filter = Filter::Equals {
+        field: "brand".into(),
+        value: FieldValue::Text("A".into()),
+    };
+    for deleted in [false, true] {
+        if deleted {
+            m.delete_documents_sync(
+                "t",
+                (0..5000).step_by(7).map(|i| format!("r{i:04}")).collect(),
+            )
+            .await
+            .unwrap();
+            index.reload().unwrap().build();
+        }
+        for forced_filter in [None, Some(&filter)] {
+            // Distinct is a collector-only control; it does not prove the facet walk.
+            for distinct in [None, Some(1)] {
+                m.facet_cache.clear();
+                let opts = SearchOptions {
+                    limit: 20,
+                    facets: Some(&facets),
+                    forced_filter,
+                    distinct,
+                    ..Default::default()
+                };
+                let before = converter.rank_batch_counts().0;
+                let keys = super::fast::KEY_ROWS.with(std::cell::Cell::get);
+                let new = m.search_with_options("t", "lamp", &opts).unwrap();
+                if distinct.is_none() {
+                    assert!(super::fast::KEY_ROWS.with(std::cell::Cell::get) - keys < 200);
+                    assert!(first(&new).stop_proved > 0);
+                    assert!(
+                        converter.rank_batch_counts().0 - before < 10,
+                        "cold facet page must be bounded"
+                    );
+                }
+                m.facet_cache.clear();
+                let old = m
+                    .search_with_options(
+                        "t",
+                        "lamp",
+                        &SearchOptions {
+                            requires_todays_ranking: true,
+                            ..opts
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    super::count_rank_tests::page(&new),
+                    super::count_rank_tests::page(&old)
+                );
+                let counts = |r: &crate::types::SearchResult| {
+                    r.facets
+                        .iter()
+                        .map(|(field, values)| {
+                            (
+                                field.clone(),
+                                values
+                                    .iter()
+                                    .map(|v| (v.path.clone(), v.count))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                };
+                assert_eq!(counts(&new), counts(&old));
+                assert_eq!(new.facets_stats, old.facets_stats);
+                assert!(new.exhaustive_facets_count && new.exhaustive_nb_hits);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_page_reuses_the_complete_membership() {
+    use std::sync::Arc;
+    let (_t, m) = lamp_fixture().await;
+    let limits = Limits {
+        work: 6_000_000,
+        ..Limits::DESIGN
+    };
+    CAPTURE.with(|v| *v.borrow_mut() = Some(Vec::new()));
+    let _ = walking(|| {
+        with_limits(limits, || {
+            run(
+                &m,
+                "lamp",
+                &SearchOptions {
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+        })
+    });
+    let (states, plan) = CAPTURE
+        .with(|v| v.borrow_mut().take().unwrap())
+        .pop()
+        .unwrap();
+    let index = m.get_or_load("t").unwrap();
+    let searcher = index.reader().searcher();
+    let computer = super::fast::FastRankingComputer::prepare_tagged(
+        plan,
+        &searcher,
+        &index.converter(),
+        &index.inner().schema(),
+    )
+    .unwrap()
+    .unwrap()
+    .with_tags(states.clone());
+    let routed = super::tagged_route::Routed {
+        states,
+        computer,
+        count: Arc::new(Default::default()),
+        filter: None,
+        estimates: true,
+    };
+    let query = routed.query();
+    let reused = super::count_rank::NATIVE_REUSES.with(std::cell::Cell::get);
+    let answer = with_limits(limits, || {
+        routed.count_then_rank(&searcher, query.as_ref(), 20)
+    })
+    .unwrap();
+    assert_eq!(
+        super::count_rank::NATIVE_REUSES.with(std::cell::Cell::get) - reused,
+        1,
+        "this request must select NativeTagsCheaper, not the cheap-count branch"
+    );
+    assert!(answer.is_some(), "reuse membership instead of rescanning");
+    let (records, page) = answer.unwrap();
+    let (exact_count, exact_page) = searcher
+        .search(
+            query.as_ref(),
+            &(tantivy::collector::Count, routed.computer.collector(20)),
+        )
+        .unwrap();
+    assert_eq!((records, page), (exact_count, exact_page));
+}
+
+/// Three explicit commits, interleaved objectIDs and seven custom-score ties.
+async fn r21e_tied_segments() -> (tempfile::TempDir, std::sync::Arc<IndexManager>) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let settings = IndexSettings {
+        attributes_for_faceting: vec!["brand".into(), "sales".into()],
+        ..lamp_settings()
+    };
+    let batches: Vec<Vec<Value>> = (0..3).map(|segment| (0..2000).map(|i| {
+        let mut record = json!({"objectID":format!("r{:06}",i*3+segment),"sales":i%7,"brand":if i%2==0 {"A"} else {"B"}});
+        for field in ["title","subtitle","description","category","notes"] { record[field]=json!("white spacer table spacer lamp"); }
+        if i==0 { record["title"]=json!("lamp"); }
+        record
+    }).collect()).collect();
+    super::static_ranks_tests::stored_index(temp.path(), "t", &settings, &batches).await;
+    let m = IndexManager::new(temp.path());
+    let index = m.get_or_load("t").unwrap();
+    index.reload().unwrap().build();
+    assert_eq!(index.reader().searcher().segment_readers().len(), 3);
+    (temp, m)
+}
+pub(super) fn r21e_same_page_and_facets(
+    new: &crate::types::SearchResult,
+    old: &crate::types::SearchResult,
+) {
+    assert_eq!(
+        super::count_rank_tests::page(new),
+        super::count_rank_tests::page(old)
+    );
+    let counts = |r: &crate::types::SearchResult| {
+        r.facets
+            .iter()
+            .map(|(field, values)| {
+                (
+                    field.clone(),
+                    values
+                        .iter()
+                        .map(|v| (v.path.clone(), v.count))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(counts(new), counts(old));
+    assert_eq!(new.facets_stats, old.facets_stats);
+    assert_eq!(new.exhaustive_facets_count, old.exhaustive_facets_count);
+}
+#[tokio::test]
+async fn r21e_facet_fallback_reuses_membership_after_decline_and_budget_stop() {
+    use crate::query::executor::COLLECTOR_PASSES;
+    let (_t, m) = r21e_tied_segments().await;
+    let facets = [crate::types::FacetRequest {
+        field: "brand".into(),
+        path: "/brand".into(),
+        value_query: None,
+    }];
+    let opts = SearchOptions {
+        limit: 20,
+        offset: 40,
+        facets: Some(&facets),
+        ..Default::default()
+    };
+    let mut passes = Vec::new();
+    for work in [1, 60_000] {
+        m.facet_cache.clear();
+        let before = COLLECTOR_PASSES.with(std::cell::Cell::get);
+        let new = with_limits(
+            Limits {
+                work,
+                ..Limits::DESIGN
+            },
+            || m.search_with_options("t", "lamp", &opts),
+        )
+        .unwrap();
+        passes.push(COLLECTOR_PASSES.with(std::cell::Cell::get) - before);
+        if work > 1 {
+            assert_eq!(first(&new).stop_budget, 1, "must exercise the spent walk");
+        }
+        m.facet_cache.clear();
+        let old = m
+            .search_with_options(
+                "t",
+                "lamp",
+                &SearchOptions {
+                    requires_todays_ranking: true,
+                    ..opts
+                },
+            )
+            .unwrap();
+        r21e_same_page_and_facets(&new, &old);
+        assert!(
+            new.exhaustive_nb_hits && new.exhaustive_facets_count,
+            "the exact facet fallback completed the page after the walk stopped"
+        );
+    }
+    assert_eq!(
+        passes,
+        [1, 1],
+        "facet count collects membership once; ranking must not re-run the query"
+    );
+}
+#[tokio::test]
+async fn r21e_facet_walk_handles_segment_order_ties_and_offset() {
+    let (_t, m) = r21e_tied_segments().await;
+    let facets = [
+        crate::types::FacetRequest {
+            field: "brand".into(),
+            path: "/brand".into(),
+            value_query: None,
+        },
+        crate::types::FacetRequest {
+            field: "sales".into(),
+            path: "/sales".into(),
+            value_query: None,
+        },
+    ];
+    let opts = SearchOptions {
+        limit: 20,
+        offset: 40,
+        facets: Some(&facets),
+        ..Default::default()
+    };
+    m.facet_cache.clear();
+    let new = m.search_with_options("t", "lamp", &opts).unwrap();
+    assert!(first(&new).stop_proved > 0);
+    assert_eq!(new.total, 6000);
+    m.facet_cache.clear();
+    let old = m
+        .search_with_options(
+            "t",
+            "lamp",
+            &SearchOptions {
+                requires_todays_ranking: true,
+                ..opts
+            },
+        )
+        .unwrap();
+    r21e_same_page_and_facets(&new, &old);
+}
+#[tokio::test]
+async fn r21e_segment_winners_keep_exact_tied_offset_pages() {
+    use super::fast::{ALL_KEYS, GLOBAL_KEYS};
+    let (_t, m) = r21e_tied_segments().await;
+    NO_TOP.with(|v| v.set(true));
+    let limits = Limits {
+        work: 9_000_000,
+        ..Limits::DESIGN
+    };
+    for (offset, limit) in [(40, 20), (0, 0)] {
+        let opts = SearchOptions {
+            offset,
+            limit,
+            ..Default::default()
+        };
+        GLOBAL_KEYS.with(|v| v.set(0));
+        let (new, _) = with_limits(limits, || walking(|| run(&m, "white table lamp", &opts)));
+        let converted = GLOBAL_KEYS.with(std::cell::Cell::get);
+        if limit > 0 {
+            let ranked: u64 = walked().iter().map(|w| w.ranked).sum();
+            assert!(walked().len() == 3 && ranked > 1000);
+            assert!(
+                converted < ranked as usize / 4,
+                "decoded {converted} of {ranked}"
+            );
+        } else {
+            assert_eq!(converted, 0, "count-only must decode no full ranking keys");
+        }
+        ALL_KEYS.with(|v| v.set(true));
+        let (all, _) = with_limits(limits, || walking(|| run(&m, "white table lamp", &opts)));
+        ALL_KEYS.with(|v| v.set(false));
+        let exact = m
+            .search_with_options(
+                "t",
+                "white table lamp",
+                &SearchOptions {
+                    requires_todays_ranking: true,
+                    ..opts
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            super::count_rank_tests::page(&new),
+            super::count_rank_tests::page(&all)
+        );
+        let mut expected = super::count_rank_tests::page(&exact);
+        expected.2 &= first(&new).stop_budget == 0;
+        assert_eq!(super::count_rank_tests::page(&new), expected);
+    }
+    NO_TOP.with(|v| v.set(false));
 }

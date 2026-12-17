@@ -37,6 +37,22 @@ class EmptyMetadataCases:
                 promote(original, 1)
                 if promoted:
                     promote(follower, 2)
+                # Complete the promotion fixture before testing metadata-first
+                # publication. Otherwise the observer's 100ms task-read budget
+                # also has to replay the setup's takeover records. Cold follower
+                # frontier/refusal behavior is covered by the read-frontier suite.
+                promotion = 2 if promoted else 1
+                ready_by = time.monotonic() + 15
+                while True:
+                    state = self.registered_status(observer, tenant)
+                    self.assertEqual(state['source_seq'], 0, state)
+                    self.assertNotEqual(state['state'], 'needs_rebuild', state)
+                    if (state['promotion_number'] == promotion
+                            and state['last_applied_slot'] == promotion
+                            and state['end_confirmed_at_ms'] is not None):
+                        break
+                    self.assertLess(time.monotonic(), ready_by, 'observer did not apply the setup promotion')
+                    time.sleep(.02)
                 writer = follower if promoted else original
                 # No public reads or document writes before this first metadata call.
                 code, raw, _ = request(writer.base + f'/1/indexes/{tenant}/' + suffix, method, body)

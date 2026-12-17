@@ -1125,3 +1125,489 @@ async fn fallback_reasons_report_facets_for_text_and_filtered_empty_queries() {
         );
     }
 }
+
+fn r21d_walk(m: &IndexManager, limits: Limits, limit: usize) -> SearchResult {
+    use super::super::count_rank::{NO_TOP, PROBE_LIVE, WALK};
+    PROBE_LIVE.with(|v| v.set((0, 0, 0)));
+    NO_TOP.with(|v| v.set(true));
+    WALK.with(|v| v.set(true));
+    let out = sampled(
+        m,
+        "amber cobalt",
+        &SearchOptions { limit, ..options() },
+        limits,
+    );
+    NO_TOP.with(|v| v.set(false));
+    WALK.with(|v| v.set(false));
+    out
+}
+
+#[tokio::test]
+async fn r21d_finished_segments_release_their_probes() {
+    let parts: Vec<_> = (0..20).map(|n| n * 8..(n + 1) * 8).collect();
+    let paths: Vec<_> = (0..20).map(|n| format!("text{n}")).collect();
+    let settings = IndexSettings {
+        searchable_attributes: Some(paths.clone()),
+        ..custom("rank")
+    };
+    let (_t, m) = seeded(settings, &parts, |i| {
+        let mut row = record(i, i % 8 == 7);
+        for path in &paths {
+            row[path] = row["title"].clone();
+        }
+        row
+    });
+    let before = super::super::walk::RANKER_OPENS.with(std::cell::Cell::get);
+    // One match per segment is exhausted by page fill. Wide plans exceed
+    // this unchanged budget; this tests finished probes, not needed probes.
+    let out = r21d_walk(
+        &m,
+        Limits {
+            work: 80_000,
+            ..Limits::DESIGN
+        },
+        20,
+    );
+    assert_eq!(
+        super::super::walk::RANKER_OPENS.with(std::cell::Cell::get) - before,
+        20
+    );
+    let walks = super::super::walk::WALKED.with(|v| v.borrow().clone());
+    assert_eq!(walks.len(), 20);
+    assert!(walks.iter().all(|w| w.ranked == 1));
+    let (live, peak, _) = super::super::count_rank::PROBE_LIVE.with(std::cell::Cell::get);
+    assert_eq!(out.total, 20);
+    assert_eq!(live, 0);
+    assert_eq!(
+        peak, 1,
+        "completed segment rankers must leave before the next opens"
+    );
+}
+#[tokio::test]
+async fn r21d_no_proximity_opens_no_frequency_lists() {
+    let mut settings = custom("rank");
+    settings.ranking = Some(
+        ["typo", "words", "attribute", "exact", "custom"]
+            .map(str::to_owned)
+            .into(),
+    );
+    let (_t, m) = seeded(settings, std::slice::from_ref(&(0..4096)), |i| {
+        record(i, true)
+    });
+    let out = r21d_walk(
+        &m,
+        Limits {
+            work: 100_000,
+            ..Limits::DESIGN
+        },
+        20,
+    );
+    let (_, peak, frequencies) = super::super::count_rank::PROBE_LIVE.with(std::cell::Cell::get);
+    assert!(first(&out).walk_rounds > 0 && peak > 0);
+    assert_eq!(
+        frequencies, 0,
+        "ranking without proximity must use Basic postings"
+    );
+}
+#[tokio::test]
+async fn r21d_sampled_walk_charges_only_actual_opens() {
+    use super::super::walk::{OPEN_CHARGES, RANKER_OPENS};
+    let (_t, m) = seeded(custom("rank"), std::slice::from_ref(&(0..32000)), |i| {
+        record(i, true)
+    });
+    OPEN_CHARGES.with(|v| v.set(0));
+    RANKER_OPENS.with(|v| v.set(0));
+    let out = r21d_walk(&m, SAMPLE, 200);
+    assert!(!out.exhaustive_nb_hits && first(&out).walk_rounds > 1);
+    assert_eq!(
+        OPEN_CHARGES.with(std::cell::Cell::get),
+        RANKER_OPENS.with(std::cell::Cell::get)
+    );
+}
+
+#[tokio::test]
+async fn completed_count_with_budget_stopped_page_is_not_exhaustive() {
+    let (_tmp, manager) = seeded(
+        custom("rank"),
+        std::slice::from_ref(&(0..4096)),
+        |i| json!({"objectID":format!("bounded{i:06}"),"title":"gaming gap mechanical gap keyboard gap rgb", "rank":i}),
+    );
+    let opts = options();
+    let limits = Limits {
+        work: 40_000,
+        ..Limits::DESIGN
+    };
+    let result = with_limits(limits, || {
+        super::super::count_rank::WALK.with(|v| v.set(true));
+        let out = run(&manager, "gaming mechanical keyboard rgb", &opts).0;
+        super::super::count_rank::WALK.with(|v| v.set(false));
+        out
+    });
+    assert_eq!(result.total, 4096, "the count completed exactly");
+    assert_eq!(
+        first(&result).stop_budget,
+        1,
+        "exercise an unproved bounded page"
+    );
+    assert!(
+        !result.exhaustive_nb_hits,
+        "a complete count must not hide the page cutoff"
+    );
+    assert_eq!(result.documents.len(), 20);
+    let exact = tags_only(&manager, "gaming mechanical keyboard rgb", &opts).0;
+    assert_eq!(exact.total, result.total);
+    assert!(exact.exhaustive_nb_hits);
+    assert_eq!(
+        ids(&result),
+        ids(&exact),
+        "the flag fix must not change the selected page"
+    );
+    assert!(
+        result.exhaustive_facets_count,
+        "no facet count was truncated"
+    );
+}
+
+#[tokio::test]
+async fn global_frontier_keeps_exact_pages_behind_nonmatching_static_prefixes() {
+    // Eight segments and 4% matches, the 1M fixture's shape at 1/32 scale.
+    // Nonmatches sort before all matching records: a density-priced record
+    // quota expires before the first useful candidate, despite cheap M tests.
+    let parts: Vec<_> = (0..8).map(|i| i * 4096..(i + 1) * 4096).collect();
+    let (_tmp, manager) = seeded(custom("rank"), &parts, |i| {
+        json!({"objectID":format!("frontier{i:06}"),"title":if i%25==0 {
+            "gaming gap mechanical gap keyboard gap rgb"
+        } else { "gaming other accessory" },"rank":if i%25==0 {(i*7919)%100003} else {1_000_000+i}})
+    });
+    let opts = options();
+    let limits = Limits {
+        work: 600_000,
+        ..Limits::DESIGN
+    };
+    super::super::count_rank::WALK.with(|v| v.set(true));
+    let out = with_limits(limits, || {
+        run(&manager, "gaming mechanical keyboard rgb", &opts)
+    })
+    .0;
+    super::super::count_rank::WALK.with(|v| v.set(false));
+    let exact = tags_only(&manager, "gaming mechanical keyboard rgb", &opts).0;
+    assert_eq!(out.total, exact.total);
+    assert_eq!(
+        ids(&out),
+        ids(&exact),
+        "do not accept a flagged subset as an exact page"
+    );
+}
+
+#[tokio::test]
+async fn text_candidates_keep_the_wireless_page_behind_better_static_ranks() {
+    // Eight segments, 1/6 membership and rare short-distance array matches:
+    // the wireless page's 1M shape, scaled to 32k with the same work cap.
+    let parts: Vec<_> = (0..8).map(|i| i * 4096..(i + 1) * 4096).collect();
+    let settings = IndexSettings {
+        searchable_attributes: Some(vec!["title".into(), "description".into(), "tags".into()]),
+        ..custom("rank")
+    };
+    let (_tmp, m) = seeded(settings, &parts, |i| {
+        let best = i % 96 == 0;
+        json!({"objectID":format!("quality{i:06}"),"title":"speaker",
+            "description":if best {"audio speaker"} else if i%6==0 {
+                "wireless a b c d e f g audio"
+            } else {"audio accessory"},
+            "tags":if best {vec!["spatial-audio","premium","4k","wireless"]} else {vec!["accessory"]},
+            "rank":if best {(i*7919)%100003} else {1_000_000+i}})
+    });
+    let opts = options();
+    let limits = Limits {
+        work: 600_000,
+        ..Limits::DESIGN
+    };
+    super::super::count_rank::WALK.with(|v| v.set(true));
+    let out = with_limits(limits, || run(&m, "wireless audio", &opts)).0;
+    super::super::count_rank::WALK.with(|v| v.set(false));
+    let exact = tags_only(&m, "wireless audio", &opts).0;
+    assert_eq!(out.total, exact.total);
+    assert_eq!(
+        ids(&out),
+        ids(&exact),
+        "an exhaustive flag cannot excuse a different page"
+    );
+}
+
+#[tokio::test]
+async fn a_text_source_smaller_than_the_page_keeps_fill_funded() {
+    let settings = IndexSettings {
+        searchable_attributes: Some(vec!["title".into(), "description".into(), "tags".into()]),
+        ..custom("rank")
+    };
+    let parts: Vec<_> = (0..2).map(|i| i * 65536..(i + 1) * 65536).collect();
+    let (_tmp, m) = seeded(settings, &parts, |i| {
+        json!({
+            "objectID":format!("fill{i:06}"), "title":"speaker",
+            "description":if (64536..65535).contains(&i) {"wireless a b c d e f g audio"} else {"audio accessory"},
+            "tags":if i==65535 {vec!["spatial-audio","premium","4k","wireless"]} else {vec!["accessory"]},
+            "rank":if (64536..65536).contains(&i) {-(i as i64)} else {1_000_000+i as i64}
+        })
+    });
+    let limits = Limits {
+        work: 300_000,
+        ..Limits::DESIGN
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let child = std::thread::spawn(move || {
+        super::super::count_rank::WALK.with(|v| v.set(true));
+        let out = with_limits(limits, || super::run(&m, "wireless audio", &options())).0;
+        tx.send(out).unwrap();
+    });
+    let out = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("text priority must not spend the page-fill reserve");
+    child.join().unwrap();
+    assert_eq!(out.total, 1000);
+    assert_eq!(out.documents.len(), 20);
+    assert!(!out.exhaustive_nb_hits);
+}
+
+#[tokio::test]
+async fn speed_global_batches_amortize_position_rewinds() {
+    let parts: Vec<_> = (0..3).map(|i| i * 8192..(i + 1) * 8192).collect();
+    let (_tmp, m) = seeded(custom("rank"), &parts, |i| {
+        json!({
+            "objectID":format!("batch{i:06}"),
+            "title":if i%3==0 {"amber gap cobalt gap ivory gap moss"} else {"amber accessory"},
+            "rank":(i*7919)%100003
+        })
+    });
+    let opts = options();
+    super::super::count_rank::WALK.with(|v| v.set(true));
+    let out = with_limits(
+        Limits {
+            work: 1_200_000,
+            ..Limits::DESIGN
+        },
+        || run(&m, "amber cobalt ivory moss", &opts),
+    )
+    .0;
+    super::super::count_rank::WALK.with(|v| v.set(false));
+    let exact = tags_only(&m, "amber cobalt ivory moss", &opts).0;
+    assert_eq!(ids(&out), ids(&exact));
+    assert_eq!(out.total, exact.total);
+    assert!(
+        first(&out).walk_rounds <= 30,
+        "position resets must be amortized: {:?}",
+        first(&out)
+    );
+}
+
+#[tokio::test]
+async fn speed_exact_facet_page_uses_attainable_text_tiers() {
+    use crate::types::{FacetRequest, FieldValue, Filter};
+    let parts: Vec<_> = (0..3).map(|i| i * 2000..(i + 1) * 2000).collect();
+    let settings = IndexSettings {
+        attributes_for_faceting: vec!["brand".into(), "keep".into()],
+        ..custom("rank")
+    };
+    let (_tmp, m) = seeded(settings, &parts, |i| {
+        json!({
+            "objectID":format!("tier{i:06}"),"title":if i==0 {"amber"} else {"amber textile"},
+            "rank":i%19,"keep":u8::from(i!=0),"brand":if i%2==0 {"A"} else {"B"}
+        })
+    });
+    let filter = Filter::Equals {
+        field: "keep".into(),
+        value: FieldValue::Integer(1),
+    };
+    let facets = [FacetRequest {
+        field: "brand".into(),
+        path: "/brand".into(),
+        value_query: None,
+    }];
+    let opts = SearchOptions {
+        limit: 20,
+        offset: 7,
+        filter: Some(&filter),
+        facets: Some(&facets),
+        exact_on_single_word_query: Some("attribute"),
+        ..Default::default()
+    };
+    let limits = Limits {
+        work: 200_000,
+        ..Limits::DESIGN
+    };
+    with_limits(limits, || m.search_with_options("t", "amber", &opts)).unwrap();
+    super::settle();
+    m.facet_cache.clear();
+    super::super::fast::KEY_ROWS.with(|v| v.set(0));
+    let before = m.facet_collection_calls_for_test("t");
+    let out = with_limits(limits, || m.search_with_options("t", "amber", &opts)).unwrap();
+    let collected = m.facet_collection_calls_for_test("t") - before;
+    let ranked = super::super::fast::KEY_ROWS.with(std::cell::Cell::get);
+    m.facet_cache.clear();
+    let exact = m
+        .search_with_options(
+            "t",
+            "amber",
+            &SearchOptions {
+                requires_todays_ranking: true,
+                ..opts
+            },
+        )
+        .unwrap();
+    super::super::walk_tests::r21e_same_page_and_facets(&out, &exact);
+    assert!(
+        ranked < 500,
+        "exact facets must not rank all matches: keys={ranked}, collected={collected}"
+    );
+    assert_eq!(
+        collected, 0,
+        "use exact membership intersections instead of per-record ordinal collection"
+    );
+}
+
+#[tokio::test]
+async fn speed2_losing_candidates_skip_positions() {
+    let parts: Vec<_> = (0..3).map(|i| i * 2048..(i + 1) * 2048).collect();
+    let (_tmp, m) = seeded(custom("rank"), &parts, |i| {
+        // A nonmatching exact-token decoy makes the exactness floor better
+        // than every prefix match. Thus every segment spends its walk work,
+        // regardless of random segment order; an early proof cannot hide
+        // the unpruned reads this test must observe.
+        let title = if i.is_multiple_of(2048) {
+            "azure series"
+        } else {
+            "amber azureline series"
+        };
+        json!({"objectID":format!("loser{:06}", 6144-i),
+            "title":title, "rank":6144-i/4})
+    });
+    let opts = SearchOptions {
+        offset: 7,
+        limit: 20,
+        ..options()
+    };
+    let limits = Limits {
+        work: 400_000,
+        ..Limits::DESIGN
+    };
+    super::super::count_rank::WALK.with(|v| v.set(true));
+    // Warm the immutable order, not the query's position state.
+    with_limits(limits, || run(&m, "amber azure", &opts));
+    super::settle();
+    super::super::fast::ALL_KEYS.with(|v| v.set(true));
+    super::super::tagged_proximity::POSITION_WORK.with(|v| v.set((0, 0)));
+    let unpruned = with_limits(limits, || run(&m, "amber azure", &opts)).0;
+    let original_reads = super::super::tagged_proximity::POSITION_WORK.with(std::cell::Cell::get);
+    super::super::fast::ALL_KEYS.with(|v| v.set(false));
+    super::super::tagged_proximity::POSITION_WORK.with(|v| v.set((0, 0)));
+    let out = with_limits(limits, || run(&m, "amber azure", &opts)).0;
+    let reads = super::super::tagged_proximity::POSITION_WORK.with(std::cell::Cell::get);
+    super::super::count_rank::WALK.with(|v| v.set(false));
+    let exact = tags_only(&m, "amber azure", &opts).0;
+    assert_eq!(out.total, exact.total);
+    assert_eq!(
+        ids(&out),
+        ids(&exact),
+        "ties and a nonzero offset stay exact"
+    );
+    assert!(
+        first(&out).walked > 100,
+        "exercise candidates beyond the held page"
+    );
+    // Query execution retains at least LOW_HIT_WINDOW, even for a smaller page.
+    let held = (opts.offset + opts.limit).max(super::super::LOW_HIT_WINDOW) as u64;
+    assert!(
+        original_reads.0 + original_reads.1 > 3 * held * 2,
+        "the unpruned production path must expose the extra reads: {original_reads:?}"
+    );
+    assert_eq!(ids(&unpruned), ids(&out));
+    assert_eq!(unpruned.exhaustive_nb_hits, out.exhaustive_nb_hits);
+    assert_eq!(
+        unpruned.exhaustive_facets_count,
+        out.exhaustive_facets_count
+    );
+    assert!(
+        reads.0 + reads.1 <= 3 * held * 2,
+        "losing candidates must not read positions: before={original_reads:?}, after={reads:?}"
+    );
+}
+
+#[tokio::test]
+async fn speed2_redundant_tag_lists_do_not_seek() {
+    let parts: Vec<_> = (0..2).map(|i| i * 4096..(i + 1) * 4096).collect();
+    let settings = IndexSettings {
+        searchable_attributes: Some(
+            ["title", "description", "category", "notes", "tags"]
+                .map(String::from)
+                .to_vec(),
+        ),
+        ..custom("rank")
+    };
+    let (_tmp, m) = seeded(settings, &parts, |i| {
+        json!({"objectID":format!("seek{i:06}"),"rank":i%17,
+            "title":"amber azure", "description":"amber azure",
+            "category":"amber azure", "notes":"amber azure", "tags":["amber azure"]})
+    });
+    let opts = SearchOptions {
+        offset: 7,
+        limit: 20,
+        ..options()
+    };
+    let limits = Limits {
+        work: 750_000,
+        ..Limits::DESIGN
+    };
+    super::super::count_rank::WALK.with(|v| v.set(true));
+    // Isolate tag seeks from optimistic-key position pruning.
+    super::super::fast::ALL_KEYS.with(|v| v.set(true));
+    with_limits(limits, || run(&m, "amber azure", &opts));
+    super::settle();
+    let out = with_limits(limits, || run(&m, "amber azure", &opts)).0;
+    super::super::fast::ALL_KEYS.with(|v| v.set(false));
+    super::super::count_rank::WALK.with(|v| v.set(false));
+    let exact = tags_only(&m, "amber azure", &opts).0;
+    assert_eq!(out.total, exact.total);
+    assert_eq!(ids(&out), ids(&exact));
+    assert!(first(&out).probe_seeks > 0);
+    assert!(
+        first(&out).probe_seeks < 1500,
+        "lists that cannot change a tag must not seek: {:?}",
+        first(&out)
+    );
+}
+
+#[tokio::test]
+async fn speed2_pair_frontier_checks_proof_before_overshooting() {
+    let parts: Vec<_> = (0..8).map(|i| i * 8192..(i + 1) * 8192).collect();
+    let (_tmp, m) = seeded(custom("rank"), &parts, |i| {
+        json!({"objectID":format!("pair{i:06}"),
+            "title":if i%6==0 {"amber azure"} else {"amber"},
+            "rank":if i%6==0 {0} else {1_000_000}})
+    });
+    let opts = SearchOptions {
+        limit: 20,
+        offset: 7,
+        ..options()
+    };
+    let limits = Limits {
+        work: 1_000_000,
+        ..Limits::DESIGN
+    };
+    super::super::count_rank::WALK.with(|v| v.set(true));
+    super::super::fast::ALL_KEYS.with(|v| v.set(true));
+    with_limits(limits, || run(&m, "amber azure", &opts));
+    super::settle();
+    super::super::fast::KEY_ROWS.with(|v| v.set(0));
+    let out = with_limits(limits, || run(&m, "amber azure", &opts)).0;
+    let ranked = super::super::fast::KEY_ROWS.with(std::cell::Cell::get);
+    super::super::fast::ALL_KEYS.with(|v| v.set(false));
+    super::super::count_rank::WALK.with(|v| v.set(false));
+    let exact = tags_only(&m, "amber azure", &opts).0;
+    assert_eq!(out.total, exact.total);
+    assert_eq!(ids(&out), ids(&exact));
+    assert_eq!(first(&out).stop_proved, 1);
+    assert!(out.exhaustive_nb_hits);
+    assert!(
+        ranked <= 2 * super::super::LOW_HIT_WINDOW,
+        "a two-word frontier should check its proof before doubling past the page: {ranked}"
+    );
+}

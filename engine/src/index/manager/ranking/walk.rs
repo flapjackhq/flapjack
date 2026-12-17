@@ -10,14 +10,19 @@
 //! fixed before the walk and independent of the window. After T and after
 //! each round the page is proved when every segment's floor (each text part
 //! at its best in that segment, the static parts of its next record) loses
-//! to the worst held key. Otherwise the walk stops on its budget and the
+//! to the worst held key. Sparse complete multi-segment walks can instead
+//! merge their next full-key bounds globally, charging actual bitmap visits,
+//! key work and opens to the same allowance; position state stays per segment.
+//! Otherwise the walk stops on its budget and the
 //! page is the best full keys among T and the walked records; it never
 //! holds fewer than min(window, matches). After a count-limit stop, M covers
 //! spread ranges only; the same walk tests unknown records against postings
 //! and numeric columns, charging those tests and reserving a counted-page fill.
 use super::count_rank::membership::{Budget, Membership};
 use super::count_rank::{Counted, Coverage, Probe, SEEK_UNITS};
-use super::fast::{FastRankingComputer, FastRankingSegment, GlobalRankKey, TextFloor};
+use super::fast::{
+    FastRankingComputer, FastRankingSegment, GlobalRankKey, LocalRankKey, TextFloor,
+};
 use super::tagged_route::Routed;
 use super::tagged_word::text_floor;
 use crate::query::executor::CollectorFallback;
@@ -58,6 +63,8 @@ pub(crate) enum Part {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static OPEN_CHARGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static RANKER_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Makes one part of every floor tighter than true, which a parity test
     /// must catch.
     pub(crate) static MUTANT: std::cell::Cell<Option<Part>> = const { std::cell::Cell::new(None) };
@@ -104,6 +111,8 @@ struct Walk<'a> {
     matches: BitSet,
     /// T, when ranked before the walk.
     ranked: Option<BitSet>,
+    /// Candidates already ranked by the additional text-priority pass.
+    seen: Option<BitSet>,
     /// The next position in `order`, and positions walked (one M bit each).
     at: usize,
     walked: u64,
@@ -115,7 +124,17 @@ struct Walk<'a> {
     floor: TextFloor,
     /// Builds floor keys; holds no tag.
     keys: FastRankingSegment,
+    ranker: Option<FastRankingSegment>,
+    tag_keys: bool,
+    local: BinaryHeap<Reverse<LocalRankKey>>,
     sample: Option<Sample>,
+    frontier: Option<Frontier>,
+}
+
+struct Frontier {
+    work: Budget,
+    cost: u64,
+    opens: u64,
 }
 
 struct Sample {
@@ -131,9 +150,21 @@ struct Sample {
 }
 
 impl Walk<'_> {
+    fn release_finished(&mut self, held: &Held, window: usize) {
+        // An incomplete unsampled page still needs this probe in fill_page.
+        let finished_budget = self.at_budget() && (self.sample.is_some() || held.len() >= window);
+        // The frontier already computes this segment's next bound. Reuse it
+        // there instead of decoding the same full key again after each batch.
+        let proved = self.frontier.is_none() && self.cannot_improve(held, window);
+        if self.exhausted() || finished_budget || proved {
+            self.ranker = None;
+        }
+    }
+
     fn unranked(&self, doc: DocId) -> bool {
         !self.reader.is_deleted(doc)
             && !self.ranked.as_ref().is_some_and(|t| t.contains(doc))
+            && !self.seen.as_ref().is_some_and(|t| t.contains(doc))
             && (self
                 .sample
                 .as_ref()
@@ -150,6 +181,9 @@ impl Walk<'_> {
         }
     }
     fn at_budget(&self) -> bool {
+        if let Some(frontier) = &self.frontier {
+            return frontier.work.spent >= frontier.work.limit;
+        }
         self.sample
             .as_ref()
             .map_or(self.walked >= self.budget, |s| {
@@ -162,9 +196,15 @@ impl Walk<'_> {
             self.sample_skip(past);
             return;
         }
-        while self.left > 0 && (past || self.walked < self.budget) {
+        while self.left > 0 && (past || !self.at_budget()) {
             if self.unranked(self.order[self.at]) {
                 return;
+            }
+            if let Some(frontier) = &mut self.frontier {
+                if !frontier.work.charge(1) {
+                    frontier.work.spent = frontier.work.limit;
+                    return;
+                }
             }
             self.at += 1;
             self.walked += 1;
@@ -192,11 +232,24 @@ impl Walk<'_> {
             return self.sample_take(size);
         }
         let mut docs = Vec::new();
-        while docs.len() < size && self.left > 0 && (past || self.walked < self.budget) {
+        while docs.len() < size && self.left > 0 && (past || !self.at_budget()) {
             let doc = self.order[self.at];
+            let matched = self.unranked(doc);
+            if let Some(frontier) = &mut self.frontier {
+                let opens = if matched && docs.is_empty() && self.ranker.is_none() {
+                    frontier.opens * SEEK_UNITS
+                } else {
+                    0
+                };
+                let units = 1 + u64::from(matched) * frontier.cost + opens;
+                if !frontier.work.charge(units) {
+                    frontier.work.spent = frontier.work.limit;
+                    break;
+                }
+            }
             self.at += 1;
             self.walked += 1;
-            if self.unranked(doc) {
+            if matched {
                 docs.push(doc);
                 self.left -= 1;
                 self.ranked_here += 1;
@@ -495,6 +548,8 @@ impl Routed {
             tops,
             costs,
             coverage,
+            tag_keys,
+            floors,
             ..
         } = counted;
         let sampled = members.is_some();
@@ -534,8 +589,15 @@ impl Routed {
             );
             return Ok(None);
         };
-        let probe =
-            |reader: &SegmentReader| Probe::open(&self.states, reader, Arc::clone(&self.count));
+        let probe = |reader: &SegmentReader| {
+            Probe::open(
+                &self.states,
+                reader,
+                Arc::clone(&self.count),
+                self.computer.tag_proximity(),
+            )
+            .map(Some)
+        };
         let mut held = Held::new();
         if rank_top {
             for hit in self
@@ -564,6 +626,22 @@ impl Routed {
             .sum::<u64>()
             .max(1);
         let total: u64 = matches.iter().map(|m| m.len() as u64).sum();
+        // A sparse completed membership can have a long cheap static prefix.
+        // Fund a complete bitmap walk and a full page on every segment before
+        // selecting actual charged work instead of a density-derived ceiling.
+        let frontier = !sampled
+            && readers.len() > 1
+            && readers
+                .iter()
+                .zip(&matches)
+                .any(|(r, m)| m.len() < r.num_docs() as usize)
+            && readers.iter().zip(&costs).all(|(r, (cost, opens))| {
+                let allocated = share * u64::from(r.max_doc()).max(1) / all;
+                u64::from(r.max_doc())
+                    + window.max(FIRST_ROUND) as u64 * cost
+                    + (opens + self.computer.static_columns(r)) * SEEK_UNITS
+                    <= allocated
+            });
         let mut walks = Vec::with_capacity(readers.len());
         let members: Vec<_> = members.map_or_else(
             || (0..readers.len()).map(|_| None).collect(),
@@ -606,22 +684,49 @@ impl Routed {
                 reader,
                 ordinal: ordinal as u32,
                 order,
-                budget: budget(share, max_doc, left, costs[ordinal]),
+                budget: if frontier {
+                    allocated
+                } else {
+                    budget(share, max_doc, left, costs[ordinal])
+                },
                 ranked,
+                seen: None,
                 matches,
                 at: 0,
                 walked: 0,
                 left,
                 ranked_here: 0,
-                floor: self.floor(reader)?,
+                floor: match &floors {
+                    Some(f) => f[ordinal],
+                    None => self.floor(reader)?,
+                },
                 keys: self.computer.ranker(reader, None)?,
+                ranker: None,
+                tag_keys,
+                local: BinaryHeap::new(),
                 sample,
+                frontier: frontier.then_some(Frontier {
+                    work: Budget {
+                        limit: allocated,
+                        spent: columns * SEEK_UNITS,
+                        ..Default::default()
+                    },
+                    cost: costs[ordinal].0,
+                    opens: costs[ordinal].1,
+                }),
             });
         }
         #[cfg(test)]
         apply_sample_limit(&mut walks);
-        let Some((stop, rounds)) = self.walk_rounds(&mut walks, &mut held, window, rank_top)?
-        else {
+        if frontier && !rank_top && self.computer.pair_candidates_first() {
+            self.seed_text_candidates(&mut walks, &mut held, window)?;
+        }
+        let walked = if frontier {
+            self.frontier_rounds(&mut walks, &mut held, window, rank_top)?
+        } else {
+            self.walk_rounds(&mut walks, &mut held, window, rank_top)?
+        };
+        let Some((stop, rounds)) = walked else {
             return Ok(None);
         };
         let need = window.min(total as usize);
@@ -693,6 +798,166 @@ impl Routed {
         Ok(())
     }
 
+    fn seed_text_candidates(
+        &self,
+        walks: &mut [Walk<'_>],
+        held: &mut Held,
+        window: usize,
+    ) -> tantivy::Result<()> {
+        let mut sources = Vec::with_capacity(walks.len());
+        for walk in walks.iter_mut() {
+            sources.push(None);
+            if walk.left < window as u64 {
+                continue;
+            }
+            let frontier = walk.frontier.as_mut().expect("completed frontier");
+            let reserve = u64::from(walk.reader.max_doc()) + window as u64 * frontier.cost;
+            let open = frontier.opens * SEEK_UNITS;
+            let limit = frontier
+                .work
+                .limit
+                .saturating_sub(frontier.work.spent + reserve + open);
+            if limit == 0 {
+                continue;
+            }
+            assert!(frontier.work.charge(open));
+            let mut probe = Probe::open(&self.states, walk.reader, Arc::clone(&self.count), true)?;
+            let mut work = Budget {
+                limit,
+                ..Default::default()
+            };
+            let candidates = probe.candidates(&walk.matches, &mut work);
+            assert!(frontier.work.charge(work.spent));
+            walk.ranker = Some(self.computer.ranker(walk.reader, Some(probe))?);
+            #[cfg(test)]
+            RANKER_OPENS.with(|n| n.set(n.get() + 1));
+            tracing::debug!(
+                spent = work.spent,
+                limit,
+                kept = candidates.as_ref().map(|m| m.len()),
+                total = walk.matches.len(),
+                "co-located text candidates"
+            );
+            *sources.last_mut().unwrap() =
+                candidates.filter(|m| m.len() > 0 && m.len() < walk.matches.len());
+        }
+        // Seeding walks a bitmap a second time. First guarantee that the
+        // priority phase fills the page, so a budget stop never needs an
+        // unfunded second bitmap scan in fill_page.
+        if sources.iter().flatten().map(BitSet::len).sum::<usize>() < window {
+            return Ok(());
+        }
+        for (walk, candidates) in walks.iter_mut().zip(sources) {
+            let Some(candidates) = candidates else {
+                continue;
+            };
+            let count = candidates.len();
+            let all = std::mem::replace(&mut walk.matches, candidates);
+            let left = walk.left;
+            walk.left = walk.matches.len() as u64;
+            walk.seen = Some(BitSet::with_max_value(walk.reader.max_doc().max(1)));
+            let docs = walk.take(count, false)?;
+            walk.matches = all;
+            walk.left = left - docs.len() as u64;
+            walk.at = 0;
+            // Restore complete membership before release_finished checks it.
+            self.rank(walk, docs, held, window)?;
+        }
+        Ok(())
+    }
+
+    /// Pick the greatest still-possible full key across segment frontiers.
+    /// All text bounds and mutants are the original walk's; rankers survive
+    /// batches, and every skipped bitmap bit and ranked key pays its share.
+    fn frontier_rounds(
+        &self,
+        walks: &mut [Walk<'_>],
+        held: &mut Held,
+        window: usize,
+        rank_top: bool,
+    ) -> tantivy::Result<Option<(Stop, u64)>> {
+        let mut rounds = 0;
+        let mut sizes = vec![FIRST_ROUND; walks.len()];
+        // Pair-priority pages can prove early; doubling their batches ranks
+        // past that proof. Longer queries amortize their position rewinds.
+        let double_batches = !self.computer.pair_candidates_first();
+        let mut frontiers = BinaryHeap::new();
+        let mut blocked: Option<GlobalRankKey> = None;
+        let beaten = |bound: &GlobalRankKey, held: &Held| {
+            held.peek()
+                .filter(|_| held.len() >= window)
+                .is_some_and(|Reverse((worst, _))| bound < worst)
+        };
+        for (i, walk) in walks.iter_mut().enumerate() {
+            walk.skip(false);
+            if !walk.exhausted() {
+                let bound = walk.keys.floor_key(walk.order[walk.at], walk.floor);
+                if beaten(&bound, held) {
+                    walk.ranker = None;
+                } else if walk.at_budget() {
+                    blocked = Some(blocked.map_or(bound.clone(), |b| b.max(bound)));
+                } else {
+                    frontiers.push((bound, i));
+                }
+            }
+        }
+        loop {
+            let next = frontiers
+                .peek()
+                .map(|(bound, _)| bound)
+                .into_iter()
+                .chain(blocked.as_ref())
+                .max();
+            let proved = next.is_none()
+                || held
+                    .peek()
+                    .filter(|_| held.len() >= window)
+                    .is_some_and(|Reverse((worst, _))| next.is_some_and(|bound| bound < worst));
+            if proved {
+                return Ok(Some((
+                    if rounds == 0 && rank_top {
+                        Stop::Top
+                    } else {
+                        Stop::Proved
+                    },
+                    rounds,
+                )));
+            }
+            // Only blocked, already-spent segments can still improve a full
+            // page. Do not reopen rankers for active frontiers it already beats.
+            if held
+                .peek()
+                .filter(|_| held.len() >= window)
+                .is_some_and(|Reverse((worst, _))| {
+                    frontiers.peek().is_some_and(|(bound, _)| bound < worst)
+                })
+            {
+                return Ok(Some((Stop::Budget, rounds)));
+            }
+            let Some((_, i)) = frontiers.pop() else {
+                return Ok(Some((Stop::Budget, rounds)));
+            };
+            let docs = walks[i].take(sizes[i], false)?;
+            if double_batches {
+                sizes[i] = sizes[i].saturating_mul(2);
+            }
+            self.rank(&mut walks[i], docs, held, window)?;
+            rounds += 1;
+            let walk = &mut walks[i];
+            walk.skip(false);
+            if !walk.exhausted() {
+                let bound = walk.keys.floor_key(walk.order[walk.at], walk.floor);
+                if beaten(&bound, held) {
+                    walk.ranker = None;
+                } else if walk.at_budget() {
+                    blocked = Some(blocked.map_or(bound.clone(), |b| b.max(bound)));
+                } else {
+                    frontiers.push((bound, i));
+                }
+            }
+        }
+    }
+
     /// Run each active segment independently until the page is proved or
     /// every segment has exhausted its order or allowance.
     fn walk_rounds(
@@ -751,6 +1016,7 @@ impl Routed {
     fn proved(&self, walks: &mut [Walk<'_>], held: &Held, window: usize) -> bool {
         for walk in walks.iter_mut() {
             walk.skip(false);
+            walk.release_finished(held, window);
         }
         let worst = held
             .peek()
@@ -782,10 +1048,16 @@ impl Routed {
         window: usize,
     ) -> tantivy::Result<()> {
         if docs.is_empty() {
+            walk.release_finished(held, window);
             return Ok(());
         }
         if let Some(sample) = &mut walk.sample {
-            let open = sample.opens * SEEK_UNITS;
+            // Retained lists are already open. A later reopen pays again.
+            let open = if walk.ranker.is_none() {
+                sample.opens * SEEK_UNITS
+            } else {
+                0
+            };
             let can = sample
                 .work
                 .limit
@@ -799,25 +1071,75 @@ impl Routed {
                 docs.truncate(keep);
             }
             if docs.is_empty() {
+                walk.release_finished(held, window);
                 return Ok(());
             }
+            #[cfg(test)]
+            OPEN_CHARGES.with(|v| v.set(v.get() + u64::from(open > 0)));
             sample.work.charge(open + docs.len() as u64 * sample.cost);
             sample.work.ranked += docs.len() as u64;
             walk.ranked_here += docs.len() as u64;
         }
         docs.sort_unstable();
-        let probe = Probe::open(&self.states, walk.reader, Arc::clone(&self.count))?;
-        let mut ranker = self.computer.ranker(walk.reader, Some(probe))?;
+        if walk.ranker.is_none() {
+            walk.ranker = Some(if walk.tag_keys {
+                self.computer.tag_ranker(walk.reader)?
+            } else {
+                let probe = Probe::open(
+                    &self.states,
+                    walk.reader,
+                    Arc::clone(&self.count),
+                    self.computer.tag_proximity(),
+                )?;
+                self.computer.ranker(walk.reader, Some(probe))?
+            });
+            #[cfg(test)]
+            RANKER_OPENS.with(|n| n.set(n.get() + 1));
+        }
+        let ranker = walk.ranker.as_mut().expect("opened above");
         for doc in docs {
-            let key = ranker.key(doc);
-            offer(held, window, (key, DocAddress::new(walk.ordinal, doc)));
+            #[cfg(test)]
+            let decode_all = super::fast::ALL_KEYS.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let decode_all = false;
+            let worst = if walk.local.len() >= window && !decode_all {
+                walk.local.peek().map(|Reverse(key)| key)
+            } else {
+                None
+            };
+            if let Some(local) = ranker.competitive_local_key(doc, worst, walk.floor.proximity)? {
+                let competes = walk.local.len() < window
+                    || walk
+                        .local
+                        .peek()
+                        .is_some_and(|Reverse(worst)| local > *worst);
+                if competes {
+                    walk.local.push(Reverse(local.clone()));
+                    if walk.local.len() > window {
+                        walk.local.pop();
+                    }
+                }
+                // Every global winner is among its segment's best `window`.
+                // Do not decode dictionaries for candidates it already beats.
+                if competes || decode_all {
+                    offer(
+                        held,
+                        window,
+                        (ranker.global_key(local), DocAddress::new(walk.ordinal, doc)),
+                    );
+                }
+            }
             if walk.sample.is_some() {
                 walk.ranked
                     .as_mut()
                     .expect("sample tracks ranked records")
                     .insert(doc);
             }
+            if let Some(seen) = &mut walk.seen {
+                seen.insert(doc);
+            }
         }
+        walk.release_finished(held, window);
         Ok(())
     }
 
@@ -826,7 +1148,7 @@ impl Routed {
     /// and proximity at `minProximity` per
     /// neighbouring pair of words with position lists on a common path, 100
     /// for any other pair, as `TagPositions` sums them.
-    fn floor(&self, reader: &SegmentReader) -> tantivy::Result<TextFloor> {
+    pub(super) fn floor(&self, reader: &SegmentReader) -> tantivy::Result<TextFloor> {
         let plan = self.computer.plan();
         let mut bits = Vec::with_capacity(self.states.len());
         let mut paths = Vec::with_capacity(self.states.len());

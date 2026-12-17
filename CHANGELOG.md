@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.39] - 2026-12-16
+
+### Fixed
+- Keep the first pages of multi-word searches correctly ordered within the search budget, and mark pages as non-exhaustive when that budget stops the search (#512).
+
+### Changed
+- Reduce multi-word, filtered, faceted and highlighted search work by reusing query state, prioritizing strong text matches, and decoding object IDs only when tied results need them (#512).
+
 ## [1.0.38] - 2026-12-13
 
 ### Fixed

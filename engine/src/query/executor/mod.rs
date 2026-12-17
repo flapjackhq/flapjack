@@ -23,6 +23,8 @@ type SettingsRef = Option<Arc<IndexSettings>>;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static STORED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    pub(crate) static COLLECTOR_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Stored records this thread has read to build results, for cost tests.
@@ -491,6 +493,8 @@ impl QueryExecutor {
         query: &dyn TantivyQuery,
         collector: &C,
     ) -> Result<C::Fruit> {
+        #[cfg(test)]
+        COLLECTOR_PASSES.with(|v| v.set(v.get() + 1));
         match acquire_bounded_execution() {
             Some(permit) => Ok(searcher.search_with_executor(
                 query,
@@ -525,10 +529,7 @@ impl QueryExecutor {
             geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
-            exhaustive_nb_hits: self
-                .tagged
-                .as_ref()
-                .is_none_or(|r| r.count.estimated_total().is_none()),
+            exhaustive_nb_hits: self.tagged.as_ref().is_none_or(|r| r.count.exhaustive()),
         }
     }
 }

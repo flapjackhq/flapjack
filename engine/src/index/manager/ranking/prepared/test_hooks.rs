@@ -65,6 +65,11 @@ impl crate::IndexManager {
     pub fn hold_rank_builds_for_test(&self, index: &str) -> HoldGuard {
         hold_static_rank_builds_for_test(index)
     }
+
+    /// Hold a larger replay/merge build while small commits can still publish.
+    pub fn hold_rank_builds_over_for_test(&self, index: &str, records: u32) -> HoldGuard {
+        hold_static_rank_builds_over_for_test(index, records)
+    }
 }
 
 pub(crate) fn hold_static_rank_builds_for_test(index: &str) -> HoldGuard {

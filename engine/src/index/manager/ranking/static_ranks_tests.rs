@@ -87,6 +87,7 @@ pub(super) fn missing_reason(
         &index.reader().searcher(),
         &index.converter(),
         &index.inner().schema(),
+        None,
     )
     .unwrap()
     .err()

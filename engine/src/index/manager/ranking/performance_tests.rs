@@ -1820,5 +1820,5 @@ fn prepare_fast(
     if let super::Route::Collector(_) = super::ranking_route(&plan, request) {
         return Ok(None);
     }
-    Ok(super::FastRankingComputer::prepare(plan, searcher, converter, schema)?.ok())
+    Ok(super::FastRankingComputer::prepare(plan, searcher, converter, schema, None)?.ok())
 }

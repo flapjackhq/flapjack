@@ -788,3 +788,272 @@ async fn read_frontier_plain_miss_remains_404_and_null_with_one_proof_each() {
         "each request needs one fresh GET/LIST/LIST proof, not retries or per-id work"
     );
 }
+
+// A scheduled-out handler can resume with positive durable history after its
+// miss deadline. Exercise both reads, including the fresh-frontier recheck.
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_published_first_rule_survives_expired_miss_budget() {
+    late_published_rule_history(false, false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_published_first_rule_survives_expired_end_proof() {
+    late_published_rule_history(true, false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_published_first_rule_still_refuses_held_registration() {
+    late_published_rule_history(true, true).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_published_first_rule_initial_history_refuses_held_registration() {
+    late_published_rule_history(false, true).await;
+}
+
+// A blocking task inhibits Tokio's automatic clock advancement during fixture
+// I/O. Dropping the sender releases it, including on panic; the watchdog also
+// releases it if a fixture stops making progress, allowing gate timeouts to fire.
+fn freeze_history_clock() -> std::sync::mpsc::Sender<()> {
+    let (release, wait) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(10)));
+    tokio::time::pause();
+    release
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_unproven_history_past_deadline_refuses() {
+    late_unproven_task_history(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_unproven_frontier_history_past_deadline_refuses() {
+    late_unproven_task_history(true).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn late_unproven_task_history(after_frontier: bool) {
+    let _env = ENV_MUTEX.lock().unwrap();
+    let (_root, _server, state, _vars) = fixture(false).await;
+    state
+        .manager
+        .ha_log()
+        .unwrap()
+        .read_task_frontier("docs", tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let clock = freeze_history_clock();
+    let before_history = tokio::time::Instant::now();
+    let (arrived, release) = gate(&state, "task-history-ready", 0);
+    let lookup = tokio::spawn(
+        app(state.clone()).oneshot(
+            Request::builder()
+                .uri("/task/docs/42")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+        .await
+        .unwrap();
+    let release = if after_frontier {
+        let (arrived, next) = gate(&state, "task-frontier-history-ready", 0);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .unwrap();
+        next
+    } else {
+        release
+    };
+    assert_eq!(tokio::time::Instant::now(), before_history);
+    tokio::time::advance(Duration::from_millis(101)).await;
+    release.notify_one();
+    let response = lookup.await.unwrap().unwrap();
+    tokio::time::resume();
+    drop(clock);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body_json(response).await.get("sourceSeq").is_none());
+    state.manager.graceful_shutdown().await;
+}
+
+async fn caught_up_rule(state: &AppState, task: i64) -> u64 {
+    use flapjack::index::ha_log::task_numbers::HaTaskRead;
+    let log = state.manager.ha_log().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    log.read_task_frontier("docs", deadline).await.unwrap();
+    assert!(log.wait_task_apply("docs", deadline).await);
+    let read = log
+        .client_task_after_restart(&state.manager, "docs", &task.to_string())
+        .await;
+    let HaTaskRead::Published(sequence) = read else {
+        panic!("fixture lacks published first-rule history: {read:?}")
+    };
+    sequence
+}
+
+async fn empty_promoted_peer(
+    root: &tempfile::TempDir,
+) -> (Arc<AppState>, flapjack::index::ha_log::HaLogConfig) {
+    let promoted = TestStateBuilder::new(root).build_shared();
+    promoted.manager.create_tenant("docs").unwrap();
+    let config = flapjack::index::ha_log::HaLogConfig::from_env()
+        .unwrap()
+        .unwrap();
+    promoted
+        .manager
+        .enable_ha_log(config.clone())
+        .await
+        .unwrap();
+    assert!(promoted
+        .manager
+        .ha_log()
+        .unwrap()
+        .promote(&promoted.manager, "docs", 2)
+        .await
+        .unwrap());
+    (promoted, config)
+}
+
+async fn save_first_rule(state: Arc<AppState>) -> i64 {
+    let saved = Router::new()
+        .route("/rules/:index/:id", axum::routing::put(rules::save_rule))
+        .with_state(state)
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/rules/docs/first")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"objectID":"first","consequence":{"userData":{"first":true}}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    body_json(saved).await["taskID"].as_i64().unwrap()
+}
+
+// Replay workers poll their own queued work with real timers. Keep those
+// workers on a separate clock while the HTTP miss budget is frozen: runner
+// scheduling and fixture APPLY waits must not spend that request's 100 ms.
+struct RuleHistoryRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for RuleHistoryRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn late_published_rule_history(after_frontier: bool, hold_after_history: bool) {
+    use flapjack::index::ha_log::task_numbers::HaTaskRead;
+    let _env = ENV_MUTEX.lock().unwrap();
+    let native = RuleHistoryRuntime(Some(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    ));
+    // Enter on this thread so the env fixture retains its lock ownership;
+    // only the spawned native workers move to the independent runtime.
+    let worker = native.0.as_ref().unwrap().enter();
+    let (_original_root, _server, original, _vars) = fixture(true).await;
+    let _promoted_root = tempfile::tempdir().unwrap();
+    let (promoted, config) = empty_promoted_peer(&_promoted_root).await;
+    let _observer_root = tempfile::tempdir().unwrap();
+    let observer = TestStateBuilder::new(&_observer_root).build_shared();
+    observer.manager.create_tenant("docs").unwrap();
+    observer.manager.enable_ha_log(config).await.unwrap();
+    drop(worker);
+    let log = observer.manager.ha_log().unwrap();
+    assert!(log.writer_read_proof("docs").is_none());
+    // Join the initial empty probe before the rule write. The fixture's idle
+    // poll is60s, so only the explicit frontier below can bring in that row.
+    log.read_task_frontier("docs", tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let task = save_first_rule(promoted.clone()).await;
+    let mut sequence = if after_frontier {
+        assert_eq!(
+            log.client_task_after_restart(&observer.manager, "docs", &task.to_string())
+                .await,
+            HaTaskRead::NotPublished
+        );
+        0
+    } else {
+        caught_up_rule(&observer, task).await
+    };
+    observer.manager.evict_old_tasks("docs", 0);
+    assert!(observer
+        .manager
+        .ha_client_task(Some("docs"), &task.to_string())
+        .is_err());
+    let clock = freeze_history_clock();
+    let before_history = tokio::time::Instant::now();
+    let (arrived, release) = gate(&observer, "task-history-ready", 0);
+    let lookup = tokio::spawn(
+        app(observer.clone()).oneshot(
+            Request::builder()
+                .uri(format!("/task/docs/{task}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+        .await
+        .unwrap();
+    let release = if after_frontier {
+        sequence = caught_up_rule(&observer, task).await;
+        let (arrived, next) = gate(&observer, "task-frontier-history-ready", 0);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .unwrap();
+        next
+    } else {
+        release
+    };
+    assert_eq!(tokio::time::Instant::now(), before_history);
+    tokio::time::advance(Duration::from_millis(101)).await;
+    if hold_after_history {
+        log.index_context("docs")
+            .unwrap()
+            .fail("held after published history");
+    }
+    release.notify_one();
+    let response = lookup.await.unwrap().unwrap();
+    tokio::time::resume();
+    drop(clock);
+    let status = response.status();
+    let body = body_json(response).await;
+    observer.manager.graceful_shutdown().await;
+    promoted.manager.graceful_shutdown().await;
+    original.manager.graceful_shutdown().await;
+    assert_late_rule_reply(status, body, sequence, hold_after_history);
+}
+
+fn assert_late_rule_reply(status: StatusCode, body: serde_json::Value, sequence: u64, held: bool) {
+    if held {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            body.get("sourceSeq").is_none(),
+            "held registration published: {body}"
+        );
+        return;
+    }
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "published");
+    assert_eq!(body["pendingTask"], false);
+    assert_eq!(body["sourceSeq"], sequence);
+}

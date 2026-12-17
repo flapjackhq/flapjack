@@ -40,6 +40,55 @@ impl QueryExecutor {
         })
     }
 
+    fn rank_exact_facets(
+        &self,
+        searcher: &Searcher,
+        query: &dyn Query,
+        computer: &FastRankingComputer,
+        window: usize,
+        facets: PreparedFacetCollector,
+        groups: Option<&Arc<DistinctGroups>>,
+    ) -> Result<(usize, RankedPage, PreparedFacetCounts, Option<usize>)> {
+        let routed = self.tagged.as_ref().filter(|_| groups.is_none());
+        let floors = routed
+            .map(|r| r.facet_floors(searcher))
+            .transpose()?
+            .flatten();
+        let Some(floors) = floors else {
+            return self.search_bounded(
+                searcher,
+                query,
+                &(
+                    Count,
+                    computer.collector(window).grouped(groups.cloned()),
+                    facets,
+                    group_count(groups, searcher),
+                ),
+            );
+        };
+        let (records, counts, matches) = if let Some(bitmaps) = facets.memberships(searcher)? {
+            // One query-local filtered membership drives both exact facet
+            // intersections and the page; do not rescan filters per value.
+            let (records, matches) = self.search_bounded(searcher, query, &(Count, MatchBits))?;
+            let counts = bitmaps.count(&matches);
+            (records, counts, matches)
+        } else {
+            self.search_bounded(searcher, query, &(Count, facets, MatchBits))?
+        };
+        let (selected, matches) = routed
+            .unwrap()
+            .facet_window(searcher, window, matches, floors)?;
+        let selected = match selected {
+            Some(page) => page,
+            None => {
+                let page = computer.rank_counted(searcher, window, matches, |_| Ok(None))?;
+                routed.unwrap().count.exact_page();
+                page
+            }
+        };
+        Ok((records, selected, counts, None))
+    }
+
     pub(crate) fn execute_global_ranking(
         &self,
         searcher: &Searcher,
@@ -53,6 +102,7 @@ impl QueryExecutor {
         #[cfg(test)]
         let start_all = start;
         let window = limit.saturating_add(offset);
+        let geo = super::geo::selections(query.as_ref());
         let mut route = ranking_route(
             &plan,
             RouteRequest {
@@ -71,6 +121,7 @@ impl QueryExecutor {
                     searcher,
                     &self.converter,
                     &self.tantivy_schema,
+                    geo,
                 )?,
             };
             match prepared {
@@ -88,10 +139,13 @@ impl QueryExecutor {
                         )
                     } else if let Some(facets) = facets {
                         CollectorFallback::FacetBypass.record();
-                        self.search_bounded(
+                        self.rank_exact_facets(
                             searcher,
                             query.as_ref(),
-                            &(Count, collector, facets, counted),
+                            &computer,
+                            window,
+                            facets,
+                            groups,
                         )?
                     } else if let Some((records, selected)) = self
                         .tagged
@@ -268,4 +322,44 @@ fn score_retained(
         scores[position] = scorer.score();
     }
     Ok(scores.into_iter().zip(addresses).collect())
+}
+
+type RankedPage = Vec<(
+    <FastRankingComputer as tantivy::collector::SortKeyComputer>::SortKey,
+    DocAddress,
+)>;
+struct MatchBits;
+struct SegmentBits(u32, tantivy_common::BitSet);
+impl tantivy::collector::Collector for MatchBits {
+    type Fruit = Vec<tantivy_common::BitSet>;
+    type Child = SegmentBits;
+    fn for_segment(
+        &self,
+        ordinal: u32,
+        reader: &tantivy::SegmentReader,
+    ) -> tantivy::Result<SegmentBits> {
+        Ok(SegmentBits(
+            ordinal,
+            tantivy_common::BitSet::with_max_value(reader.max_doc().max(1)),
+        ))
+    }
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+    fn merge_fruits(
+        &self,
+        mut fruits: Vec<(u32, tantivy_common::BitSet)>,
+    ) -> tantivy::Result<Self::Fruit> {
+        fruits.sort_unstable_by_key(|f| f.0);
+        Ok(fruits.into_iter().map(|f| f.1).collect())
+    }
+}
+impl tantivy::collector::SegmentCollector for SegmentBits {
+    type Fruit = (u32, tantivy_common::BitSet);
+    fn collect(&mut self, doc: u32, _score: f32) {
+        self.1.insert(doc);
+    }
+    fn harvest(self) -> Self::Fruit {
+        (self.0, self.1)
+    }
 }

@@ -91,7 +91,15 @@ class TaskCases:
         # A real task certificate never certifies a neighbouring number or index.
         unknown = max(positions)+1000000
         self.assertEqual(request(restarted.base+f'/1/indexes/docs/task/{unknown}')[0], 404)
-        code, raw, _ = request(restored.base+f'/1/indexes/docs/task/{unknown}')
+        # A never-accepted task has no replay frame; a fresh frontier can
+        # transiently exceed its request budget just after takeover.
+        for attempt in range(10):
+            code, raw, _ = request(restored.base+f'/1/indexes/docs/task/{unknown}')
+            if code != 503:
+                break
+            self.assertEqual(json.loads(raw).get('message'), 'Index is temporarily unavailable', raw)
+            if attempt < 9:
+                time.sleep(.2)
         self.assertEqual(code, 200, raw)
         self.assertEqual(json.loads(raw)['status'], 'notPublished')
 

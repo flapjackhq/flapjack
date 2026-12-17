@@ -1,7 +1,10 @@
 //! Stub summary for engine/flapjack-http/src/server.rs.
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use crate::background_tasks::spawn_background_tasks;
 use crate::router::{build_router, RouterConfig};
@@ -133,22 +136,29 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         &server_config.data_dir,
     );
 
+    let stop_warmup = Arc::new(AtomicBool::new(false));
+    let _stop_on_exit = StopWarmup(Arc::clone(&stop_warmup));
+    let warming = warm_indexes(Arc::clone(&state), Arc::clone(&stop_warmup));
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let shutdown = shutdown_warmup(stop_warmup, shutdown_signal());
     match loaded_tls {
         Some(loaded_tls) => {
-            tls_serve::serve_tls(listener, make_service, loaded_tls.config, shutdown_signal())
-                .await
-                .map_err(std::io::Error::other)?;
+            serve_during_warmup(
+                warming,
+                tls_serve::serve_tls(listener, make_service, loaded_tls.config, shutdown),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
         }
         None => {
             let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel();
             let shutdown = async move {
-                shutdown_signal().await;
+                shutdown.await;
                 let _ = shutdown_started_tx.send(());
             };
             let serve = axum::serve(listener, make_service).with_graceful_shutdown(shutdown);
             await_plaintext_connection_drain(
-                async move { serve.await },
+                serve_during_warmup(warming, async move { serve.await }),
                 async move {
                     let _ = shutdown_started_rx.await;
                 },
@@ -169,6 +179,77 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         persist_shutdown_inventory_receipt(&state.manager, &receipt_path, &fence.transaction_id)?;
     }
     Ok(())
+}
+async fn serve_during_warmup<T>(
+    warmup: impl std::future::Future<Output = ()> + Send + 'static,
+    serve: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::spawn(warmup);
+    serve.await
+}
+struct StopWarmup(Arc<AtomicBool>);
+impl Drop for StopWarmup {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+async fn shutdown_warmup(stop: Arc<AtomicBool>, signal: impl std::future::Future<Output = ()>) {
+    signal.await;
+    stop.store(true, Ordering::Release);
+}
+const WARMUP_POOL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+async fn warm_indexes(state: Arc<crate::handlers::AppState>, stop: Arc<AtomicBool>) {
+    let scanning = Arc::clone(&state);
+    let names = tokio::task::spawn_blocking(move || {
+        crate::tenant_dirs::durable_tenant_dir_names(&scanning.manager)
+    })
+    .await;
+    if let Ok(Ok(names)) = names {
+        'indexes: for name in names {
+            let yield_until = tokio::time::Instant::now() + WARMUP_POOL_WAIT;
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break 'indexes;
+                }
+                // Prefer search-triggered builds, but sustained writes/replay must
+                // not starve idle index loads. Fence admission is always required.
+                let pool_busy = !state.manager.startup_warmup_ready()
+                    && tokio::time::Instant::now() < yield_until;
+                let permit = if pool_busy {
+                    None
+                } else {
+                    state.global_mutation_fence.try_admit_mutation().ok()
+                };
+                let Some(permit) = permit else {
+                    #[cfg(test)]
+                    startup_repair_tests::warmup_paused(pool_busy).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                };
+                let (state, stop, name) = (Arc::clone(&state), Arc::clone(&stop), name.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    // Loading already schedules the rank build through the pool.
+                    if !stop.load(Ordering::Acquire) {
+                        if let Err(error) = state.manager.get_or_load(&name) {
+                            tracing::warn!(%name, %error, "index warmup skipped");
+                        }
+                    }
+                    drop(permit);
+                    #[cfg(test)]
+                    startup_repair_tests::warmup_checkpoint(&state, &stop);
+                })
+                .await;
+                if let Err(error) = result {
+                    tracing::warn!(%error, "index warmup skipped");
+                }
+                break;
+            }
+        }
+    } else {
+        tracing::warn!(?names, "index warmup skipped");
+    }
+    #[cfg(test)]
+    startup_repair_tests::warmup_finished();
 }
 
 fn enforce_startup_auth_policy(

@@ -246,10 +246,14 @@ jobs:
           -W clippy::cognitive_complexity
 
   rust-tests-fast:
-    name: Rust candidate (fast)
+    name: ${{ matrix.half == 0 && 'Rust candidate (fast)' || format('Rust candidate (fast {0}/2)', matrix.half) }}
     needs: check-repo
-    if: needs.check-repo.outputs.trusted-candidate == 'true' && needs.check-repo.outputs.rust-needed == 'true'
+    if: (needs.check-repo.outputs.trusted-candidate == 'true' && needs.check-repo.outputs.rust-needed == 'true') || (github.repository == 'gridl-dev/flapjack_dev' && github.event_name == 'workflow_dispatch' && inputs.source-ref == github.sha)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        half: ${{ fromJSON((github.repository == 'gridl-dev/flapjack_dev' && (inputs.private-main || github.event_name == 'workflow_dispatch')) && '[1,2]' || '[0]') }}
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
@@ -298,7 +302,12 @@ jobs:
       # process-global interference. Those surfaces stay in isolated nextest.
       - name: Candidate core tests
         timeout-minutes: 11
+        env:
+          CANDIDATE_MAIN_HALF: ${{ matrix.half }}
         run: timeout --kill-after=60s 600s python3 tests/run_candidate_tests.py "${{ steps.candidate-build.outputs.executable }}"
+      - if: success() && matrix.half != 0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: {name: 'rust-fast-ok-${{ matrix.half }}', path: engine/rust-toolchain.toml, if-no-files-found: error}
 
   rust-tests-all:
     name: Rust tests (all)
@@ -941,6 +950,9 @@ jobs:
     permissions:
       contents: read
     steps:
+      - if: github.repository == 'gridl-dev/flapjack_dev' && inputs.private-main && needs.check-repo.outputs.rust-needed == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: {pattern: 'rust-fast-ok-*', path: rust-fast-ok}
       - name: Require the trusted repository, branch, and every expected job
         env:
           ACTUAL_REPOSITORY: ${{ github.repository }}
@@ -973,6 +985,9 @@ jobs:
               repository == "gridl-dev/flapjack_dev" and event == "push"
               and ref == "refs/heads/main" and os.environ.get("PRIVATE_MAIN") == "true"
           )
+          if repository == "gridl-dev/flapjack_dev" and os.environ.get("PRIVATE_MAIN") == "true" and os.environ["RUST_NEEDED"] == "true":
+              for half in (1, 2):
+                  if not os.path.isfile(f"rust-fast-ok/rust-fast-ok-{half}/rust-toolchain.toml"): sys.exit(f"Missing successful Rust fast half {half} receipt")
           if not trusted or failed:
               print(
                   "Public candidate gate refused: "

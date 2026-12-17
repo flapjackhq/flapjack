@@ -1,8 +1,7 @@
 //! Background proof of existing cell coverage, with exact-scan fallback.
 //! No query enqueues, audits, waits for a worker, or waits for the cache lock.
 use crate::index::document::DocumentConverter;
-use crate::query::geo::extract_all_geolocs;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tantivy::index::SegmentId;
@@ -23,19 +22,24 @@ const DOCUMENT_BYTES: usize = 64 * 1024;
 type Key = (SegmentId, Option<u64>);
 
 pub(crate) fn enabled() -> bool {
-    std::env::var(SETTING).is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+    std::env::var(SETTING).map_or(true, |value| matches!(value.as_str(), "1" | "true"))
 }
 
 pub(crate) struct Coverage {
     offsets: Vec<u32>,
+    docs: Vec<u32>,
     points: Vec<(f64, f64)>,
 }
 impl Coverage {
     pub(crate) fn locations(&self, doc: u32) -> &[(f64, f64)] {
-        &self.points[self.offsets[doc as usize] as usize..self.offsets[doc as usize + 1] as usize]
+        let doc = self.docs.get(doc as usize).copied().unwrap_or(doc) as usize;
+        &self.points[self.offsets[doc] as usize..self.offsets[doc + 1] as usize]
+    }
+    pub(crate) fn location_key(&self, doc: u32) -> Option<u32> {
+        self.docs.get(doc as usize).copied()
     }
     fn bytes(&self) -> usize {
-        self.offsets.capacity() * 4 + self.points.capacity() * 16
+        self.offsets.capacity() * 4 + self.points.capacity() * 16 + self.docs.capacity() * 4
     }
 }
 
@@ -158,16 +162,114 @@ fn run(state: Arc<State>) {
             }
             cache.bytes += bytes;
             cache.entries.push_back((key(reader), coverage));
+            drop(cache);
             tracing::debug!(segment=%reader.segment_id().uuid_string(), certified=bytes > 0, bytes,
                 "geo coverage audit completed");
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct Deadline(Option<Instant>);
+impl Deadline {
+    fn expired(self) -> bool {
+        self.0.is_some_and(|end| Instant::now() >= end)
+    }
+}
+impl From<Instant> for Deadline {
+    fn from(end: Instant) -> Self {
+        Self(Some(end))
+    }
+}
+fn audit_shared(
+    reader: &SegmentReader,
+    converter: &DocumentConverter,
+    deadline: Deadline,
+) -> Option<Coverage> {
+    let field = reader.schema().get_field("_geo_cells").ok()?;
+    let inverted = reader.inverted_index(field).ok()?;
+    let store = reader.get_store_reader_bounded(1, INDEX_BYTES).ok()?;
+    let count = reader.max_doc() as usize;
+    let code_bytes = count.checked_mul(4)?;
+    if code_bytes > SEGMENT_BYTES {
+        return None;
+    }
+    let mut coverage = Coverage {
+        docs: Vec::with_capacity(count),
+        points: Vec::new(),
+        offsets: Vec::new(),
+    };
+    let (mut dictionary, mut point_bytes) = (HashMap::new(), 0);
+    for id in 0..reader.max_doc() {
+        if deadline.expired() {
+            return None;
+        }
+        let stored: TantivyDocument = store.get_bounded(id, BLOCK_BYTES, DOCUMENT_BYTES).ok()?;
+        let points = converter.geolocs_from_tantivy(&stored).ok()?;
+        let key: Vec<_> = points
+            .iter()
+            .map(|p| (p.0.to_bits(), p.1.to_bits()))
+            .collect();
+        let code = match dictionary.get(&key) {
+            Some(code) => *code,
+            None => {
+                let code = coverage.offsets.len() as u32;
+                point_bytes += points.len() * 16;
+                coverage.offsets.push(coverage.points.len() as u32);
+                coverage.points.extend(points);
+                dictionary.insert(key, code);
+                if coverage.bytes() > SEGMENT_BYTES
+                    || dictionary.capacity() * 40 + point_bytes > SEGMENT_BYTES
+                {
+                    return None;
+                }
+                code
+            }
+        };
+        coverage.docs.push(code);
+    }
+    drop(dictionary);
+    let mut members = (0..reader.max_doc()).collect::<Vec<_>>();
+    members.sort_unstable_by_key(|id| (coverage.docs[*id as usize], *id));
+    coverage.offsets.push(coverage.points.len() as u32);
+    if coverage.bytes() > SEGMENT_BYTES {
+        return None;
+    }
+    for docs in members.chunk_by(|a, b| coverage.docs[*a as usize] == coverage.docs[*b as usize]) {
+        let cells = coverage
+            .locations(docs[0])
+            .iter()
+            .flat_map(|&(lat, lng)| (0..=16).step_by(2).map(move |level| cell(lat, lng, level)))
+            .collect::<BTreeSet<_>>();
+        if code_bytes + cells.len() * 32 > SEGMENT_BYTES {
+            return None;
+        }
+        for cell in cells {
+            let term = Term::from_field_u64(field, cell);
+            let mut postings = inverted
+                .read_postings(&term, IndexRecordOption::Basic)
+                .ok()??;
+            for &id in docs {
+                if deadline.expired() || postings.seek(id) != id {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(coverage)
+}
 fn audit(
     reader: &SegmentReader,
     converter: &DocumentConverter,
-    deadline: Instant,
+    deadline: impl Into<Deadline>,
+) -> Option<Coverage> {
+    let deadline = deadline.into();
+    audit_shared(reader, converter, deadline).or_else(|| audit_flat(reader, converter, deadline))
+}
+fn audit_flat(
+    reader: &SegmentReader,
+    converter: &DocumentConverter,
+    deadline: Deadline,
 ) -> Option<Coverage> {
     let field = reader.schema().get_field("_geo_cells").ok()?;
     let inverted = reader.inverted_index(field).ok()?;
@@ -184,24 +286,22 @@ fn audit(
     // and postings; no caller ever waits for this background work.
     let mut coverage = Coverage {
         offsets: Vec::with_capacity(count + 1),
+        docs: Vec::new(),
         points: Vec::with_capacity(point_capacity),
     };
     for id in 0..reader.max_doc() {
-        if Instant::now() >= deadline {
+        if deadline.expired() {
             return None;
         }
         coverage.offsets.push(coverage.points.len() as u32);
         let stored: TantivyDocument = store.get_bounded(id, BLOCK_BYTES, DOCUMENT_BYTES).ok()?;
-        let doc = converter
-            .from_tantivy(stored, reader.schema(), String::new())
-            .ok()?;
-        let points = extract_all_geolocs(doc.fields.get("_geoloc"));
+        let points = converter.geolocs_from_tantivy(&stored).ok()?;
         if coverage.points.len().checked_add(points.len())? > point_capacity {
             return None;
         }
         for &(lat, lng) in &points {
             for level in (0..=16).step_by(2) {
-                if Instant::now() >= deadline {
+                if deadline.expired() {
                     return None;
                 }
                 let term = Term::from_field_u64(field, cell(lat, lng, level));

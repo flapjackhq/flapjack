@@ -151,9 +151,17 @@ fn unavailable(tenant: &str) -> FlapjackError {
 
 impl ReadFrontierProof {
     pub fn check(&self, log: &HaLog) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(unavailable(&self.tenant));
+        }
+        self.check_current(log)
+    }
+
+    /// Positive task history needs the same live registration checks, without
+    /// reusing an absence deadline to invalidate an already-proven record.
+    pub fn check_current(&self, log: &HaLog) -> Result<()> {
         let upload = &self.context.upload;
-        if Instant::now() >= self.deadline
-            || self.context.check_current(log).is_err()
+        if self.context.check_current(log).is_err()
             || !upload.ready.load(Ordering::Acquire)
             || upload.retired.load(Ordering::Acquire)
             || upload.held.lock().unwrap().is_some()
@@ -253,6 +261,20 @@ impl HaLog {
         };
         proof.check(self).ok()?;
         Some(proof)
+    }
+
+    /// Bind a history lookup to its original registration, even if a delayed
+    /// positive result is handled after that registration has been replaced.
+    pub fn task_history_read_proof(
+        &self,
+        tenant: &str,
+        deadline: Instant,
+    ) -> Option<ReadFrontierProof> {
+        Some(ReadFrontierProof {
+            context: self.index_context(tenant)?,
+            tenant: tenant.into(),
+            deadline,
+        })
     }
 
     pub fn read_miss_deadline() -> Instant {

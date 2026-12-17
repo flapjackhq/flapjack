@@ -135,6 +135,10 @@ class MutationCases:
 
     def test_ha_new_document_mutations_refuse_follower_and_retired_without_effect(self):
         follower=self.engine(promote=False)
+        # Join cold-load reconciliation and its first idle observation before
+        # comparing files; neither is an effect of refused HTTP admission.
+        self.wait_metadata_snapshot_ready(follower)
+        comparison_deadline=time.monotonic()+10
         routes=[('POST','A/partial',{'counter':{'_operation':'Increment','value':1}}),
                 ('PUT','A/partial',{'counter':2}),('POST','clear',{}),
                 ('POST','deleteByQuery',{'filters':'brand:oak'})]
@@ -155,6 +159,8 @@ class MutationCases:
                         self.assertEqual(json.loads(raw)['message'],"Batch action 'delete' deletes an index and is not supported; use DELETE /1/indexes/{indexName}")
                     self.assertNotIn('taskID',json.loads(raw))
                     self.assertEqual(tree(),before)
+                    self.assertLess(time.monotonic(),comparison_deadline,
+                                    'comparison overlapped the next idle observation')
             if retired:self.assertFalse((self.root/'data/docs').exists())
 
     def test_ha_delete_by_match_cap_is_validated_at_startup_and_ignored_off(self):

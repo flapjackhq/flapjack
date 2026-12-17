@@ -9,6 +9,9 @@
 //! recorded per segment (`PositionList`); the index's positions are the
 //! tokenizer's, so they differ from today's only where the tokens differ
 //! (the named differences).
+#[cfg(test)]
+thread_local! { pub(crate) static POSITION_WORK: std::cell::Cell<(u64,u64)> = const { std::cell::Cell::new((0,0)) }; }
+use super::count_rank::Probe;
 use super::min_distance_sorted;
 use super::tagged_word::TagState;
 use std::sync::Arc;
@@ -17,10 +20,9 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, InvertedIndexReader, SegmentReader};
 
 /// One list's cursor. Records are asked in rising order; one asked before
-/// the last reopens the cursor.
+/// the last restores its initial cursor.
 struct Cursor {
-    index: Arc<InvertedIndexReader>,
-    info: TermInfo,
+    initial: SegmentPostings,
     postings: SegmentPostings,
     asked: DocId,
 }
@@ -30,8 +32,7 @@ impl Cursor {
         let postings =
             index.read_postings_from_terminfo(&info, IndexRecordOption::WithFreqsAndPositions)?;
         Ok(Cursor {
-            index,
-            info,
+            initial: postings.clone(),
             postings,
             asked: 0,
         })
@@ -39,10 +40,10 @@ impl Cursor {
 
     /// Appends the record's positions in this list; false if it has none.
     fn read(&mut self, doc: DocId, out: &mut Vec<u32>) -> tantivy::Result<bool> {
-        // Unused while the collector asks in record order; kept for the
-        // stop-early walk, which restarts cursors at lower records.
+        // Static-order walk batches can move backwards. Keep the opened
+        // list and restore its initial cursor instead of opening it again.
         if doc < self.asked {
-            *self = Cursor::open(Arc::clone(&self.index), self.info.clone())?;
+            self.postings.clone_from(&self.initial);
         }
         self.asked = doc;
         // `seek` must not be asked for a record before the current one.
@@ -54,11 +55,16 @@ impl Cursor {
     }
 }
 
+enum PositionCursor {
+    Own(Box<Cursor>),
+    Probe(usize),
+}
+
 /// One segment's position cursors for one routed execution.
 pub(crate) struct TagPositions {
     states: Vec<Arc<TagState>>,
     /// Per word, per path: the cursors of the word's position lists there.
-    cursors: Vec<Vec<Vec<Cursor>>>,
+    cursors: Vec<Vec<Vec<PositionCursor>>>,
     /// Per word and path: the record whose positions are held, and them.
     held: Vec<Vec<(DocId, Vec<usize>)>>,
     reads: Vec<u64>,
@@ -71,16 +77,26 @@ impl TagPositions {
         states: &[Arc<TagState>],
         reader: &SegmentReader,
         min_proximity: u32,
+        probe: Option<&Probe>,
     ) -> tantivy::Result<Self> {
         let paths = states.first().map_or(0, |state| state.spec.paths.len());
         let mut cursors = Vec::with_capacity(states.len());
-        for state in states {
-            let exact = reader.inverted_index(state.spec.exact_field)?;
-            let search = reader.inverted_index(state.spec.search_field)?;
-            let mut by_path: Vec<Vec<Cursor>> = (0..paths).map(|_| Vec::new()).collect();
-            for list in state.positions(reader)?.iter() {
-                let index = if list.on_search { &search } else { &exact };
-                by_path[list.path].push(Cursor::open(Arc::clone(index), list.info.clone())?);
+        for (word, state) in states.iter().enumerate() {
+            let mut by_path: Vec<Vec<PositionCursor>> = (0..paths).map(|_| Vec::new()).collect();
+            if let Some(probe) = probe {
+                for (path, lists) in probe.position_lists(word).iter().enumerate() {
+                    by_path[path] = lists.iter().copied().map(PositionCursor::Probe).collect();
+                }
+            } else {
+                let exact = reader.inverted_index(state.spec.exact_field)?;
+                let search = reader.inverted_index(state.spec.search_field)?;
+                for list in state.positions(reader)?.iter() {
+                    let index = if list.on_search { &search } else { &exact };
+                    by_path[list.path].push(PositionCursor::Own(Box::new(Cursor::open(
+                        Arc::clone(index),
+                        list.info.clone(),
+                    )?)));
+                }
             }
             cursors.push(by_path);
         }
@@ -101,16 +117,33 @@ impl TagPositions {
     }
 
     /// The word's positions on the path in `doc`, sorted, each once.
-    fn load(&mut self, word: usize, path: usize, doc: DocId) -> tantivy::Result<()> {
+    fn load(
+        &mut self,
+        word: usize,
+        path: usize,
+        doc: DocId,
+        mut probe: Option<&mut Probe>,
+    ) -> tantivy::Result<()> {
         if self.held[word][path].0 == doc {
             return Ok(());
         }
         self.scratch.clear();
         let mut lists = 0;
         for cursor in &mut self.cursors[word][path] {
-            if cursor.read(doc, &mut self.scratch)? {
-                lists += 1;
-            }
+            #[cfg(test)]
+            POSITION_WORK.with(|n| {
+                let (direct, shared) = n.get();
+                let own = matches!(cursor, PositionCursor::Own(_));
+                n.set((direct + u64::from(own), shared + u64::from(!own)));
+            });
+            let present = match cursor {
+                PositionCursor::Own(cursor) => cursor.read(doc, &mut self.scratch)?,
+                PositionCursor::Probe(list) => probe
+                    .as_mut()
+                    .expect("opened with probe")
+                    .positions(word, *list, doc, &mut self.scratch),
+            };
+            lists += u64::from(present);
         }
         self.reads[word] += lists;
         if lists > 1 {
@@ -126,7 +159,11 @@ impl TagPositions {
     }
 
     /// The record's proximity value, exactly as today's ranker sums it.
-    pub(crate) fn proximity(&mut self, doc: DocId) -> tantivy::Result<u8> {
+    pub(crate) fn proximity(
+        &mut self,
+        doc: DocId,
+        mut probe: Option<&mut Probe>,
+    ) -> tantivy::Result<u8> {
         let mut total = 0u32;
         for word in 0..self.cursors.len().saturating_sub(1) {
             let mut best = u32::MAX;
@@ -135,11 +172,11 @@ impl TagPositions {
                 if self.cursors[word][path].is_empty() || self.cursors[word + 1][path].is_empty() {
                     continue;
                 }
-                self.load(word, path, doc)?;
+                self.load(word, path, doc, probe.as_deref_mut())?;
                 if self.held[word][path].1.is_empty() {
                     continue;
                 }
-                self.load(word + 1, path, doc)?;
+                self.load(word + 1, path, doc, probe.as_deref_mut())?;
                 best = best.min(min_distance_sorted(
                     &self.held[word][path].1,
                     &self.held[word + 1][path].1,
