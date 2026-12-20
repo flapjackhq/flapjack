@@ -3223,6 +3223,9 @@
           },
           "502": {
             "description": "Upstream source provider request failed"
+          },
+          "504": {
+            "description": "Algolia source did not answer within the preview deadline"
           }
         },
         "security": [
@@ -10530,6 +10533,27 @@
           }
         }
       },
+      "MigrationPreviewDocumentSample": {
+        "type": "object",
+        "required": [
+          "records",
+          "maxPages",
+          "note"
+        ],
+        "properties": {
+          "maxPages": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string"
+          },
+          "records": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "MigrationPreviewReport": {
         "type": "object",
         "required": [
@@ -10625,6 +10649,16 @@
           "sourceCounts"
         ],
         "properties": {
+          "documentSample": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MigrationPreviewDocumentSample"
+              }
+            ]
+          },
           "report": {
             "$ref": "#/components/schemas/MigrationPreviewReport"
           },

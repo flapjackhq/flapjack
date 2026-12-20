@@ -398,6 +398,7 @@ interface MigrationSubmitButtonProps {
     hasPreview: boolean;
     previewFailed: boolean;
     previewHasBlockers: boolean;
+    previewIsSampled: boolean;
     previewPending: boolean;
     migrationPending: boolean;
     effectiveTarget: string;
@@ -465,6 +466,7 @@ export function MigrationSubmitButton({
     <Button
       size="lg"
       onClick={onSubmit}
+      aria-describedby={state.previewIsSampled ? 'migration-preview-sample' : undefined}
       disabled={!state.canSubmit}
       className="w-full"
       data-testid="migration-submit"
@@ -557,6 +559,13 @@ function MigrationPreviewReportPanel({ preview }: { preview: MigrationPreviewRes
           {preview.sourceCounts.records.toLocaleString()} record
           {preview.sourceCounts.records !== 1 ? 's' : ''}
         </div>
+        {preview.documentSample && (
+          <p id="migration-preview-sample" className="text-sm text-muted-foreground" data-testid="migration-preview-sample">
+            Checked {preview.documentSample.records.toLocaleString()} of{' '}
+            {preview.sourceCounts.records.toLocaleString()} source records.{' '}
+            Import validates all records.
+          </p>
+        )}
         {entries.length > 0 && (
           <div className="space-y-2 max-h-[390px] overflow-y-auto pr-1">
             {entries.map((entry, index) => (
@@ -730,7 +739,7 @@ export function MigrationInfoCard({ provider }: { provider: MigrationProviderDes
             </p>
             <p>
               <span className="font-medium text-foreground">Large indexes:</span>{' '}
-              Documents are fetched in batches. Migration may take a few minutes for indexes with millions of records.
+              Documents are fetched in batches. Large imports may take a few minutes.
             </p>
           </div>
         </div>

@@ -109,6 +109,7 @@ export function Migrate() {
           hasPreview: Boolean(preview.mutation.data),
           previewFailed: preview.mutation.isError,
           previewHasBlockers: controller.previewHasBlockers,
+          previewIsSampled: controller.previewIsSampled,
           previewPending: preview.mutation.isPending,
           migrationPending: migration.mutation.isPending,
           effectiveTarget: form.effectiveTarget,
@@ -189,6 +190,7 @@ function useMigrationController() {
     canPreview: Boolean(hasCredentials && form.trimmedSourceIndex && hasRequiredWriteFreeze)
       && !requestPending,
     previewHasBlockers,
+    previewIsSampled: Boolean(preview.mutation.data?.documentSample),
     canSubmit: Boolean(
       preview.mutation.data && previewHardRejections === 0 && hasRequiredWriteFreeze,
     ) && !requestPending,

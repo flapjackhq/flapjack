@@ -76,7 +76,57 @@ function renderMigrate() {
   );
 }
 
+async function showAlgoliaPreview(preview: MigrationPreviewResponse) {
+  axiosMocks.post.mockResolvedValueOnce({ data: preview });
+  renderMigrate();
+  fireEvent.change(screen.getByLabelText('Application ID'), { target: { value: 'APPID' } });
+  fireEvent.change(screen.getByLabelText('Admin API Key'), { target: { value: 'source-key' } });
+  fireEvent.change(screen.getByLabelText('Source Index (Algolia)'), { target: { value: 'products' } });
+  fireEvent.click(screen.getByRole('button', { name: /preview migration/i }));
+  await screen.findByTestId('migration-preview-summary-hard-rejections');
+}
+
 describe('Migrate', () => {
+
+  it.each([
+    [1000, 40000, 'Checked 1,000 of 40,000 source records. Import validates all records.'],
+    [37, 37, 'Checked 37 of 37 source records. Import validates all records.'],
+    [0, 0, 'Checked 0 of 0 source records. Import validates all records.'],
+  ])('discloses %i checked records out of %i accurately', async (records, total, text) => {
+    await showAlgoliaPreview(createMigrationPreview({
+      sourceCounts: { indexes: 1, records: total },
+      documentSample: { records, maxPages: 1, note: 'Sample only.' },
+    }));
+    expect(screen.getByTestId('migration-preview-sample')).toHaveTextContent(text);
+    expect(screen.getByRole('button', { name: 'Submit migration' })).toHaveAccessibleDescription(text);
+  });
+
+  it.each([undefined, null])('omits the sample notice and description without metadata (%s)', async (documentSample) => {
+    await showAlgoliaPreview(createMigrationPreview({ documentSample }));
+    expect(screen.queryByTestId('migration-preview-sample')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Submit migration' })).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('keeps sampled hard rejections visible and submission disabled', async () => {
+    const preview = createMigrationPreview({
+      documentSample: { records: 3, maxPages: 1, note: 'Sample only.' },
+    });
+    preview.report.entries = [{ severity: 'HardRejection', code: 'UnsupportedValue', resource: 'Documents', jsonPath: '$.value' }];
+    preview.report.summary.totalEntries = 1;
+    preview.report.summary.hardRejections = 1;
+    await showAlgoliaPreview(preview);
+    expect(screen.getByRole('button', { name: 'Review blockers' })).toBeDisabled();
+    expect(screen.getByTestId('migration-preview-sample')).toHaveTextContent(
+      'Checked 3 of 37 source records. Import validates all records.',
+    );
+  });
+
+  it('does not promise imports above the supported record limit', () => {
+    renderMigrate();
+    expect(screen.getByText('Documents are fetched in batches. Large imports may take a few minutes.')).toBeVisible();
+    expect(screen.queryByText(/indexes with millions of records/)).not.toBeInTheDocument();
+  });
+
   beforeEach(() => {
     axiosMocks.post.mockReset();
     vi.mocked(api.get).mockReset();

@@ -14,6 +14,7 @@ from test_startup_replay_fixtures import StartupReplayFixtureTest
 
 from test_isolation_budgets import IsolationBudgetTests
 from test_held_vector_waiter import HeldVectorWaiterTests
+from test_plain_follower_ready import PlainFollowerReadyTests
 
 
 class MetadataAdmissionSnapshotTests(unittest.TestCase):

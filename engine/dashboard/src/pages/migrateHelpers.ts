@@ -131,6 +131,7 @@ export interface MigrationResult {
 }
 
 export interface MigrationPreviewResponse {
+  documentSample?: { records: number; maxPages: number; note: string } | null;
   report: MigrationPreviewReport;
   sourceCounts: MigrationPreviewSourceCounts;
 }

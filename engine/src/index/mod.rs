@@ -399,6 +399,7 @@ pub struct Index {
     inner: TantivyIndex,
     path: PathBuf,
     reader: tantivy::IndexReader,
+    geo_source: Arc<crate::query::geo_acceleration::Source>,
     reader_segment_metric: write_queue::ReaderSegmentMetric,
     schema: Schema,
     converter: Arc<DocumentConverter>,
@@ -410,6 +411,11 @@ pub struct Index {
     ranking_columns: Arc<manager::RankingColumnsCache>,
 }
 
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.geo_source.retire();
+    }
+}
 impl Index {
     pub const DEFAULT_BUFFER_SIZE: usize = 20_000_000;
 }
@@ -741,13 +747,15 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "create");
-        Self::schedule_geo_coverage(&reader, &converter);
+        let geo_source = crate::query::geo_acceleration::Source::new(&path, &reader, &converter);
+        Self::schedule_geo_coverage(&geo_source);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            geo_source,
             reader_segment_metric,
             schema,
             converter,
@@ -782,13 +790,15 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "create");
-        Self::schedule_geo_coverage(&reader, &converter);
+        let geo_source = crate::query::geo_acceleration::Source::new(&path, &reader, &converter);
+        Self::schedule_geo_coverage(&geo_source);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            geo_source,
             reader_segment_metric,
             schema,
             converter,
@@ -871,13 +881,15 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "open");
-        Self::schedule_geo_coverage(&reader, &converter);
+        let geo_source = crate::query::geo_acceleration::Source::new(&path, &reader, &converter);
+        Self::schedule_geo_coverage(&geo_source);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            geo_source,
             reader_segment_metric,
             schema,
             converter,
@@ -910,13 +922,15 @@ impl Index {
         let converter = Arc::new(DocumentConverter::new(&schema, &tantivy_schema)?);
         let reader_segment_metric = write_queue::ReaderSegmentMetric::new(&path);
         Self::trace_reader_pieces(&reader, &path, &reader_segment_metric, "open");
-        Self::schedule_geo_coverage(&reader, &converter);
+        let geo_source = crate::query::geo_acceleration::Source::new(&path, &reader, &converter);
+        Self::schedule_geo_coverage(&geo_source);
         Ok(Index {
             #[cfg(test)]
             reload_count_for_test: Default::default(),
             inner,
             path,
             reader,
+            geo_source,
             reader_segment_metric,
             schema,
             converter,
@@ -977,13 +991,17 @@ impl Index {
             &self.reader_segment_metric,
             "reload",
         );
-        Self::schedule_geo_coverage(&self.reader, &self.converter);
+        Self::schedule_geo_coverage(&self.geo_source);
         Ok(self.unbuilt_ranks())
     }
 
-    fn schedule_geo_coverage(reader: &tantivy::IndexReader, converter: &Arc<DocumentConverter>) {
+    #[cfg(test)]
+    pub(crate) fn geo_source(&self) -> &Arc<crate::query::geo_acceleration::Source> {
+        &self.geo_source
+    }
+    fn schedule_geo_coverage(source: &Arc<crate::query::geo_acceleration::Source>) {
         if crate::query::geo_acceleration::enabled() {
-            crate::query::geo_acceleration::enqueue(reader.searcher(), Arc::clone(converter));
+            crate::query::geo_acceleration::enqueue(source);
         }
     }
 

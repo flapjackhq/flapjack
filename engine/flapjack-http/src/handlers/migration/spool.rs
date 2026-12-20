@@ -2122,6 +2122,8 @@ use spool_lifecycle::*;
 #[cfg(test)]
 #[path = "spool_tests.rs"]
 mod spool_tests;
+#[cfg(test)]
+pub(super) use spool_tests::preview_limit_error;
 
 #[cfg(test)]
 #[path = "spool_gc_probe_tests.rs"]
