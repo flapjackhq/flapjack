@@ -26,7 +26,6 @@ use tower::ServiceExt;
 
 const SINGLE_REQUESTED_SOURCE_INDEX_COUNT: usize = 1;
 const SOURCE_METADATA_RECORD_COUNT: u64 = 97;
-const SERVED_SOURCE_RECORD_COUNT: usize = 3;
 const MEILISEARCH_LIVE_ENDPOINT_ENV: &str = "FJ_MEILISEARCH_PREVIEW_ENDPOINT";
 const MEILISEARCH_LIVE_API_KEY_ENV: &str = "FJ_MEILISEARCH_PREVIEW_API_KEY";
 const MEILISEARCH_LIVE_EXPECTED_RECORDS_ENV: &str = "FJ_MEILISEARCH_PREVIEW_EXPECTED_RECORDS";
@@ -70,8 +69,8 @@ fn preview_source_reader() -> ScriptedSourceReader {
     let document_pages = preview_document_pages();
     let source_record = AlgoliaIndexRecord {
         name: "products".to_string(),
-        // Deliberately differs from the three documents served below. Preview
-        // sourceCounts.records owns observed export output, not source metadata.
+        // Deliberately differs from the sample. Preview counts catalog entries
+        // without traversing the complete document export.
         entries: SOURCE_METADATA_RECORD_COUNT,
         updated_at: "2026-07-30T00:00:00Z".to_string(),
         pending_task: false,
@@ -376,7 +375,7 @@ async fn preview_http_report_matches_translation_owner_and_exact_source_counts()
             // A preview request accepts exactly one sourceIndex, so the index
             // count is fixed by the request contract rather than discovery.
             "indexes": SINGLE_REQUESTED_SOURCE_INDEX_COUNT,
-            "records": SERVED_SOURCE_RECORD_COUNT
+            "records": SOURCE_METADATA_RECORD_COUNT
         })
     );
 }
@@ -482,7 +481,10 @@ async fn preview_response_pins_the_json_keys_the_migrate_cli_deserializes() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
 
-    assert_eq!(sorted_object_keys(&body), ["report", "sourceCounts"]);
+    assert_eq!(
+        sorted_object_keys(&body),
+        ["documentSample", "report", "sourceCounts"]
+    );
     assert_eq!(
         sorted_object_keys(&body["report"]),
         ["entries", "reportDigest", "summary"]
@@ -757,4 +759,458 @@ async fn hosted_algolia_preview_strips_cross_tenant_replica_topology() {
         0,
         "hosted imports must never read or publish another tenant's replica topology"
     );
+}
+
+#[tokio::test]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_samples_one_slow_page_but_import_reads_every_page() {
+    algolia_preview_review_case("normal").await;
+}
+
+#[tokio::test]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_slow_first_browse_is_504() {
+    algolia_preview_review_case("slow-browse").await;
+}
+
+#[tokio::test]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_pending_task_is_504() {
+    algolia_preview_review_case("pending").await;
+}
+
+#[tokio::test]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_configuration_and_sample_share_deadline() {
+    algolia_preview_review_case("slow-configuration").await;
+}
+
+#[tokio::test]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_oversized_page_is_clamped() {
+    algolia_preview_review_case("oversized").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn algolia_preview_blocked_factory_keeps_deadline_and_runtime_live() {
+    use super::preview_sample::Work;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    assert_eq!(
+        super::preview_sample::ALGOLIA_PREVIEW_DEADLINE,
+        Duration::from_secs(8)
+    );
+    let entered = Arc::new(AtomicBool::new(false));
+    let signal = entered.clone();
+    let clock = expire_when(move || entered.load(Ordering::SeqCst));
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    let pool = Work::current().pool;
+    assert!(Arc::ptr_eq(&pool, &Work::current().pool));
+    let finished = Arc::new(AtomicBool::new(false));
+    let ended = finished.clone();
+    let observed = finished.clone();
+    let heartbeat = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        observed.load(Ordering::SeqCst)
+    });
+    let payload = serde_json::from_value(json!({"appId":"PREVIEW_FIXTURE", "apiKey":"fixture",
+        "sourceIndex":"products", "targetIndex":"shop"}))
+    .unwrap();
+    let result = super::preview_source_migration_with_test_reader(
+        AsyncMigrationSourceProvider::Algolia, payload,
+        move |_: &super::MigrateFromAlgoliaRequest| -> Result<ScriptedSourceReader, super::AlgoliaClientError> {
+            signal.store(true, Ordering::SeqCst);
+            hold_gate(&gate);
+            finished.store(true, Ordering::SeqCst);
+            Err(super::AlgoliaClientError::new(super::algolia_client::AlgoliaErrorKind::Transport,
+                "factory finished"))
+        }, crate::api_profile::ApiProfile::Full,
+    ).await.unwrap_err();
+    assert_eq!(
+        (result.0, heartbeat.await.unwrap()),
+        (StatusCode::GATEWAY_TIMEOUT, false),
+        "deadline must fire and another task must run before the blocking factory finishes"
+    );
+    assert!(!ended.load(Ordering::SeqCst));
+    clock.await.unwrap();
+    release.store(true, Ordering::SeqCst);
+    tokio::time::resume();
+    drop(pool.acquire_many_owned(4).await.unwrap());
+    assert!(ended.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn algolia_preview_factory_panic_is_safe_502() {
+    let payload = serde_json::from_value(json!({"appId":"PREVIEW_FIXTURE", "apiKey":"fixture",
+        "sourceIndex":"products", "targetIndex":"shop"}))
+    .unwrap();
+    let result = tokio::spawn(super::preview_source_migration_with_test_reader(
+        AsyncMigrationSourceProvider::Algolia, payload,
+        |_: &super::MigrateFromAlgoliaRequest| -> Result<ScriptedSourceReader, super::AlgoliaClientError> {
+            panic!("internal factory panic detail")
+        }, crate::api_profile::ApiProfile::Full,
+    )).await.expect("factory panic must not escape preview").unwrap_err();
+    assert_eq!(result.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        result.1 .0,
+        json!({"status":502,"message":"Source client initialization failed"})
+    );
+}
+
+async fn scripted_preview(
+    factory: impl FnOnce(
+            &super::MigrateFromAlgoliaRequest,
+        ) -> Result<ScriptedSourceReader, super::AlgoliaClientError>
+        + Send
+        + 'static,
+) -> Result<axum::Json<super::MigrationPreviewResponse>, super::MigrateError> {
+    super::preview_source_migration_with_test_reader(AsyncMigrationSourceProvider::Algolia,
+        serde_json::from_value(json!({"appId":"PREVIEW_FIXTURE","apiKey":"fixture","sourceIndex":"products","targetIndex":"shop"})).unwrap(),
+        factory, crate::api_profile::ApiProfile::Full).await
+}
+fn hold_gate(release: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let watchdog = std::time::Instant::now();
+    while !release.load(SeqCst) && watchdog.elapsed() < Duration::from_secs(11) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+fn expire_when(ready: impl Fn() -> bool + Send + 'static) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(super::preview_sample::ALGOLIA_PREVIEW_DEADLINE).await;
+    })
+}
+fn isolated_work(pool: Arc<tokio::sync::Semaphore>) -> super::preview_sample::Work {
+    super::preview_sample::Work {
+        pool,
+        deadline: tokio::time::Instant::now() + super::preview_sample::ALGOLIA_PREVIEW_DEADLINE,
+    }
+}
+async fn wait_counter(counter: &std::sync::atomic::AtomicUsize, n: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while counter.load(std::sync::atomic::Ordering::SeqCst) != n {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn algolia_preview_saturation_never_starts_waiting_factory_and_recovers_permits() {
+    use super::preview_sample::{ALGOLIA_PREVIEW_BLOCKING_LIMIT, TEST_WORK};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pool = Arc::new(tokio::sync::Semaphore::new(ALGOLIA_PREVIEW_BLOCKING_LIMIT));
+    assert_eq!(ALGOLIA_PREVIEW_BLOCKING_LIMIT, 4);
+    let started = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = vec![];
+    for _ in 0..ALGOLIA_PREVIEW_BLOCKING_LIMIT {
+        let (started, ended, release) = (started.clone(), ended.clone(), release.clone());
+        tasks.push(tokio::spawn(TEST_WORK.scope(
+            isolated_work(pool.clone()),
+            scripted_preview(move |_| {
+                started.fetch_add(1, Ordering::SeqCst);
+                hold_gate(&release);
+                ended.fetch_add(1, Ordering::SeqCst);
+                Ok(preview_source_reader())
+            }),
+        )));
+    }
+    wait_counter(&started, ALGOLIA_PREVIEW_BLOCKING_LIMIT).await;
+    let extra = Arc::new(AtomicUsize::new(0));
+    let observed = extra.clone();
+    let clock = expire_when(|| true);
+    let answer = TEST_WORK
+        .scope(
+            isolated_work(pool.clone()),
+            scripted_preview(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(preview_source_reader())
+            }),
+        )
+        .await;
+    let state = (
+        answer.map(|_| StatusCode::OK).unwrap_or_else(|e| e.0),
+        extra.load(Ordering::SeqCst),
+        pool.available_permits(),
+    );
+    let mut outcomes = vec![];
+    for task in tasks {
+        outcomes.push(task.await);
+    }
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.available_permits(), 0);
+    clock.await.unwrap();
+    release.store(true, Ordering::SeqCst);
+    tokio::time::resume();
+    wait_counter(&ended, ALGOLIA_PREVIEW_BLOCKING_LIMIT).await;
+    let returned = tokio::time::timeout(
+        Duration::from_secs(1),
+        pool.clone()
+            .acquire_many_owned(ALGOLIA_PREVIEW_BLOCKING_LIMIT as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(returned);
+    for result in outcomes {
+        assert_eq!(result.unwrap().unwrap_err().0, StatusCode::GATEWAY_TIMEOUT);
+    }
+    assert_eq!(
+        extra.load(Ordering::SeqCst),
+        0,
+        "timed-out factory must never start later"
+    );
+    assert_eq!(pool.available_permits(), ALGOLIA_PREVIEW_BLOCKING_LIMIT);
+    assert_eq!(
+        state,
+        (StatusCode::GATEWAY_TIMEOUT, 0, 0),
+        "queued preview must neither spawn nor free a live worker's permit"
+    );
+}
+#[tokio::test(start_paused = true)]
+async fn algolia_preview_blocked_translation_keeps_deadline_and_runtime_live() {
+    use super::preview_sample::{TEST_TRANSLATE, TEST_WORK};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let (started, ended) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let signal = started.clone();
+    let clock = expire_when(move || signal.load(Ordering::SeqCst));
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    let observed = ended.clone();
+    let heartbeat = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        observed.load(Ordering::SeqCst)
+    });
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let (s, e, p, h) = (started.clone(), ended.clone(), pool.clone(), held.clone());
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        h.store(p.available_permits(), Ordering::SeqCst);
+        s.store(true, Ordering::SeqCst);
+        hold_gate(&gate);
+        e.store(true, Ordering::SeqCst);
+    });
+    let result = TEST_WORK
+        .scope(
+            isolated_work(pool.clone()),
+            TEST_TRANSLATE.scope(hook, scripted_preview(|_| Ok(preview_source_reader()))),
+        )
+        .await;
+    let tick = heartbeat.await.unwrap();
+    assert!(!ended.load(Ordering::SeqCst));
+    clock.await.unwrap();
+    release.store(true, Ordering::SeqCst);
+    tokio::time::resume();
+    let permit = tokio::time::timeout(Duration::from_secs(1), pool.clone().acquire_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(permit);
+    assert!(started.load(Ordering::SeqCst));
+    assert!(ended.load(Ordering::SeqCst));
+    assert_eq!(
+        (
+            result.map(|_| StatusCode::OK).unwrap_or_else(|e| e.0),
+            tick,
+            held.load(Ordering::SeqCst)
+        ),
+        (StatusCode::GATEWAY_TIMEOUT, false, 0)
+    );
+}
+#[tokio::test]
+async fn algolia_preview_translation_panic_is_safe_500() {
+    use super::preview_sample::{TEST_TRANSLATE, TEST_WORK};
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| panic!("translation panic detail"));
+    let result = tokio::spawn(TEST_WORK.scope(
+        isolated_work(pool.clone()),
+        TEST_TRANSLATE.scope(hook, scripted_preview(|_| Ok(preview_source_reader()))),
+    ))
+    .await
+    .expect("translation panic escaped")
+    .unwrap_err();
+    assert_eq!(result.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        result.1 .0,
+        json!({"status":500,"message":"Source translation failed"})
+    );
+    assert_eq!(pool.available_permits(), 1);
+}
+#[tokio::test]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_catalog_ceiling_matches_import() {
+    algolia_preview_review_case("ceiling").await;
+    algolia_preview_review_case("over-ceiling").await;
+}
+
+async fn algolia_preview_review_case(case: &'static str) {
+    use crate::api_profile::ApiProfile;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const PAGES: usize = 40;
+    const PAGE_SIZE: usize = 1_000;
+    let catalog_count = match case {
+        "ceiling" => 1_000_000,
+        "over-ceiling" => 1_000_001,
+        _ => PAGES * PAGE_SIZE,
+    };
+    let browses = Arc::new(AtomicUsize::new(0));
+    let settings = Arc::new(AtomicUsize::new(0));
+    let missing_count = Arc::new(AtomicBool::new(false));
+    let source = axum::Router::new().fallback({
+        let settings = settings.clone();
+        let browses = browses.clone();
+        let missing_count = missing_count.clone();
+        move |request: Request<Body>| {
+            let settings = settings.clone();
+            let browses = browses.clone();
+            let missing_count = missing_count.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                if case == "slow-configuration" && path != "/1/indexes" {
+                    tokio::time::sleep(Duration::from_millis(2_500)).await;
+                }
+                let value =
+                    if path == "/1/indexes" {
+                        let mut entry = json!({"name":"products", "entries":catalog_count,
+                        "updatedAt":"2026-12-18T00:00:00Z", "pendingTask":case == "pending"});
+                        if missing_count.load(Ordering::SeqCst) {
+                            entry.as_object_mut().unwrap().remove("entries");
+                        }
+                        json!({"items":[entry], "page":0, "nbPages":1})
+                    } else if path.ends_with("/settings") {
+                        settings.fetch_add(1, Ordering::SeqCst);
+                        preview_settings()
+                    } else if path.ends_with("/rules/search") || path.ends_with("/synonyms/search")
+                    {
+                        json!({"hits":[], "page":0, "nbPages":0})
+                    } else if path.ends_with("/browse") {
+                        let body = axum::body::to_bytes(request.into_body(), 1024)
+                            .await
+                            .unwrap();
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        let page = body["cursor"]
+                            .as_str()
+                            .map(|s| s.parse::<usize>().unwrap())
+                            .unwrap_or(0);
+                        browses.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(if case == "slow-browse" {
+                            9_000
+                        } else {
+                            // A full 40-page browse takes 12s, beyond both preview and API limits.
+                            300
+                        }))
+                        .await;
+                        let page_size = if case == "oversized" {
+                            1_500
+                        } else {
+                            PAGE_SIZE
+                        };
+                        let hits = (0..page_size).map(|i| json!({
+                        "objectID":format!("record-{}", page*PAGE_SIZE+i), "title":"sample"
+                    })).collect::<Vec<_>>();
+                        let mut value = json!({"hits":hits});
+                        if page + 1 < PAGES {
+                            value["cursor"] = json!((page + 1).to_string());
+                        }
+                        value
+                    } else {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({"message":"unexpected path"})),
+                        );
+                    };
+                (StatusCode::OK, axum::Json(value))
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, source).await.unwrap();
+    });
+    let outcome = super::algolia_client::with_test_algolia_base_url_override(
+        Some("APPID"),
+        Some(&origin),
+        async {
+            let router = axum::Router::new()
+                .route(
+                    "/1/migrations/algolia/preview",
+                    axum::routing::post(super::preview_algolia_migration_http),
+                )
+                .layer(Extension(ApiProfile::Full));
+            let payload = json!({"appId":"APPID", "apiKey":"test-key-not-a-secret",
+                "sourceIndex":"products", "targetIndex":"shop"});
+            let request = || post_provider_preview(&router, "algolia", payload.clone());
+            let response = tokio::time::timeout(Duration::from_secs(12), request())
+                .await
+                .map_err(|_| "preview exceeded its test watchdog")?;
+            let status = response.status();
+            let body = body_json(response).await;
+            if case == "over-ceiling" {
+                let expected = super::spool_error(super::spool::preview_limit_error());
+                assert_eq!((status, body), (expected.0, expected.1 .0));
+                assert_eq!(settings.load(Ordering::SeqCst), 0);
+                assert_eq!(browses.load(Ordering::SeqCst), 0);
+                return Ok(());
+            }
+            if matches!(case, "slow-browse" | "pending" | "slow-configuration") {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+                assert_eq!(
+                    body,
+                    json!({"status":504, "message":
+                    "source did not answer in time for preview; the import job is unaffected"})
+                );
+                if case == "pending" {
+                    assert_eq!(browses.load(Ordering::SeqCst), 0);
+                }
+                return Ok(());
+            }
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(browses.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                body["sourceCounts"],
+                json!({"indexes":1,"records":catalog_count})
+            );
+            let sample = &body["documentSample"];
+            assert_eq!(sample["records"], PAGE_SIZE);
+            assert_eq!(sample["maxPages"], 1);
+            assert!(sample["note"].as_str().unwrap().contains("sample"));
+            if matches!(case, "oversized" | "ceiling") {
+                return Ok(());
+            }
+            // Import's unchanged full-snapshot reader must still follow every cursor.
+            browses.store(0, Ordering::SeqCst);
+            let mut reader = super::algolia_source_reader::AlgoliaSourceReader::new(
+                "APPID",
+                "test-key-not-a-secret",
+                "products",
+            )
+            .unwrap();
+            let mut export = PreviewSourceExport::default();
+            super::source_reader::read_source_snapshot(&mut reader, &mut export)
+                .await
+                .unwrap();
+            assert_eq!(browses.load(Ordering::SeqCst), PAGES);
+            assert_eq!(export.record_count(), PAGES * PAGE_SIZE);
+            // Missing catalog entries refuse before browsing, never silently scan.
+            browses.store(0, Ordering::SeqCst);
+            missing_count.store(true, Ordering::SeqCst);
+            let response = request().await;
+            assert!(!response.status().is_success());
+            assert_eq!(browses.load(Ordering::SeqCst), 0);
+            Ok::<(), &'static str>(())
+        },
+    )
+    .await;
+    server.abort();
+    server.await.unwrap_err();
+    assert_eq!(outcome, Ok(()));
 }

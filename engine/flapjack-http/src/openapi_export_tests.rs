@@ -215,6 +215,20 @@ fn export_output_declares_closed_source_provider_resume_paths() {
 #[test]
 fn export_output_declares_closed_source_provider_preview_paths() {
     let doc = exported_openapi_doc();
+    for (provider, present) in [
+        ("algolia", true),
+        ("meilisearch", false),
+        ("typesense", false),
+    ] {
+        assert_eq!(
+            doc.pointer(&format!(
+                "/paths/~11~1migrations~1{provider}~1preview/post/responses/504"
+            ))
+            .is_some(),
+            present,
+            "{provider} preview 504 declaration"
+        );
+    }
     let expected_preview_paths = BTreeSet::from([
         "/1/migrations/algolia/preview",
         "/1/migrations/meilisearch/preview",

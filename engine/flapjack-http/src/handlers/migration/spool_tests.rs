@@ -351,6 +351,19 @@ fn default_limit_export() -> (TempDir, SpoolStore, SpoolManifest) {
     (tmp, store, manifest)
 }
 
+pub(crate) fn preview_limit_error() -> SpoolError {
+    let tmp = TempDir::new().unwrap();
+    let mut store = fixed_store(&tmp);
+    store.limits.max_items_per_resource = 1;
+    let id = fixed_job_uuid();
+    let digest = source_digest();
+    create_export_for_test(&store, id, &digest, denominators()).unwrap();
+    let page = br#"[{"objectID":"a"},{"objectID":"b"}]"#;
+    store
+        .commit_document_page(id, page, store.limits.max_items_per_resource + 1)
+        .unwrap_err()
+}
+
 fn validate_default_limit_items(
     items: u64,
     mutate_manifest: impl FnOnce(&mut SpoolManifest),

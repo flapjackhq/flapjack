@@ -462,10 +462,21 @@ class PipelineCases:
             for p in files:
                 p.rename(backups[p]); replaced.append(p); p.mkdir()
             self.assertEqual(self.vector_batch(writer, [plain])[0], 200)
+            # Publication on the writer does not mean this follower has replayed
+            # that slot. A miss during replay may legitimately answer 503.
             deadline = time.monotonic()+10
-            while time.monotonic() < deadline:
-                code, raw, _ = request(follower.base+'/1/indexes/docs/plain-replay')
-                if code != 404:
+            status, body, _ = request(writer.base+'/internal/ha/status?tenant_id=docs', timeout=10)
+            self.assertEqual(status, 200, body)
+            published_slot = json.loads(body)['last_applied_slot']
+            while True:
+                remaining = deadline-time.monotonic()
+                self.assertGreater(remaining, 0, f'follower did not reach published slot {published_slot}')
+                status, body, _ = request(follower.base+'/internal/ha/status?tenant_id=docs', timeout=remaining)
+                self.assertEqual(status, 200, body)
+                state = json.loads(body)
+                self.assertNotEqual(state['state'], 'needs_rebuild', state)
+                if state['state'] == 'following' and state['last_applied_slot'] >= published_slot:
+                    code, raw, _ = request(follower.base+'/1/indexes/docs/plain-replay')
                     break
                 time.sleep(.01)
         finally:

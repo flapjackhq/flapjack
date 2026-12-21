@@ -144,7 +144,7 @@ fn geo_audit_certifies_every_accepted_location() {
         ]})])
         .unwrap();
     let searcher = index.reader().searcher();
-    enqueue(searcher.clone(), index.converter());
+    enqueue(index.geo_source());
     let deadline = Instant::now() + Duration::from_secs(2);
     while certificate(&searcher.segment_readers()[0]).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -165,6 +165,10 @@ fn geo_audit_store_budget_refuses_expansion_before_deserialization() {
     let searcher = index.reader().searcher();
     let reader = &searcher.segment_readers()[0];
     let store = reader.get_store_reader_bounded(1, 1_048_576).unwrap();
+    assert!(progress::Progress::new(reader)
+        .unwrap()
+        .advance(reader, &index.converter(), || true)
+        .is_none());
     assert!(
         store
             .get_bounded::<TantivyDocument>(0, 16_384, 16_384)
@@ -218,7 +222,7 @@ fn geo_audit_store_offset_index_is_bounded_before_open() {
     );
 }
 
-fn wait_for_certificate(index: &Index) {
+pub(super) fn wait_for_certificate(index: &Index) {
     let searcher = index.reader().searcher();
     let deadline = Instant::now() + Duration::from_secs(2);
     while searcher
@@ -280,7 +284,7 @@ fn geo_audit_query_uses_certified_cells_without_stored_candidate_reads() {
             json!({"objectID":"far", "_geoloc":{"lat":45,"lng":90}}),
         ])
         .unwrap();
-    enqueue(index.reader().searcher(), index.converter());
+    enqueue(index.geo_source());
     wait_for_certificate(&index);
     let expected = geo_ids(&index, false, false);
     assert_eq!(expected, ["near"]);
@@ -323,9 +327,9 @@ fn geo_audit_query_uses_certified_cells_without_stored_candidate_reads() {
     );
 }
 
-struct SettingGuard(Option<std::ffi::OsString>);
+pub(super) struct SettingGuard(Option<std::ffi::OsString>);
 impl SettingGuard {
-    fn set(value: Option<&str>) -> Self {
+    pub(super) fn set(value: Option<&str>) -> Self {
         let old = std::env::var_os(SETTING);
         match value {
             Some(value) => std::env::set_var(SETTING, value),
@@ -390,7 +394,7 @@ fn assert_geo_page_decode_bound(
         })
         .collect::<Vec<_>>();
     index.add_documents_simple(&docs).unwrap();
-    enqueue(index.reader().searcher(), index.converter());
+    enqueue(index.geo_source());
     wait_for_certificate(&index);
     let settings = Arc::new(IndexSettings {
         ranking: Some(if custom_first {
@@ -591,7 +595,7 @@ fn geo_audit_corrupt_declared_array_is_refused_before_decoder_allocation_and_sca
     assert!(store.get_bounded::<AllocationCanary>(0, BLOCK_BYTES, DOCUMENT_BYTES).is_err(),
             "tiny bytes with a huge declared array must be refused before entering the allocating decoder");
     assert!(!ENTERED.load(Ordering::SeqCst));
-    enqueue(searcher.clone(), index.converter());
+    enqueue(index.geo_source());
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let cached_refusal = STATE.get().is_some_and(|state| {

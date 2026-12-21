@@ -50,6 +50,7 @@ impl reqwest::dns::Resolve for CountingStaticResolver {
 struct ScriptedTransport {
     responses: VecDeque<Result<RawResponse, AlgoliaClientError>>,
     requests: Vec<PlannedRequest>,
+    delay: Duration,
 }
 
 impl ScriptedTransport {
@@ -57,6 +58,7 @@ impl ScriptedTransport {
         Self {
             responses: responses.into(),
             requests: Vec::new(),
+            delay: Duration::ZERO,
         }
     }
 }
@@ -73,7 +75,13 @@ impl AlgoliaTransport for ScriptedTransport {
                 "scripted response missing",
             ))
         });
-        Box::pin(async move { response })
+        let delay = self.delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            response
+        })
     }
 }
 
@@ -3271,4 +3279,41 @@ async fn algolia_base_url_route_override_is_task_scoped() {
         Some(expected_url.to_string()),
         "the route override must not leak beyond its scoped request future"
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[serial_test::serial(flapjack_outbound_url_policy)]
+async fn algolia_preview_retry_hosts_share_one_deadline() {
+    let _base = AlgoliaBaseUrlEnvGuard::vendor_hosts();
+    let request = request_for_test("APP123", "products", AlgoliaMethod::Post, "browse").unwrap();
+    let mut transport = ScriptedTransport::new(vec![status(503); 4]);
+    transport.delay = Duration::from_millis(2_500);
+    let result = super::super::preview_sample::bounded(
+        super::super::AsyncMigrationSourceProvider::Algolia,
+        async {
+            execute_json_with_retry(&mut transport, request.clone())
+                .await
+                .map_err(super::super::algolia_error)
+        },
+    )
+    .await;
+    assert_eq!(
+        result.unwrap_err().0,
+        axum::http::StatusCode::GATEWAY_TIMEOUT
+    );
+    let hosts = request_urls(&transport).into_iter().collect::<HashSet<_>>();
+    assert_eq!(hosts.len(), 4);
+    // Import keeps the original four-host policy, even beyond eight seconds.
+    let started = tokio::time::Instant::now();
+    let mut import = ScriptedTransport::new(vec![status(503); 4]);
+    import.delay = Duration::from_millis(2_500);
+    assert_eq!(
+        execute_json_with_retry(&mut import, request)
+            .await
+            .unwrap_err()
+            .kind(),
+        AlgoliaErrorKind::Server
+    );
+    assert_eq!(import.requests.len(), 4);
+    assert!(started.elapsed() > Duration::from_secs(8));
 }

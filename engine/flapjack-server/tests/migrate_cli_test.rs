@@ -301,6 +301,61 @@ fn migrate_preview_human_output_reports_entries_summary_and_exit_code() {
 }
 
 #[test]
+fn migrate_preview_human_discloses_document_sample() {
+    for (sample, total) in [(37, 37), (0, 0), (3, 37)] {
+        let mut preview = migration_preview_response(0);
+        preview["report"]["entries"] = json!([]);
+        preview["report"]["summary"] =
+            json!({"totalEntries":0,"hardRejections":0,"warnings":0,"scopeGaps":0});
+        preview["sourceCounts"]["records"] = json!(total);
+        preview["documentSample"] = json!({"records":sample,"maxPages":1,"note":"Sample only."});
+        let server = FakeMigrationServer::start(vec![StubResponse::json(200, preview)]);
+        let output = migrate_preview_cmd(server.endpoint(), "algolia", "APPID", SOURCE_API_KEY)
+            .assert()
+            .code(0)
+            .get_output()
+            .clone();
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        assert!(
+            stdout.contains(&format!("document_sample_records={sample}")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "Checked {sample} of {total} source records. Import validates all records."
+            )),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Only"), "{stdout}");
+        assert_secrets_absent(&output, &[FLAPJACK_API_KEY, SOURCE_API_KEY]);
+    }
+}
+
+#[test]
+fn migrate_preview_json_preserves_document_sample() {
+    for blockers in [0, 2] {
+        let mut preview = migration_preview_response(blockers);
+        preview["documentSample"] = json!({"records":3,"maxPages":1,"note":"Sample only."});
+        let server = FakeMigrationServer::start(vec![StubResponse::json(200, preview.clone())]);
+        let output = migrate_preview_cmd(server.endpoint(), "algolia", "APPID", SOURCE_API_KEY)
+            .arg("--json")
+            .assert()
+            .code(if blockers == 0 {
+                0
+            } else {
+                EXIT_PREVIEW_HARD_REJECTIONS
+            })
+            .get_output()
+            .clone();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            preview
+        );
+        assert_secrets_absent(&output, &[FLAPJACK_API_KEY, SOURCE_API_KEY]);
+    }
+}
+
+#[test]
 fn migrate_preview_json_reports_contract_fields_and_exit_code() {
     let server =
         FakeMigrationServer::start(vec![StubResponse::json(200, migration_preview_response(2))]);

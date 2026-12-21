@@ -32,6 +32,7 @@ mod job_runner;
 mod meilisearch_client;
 mod meilisearch_source_reader;
 mod meilisearch_synonyms;
+mod preview_sample;
 #[cfg(test)]
 mod preview_tests;
 pub mod privacy_scrub;
@@ -174,6 +175,16 @@ pub struct MigrateFromTypesenseRequest {
 pub struct MigrationPreviewResponse {
     report: MigrationPreviewReport,
     source_counts: MigrationPreviewSourceCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_sample: Option<MigrationPreviewDocumentSample>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationPreviewDocumentSample {
+    records: usize,
+    max_pages: usize,
+    note: &'static str,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -927,6 +938,7 @@ macro_rules! define_source_migration_openapi_lifecycle {
         request: $request_ty:ty,
         source_reader: $source_reader:path,
         preview: $preview_fn:ident => $preview_path:literal,
+        $(preview_deadline_response: $preview_deadline_response:tt,)?
         submit: $submit_fn:ident => $submit_path:literal,
         status: $status_fn:ident => $status_path:literal,
         cancel: $cancel_fn:ident => $cancel_path:literal,
@@ -944,7 +956,8 @@ macro_rules! define_source_migration_openapi_lifecycle {
             responses(
                 (status = 200, description = "Advisory source migration translation report", body = MigrationPreviewResponse),
                 (status = 400, description = "Invalid migration request or unsupported source provider"),
-                (status = 502, description = "Upstream source provider request failed")
+                (status = 502, description = "Upstream source provider request failed"),
+                $($preview_deadline_response)?
             ),
             security(("api_key" = []))
         )]
@@ -1167,6 +1180,7 @@ define_source_migration_openapi_lifecycle!(
     request: MigrateFromAlgoliaRequest,
     source_reader: algolia_source_reader,
     preview: preview_algolia_migration => "/1/migrations/algolia/preview",
+    preview_deadline_response: (status = 504, description = "Algolia source did not answer within the preview deadline"),
     submit: submit_algolia_migration => "/1/migrations/algolia",
     status: get_algolia_migration_status => "/1/migrations/algolia/{job_id}",
     cancel: cancel_algolia_migration => "/1/migrations/algolia/{job_id}/cancel",
@@ -1399,10 +1413,11 @@ pub(crate) async fn preview_algolia_migration_http(
             let payload = parse_submit_payload(&body)?;
             #[cfg(test)]
             if let Some(Extension(factory)) = test_source_factory.as_ref() {
+                let factory = factory.clone();
                 return preview_source_migration_with_test_reader(
                     source_provider,
                     payload,
-                    |_| factory.build(source_provider),
+                    move |_| factory.build(source_provider),
                     profile,
                 )
                 .await;
@@ -1410,7 +1425,7 @@ pub(crate) async fn preview_algolia_migration_http(
             preview_source_migration(
                 source_provider,
                 payload,
-                |payload| algolia_source_reader_for_profile(payload, profile),
+                move |payload| algolia_source_reader_for_profile(payload, profile),
                 profile,
             )
             .await
@@ -1419,10 +1434,11 @@ pub(crate) async fn preview_algolia_migration_http(
             let payload = parse_submit_payload(&body)?;
             #[cfg(test)]
             if let Some(Extension(factory)) = test_source_factory.as_ref() {
+                let factory = factory.clone();
                 return preview_source_migration_with_test_reader(
                     source_provider,
                     payload,
-                    |_| factory.build(source_provider),
+                    move |_| factory.build(source_provider),
                     profile,
                 )
                 .await;
@@ -1439,10 +1455,11 @@ pub(crate) async fn preview_algolia_migration_http(
             let payload = parse_typesense_submit_payload(&body)?;
             #[cfg(test)]
             if let Some(Extension(factory)) = test_source_factory.as_ref() {
+                let factory = factory.clone();
                 return preview_source_migration_with_test_reader(
                     source_provider,
                     payload,
-                    |_| factory.build(source_provider),
+                    move |_| factory.build(source_provider),
                     profile,
                 )
                 .await;
@@ -1778,11 +1795,21 @@ async fn preview_source_migration<P, F, R>(
     profile: ApiProfile,
 ) -> Result<Json<MigrationPreviewResponse>, MigrateError>
 where
-    P: MigrationPreviewPayload,
-    F: FnOnce(&P) -> Result<R, AlgoliaClientError>,
-    R: source_reader::MigrationSourceReader + Send,
+    P: MigrationPreviewPayload + Send + 'static,
+    F: FnOnce(&P) -> Result<R, AlgoliaClientError> + Send + 'static,
+    R: source_reader::MigrationSourceReader + Send + 'static,
 {
-    preview_source_migration_inner(source_provider, payload, source_factory, profile, true).await
+    let work = preview_sample::Work::current();
+    let deadline = work.deadline;
+    let operation = preview_source_migration_inner(
+        source_provider,
+        payload,
+        source_factory,
+        profile,
+        true,
+        work,
+    );
+    preview_sample::bounded_at(source_provider, deadline, operation).await
 }
 
 #[cfg(test)]
@@ -1793,11 +1820,21 @@ async fn preview_source_migration_with_test_reader<P, F, R>(
     profile: ApiProfile,
 ) -> Result<Json<MigrationPreviewResponse>, MigrateError>
 where
-    P: MigrationPreviewPayload,
-    F: FnOnce(&P) -> Result<R, AlgoliaClientError>,
-    R: source_reader::MigrationSourceReader + Send,
+    P: MigrationPreviewPayload + Send + 'static,
+    F: FnOnce(&P) -> Result<R, AlgoliaClientError> + Send + 'static,
+    R: source_reader::MigrationSourceReader + Send + 'static,
 {
-    preview_source_migration_inner(source_provider, payload, source_factory, profile, false).await
+    let work = preview_sample::Work::current();
+    let deadline = work.deadline;
+    let operation = preview_source_migration_inner(
+        source_provider,
+        payload,
+        source_factory,
+        profile,
+        false,
+        work,
+    );
+    preview_sample::bounded_at(source_provider, deadline, operation).await
 }
 
 async fn preview_source_migration_inner<P, F, R>(
@@ -1806,44 +1843,102 @@ async fn preview_source_migration_inner<P, F, R>(
     source_factory: F,
     profile: ApiProfile,
     fetch_preview_settings: bool,
+    work: preview_sample::Work,
 ) -> Result<Json<MigrationPreviewResponse>, MigrateError>
 where
-    P: MigrationPreviewPayload,
-    F: FnOnce(&P) -> Result<R, AlgoliaClientError>,
-    R: source_reader::MigrationSourceReader + Send,
+    P: MigrationPreviewPayload + Send + 'static,
+    F: FnOnce(&P) -> Result<R, AlgoliaClientError> + Send + 'static,
+    R: source_reader::MigrationSourceReader + Send + 'static,
 {
     ensure_source_provider_preview_supported(source_provider)?;
     payload.validate_preview()?;
     let source_index_name = payload.source_index().to_string();
     let target_index_name = payload.target_index().to_string();
-    let mut reader = source_factory(&payload).map_err(algolia_error)?;
+    let (mut reader, payload) = if source_provider == AsyncMigrationSourceProvider::Algolia {
+        let construct = move || {
+            let reader = source_factory(&payload)?;
+            Ok::<_, AlgoliaClientError>((reader, payload))
+        };
+        #[cfg(test)]
+        let construct = algolia_client::preview_factory_with_test_context(construct);
+        // Lookup keeps its preview permit until completion, including after a 504.
+        work.run(
+            StatusCode::BAD_GATEWAY,
+            "Source client initialization failed",
+            construct,
+        )
+        .await?
+        .map_err(algolia_error)?
+    } else {
+        (source_factory(&payload).map_err(algolia_error)?, payload)
+    };
     source_reader::admit_source_provider(source_provider, reader.source_provider())
         .map_err(source_export_error)?;
 
-    reader
+    let observation = reader
         .observe_quiescent_source()
         .await
         .map_err(source_export_error)?;
     let mut export = PreviewSourceExport::default();
-    source_reader::read_source_snapshot(&mut reader, &mut export)
-        .await
-        .map_err(source_export_error)?;
+    let (records, document_sample) = if source_provider == AsyncMigrationSourceProvider::Algolia {
+        if observation.document_count > spool::SpoolLimits::default().max_items_per_resource {
+            return Err(spool_error(SpoolError::new(
+                SpoolErrorKind::ResourceItemCountExceeded,
+            )));
+        }
+        let records = usize::try_from(observation.document_count).map_err(|_| {
+            json_error_parts(
+                StatusCode::BAD_GATEWAY,
+                "Source catalog count is out of range",
+            )
+        })?;
+        preview_sample::read_algolia_sample(&mut reader, &mut export)
+            .await
+            .map_err(source_export_error)?;
+        (records, Some(MigrationPreviewDocumentSample {
+            records: export.record_count(),
+            max_pages: 1,
+            note: "Document compatibility uses at most one 1,000-record sample page, not a full scan. Record count comes from the source catalog; import validates all documents.",
+        }))
+    } else {
+        source_reader::read_source_snapshot(&mut reader, &mut export)
+            .await
+            .map_err(source_export_error)?;
+        (export.record_count(), None)
+    };
     if fetch_preview_settings {
         if let Some(settings) = payload.preview_settings_override() {
             export.settings = settings.await.map_err(source_export_error)?;
         }
     }
-    let records = export.record_count();
-    let input =
-        export.into_translation_input(source_index_name, target_index_name, source_provider);
-    let report = translation::translate_spool_report(input, profile).map_err(|error| {
-        json_error_parts(StatusCode::INTERNAL_SERVER_ERROR, error.safe_message())
-    })?;
+    #[cfg(test)]
+    let hook = preview_sample::TEST_TRANSLATE.try_with(Clone::clone).ok();
+    let translate = move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        let input =
+            export.into_translation_input(source_index_name, target_index_name, source_provider);
+        translation::translate_spool_report(input, profile)
+    };
+    let report = if source_provider == AsyncMigrationSourceProvider::Algolia {
+        work.run(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Source translation failed",
+            translate,
+        )
+        .await?
+    } else {
+        translate()
+    }
+    .map_err(|error| json_error_parts(StatusCode::INTERNAL_SERVER_ERROR, error.safe_message()))?;
 
     // Preview ends before import.rs::import_accepted_export_inner enters
     // BulkBuildService::{prepare_publication,create_staging,activate}, and before job/spool admission.
     Ok(Json(MigrationPreviewResponse {
         report: report.into(),
+        document_sample,
         source_counts: MigrationPreviewSourceCounts {
             indexes: 1,
             records,

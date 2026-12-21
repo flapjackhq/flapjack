@@ -52,7 +52,7 @@ mod test_algolia_base_url_env {
     use std::ffi::OsString;
 
     tokio::task_local! {
-        static TASK_BASE_URL_OVERRIDE: Option<String>;
+        pub(super) static TASK_BASE_URL_OVERRIDE: Option<String>;
     }
 
     pub(super) struct AlgoliaBaseUrlEnvGuard {
@@ -150,6 +150,12 @@ pub(crate) async fn with_test_algolia_base_url_override<T>(
         )
     });
     test_algolia_base_url_env::with_task_override(base_url, future).await
+}
+
+#[cfg(test)]
+pub(super) fn preview_factory_with_test_context<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let base_url = test_algolia_base_url_env::read_override();
+    move || test_algolia_base_url_env::TASK_BASE_URL_OVERRIDE.sync_scope(base_url, work)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

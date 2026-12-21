@@ -17,7 +17,7 @@ Import one source index or collection from Algolia, Meilisearch, or Typesense in
 9. Preview report panel: shows the four summary counts (`totalEntries`, `hardRejections`, `warnings`, `scopeGaps`) and each entry's `severity`, `code`, `resource`, and `jsonPath`; page and item indexes may be shown when present.
 10. Submit action: sends `/1/migrations/{provider}` only from a preview state that allows migration.
 11. Result panel: async admission and polling progress, terminal completion counts, error, or private-address refusal guidance.
-12. Migration notes: credential handling and long-running import expectations.
+12. Migration notes: credential handling and batch-import duration, without promising imports above the supported record limit.
 
 Backend/API facts stay with `MigrationPreviewResponse` in `engine/flapjack-http/src/handlers/migration/mod.rs`; served preview parity and the Typesense mixed-severity oracle stay with `engine/tests/source_migration_provider_parity_http_probe.sh`.
 
@@ -57,6 +57,11 @@ Backend/API facts stay with `MigrationPreviewResponse` in `engine/flapjack-http/
 - Primary control: `Submit migration`.
 - Shows zero hard rejections, zero warnings, and zero scope gaps.
 - Submit is enabled because the dry run found no reported blockers.
+
+### preview-sampled
+- Shows "Checked N of M source records. Import validates all records." beside the source count, including when there are no findings.
+- Source size M comes from the catalog; Algolia checks at most one document page. The same neutral wording applies when N equals M, including an empty source.
+- With zero reported hard rejections, the primary control is `Submit migration`, with the sampling notice as its accessible description; hard rejections still disable submission.
 
 ### preview-has-warnings
 - Primary control: `Submit migration`.
@@ -101,9 +106,10 @@ Backend/API facts stay with `MigrationPreviewResponse` in `engine/flapjack-http/
 - Given no provider credentials, when the screen loads, then discovery, preview, and submit are disabled and no credential value is logged or displayed outside its field.
 - Given discovery succeeds, when the provider returns counts, then the picker displays the provider-owned source count metadata.
 - Given preview is running, then `Previewing...` is the disabled primary control and the dry-run affordance remains visible.
-- Given a clean preview, then the report shows all four summary counts and `Submit migration` is primary.
+- Given a sampled preview, then the checked/source record counts and full-import validation notice are visible even with no findings.
+- Given a clean preview without sampling metadata, then the report shows all four summary counts, no sample notice or accessible description is added, and `Submit migration` is primary.
 - Given a warning-only preview, then every entry shows `severity`, `code`, `resource`, and `jsonPath`, and `Submit migration` is primary.
-- Given a hard-rejection preview, then `Review blockers` is primary and submit is disabled with the hard-rejection rationale.
+- Given a hard-rejection preview, including one with sampling metadata, then `Review blockers` is primary and submit is disabled; any sample notice remains visible.
 - Given a private-address preview refusal, then `Edit source` is primary and the provider-specific opt-in guidance is shown.
 - Given Typesense is selected, then the write-freeze attestation is visible and unchecked, and preview and submit remain unavailable until it is checked.
 - Given the Typesense write-freeze attestation copy is visible, then it says the user has paused writes to the selected collection for the complete migration and does not imply that Flapjack pauses, locks, or verifies the source.

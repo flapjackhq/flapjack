@@ -140,7 +140,16 @@ pub(super) fn print_preview(
             redact_secrets(report_digest, secrets)
         ));
     }
+    if let Some(sample) = &preview.document_sample {
+        fields.push(format!("document_sample_records={}", sample.records));
+    }
     println!("{}", fields.join(" "));
+    if let Some(sample) = &preview.document_sample {
+        println!(
+            "Checked {} of {} source records. Import validates all records.",
+            sample.records, preview.source_counts.records
+        );
+    }
 
     for entry in &preview.report.entries {
         println!(

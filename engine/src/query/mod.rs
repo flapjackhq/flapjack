@@ -8,6 +8,8 @@ pub mod fuzzy;
 pub mod geo;
 pub(crate) mod geo_acceleration;
 pub mod highlighter;
+#[cfg(test)]
+pub mod numeric_cursor;
 pub mod parser;
 pub mod plurals;
 pub mod splitting;

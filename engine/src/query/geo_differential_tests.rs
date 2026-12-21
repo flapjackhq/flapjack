@@ -62,7 +62,7 @@ fn geo_eligibility_does_not_reconstruct_unrelated_record_fields() {
 
 fn audited(index: &Index) {
     let searcher = index.reader().searcher();
-    enqueue(searcher.clone(), index.converter());
+    enqueue(index.geo_source());
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let ready = STATE.get().is_some_and(|state| {

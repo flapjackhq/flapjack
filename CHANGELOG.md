@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.40] - 2026-12-20
+
+### Fixed
+- Count Algolia preview records from source totals and inspect at most 1,000 sample records; refuse missing totals and sources above the import's 1,000,000-record limit (#520).
+- Limit the complete Algolia preview to eight seconds, returning HTTP 504 if the source does not answer in time (#520).
+- Keep geographic search preparation progressing across writes and deletes, release work for closed indexes, and avoid repeatedly rebuilding unchanged coverage when the cache is full (#523, #529).
+
+### Changed
+- Show how many records a migration preview checked in the command line and dashboard, and explain that the import checks every record (#521).
+- Prepare geographic search coverage in bounded background steps with bounded memory, using exact searches until coverage is ready (#523, #529).
+
 ## [1.0.39] - 2026-12-16
 
 ### Fixed

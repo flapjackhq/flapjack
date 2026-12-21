@@ -222,6 +222,12 @@ struct MigrationRequest<'a> {
 struct MigrationPreviewResponse {
     report: MigrationPreviewReport,
     source_counts: MigrationPreviewSourceCounts,
+    document_sample: Option<MigrationPreviewDocumentSample>,
+}
+
+#[derive(Deserialize)]
+struct MigrationPreviewDocumentSample {
+    records: usize,
 }
 
 #[derive(Deserialize)]
