@@ -623,7 +623,11 @@ async fn import_accepted_export_inner(
     // on drops the reservation, which frees every name still claimed.
     #[cfg(test)]
     settle_import_result(spool, job_uuid, hooks.run_after_primary_commit())?;
-    settle_import_result(spool, job_uuid, refresh_target(state_manager, target_index))?;
+    settle_import_result(
+        spool,
+        job_uuid,
+        refresh_target(state_manager, target_index, publication_mode),
+    )?;
     let activated_counts = settle_import_result(spool, job_uuid, bulk_build.activated_counts())?;
 
     let sidecar_warnings = materialize_replica_sidecars(
@@ -1056,10 +1060,16 @@ fn report_variant_string<T: serde::Serialize>(value: T) -> String {
 pub(super) fn refresh_target(
     manager: &Arc<IndexManager>,
     target_index: &str,
+    publication_mode: MigrationPublicationMode,
 ) -> Result<(), MigrateError> {
-    manager
-        .unload(&target_index.to_string())
-        .map_err(flapjack_error)?;
+    // Replacement already cleared the old runtime under its publication fence.
+    // After admission reopens, unloading can detach a newly admitted writer
+    // and make the count read race that writer during oplog recovery.
+    if matches!(publication_mode, MigrationPublicationMode::CreateOnly) {
+        manager
+            .unload(&target_index.to_string())
+            .map_err(flapjack_error)?;
+    }
     manager.invalidate_settings_cache(target_index);
     manager.invalidate_rules_cache(target_index);
     manager.invalidate_synonyms_cache(target_index);

@@ -15,6 +15,7 @@ spec = importlib.util.spec_from_file_location(
 )
 owner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(owner)
+PUBLISHED_FLOOR = owner.ROUTINE_PREDECESSOR_FLOOR
 
 
 def release(tag, **extra):
@@ -25,12 +26,85 @@ def manifest(tag, target):
     digest = hashlib.sha256((tag + target).encode()).hexdigest()
     return json.dumps({"schemaVersion": 2, "artifact": {
         "file": f"flapjack-{target}.tar.gz", "target": target,
-        "profile": "release", "binarySha256": digest}, "build": {
+        "profile": "release", "sha256": "b" * 64, "binarySha256": digest}, "build": {
         "version": tag[1:], "target": target, "profile": "release",
-        "revisionKnown": True}}).encode()
+        "revisionKnown": True, "revision": "fab7c36d041e137114d58535d8a7695b05ae8773"}}).encode()
 
 
 class PublishedPredecessors(unittest.TestCase):
+    def setUp(self):
+        floor = dict(tag='v1.0.36', revision='fab7c36d041e137114d58535d8a7695b05ae8773', targets={
+            t: dict(manifest_sha256=hashlib.sha256(manifest('v1.0.36',t)).hexdigest(),
+                    archive_sha256='b'*64, binary_sha256=json.loads(manifest('v1.0.36',t))['artifact']['binarySha256'])
+            for t in owner.TARGETS})
+        patched = patch.object(owner,'ROUTINE_PREDECESSOR_FLOOR',floor,create=True)
+        patched.start(); self.addCleanup(patched.stop)
+
+    @patch.object(owner,'manifest_bytes',side_effect=manifest)
+    @patch.object(owner,'release_index',return_value=[release(f'v1.0.{n}') for n in (36,37,38,39,40)])
+    def test_1041_keeps_last_three_and_named_floor(self,_index,_download):
+        for entries in owner.resolve('1.0.41')['targets'].values():
+            self.assertEqual([e['releaseTag'] for e in entries],['v1.0.36','v1.0.38','v1.0.39','v1.0.40'])
+            self.assertEqual(entries[0]['rollbackMode'],'restore_pre_upgrade_backup')
+            for e in entries:
+                self.assertEqual((e['transitionMode'],e['forwardTransferMode'],e['parityProfile']),
+                    ('routine_same_host','reuse_same_data_directory','same_data_upgrade_smoke_v1'))
+
+    @patch.object(owner,'manifest_bytes',side_effect=manifest)
+    @patch.object(owner,'release_index',return_value=[release(f'v1.0.{n}') for n in (35,36,37)])
+    def test_floor_already_in_window_is_not_repeated(self,_index,_download):
+        for entries in owner.resolve('1.0.38')['targets'].values():
+            self.assertEqual([e['releaseTag'] for e in entries],['v1.0.35','v1.0.36','v1.0.37'])
+
+    @patch.object(owner,'manifest_bytes',side_effect=manifest)
+    @patch.object(owner,'release_index',return_value=[release(f'v1.0.{n}') for n in (35,36,37)])
+    def test_named_floor_hash_disagreement_refuses(self,_index,_download):
+        for key in ('manifest_sha256','archive_sha256','binary_sha256'):
+            for target in owner.TARGETS:
+                with self.subTest(key=key,target=target),patch.dict(owner.ROUTINE_PREDECESSOR_FLOOR['targets'][target],{key:'0'*64}):
+                    with self.assertRaisesRegex(ValueError,'floor identity'):
+                        owner.resolve('1.0.38')
+
+    @patch.object(owner,'manifest_bytes',side_effect=manifest)
+    @patch.object(owner,'release_index',return_value=[release('v1.0.36')])
+    def test_named_floor_wrong_source_refuses(self,_index,_download):
+        with patch.dict(owner.ROUTINE_PREDECESSOR_FLOOR,revision='0'*40):
+            with self.assertRaisesRegex(ValueError,'floor identity'):owner.resolve('1.0.41')
+
+    def test_floor_and_executed_first_hop_use_the_same_published_identity(self):
+        path=Path(__file__).parents[2]/'.github/scripts/verify_first_hop_predecessor.py'
+        spec=importlib.util.spec_from_file_location('published_floor',path)
+        verifier=importlib.util.module_from_spec(spec);spec.loader.exec_module(verifier)
+        expected=verifier.PUBLISHED_36
+        self.assertEqual(PUBLISHED_FLOOR['tag'],'v'+expected['version'])
+        self.assertEqual(PUBLISHED_FLOOR['revision'],expected['revision'])
+        for key in ('archive_sha256','manifest_sha256'):
+            self.assertEqual(PUBLISHED_FLOOR['targets'][expected['target']][key],expected[key])
+
+    @patch.object(owner,'manifest_bytes',side_effect=manifest)
+    @patch.object(owner,'release_index',return_value=[release(f'v1.0.{n}') for n in (36,38,39,40)])
+    def test_packager_accepts_only_three_plus_the_pinned_routine_floor(self,_index,_download):
+        source=owner.resolve('1.0.41')
+        for target,entries in source['targets'].items():
+            floor=next(e for e in entries if e['releaseTag']=='v1.0.36')
+            floor.update(manifestSha256=PUBLISHED_FLOOR['targets'][target]['manifest_sha256'],
+                         binarySha256=PUBLISHED_FLOOR['targets'][target]['binary_sha256'])
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'source.json'
+            validator=Path(owner.__file__).with_name('release_artifact_manifest')
+            def check(value):
+                path.write_text(json.dumps(value,sort_keys=True,separators=(',',':'))+'\n')
+                return subprocess.run(['bash',str(validator),'--compatibility-source',str(path),
+                    '--compatibility-target',owner.TARGETS[0]],capture_output=True,text=True)
+            self.assertEqual(check(source).returncode,0)
+            for fault in ('unknown_fourth','wrong_hash','wrong_recipe','five'):
+                bad=json.loads(json.dumps(source));entries=bad['targets'][owner.TARGETS[0]]
+                if fault=='unknown_fourth':entries[0]['releaseTag']='v1.0.35'
+                elif fault=='wrong_hash':entries[0]['manifestSha256']='0'*64
+                elif fault=='wrong_recipe':entries[0].update(transitionMode='exceptional_blue_green',forwardTransferMode='snapshot_then_tail_replication',rollbackMode='reverse_tail_to_retained_predecessor',parityProfile='populated_engine_exact_v1')
+                else:entries.append(dict(entries[-1],releaseTag='v1.0.41',binarySha256='a'*64,manifestSha256='c'*64))
+                with self.subTest(fault=fault):self.assertNotEqual(check(bad).returncode,0)
+
     @patch.object(owner, "manifest_bytes", side_effect=manifest)
     def test_fence_floor_keeps_forward_edges_but_requires_restore(self, _download):
         for candidate, tags, expected in (

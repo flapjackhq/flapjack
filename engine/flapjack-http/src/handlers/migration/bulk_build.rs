@@ -74,6 +74,7 @@ pub(super) enum BulkBuildTestEvent {
 #[cfg(test)]
 #[derive(Clone)]
 pub(super) struct BulkBuildTestHooks {
+    pub(super) post_activation: Option<Arc<ObservationGate>>,
     document_wait: Option<DocumentWaitTestHooks>,
     event_hook: Option<BulkBuildEventHook>,
     replacement_publication_fault: Option<PublicationFaultPoint>,
@@ -84,6 +85,7 @@ pub(super) struct BulkBuildTestHooks {
 impl Default for BulkBuildTestHooks {
     fn default() -> Self {
         Self {
+            post_activation: None,
             document_wait: None,
             event_hook: None,
             replacement_publication_fault: None,

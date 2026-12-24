@@ -330,7 +330,7 @@ PY
 compatibility_contract() {
   local mode="$1"
   local input="${2:-}"
-  python3 - "$COMPATIBILITY_PATH" "$mode" "$input" <<'PY'
+  python3 - "$COMPATIBILITY_PATH" "$mode" "$input" "$SCRIPT_DIR/release_predecessors.py" <<'PY'
 import json
 import pathlib
 import re
@@ -452,11 +452,21 @@ def is_sha256(value):
     )
 
 
-def validate_predecessors(predecessors, label):
+def validate_predecessors(predecessors, label, target):
     if not isinstance(predecessors, list):
         fail(f"{label} predecessors must be an array")
     if len(predecessors) > 3:
-        fail(f"{label} predecessors must contain at most 3 entries")
+        # The window stays three. Only the independently pinned routine floor
+        # may appear beside it; arbitrary fourth/fifth edges still refuse.
+        import runpy
+        floor = runpy.run_path(sys.argv[4])["ROUTINE_PREDECESSOR_FLOOR"]
+        pin = floor["targets"][target]
+        expected = dict(releaseTag=floor["tag"], manifestSha256=pin["manifest_sha256"],
+                        binarySha256=pin["binary_sha256"], transitionMode="routine_same_host",
+                        forwardTransferMode="reuse_same_data_directory",
+                        rollbackMode="restore_pre_upgrade_backup", parityProfile="same_data_upgrade_smoke_v1")
+        if len(predecessors) != 4 or predecessors.count(expected) != 1:
+            fail(f"{label} predecessors allow only three entries plus the pinned routine floor")
 
     sort_keys = []
     release_tags = set()
@@ -530,7 +540,7 @@ if set(targets) != CERTIFIED_TARGETS:
 for target, predecessors in targets.items():
     if TARGET_NAME.fullmatch(target) is None:
         fail(f"source target name is invalid: {target!r}")
-    validate_predecessors(predecessors, f"source target {target}")
+    validate_predecessors(predecessors, f"source target {target}", target)
 
 canonical_source = (json.dumps(source, sort_keys=True, separators=(",", ":")) + "\n").encode()
 if raw != canonical_source:

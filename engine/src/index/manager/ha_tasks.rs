@@ -35,6 +35,23 @@ impl IndexManager {
             .insert_replayed(&self.tasks, tenant, task, MAX_TASKS_PER_TENANT);
     }
 
+    /// One nonblocking lookup, with neither numeric aliases nor settings-file
+    /// fallback. Drop the task shard before checking registration ownership.
+    pub(crate) fn try_resident_ha_task(&self, tenant: &str, number: &str) -> Option<TaskInfo> {
+        let id = format!("task_{tenant}_{number}");
+        let dashmap::try_result::TryResult::Present(task) = self.tasks.try_get(&id) else {
+            return None;
+        };
+        (task.id == id
+            && task.index_name() == Some(tenant)
+            && task.numeric_id > 0
+            && task.numeric_id.to_string() == number
+            && task.status == TaskStatus::Succeeded
+            && task.rejected_count == 0
+            && task.rejected_documents.is_empty())
+        .then(|| task.value().clone())
+    }
+
     /// A numeric fallback is allowed only for a task this engine issued to a
     /// client, under exactly this index. Internal replay/settings tasks are private.
     pub fn ha_client_task(&self, tenant: Option<&str>, id: &str) -> Result<TaskInfo> {

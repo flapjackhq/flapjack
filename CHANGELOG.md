@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.41] - 2026-12-21
+
+### Changed
+- Support upgrading directly from 1.0.36, in addition to the three most recent releases, on a single node and in two-node clusters (#531).
+
 ## [1.0.40] - 2026-12-20
 
 ### Fixed
