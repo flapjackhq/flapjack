@@ -1,10 +1,11 @@
 """Published36 -> capable candidate, same root and fence; no reverse hop."""
 import json
+from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 import time
 
-from handoff import assert_records, caught_up, published, stop_gracefully, write
+from handoff import assert_records, caught_up, published, stop_gracefully, write, view
 from http_proof import Proxy
 from step1_probe import Engine, api, ensure_writer, request
 
@@ -149,9 +150,47 @@ def run_case(predecessor, candidate, store, output, work_dir, tail):
             assert not errors, ('first-hop cleanup did not stop cleanly', errors)
 
 
+def run_single_node(predecessor, candidate, output, work_dir):
+    # Ordinary-CI same-directory smoke; the release gate additionally runs the
+    # complete upgrade_smoke.sh with attested release-profile archives.
+    result = {'passed': False, 'phase': 'single-node-setup',
+              'rollback_mode': 'restore_pre_upgrade_backup'}
+    try:
+        with tempfile.TemporaryDirectory(prefix='single-first-hop-', dir=work_dir) as temporary, ExitStack() as stack:
+            data = Path(temporary) / 'data'
+            environment = {'FLAPJACK_HA_S3_LOG': '0', 'FLAPJACK_SNAPSHOT_INTERVAL': '0',
+                           'RAYON_NUM_THREADS': '2', 'TOKIO_WORKER_THREADS': '2'}
+            def start(binary):
+                engine = Engine(binary, data, environment)
+                stack.callback(engine.close)
+                return engine
+            old = start(predecessor)
+            build = api(old.base, '/internal/build-info')
+            assert build['version'] == '1.0.36' and build['profile'] == 'release', build
+            assert build['revision'] == 'fab7c36d041e137114d58535d8a7695b05ae8773', build
+            write(old, 'settings', 'PUT', {'attributesForFaceting': ['group']})
+            records = [{'objectID': 'old-a', 'title': 'persisted', 'group': 'old'},
+                       {'objectID': 'old-b', 'title': 'preserved', 'group': 'old'}]
+            write(old, 'batch', body={'requests': [{'action': 'addObject', 'body': r} for r in records]})
+            before = view(old)
+            assert_records(old, {r['objectID']: r for r in records})
+            stop_gracefully(old)
+            result['phase'] = 'single-node-reopen'
+            new = start(candidate)
+            assert view(new) == before, 'single-node upgrade changed records or settings'
+            record = {'objectID': 'new-c', 'title': 'after upgrade', 'group': 'new'}
+            write(new, 'batch', body={'requests': [{'action': 'addObject', 'body': record}]})
+            assert_records(new, {r['objectID']: r for r in records + [record]})
+            stop_gracefully(new)
+            result.update(passed=True, phase='complete', records=3)
+    finally:
+        (Path(output) / 'single-node.json').write_text(json.dumps(result, indent=2) + '\n')
+    return result
+
+
 def run_first_hop(predecessor, candidate, store, output, work_dir):
     output = Path(output)
-    results = {}
+    results = {'single_node': run_single_node(predecessor, candidate, output, work_dir)}
     for tail in (False, True):
         started = time.monotonic()
         result = run_case(predecessor, candidate, store, output, work_dir, tail)

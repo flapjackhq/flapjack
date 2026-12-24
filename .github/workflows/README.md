@@ -169,13 +169,17 @@ show warm-cache behavior. This separate workflow emits no protected candidate
 check and does not change the private sharded validation dispatch.
 
 The release workflow resolves the previous three stable published releases for
-each Linux target before packaging. Exact manifest and executable digests are
+each Linux target before packaging, plus the explicitly pinned 1.0.36 routine
+predecessor floor when it is outside that window (without duplication). Exact manifest and executable digests are
 selected automatically, independently verified by the build helper, and shared
 with the mandatory compatibility gate. `engine/tests/upgrade_smoke.sh` seeds two
 indexes with documents, settings, synonyms and rules using each old executable;
 the candidate must preserve reads/search behavior on the same directory and
 support the declared rollback after a new write. A failed populated edge blocks
-publication. The checked-in compatibility map is a local packaging baseline;
+publication. Ordinary first-hop CI also checks a same-directory single-node
+upgrade from the verified published 1.0.36, before its two existing fenced HA
+cases. Crossing the fence floor requires stopping and restoring the pre-upgrade
+backup rather than restarting the old binary on new data. The checked-in compatibility map is a local packaging baseline;
 public releases use the automatically resolved source, so it cannot go stale.
 
 The CI-status preflight also accepts a successful `ci.yml` push from a trusted

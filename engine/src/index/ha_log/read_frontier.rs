@@ -157,6 +157,39 @@ impl ReadFrontierProof {
         self.check_current(log)
     }
 
+    /// Replay may have completed since a negative history read. Accept only
+    /// a complete task in this original registration, covered by both cursors.
+    /// The miss budget is spent: contention, eviction or uncertainty refuses.
+    pub fn try_resident_task_sequence(
+        &self,
+        log: &HaLog,
+        manager: &IndexManager,
+        number: &str,
+    ) -> Option<u64> {
+        let task = manager.try_resident_ha_task(&self.tenant, number)?;
+        let rows = task.committed_oplog_seqs.as_deref()?;
+        let sequence = *rows.last()?;
+        let upload = &self.context.upload;
+        if task.ha_registration_generation != Some(upload.generation)
+            || rows.len() != task_numbers::expected_rows(&task)
+            || sequence == 0
+            || sequence > upload.applied.load(Ordering::Acquire)
+            || sequence > upload.confirmed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+
+        // As in check_current, but take neither lock if it would wait.
+        let indexes = log.indexes.try_read().ok()?;
+        let held = upload.held.try_lock().ok()?;
+        (Arc::ptr_eq(indexes.get(&self.tenant)?, upload)
+            && !self.context.stopped()
+            && upload.ready.load(Ordering::Acquire)
+            && !upload.retired.load(Ordering::Acquire)
+            && held.is_none())
+        .then_some(sequence)
+    }
+
     /// Positive task history needs the same live registration checks, without
     /// reusing an absence deadline to invalidate an already-proven record.
     pub fn check_current(&self, log: &HaLog) -> Result<()> {

@@ -789,30 +789,48 @@ async fn read_frontier_plain_miss_remains_404_and_null_with_one_proof_each() {
     );
 }
 
+enum RuleHistoryCase {
+    SaveBeforeLookup,
+    SaveBeforeRecheck,
+    DeleteDuringMiss,
+}
+
 // A scheduled-out handler can resume with positive durable history after its
 // miss deadline. Exercise both reads, including the fresh-frontier recheck.
 #[tokio::test]
 #[serial_test::serial]
 async fn read_frontier_published_first_rule_survives_expired_miss_budget() {
-    late_published_rule_history(false, false).await;
+    late_published_rule_history(RuleHistoryCase::SaveBeforeLookup, false).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn read_frontier_published_first_rule_survives_expired_end_proof() {
-    late_published_rule_history(true, false).await;
+    late_published_rule_history(RuleHistoryCase::SaveBeforeRecheck, false).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn read_frontier_published_first_rule_still_refuses_held_registration() {
-    late_published_rule_history(true, true).await;
+    late_published_rule_history(RuleHistoryCase::SaveBeforeRecheck, true).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn read_frontier_published_first_rule_initial_history_refuses_held_registration() {
-    late_published_rule_history(false, true).await;
+    late_published_rule_history(RuleHistoryCase::SaveBeforeLookup, true).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_promoted_missing_rule_delete_published_during_initial_miss() {
+    late_published_rule_history(RuleHistoryCase::DeleteDuringMiss, false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn read_frontier_resident_delete_refuses_held_registration() {
+    late_published_rule_history(RuleHistoryCase::DeleteDuringMiss, true).await;
 }
 
 // A blocking task inhibits Tokio's automatic clock advancement during fixture
@@ -941,6 +959,51 @@ async fn save_first_rule(state: Arc<AppState>) -> i64 {
     body_json(saved).await["taskID"].as_i64().unwrap()
 }
 
+async fn delete_missing_rule(state: Arc<AppState>) -> i64 {
+    let deleted = Router::new()
+        .route(
+            "/rules/:index/:id",
+            axum::routing::delete(rules::delete_rule),
+        )
+        .with_state(state)
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/rules/docs/missing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    body_json(deleted).await["taskID"].as_i64().unwrap()
+}
+
+fn assert_resident_delete(observer: &AppState, task: i64, sequence: u64) {
+    let log = observer.manager.ha_log().unwrap();
+    let resident = observer
+        .manager
+        .ha_client_task(Some("docs"), &task.to_string())
+        .unwrap();
+    assert_eq!(sequence, 1, "the delete must be the first source row");
+    assert!(log.task_published(&resident).unwrap());
+    assert_eq!(resident.ha_source_seq(), Some(sequence));
+    assert!(!log.task_apply_pending("docs"));
+    let proof = log
+        .task_history_read_proof("docs", tokio::time::Instant::now())
+        .unwrap();
+    for wrong in [
+        format!("0{task}"),
+        format!("task_other_{task}"),
+        (task - 1).to_string(),
+    ] {
+        assert_eq!(
+            proof.try_resident_task_sequence(log, &observer.manager, &wrong),
+            None
+        );
+    }
+}
+
 // Replay workers poll their own queued work with real timers. Keep those
 // workers on a separate clock while the HTTP miss budget is frozen: runner
 // scheduling and fixture APPLY waits must not spend that request's 100 ms.
@@ -954,9 +1017,51 @@ impl Drop for RuleHistoryRuntime {
     }
 }
 
-#[allow(clippy::await_holding_lock)]
-async fn late_published_rule_history(after_frontier: bool, hold_after_history: bool) {
+async fn late_published_rule_history(case: RuleHistoryCase, hold_after_history: bool) {
+    let (status, body, sequence) = rule_history_response(case, hold_after_history).await;
+    assert_late_rule_reply(status, body, sequence, hold_after_history);
+}
+
+async fn prepare_rule_history(
+    observer: &AppState,
+    log: &flapjack::index::ha_log::HaLog,
+    promoted: &Arc<AppState>,
+    case: &RuleHistoryCase,
+) -> (i64, u64) {
     use flapjack::index::ha_log::task_numbers::HaTaskRead;
+    assert!(log.writer_read_proof("docs").is_none());
+    // Join the initial empty probe before the rule write. The fixture's idle
+    // poll is60s, so only the explicit frontier below can bring in that row.
+    log.read_task_frontier("docs", tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    let task = match case {
+        RuleHistoryCase::DeleteDuringMiss => delete_missing_rule(promoted.clone()).await,
+        _ => save_first_rule(promoted.clone()).await,
+    };
+    let sequence = if matches!(case, RuleHistoryCase::SaveBeforeLookup) {
+        caught_up_rule(observer, task).await
+    } else {
+        assert_eq!(
+            log.client_task_after_restart(&observer.manager, "docs", &task.to_string())
+                .await,
+            HaTaskRead::NotPublished
+        );
+        0
+    };
+    observer.manager.evict_old_tasks("docs", 0);
+    assert!(observer
+        .manager
+        .ha_client_task(Some("docs"), &task.to_string())
+        .is_err());
+    (task, sequence)
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn rule_history_response(
+    case: RuleHistoryCase,
+    hold_after_history: bool,
+) -> (StatusCode, serde_json::Value, u64) {
     let _env = ENV_MUTEX.lock().unwrap();
     let native = RuleHistoryRuntime(Some(
         tokio::runtime::Builder::new_multi_thread()
@@ -977,28 +1082,7 @@ async fn late_published_rule_history(after_frontier: bool, hold_after_history: b
     observer.manager.enable_ha_log(config).await.unwrap();
     drop(worker);
     let log = observer.manager.ha_log().unwrap();
-    assert!(log.writer_read_proof("docs").is_none());
-    // Join the initial empty probe before the rule write. The fixture's idle
-    // poll is60s, so only the explicit frontier below can bring in that row.
-    log.read_task_frontier("docs", tokio::time::Instant::now() + Duration::from_secs(5))
-        .await
-        .unwrap();
-    let task = save_first_rule(promoted.clone()).await;
-    let mut sequence = if after_frontier {
-        assert_eq!(
-            log.client_task_after_restart(&observer.manager, "docs", &task.to_string())
-                .await,
-            HaTaskRead::NotPublished
-        );
-        0
-    } else {
-        caught_up_rule(&observer, task).await
-    };
-    observer.manager.evict_old_tasks("docs", 0);
-    assert!(observer
-        .manager
-        .ha_client_task(Some("docs"), &task.to_string())
-        .is_err());
+    let (task, mut sequence) = prepare_rule_history(&observer, log, &promoted, &case).await;
     let clock = freeze_history_clock();
     let before_history = tokio::time::Instant::now();
     let (arrived, release) = gate(&observer, "task-history-ready", 0);
@@ -1013,7 +1097,13 @@ async fn late_published_rule_history(after_frontier: bool, hold_after_history: b
     tokio::time::timeout(Duration::from_secs(2), arrived.notified())
         .await
         .unwrap();
-    let release = if after_frontier {
+    // Finish replay while the handler still holds its initial negative read.
+    // Only the recheck case lets the handler start a second read before expiry.
+    if matches!(case, RuleHistoryCase::DeleteDuringMiss) {
+        sequence = caught_up_rule(&observer, task).await;
+        assert_resident_delete(&observer, task, sequence);
+    }
+    let release = if matches!(case, RuleHistoryCase::SaveBeforeRecheck) {
         sequence = caught_up_rule(&observer, task).await;
         let (arrived, next) = gate(&observer, "task-frontier-history-ready", 0);
         release.notify_one();
@@ -1040,7 +1130,7 @@ async fn late_published_rule_history(after_frontier: bool, hold_after_history: b
     observer.manager.graceful_shutdown().await;
     promoted.manager.graceful_shutdown().await;
     original.manager.graceful_shutdown().await;
-    assert_late_rule_reply(status, body, sequence, hold_after_history);
+    (status, body, sequence)
 }
 
 fn assert_late_rule_reply(status: StatusCode, body: serde_json::Value, sequence: u64, held: bool) {

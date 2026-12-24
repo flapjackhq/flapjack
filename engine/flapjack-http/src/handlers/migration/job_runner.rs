@@ -152,6 +152,15 @@ impl MigrationJobRunner {
         let _ = published.send(());
     }
 
+    #[cfg(test)]
+    pub(super) fn pause_after_activation_for_test(
+        &self,
+    ) -> Arc<super::bulk_build::ObservationGate> {
+        let gate = Arc::new(super::bulk_build::ObservationGate::default());
+        self.bulk_replace_test_hooks.lock().unwrap().post_activation = Some(gate.clone());
+        gate
+    }
+
     // Pause only once the durable receipt names a fully staged generation, before
     // run_bulk_replace checks cancellation and enters activation.
     #[cfg(test)]

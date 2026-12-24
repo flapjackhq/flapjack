@@ -12,6 +12,24 @@ REPOSITORY = "flapjackhq/flapjack"
 TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
 # fence_control_settle persists control state older engines must not reopen.
 SAME_DATA_ROLLBACK_FLOOR = (1, 0, 38)
+# Explicit routine floor beside (not instead of) the last-three window.
+# Published manifests, archives and executable bytes independently verified.
+ROUTINE_PREDECESSOR_FLOOR = {
+    "tag": "v1.0.36",
+    "revision": "fab7c36d041e137114d58535d8a7695b05ae8773",
+    "targets": {
+        "aarch64-unknown-linux-musl": {
+            "manifest_sha256": "fb67bb989c3c66a69bab712db499d8bb7cb72e90aa36939313e491a5ec9aa04d",
+            "archive_sha256": "3d8ea2297ad5248e4010604acec9324e3d130436ef3b72724b863446ee6bd8ab",
+            "binary_sha256": "c208fac5de1469c4df2906a07c2d15e9a64043c43dc39e3ba7816d0b1182ee36"
+        },
+        "x86_64-unknown-linux-musl": {
+            "manifest_sha256": "055c679dee6c1ad74e90964205f8e5e56ad849c9c2a85c27da8c8757e43e46d7",
+            "archive_sha256": "d16a775050ebf4cd1e27d713d4199f2f891373d5575cb5f910c4a52d9ae3fa68",
+            "binary_sha256": "62917c7f898975987a22d066d83e1e5d3f5ced15265779617045f2636809f620"
+        }
+    }
+}
 
 
 def version(value):
@@ -57,6 +75,10 @@ def unique(pairs):
 
 def resolve(candidate):
     tags = select_releases(release_index(), candidate)
+    floor = ROUTINE_PREDECESSOR_FLOOR
+    if version(floor['tag']) < version(candidate) and floor['tag'] not in tags:
+        tags.append(floor['tag'])
+    tags = sorted(tags)
     targets = {}
     for target in TARGETS:
         entries = []
@@ -75,6 +97,13 @@ def resolve(candidate):
                     or artifact.get("file") != f"flapjack-{target}.tar.gz"
                     or not isinstance(binary, str) or not re.fullmatch(r"[0-9a-f]{64}", binary)):
                 raise ValueError(f"published {tag}/{target} identity is invalid")
+            if tag == floor['tag']:
+                pinned = floor['targets'][target]
+                if (hashlib.sha256(raw).hexdigest() != pinned['manifest_sha256']
+                        or build.get('revision') != floor['revision']
+                        or artifact.get('sha256') != pinned['archive_sha256']
+                        or binary != pinned['binary_sha256']):
+                    raise ValueError(f"published {tag}/{target} floor identity differs")
             entries.append({"releaseTag": tag, "manifestSha256": hashlib.sha256(raw).hexdigest(),
                             "binarySha256": binary, "transitionMode": "routine_same_host",
                             "forwardTransferMode": "reuse_same_data_directory",

@@ -3002,7 +3002,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flapjack"
-version = "1.0.40"
+version = "1.0.41"
 dependencies = [
  "aes-gcm-siv",
  "arrow",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-http"
-version = "1.0.40"
+version = "1.0.41"
 dependencies = [
  "aes-gcm-siv",
  "aws-config",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-replication"
-version = "1.0.40"
+version = "1.0.41"
 dependencies = [
  "dashmap",
  "flapjack",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-server"
-version = "1.0.40"
+version = "1.0.41"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "flapjack-ssl"
-version = "1.0.40"
+version = "1.0.41"
 dependencies = [
  "chrono",
  "dashmap",
@@ -4374,12 +4374,11 @@ dependencies = [
 
 [[package]]
 name = "maxminddb"
-version = "0.27.3"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76371bd37ce742f8954daabd0fde7f1594ee43ac2200e20c003ba5c3d65e2192"
+checksum = "0673d20587e2a92e0a02e372a626ddc914955d645a0947613b8a7f39455e332b"
 dependencies = [
  "ipnetwork",
- "log",
  "memchr",
  "serde",
  "thiserror 2.0.21",

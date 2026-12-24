@@ -19,6 +19,43 @@ from stores import CredentialFile, S3Store, safe_prefix
 
 
 class HarnessTests(unittest.TestCase):
+    def test_first_hop_includes_single_node_and_both_existing_pair_cases(self):
+        import first_hop
+        with tempfile.TemporaryDirectory() as root, patch.object(first_hop,'run_single_node',create=True,return_value={'passed':True}) as single, patch.object(first_hop,'run_case',return_value={'passed':True}) as pair:
+            result=first_hop.run_first_hop('old','new',None,Path(root),None)
+            single.assert_called_once_with('old','new',Path(root),None)
+            self.assertEqual([c.args[-1] for c in pair.call_args_list],[False,True])
+            self.assertTrue(result['passed']);self.assertIn('single_node',result['cases'])
+
+    def test_single_node_same_directory_preserves_data_and_accepts_new_writes(self):
+        import copy
+        import first_hop
+        for lose_old_data in (False,True):
+            with self.subTest(lose_old_data=lose_old_data), tempfile.TemporaryDirectory() as root:
+                state={'documents':{},'settings':{},'rules':[],'synonyms':[]};events=[];paths=[];closed=[]
+                def start(binary,path,environment):
+                    self.assertEqual(environment['FLAPJACK_HA_S3_LOG'],'0')
+                    if binary=='new':
+                        self.assertEqual(events[-1],('stop','old'))
+                        if lose_old_data:state['documents'].clear()
+                    paths.append(path);events.append(('start',binary))
+                    return SimpleNamespace(base=binary,close=lambda:closed.append(binary))
+                def write(engine,suffix,method='POST',body=None):
+                    if suffix=='batch':
+                        for r in body['requests']:state['documents'][r['body']['objectID']]=r['body']
+                    else:state[suffix]=body
+                    events.append(('write',engine.base))
+                def stop(engine):events.append(('stop',engine.base))
+                with patch.object(first_hop,'Engine',side_effect=start),patch.object(first_hop,'write',side_effect=write),patch.object(first_hop,'view',create=True,side_effect=lambda e:copy.deepcopy(state)),patch('handoff.view',side_effect=lambda e:copy.deepcopy(state)),patch.object(first_hop,'stop_gracefully',side_effect=stop),patch.object(first_hop,'api',return_value={'version':'1.0.36','revision':'fab7c36d041e137114d58535d8a7695b05ae8773','profile':'release'}):
+                    if lose_old_data:
+                        with self.assertRaises(AssertionError):first_hop.run_single_node('old','new',Path(root),None)
+                    else:
+                        result=first_hop.run_single_node('old','new',Path(root),None)
+                        self.assertTrue(result['passed']);self.assertEqual(result['phase'],'complete')
+                        self.assertIn(('write','new'),events);self.assertEqual(events[-1],('stop','new'))
+                        self.assertEqual(paths[0],paths[1])
+                    self.assertEqual(sorted(closed),['new','old'])
+
     def image_pull_case(self, failures, *, run_failure=False):
         import contextlib
         from run import IMAGE, local_store

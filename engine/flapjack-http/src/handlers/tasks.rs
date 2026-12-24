@@ -291,7 +291,11 @@ pub(super) async fn ha_client_task_after_restart(
                 .ok_or_else(|| FlapjackError::IndexPaused(index_name.into()))?
                 .check_current(log)?;
         } else if tokio::time::Instant::now() >= deadline {
-            return Err(FlapjackError::IndexPaused(index_name.into()).into());
+            let sequence = history_proof
+                .filter(|_| read == HaTaskRead::NotPublished)
+                .and_then(|proof| proof.try_resident_task_sequence(log, &state.manager, &number))
+                .ok_or_else(|| FlapjackError::IndexPaused(index_name.into()))?;
+            read = HaTaskRead::Published(sequence);
         }
         if read == HaTaskRead::NotPublished {
             match log.read_task_frontier(index_name, deadline).await? {

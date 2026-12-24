@@ -423,6 +423,8 @@ pub(super) async fn run_bulk_replace(
     #[cfg(not(test))]
     let build = BulkBuildService::new(manager, &spool, job_uuid, &target_index);
     #[cfg(test)]
+    let post_activation = test_hooks.post_activation.clone();
+    #[cfg(test)]
     let build = BulkBuildService::new(manager, &spool, job_uuid, &target_index, test_hooks);
     let publication = build.prepare_publication()?;
     let ((), publication) = import::abort_publication_on_error(
@@ -459,7 +461,14 @@ pub(super) async fn run_bulk_replace(
         publication,
     )?;
     build.activate(publication, publication_mode).await?;
-    import::refresh_target(manager, &target_index)?;
+    #[cfg(test)]
+    if let Some(gate) = post_activation {
+        gate.entered.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.release.notified())
+            .await
+            .expect("post-activation checkpoint stalled");
+    }
+    import::refresh_target(manager, &target_index, publication_mode)?;
     let counts = build.activated_counts()?;
     spool
         .record_import_outcome(
@@ -1468,6 +1477,111 @@ mod tests {
             }
         }
     }
+    // Park the first writer admitted after replacement while the bulk job
+    // refreshes and counts. Both acknowledgements must survive a cold reopen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_overlay_new_writer_during_refresh_survives_reopen() {
+        use crate::handlers::replacement_overlay_facts_tests::{call, wait_task};
+        use flapjack::index::manager::replacement_overlay_test_support::before_http_commit;
+        use std::sync::atomic::AtomicBool;
+        const TARGET: &str = "overlay-after-activation";
+        const LIMIT: Duration = Duration::from_secs(10);
+        let root = TempDir::new().unwrap();
+        let state = TestStateBuilder::new(&root).with_analytics().build_shared();
+        state.manager.create_tenant(TARGET).unwrap();
+        let writes = crate::test_helpers::build_test_router_for_state(
+            state.clone(),
+            &root,
+            None,
+            root.path(),
+        );
+        let app = overlay_router(state.clone());
+        let gate = state.migration_runner.pause_after_activation_for_test();
+        let activation = gate.clone();
+        // Dropping the driver disconnects the bounded commit gate on panic.
+        let driver = tokio::spawn(async move {
+            let (status, receipt) = overlay_request(
+                &app,
+                "POST",
+                &format!("/1/migrations/bulk-replace?indexName={TARGET}"),
+                "{\"objectID\":\"replacement\",\"marker\":\"staged\"}\n",
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let path = format!(
+                "/1/migrations/bulk-replace/{}",
+                receipt["jobID"].as_str().unwrap()
+            );
+            tokio::time::timeout(LIMIT, activation.entered.notified())
+                .await
+                .unwrap();
+            let entered = Arc::new(Notify::new());
+            let signal = entered.clone();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = std::sync::Mutex::new(released);
+            let first = AtomicBool::new(true);
+            let held = Arc::new(AtomicBool::new(false));
+            let holding = held.clone();
+            let hook = before_http_commit(
+                TARGET,
+                Arc::new(move |_| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        holding.store(true, Ordering::SeqCst);
+                        signal.notify_one();
+                        let _ = released.lock().unwrap().recv_timeout(LIMIT);
+                        holding.store(false, Ordering::SeqCst);
+                    }
+                }),
+            );
+            let write_path = format!("/1/indexes/{TARGET}/after");
+            let (outcome, (status, reply)) = tokio::join!(
+                async {
+                    tokio::time::timeout(LIMIT, entered.notified())
+                        .await
+                        .unwrap();
+                    activation.release.notify_one();
+                    let terminal = wait_bulk_outcome(&app, &path).await;
+                    let still_held = held.load(Ordering::SeqCst);
+                    release.send(()).unwrap();
+                    assert!(still_held, "writer escaped before terminal receipt");
+                    terminal
+                },
+                call(
+                    &writes,
+                    "PUT",
+                    &write_path,
+                    serde_json::json!({"marker":"after"})
+                )
+            );
+            drop(hook);
+            assert_eq!(status, StatusCode::OK);
+            wait_task(&writes, &reply).await;
+            outcome
+        });
+        let result = driver.await;
+        gate.release.notify_one();
+        state.migration_runner.drain_active_imports().await;
+        state.manager.graceful_shutdown().await;
+        drop(state);
+        let outcome = result.unwrap();
+        let fresh = flapjack::IndexManager::new(root.path());
+        let marker = |id: &str| {
+            fresh
+                .get_document(TARGET, id)
+                .ok()
+                .flatten()
+                .map(|d| d.to_json()["marker"].clone())
+        };
+        let staged = marker("replacement");
+        let after = marker("after");
+        fresh.graceful_shutdown().await;
+        assert_eq!(staged, Some(serde_json::json!("staged")));
+        assert_eq!(after, Some(serde_json::json!("after")));
+        assert_eq!(outcome["disposition"], "succeeded");
+        // The new writer was still held before commit at count time.
+        assert_eq!(outcome["objectsImported"]["imported"], 1);
+    }
+
     async fn assert_http_model_ndjson(busy: bool, in_process: bool) {
         let target = if busy {
             "http-bulk-busy"
