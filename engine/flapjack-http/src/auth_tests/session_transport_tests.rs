@@ -701,3 +701,94 @@ async fn managed_configuration_transport_refuses_dashboard_session_authority() {
     // Authorized, but this fixture has no installed configuration receipt.
     assert_eq!(admin.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn user_token_deletion_requires_presented_node_key_before_dashboard_session() {
+    let temp = TempDir::new().unwrap();
+    let keys = Arc::new(KeyStore::load_or_create(temp.path(), ADMIN_KEY));
+    let (_, customer) = keys.create_key(test_search_api_key("customer deletion refusal"));
+    let state = crate::test_helpers::TestStateBuilder::new(&temp)
+        .with_analytics()
+        .build_shared();
+    let collector =
+        flapjack::analytics::AnalyticsCollector::new(flapjack::analytics::AnalyticsConfig {
+            enabled: true,
+            data_dir: temp.path().join("analytics"),
+            flush_interval_secs: 3600,
+            flush_size: 100_000,
+            retention_days: 90,
+        });
+    state
+        .manager
+        .set_analytics_collector(Arc::clone(&collector));
+    let app = crate::router::build_router(
+        state,
+        Some(keys),
+        collector,
+        Arc::new(crate::middleware::TrustedProxyMatcher::from_optional_csv(None).unwrap()),
+        temp.path(),
+        crate::router::RouterConfig {
+            cors_mode: crate::startup::CorsMode::LoopbackOnly,
+            disable_dashboard: false,
+            replication_api_key: None,
+            api_profile: crate::api_profile::ApiProfile::Full,
+        },
+    );
+    let exchange = exchange_session(&app).await;
+    assert_eq!(exchange.status(), StatusCode::OK);
+    let cookie = single_set_cookie(&exchange)
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let prefix = "0123456789abcdef0123456789abcde0_";
+    for body in [
+        json!({"operation":"check","customerPrefix":prefix}),
+        json!({"operation":"apply","customerPrefix":prefix,"deletion":{"userToken":"target","indexes":[format!("{prefix}products")],"cutoffMs":0}}),
+    ] {
+        let session = send_request_with_headers(
+            &app,
+            Method::POST,
+            "/internal/user-token-deletion",
+            Some(body.clone()),
+            &[
+                ("x-algolia-application-id", APPLICATION_ID),
+                ("cookie", &cookie),
+            ],
+            None,
+        )
+        .await;
+        assert_invalid_credentials(session).await;
+        let customer = send_request_with_headers(
+            &app,
+            Method::POST,
+            "/internal/user-token-deletion",
+            Some(body.clone()),
+            &[
+                ("x-algolia-application-id", APPLICATION_ID),
+                ("x-algolia-api-key", &customer),
+                ("cookie", &cookie),
+            ],
+            None,
+        )
+        .await;
+        assert_invalid_credentials(customer).await;
+        let admin = send_request_with_headers(
+            &app,
+            Method::POST,
+            "/internal/user-token-deletion",
+            Some(body),
+            &[
+                ("x-algolia-application-id", APPLICATION_ID),
+                ("x-algolia-api-key", ADMIN_KEY),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            admin.status(),
+            StatusCode::OK,
+            "the directly presented node key must reach Check and Apply"
+        );
+    }
+}

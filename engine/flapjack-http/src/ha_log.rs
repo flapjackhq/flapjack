@@ -34,6 +34,9 @@ pub(crate) async fn scope_guard(
         .map(|p| p.as_str().to_owned())
         .unwrap_or_default();
     let route = route.as_str();
+    if request.method() == Method::POST && route == "/internal/user-token-deletion" {
+        return next.run(request).await;
+    }
     let allowed = matches!(
         (request.method().as_str(), route),
         (

@@ -157,7 +157,7 @@ pub(crate) async fn maybe_fan_out(
     // No cluster client configured → standalone mode
     let cluster = match crate::analytics_cluster::get_global_cluster() {
         Some(c) => c,
-        None => return local_result,
+        None => return public_analytics_result(local_result),
     };
 
     // Phase 4 Tier 2: serve from rollup cache when all peers have fresh snapshots.
@@ -165,31 +165,72 @@ pub(crate) async fn maybe_fan_out(
     let peer_ids = cluster.peer_ids();
     if let Some(index) = extract_index_from_query(raw_query) {
         let cache = crate::analytics_cluster::get_global_rollup_cache();
+        let peer_rollups = cache.all_for_index(&index);
         if cache.all_fresh(
             &peer_ids,
             &index,
             crate::analytics_cluster::ROLLUP_MAX_AGE_SECS,
         ) {
+            let has_endpoint = peer_ids.iter().all(|peer_id| {
+                peer_rollups.iter().any(|rollup| {
+                    &rollup.node_id == peer_id && rollup.results.contains_key(endpoint)
+                })
+            });
+            if !has_endpoint {
+                // Every peer shares this one deadline, including response-body decoding.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+                let peers = cluster
+                    .query_peers(path, raw_query, headers, Some(deadline))
+                    .await;
+                return public_analytics_result(cluster.merge_peer_results(
+                    endpoint,
+                    local_result,
+                    limit,
+                    &peers,
+                ));
+            }
             tracing::debug!(
                 "[ANALYTICS] using rollup cache for endpoint={} index={}",
                 endpoint,
                 index
             );
-            let peer_rollups = cache.all_for_index(&index);
             let mut all_results = vec![local_result];
             for rollup in &peer_rollups {
                 if let Some(result) = rollup.results.get(endpoint) {
                     all_results.push(result.clone());
                 }
             }
-            return flapjack::analytics::merge::merge_results(endpoint, &all_results, limit);
+            return public_analytics_result(flapjack::analytics::merge::merge_results(
+                endpoint,
+                &all_results,
+                limit,
+            ));
         }
     }
 
     // Tier 1 fallback: live fan-out to all available peers
-    cluster
-        .fan_out_and_merge(endpoint, path, raw_query, local_result, limit, headers)
-        .await
+    public_analytics_result(
+        cluster
+            .fan_out_and_merge(endpoint, path, raw_query, local_result, limit, headers)
+            .await,
+    )
+}
+
+fn public_analytics_result(mut result: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = result.as_object_mut() {
+        object.remove(flapjack::analytics::merge::RATE_SEARCH_COUNT);
+    }
+    if let Some(dates) = result
+        .get_mut("dates")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for date in dates {
+            if let Some(object) = date.as_object_mut() {
+                object.remove(flapjack::analytics::merge::RATE_SEARCH_COUNT);
+            }
+        }
+    }
+    result
 }
 
 /// POST /2/analytics/seed - Seed demo analytics data for an index (local only, no fan-out)
@@ -275,7 +316,7 @@ pub async fn flush_analytics() -> Result<Json<serde_json::Value>, FlapjackError>
     security(("api_key" = []))
 )]
 pub async fn clear_analytics(
-    State(engine): State<Arc<AnalyticsQueryEngine>>,
+    axum::Extension(collector): axum::Extension<Arc<flapjack::analytics::AnalyticsCollector>>,
     Json(body): Json<ClearRequest>,
 ) -> Result<Json<serde_json::Value>, FlapjackError> {
     let index = body
@@ -283,14 +324,11 @@ pub async fn clear_analytics(
         .ok_or_else(|| FlapjackError::InvalidQuery("Missing 'index' field".to_string()))?;
     validate_analytics_index(&index)?;
 
-    let config = engine.config().clone();
     let clear_index = index.clone();
-    let removed = tokio::task::spawn_blocking(move || {
-        flapjack::analytics::seed::clear_analytics(&config, &clear_index)
-    })
-    .await
-    .map_err(|error| FlapjackError::Io(format!("Clear task error: {error}")))?
-    .map_err(|error| FlapjackError::Io(format!("Clear error: {error}")))?;
+    let removed = tokio::task::spawn_blocking(move || collector.clear_index(&clear_index))
+        .await
+        .map_err(|error| FlapjackError::Io(format!("Clear task error: {error}")))?
+        .map_err(|error| FlapjackError::Io(format!("Clear error: {error}")))?;
 
     Ok(Json(serde_json::json!({
         "status": "ok",

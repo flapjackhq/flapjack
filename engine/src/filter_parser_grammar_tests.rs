@@ -1,5 +1,5 @@
 //! Grammar contract of `parse_filter`: every form accepted before dotted names and
-//! unquoted `-`/`.` values were allowed keeps its exact tree, the new forms parse,
+//! unquoted `-`/`.` values were allowed keeps its predicate, the new forms parse,
 //! and the named limits keep refusing.
 use super::*;
 
@@ -11,10 +11,18 @@ fn eq(field: &str, value: &str) -> Filter {
 }
 
 fn range(field: &str, min: f64, max: f64) -> Filter {
-    Filter::Range {
+    // Existing grammar rows spell whole bounds as integers.
+    let number = |v: f64| {
+        if v.fract() == 0.0 {
+            NumericValue::I64(v as i64)
+        } else {
+            v.to_string().parse().unwrap()
+        }
+    };
+    Filter::NumericInterval {
         field: field.into(),
-        min,
-        max,
+        min: number(min),
+        max: number(max),
     }
 }
 
@@ -26,7 +34,7 @@ fn int(value: i64) -> FieldValue {
     FieldValue::Integer(value)
 }
 
-/// Each string here parsed before this grammar change; the tree must not move.
+/// Each string here parsed before this grammar change; the predicate must not move; interval bounds now retain their lexical type.
 #[test]
 fn forms_valid_before_keep_their_exact_tree() {
     let cases: Vec<(&str, Filter)> = vec![
@@ -87,17 +95,15 @@ fn forms_valid_before_keep_their_exact_tree() {
         ),
         (
             "a=-2.5",
-            Filter::Equals {
-                field: "a".into(),
-                value: FieldValue::Float(-2.5),
-            },
+            Filter::numeric_comparison("a".into(), NumericOperator::Equal, "-2.5".parse().unwrap()),
         ),
         (
             "a>1e3",
-            Filter::GreaterThan {
-                field: "a".into(),
-                value: FieldValue::Float(1000.0),
-            },
+            Filter::numeric_comparison(
+                "a".into(),
+                NumericOperator::Greater,
+                "1e3".parse().unwrap(),
+            ),
         ),
         ("NOT a:b", not(eq("a", "b"))),
         ("not a:b", not(eq("a", "b"))),
@@ -239,10 +245,11 @@ fn attribute_names_hold_dots_dashes_and_letters_beyond_ascii() {
         ),
         (
             "price.gross < 2.0",
-            Filter::LessThan {
-                field: "price.gross".into(),
-                value: FieldValue::Float(2.0),
-            },
+            Filter::numeric_comparison(
+                "price.gross".into(),
+                NumericOperator::Less,
+                "2.0".parse().unwrap(),
+            ),
         ),
         ("a.b:1 TO 2", range("a.b", 1.0, 2.0)),
         (
@@ -272,4 +279,25 @@ fn named_limits_keep_refusing() {
     assert!(parse_filter(r#""my brand":Acme"#).is_err());
     // A name still starts with a letter, digit or `_`.
     assert!(parse_filter(".a:b").is_err());
+}
+
+#[test]
+fn decimal_rule_conditions_keep_existing_equality_implication() {
+    let condition = parse_filter("price=1.5").unwrap();
+    assert!(filter_implies(
+        &condition,
+        &parse_filter("price=1.50").unwrap()
+    ));
+    assert!(!filter_implies(
+        &condition,
+        &parse_filter("price=2.5").unwrap()
+    ));
+    assert!(!filter_implies(
+        &condition,
+        &parse_filter("price>1.5").unwrap()
+    ));
+    assert!(!filter_implies(
+        &condition,
+        &parse_filter("NOT (price=1.5)").unwrap()
+    ));
 }

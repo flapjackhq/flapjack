@@ -272,6 +272,7 @@ const VALID_SELECTED_USER_TOKEN: &str = "00000000-0000-4000-8000-000000000000";
 /// Build a valid click `InsightEvent` with a correlated query ID, one object, and position 1.
 fn valid_click() -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Product Click".to_string(),
@@ -281,6 +282,8 @@ fn valid_click() -> InsightEvent {
         query_id: Some("a".repeat(32)),
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -292,6 +295,7 @@ fn valid_click() -> InsightEvent {
 /// Build a valid conversion `InsightEvent` with a correlated query ID and a $99.99 USD value.
 fn valid_conversion() -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: None,
         event_name: "Purchase".to_string(),
@@ -301,6 +305,8 @@ fn valid_conversion() -> InsightEvent {
         query_id: Some("b".repeat(32)),
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: Some(99.99),
@@ -312,6 +318,7 @@ fn valid_conversion() -> InsightEvent {
 /// Build a valid view `InsightEvent` with two object IDs and no query correlation.
 fn valid_view() -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "view".to_string(),
         event_subtype: None,
         event_name: "Product Viewed".to_string(),
@@ -321,6 +328,8 @@ fn valid_view() -> InsightEvent {
         query_id: None,
         object_ids: vec!["obj1".to_string(), "obj2".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: None,
         value: None,
@@ -454,11 +463,11 @@ fn click_after_search_positions_length_mismatch() {
 }
 
 #[test]
-fn click_without_query_id_no_positions_rejected() {
+fn click_without_query_id_no_positions_accepted() {
     let mut e = valid_click();
     e.query_id = None;
     e.positions = None;
-    assert!(e.validate().unwrap_err().contains("positions required"));
+    assert_eq!(e.validate(), Ok(()));
 }
 
 #[test]
@@ -628,6 +637,7 @@ fn search_event(
 /// * `positions` - One-indexed click positions; also determines synthetic object IDs.
 fn click_event(query_id: &str, index: &str, user: &str, positions: Vec<u32>) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Result Click".to_string(),
@@ -637,6 +647,8 @@ fn click_event(query_id: &str, index: &str, user: &str, positions: Vec<u32>) -> 
         query_id: Some(query_id.to_string()),
         object_ids: positions.iter().map(|p| format!("obj{}", p)).collect(),
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(positions),
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -654,6 +666,7 @@ fn click_event(query_id: &str, index: &str, user: &str, positions: Vec<u32>) -> 
 /// * `user` - User token for attribution.
 fn conversion_event(query_id: &str, index: &str, user: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: Some("purchase".to_string()),
         event_name: "Purchase".to_string(),
@@ -663,6 +676,8 @@ fn conversion_event(query_id: &str, index: &str, user: &str) -> InsightEvent {
         query_id: Some(query_id.to_string()),
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: Some(49.99),
@@ -973,7 +988,7 @@ async fn analytics_disabled_suppresses_recording() {
     );
 }
 
-/// Verify that click events without a `query_id` are persisted and appear in `top_hits`, but do not inflate `trackedSearchCount` used as the CTR denominator.
+/// Verify that click events without a `query_id` are persisted and appear in `top_hits`, but never enter the search CTR numerator or denominator.
 #[tokio::test]
 async fn non_correlated_events_recorded_but_dont_inflate_ctr() {
     let tmp = TempDir::new().unwrap();
@@ -994,6 +1009,7 @@ async fn non_correlated_events_recorded_but_dont_inflate_ctr() {
     collector.record_insight(click_event(&qid, "products", "alice", vec![1]));
 
     let uncorrelated_click = InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Non-correlated Click".to_string(),
@@ -1003,6 +1019,8 @@ async fn non_correlated_events_recorded_but_dont_inflate_ctr() {
         query_id: None,
         object_ids: vec!["obj5".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -1018,14 +1036,23 @@ async fn non_correlated_events_recorded_but_dont_inflate_ctr() {
         .await
         .unwrap();
     assert_eq!(result["trackedSearchCount"], 1);
-    assert_eq!(result["clickCount"], 2);
+    assert_eq!(result["clickCount"], 1);
+    assert_eq!(result["rate"], 1.0);
 
     let result = engine
         .top_hits("products", &today, &today, 10)
         .await
         .unwrap();
     let hits = result["hits"].as_array().unwrap();
-    assert!(!hits.is_empty());
+    assert_eq!(
+        hits.iter()
+            .map(|h| h["count"].as_i64().unwrap())
+            .sum::<i64>(),
+        2
+    );
+    assert!(hits
+        .iter()
+        .any(|hit| hit == &serde_json::json!({"hit":"obj5","count":1})));
 }
 
 /// Verify that `users_count_hll` returns a valid base64-encoded HLL sketch, deduplicates users across searches, and that merging independent sketches preserves approximate cardinality.

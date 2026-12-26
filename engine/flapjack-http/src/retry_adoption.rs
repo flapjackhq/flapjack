@@ -1,4 +1,10 @@
 //! Join a disconnected HA document sender's existing task, never a live write.
+#[cfg(test)]
+#[path = "retry_replay_tests.rs"]
+mod retry_results_tests;
+
+#[path = "retry_durable.rs"]
+mod durable;
 use crate::{
     auth::{ApiKey, AuthenticatedAppId},
     dto::AddDocumentsResponse,
@@ -26,17 +32,24 @@ type Key = [u8; 32];
 type Epoch = (uuid::Uuid, u64);
 const LIMIT: usize = 1024;
 const RETENTION: Duration = Duration::from_secs(30);
+const MAX_ERAS: usize = flapjack::index::ha_log::task_numbers::retry_results::MAX_ENTRIES;
+const NO_ERA: u64 = u64::MAX;
+fn enabled() -> bool {
+    std::env::var("FLAPJACK_HA_RETRY_RESULTS").as_deref() == Ok("1")
+}
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<CacheState>);
+pub(crate) struct Cache(Mutex<CacheState>, durable::Durable);
 #[derive(Default)]
 struct CacheState {
     era: u64,
+    next: u64,
+    eras: HashMap<String, u64>,
     indexes: HashMap<String, IndexEntries>,
 }
-pub(crate) struct Promotion(Arc<Cache>);
+pub(crate) struct Promotion(Arc<Cache>, String);
 impl Drop for Promotion {
     fn drop(&mut self) {
-        self.0.reset();
+        self.0.reset(&self.1);
     }
 }
 struct IndexEntries {
@@ -50,28 +63,75 @@ struct Entry {
     observing: bool,
     finished: Option<Instant>,
 }
-impl Cache {
-    fn era(&self) -> u64 {
-        self.0.lock().map(|state| state.era).unwrap_or_default()
-    }
-    fn reset(&self) {
-        if let Ok(mut state) = self.0.lock() {
-            state.era = state.era.wrapping_add(1);
-            state.indexes.clear();
+impl CacheState {
+    fn era(&self, index: &str) -> u64 {
+        if enabled() {
+            // Zero is never issued ON, so an unregistered scope cannot validate.
+            self.eras.get(index).copied().unwrap_or_default()
+        } else {
+            self.era
         }
     }
-    pub(crate) fn promotion(self: &Arc<Self>) -> Promotion {
-        self.reset();
-        Promotion(self.clone())
+    fn issue(&mut self, index: &str) -> Option<u64> {
+        if let Some(era) = self.eras.get(index) {
+            return Some(*era);
+        }
+        if self.eras.len() >= MAX_ERAS {
+            return None;
+        }
+        let next = self.next.checked_add(1).filter(|n| *n != NO_ERA)?;
+        self.next = next;
+        self.eras.insert(index.to_owned(), next);
+        Some(next)
+    }
+}
+impl Cache {
+    fn era(&self, index: &str) -> u64 {
+        if enabled() {
+            self.0
+                .lock()
+                .ok()
+                .and_then(|mut state| state.issue(index))
+                .unwrap_or(NO_ERA)
+        } else {
+            self.0.lock().map(|state| state.era).unwrap_or_default()
+        }
+    }
+    fn reset(&self, index: &str) {
+        let protected = enabled();
+        if let Ok(mut state) = self.0.lock() {
+            if protected {
+                state.eras.remove(index);
+                let _ = state.issue(index); // Missing epochs cannot validate old scopes.
+                state.indexes.remove(index);
+            } else {
+                state.era = state.era.wrapping_add(1);
+                state.indexes.clear();
+            }
+        }
+        if protected {
+            self.1.invalidate(index);
+        }
+    }
+    pub(crate) fn promotion(self: &Arc<Self>, index: &str) -> Promotion {
+        self.reset(index);
+        Promotion(self.clone(), index.to_owned())
     }
     fn forget(&self, index: &str) {
+        let protected = enabled();
         if let Ok(mut state) = self.0.lock() {
             state.indexes.remove(index);
+            if protected {
+                state.eras.remove(index);
+            }
+        }
+        if protected {
+            self.1.invalidate(index);
         }
     }
     fn current(&self, index: &str, epoch: Epoch) {
         if let Ok(mut state) = self.0.lock() {
-            if state.era != epoch.1 {
+            if state.era(index) != epoch.1 {
                 return;
             }
             let all = &mut state.indexes;
@@ -82,7 +142,7 @@ impl Cache {
     }
     fn candidate(&self, index: &str, epoch: Epoch, key: Key, now: Instant) -> Option<String> {
         let mut state = self.0.lock().ok()?;
-        if state.era != epoch.1 {
+        if state.era(index) != epoch.1 {
             return None;
         }
         let all = &mut state.indexes;
@@ -114,7 +174,7 @@ impl Cache {
         let Ok(mut state) = self.0.lock() else {
             return false;
         };
-        if state.era != epoch.1 {
+        if state.era(index) != epoch.1 {
             return false;
         }
         let all = &mut state.indexes;
@@ -306,9 +366,11 @@ enum Kind {
     Delete,
     DeleteQuery,
 }
+#[derive(Clone)]
 struct Plan {
     kind: Kind,
     ids: Vec<String>,
+    generated: Vec<usize>,
     indexed: u64,
     deleted: u64,
     task_aware: bool,
@@ -319,6 +381,7 @@ impl Plan {
             return Some(Self {
                 kind,
                 ids: vec![object?],
+                generated: Vec::new(),
                 indexed: 0,
                 deleted: 1,
                 task_aware: true,
@@ -326,16 +389,32 @@ impl Plan {
         }
         let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         if matches!(kind, Kind::Batch) {
-            let (ids, indexed, deleted, task_aware) = objects::batch::retry_metadata(value)?;
+            let objects::batch::RetryMetadata {
+                ids,
+                indexed,
+                deleted,
+                task_aware,
+                generated,
+            } = objects::batch::retry_metadata(value)?;
             return Some(Self {
                 kind,
                 ids,
+                generated,
                 indexed,
                 deleted,
                 task_aware,
             });
         }
         let mut body = value.as_object()?.clone();
+        let generated = if matches!(kind, Kind::Auto)
+            && flapjack::types::Document::object_id_value(body.get("objectID"))
+                .ok()?
+                .is_none()
+        {
+            vec![0]
+        } else {
+            Vec::new()
+        };
         let id = match kind {
             Kind::Auto => {
                 let explicit = flapjack::types::Document::object_id_value(body.get("objectID"))
@@ -351,6 +430,7 @@ impl Plan {
         Some(Self {
             kind,
             ids: vec![id],
+            generated,
             indexed: u64::from(matches!(kind, Kind::Auto | Kind::Put)),
             deleted: 0,
             task_aware: !matches!(kind, Kind::Auto),
@@ -369,7 +449,9 @@ impl Plan {
     }
 
     fn response(self, task: i64) -> Response {
-        let now = chrono::Utc::now().to_rfc3339();
+        self.response_at(task, chrono::Utc::now().to_rfc3339())
+    }
+    fn response_at(self, task: i64, now: String) -> Response {
         match self.kind {
             Kind::Batch => Json(AddDocumentsResponse::Algolia {
                 task_id: task,
@@ -390,6 +472,9 @@ impl Plan {
             }
         }
     }
+}
+pub(crate) fn usage_delta(value: u64) -> u64 {
+    flapjack::index::ha_log::task_numbers::retry_results::Capture::accounting_delta(value)
 }
 pub(crate) async fn middleware(
     State(state): State<Arc<AppState>>,
@@ -418,6 +503,20 @@ pub(crate) async fn middleware(
     {
         return next.run(request).await;
     }
+    let deadline = enabled().then(|| log.write_deadline());
+    let request_id = if deadline.is_some() {
+        match durable::identity(&request) {
+            Ok(id) => id,
+            Err(message) => {
+                return crate::error_response::json_error(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    message,
+                )
+            }
+        }
+    } else {
+        None
+    };
     let object = request
         .uri()
         .path()
@@ -456,24 +555,46 @@ pub(crate) async fn middleware(
     let Some(context) = log.index_context(&index) else {
         return next.run(request).await;
     };
-    let epoch = (context.generation(), cache.era());
+    let epoch = (context.generation(), cache.era(&index));
     cache.current(&index, epoch);
-    let (parts, body) = request.with_limited_body().into_parts();
-    let bytes = match to_bytes(body, usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            // Let the original extractor render its own body/limit rejection.
+    let (mut parts, body) = request.with_limited_body().into_parts();
+    let deadline = deadline.filter(|_| request_id.is_some());
+    if let Some(deadline) = deadline {
+        parts.extensions.insert(durable::RequestDeadline(deadline));
+    }
+    let bytes = match durable::read_body(body, deadline).await {
+        Some(Ok(bytes)) => bytes,
+        None => return durable::deadline_expired(),
+        Some(Err(error)) => {
+            // Preserve the original extractor's body/limit rejection.
             let body = Body::from_stream(tokio_stream::once(Err::<axum::body::Bytes, _>(error)));
             return next.run(Request::from_parts(parts, body)).await;
         }
     };
+    let target = request_id
+        .as_ref()
+        .map(|(_, target)| target.clone())
+        .unwrap_or_else(|| parts.uri.to_string());
     let key = fingerprint(
         &app,
-        identity,
+        if request_id.is_some() {
+            [0; 32]
+        } else {
+            identity
+        },
         parts.method.as_str(),
-        &parts.uri.to_string(),
+        &target,
         &bytes,
     );
+    let retry_key = request_id.map(|(id, _)| {
+        hex::encode(fingerprint(
+            &app,
+            b"request-id",
+            &format!("{index}/{}", context.registration().identity),
+            &id,
+            &key,
+        ))
+    });
     // Metadata never merges a partial update or reruns delete-by-query selection.
     // First admission still passes the normal write validation in its handler.
     let metadata = Plan::new(kind, object, &bytes);
@@ -481,6 +602,18 @@ pub(crate) async fn middleware(
     let Some(plan) = metadata else {
         return next.run(request).await;
     };
+    if let Some(retry_key) = retry_key {
+        return durable::run(
+            state,
+            index,
+            retry_key,
+            hex::encode(key),
+            plan,
+            request,
+            next,
+        )
+        .await;
+    }
     let scope = Arc::new(Scope {
         cache,
         manager: Arc::downgrade(&state.manager),
@@ -531,11 +664,18 @@ pub(crate) async fn middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::{EnvLockGuard, EnvVarRestoreGuard, ENV_MUTEX};
+    fn legacy_mode() -> (EnvVarRestoreGuard, EnvLockGuard) {
+        let lock = ENV_MUTEX.lock().unwrap();
+        let flag = EnvVarRestoreGuard::remove("FLAPJACK_HA_RETRY_RESULTS");
+        (flag, lock)
+    }
     fn epoch(n: u64) -> Epoch {
         (uuid::Uuid::from_u128(n as u128), 0)
     }
     #[test]
     fn only_disconnected_senders_can_be_adopted_and_observation_removes_them() {
+        let _mode = legacy_mode();
         let cache = Cache::default();
         let now = Instant::now();
         assert!(cache.insert("docs", epoch(1), [1; 32], "first"));
@@ -554,6 +694,7 @@ mod tests {
     }
     #[test]
     fn finished_orphans_expire_and_takeover_discards_old_tasks() {
+        let _mode = legacy_mode();
         let cache = Cache::default();
         let now = Instant::now();
         cache.insert("docs", epoch(1), [1; 32], "old");
@@ -573,6 +714,7 @@ mod tests {
     }
     #[test]
     fn capacity_does_not_evict_live_writes_and_identity_includes_exact_envelope() {
+        let _mode = legacy_mode();
         let cache = Cache::default();
         for n in 0..LIMIT {
             assert!(cache.insert("docs", epoch(1), [1; 32], &n.to_string()));
@@ -592,6 +734,7 @@ mod tests {
     }
     #[test]
     fn an_adopted_sender_is_live_until_it_disconnects_again() {
+        let _mode = legacy_mode();
         let cache = Cache::default();
         let now = Instant::now();
         cache.insert("docs", epoch(1), [1; 32], "original");
@@ -758,19 +901,45 @@ mod tests {
     }
     #[test]
     fn promotion_entry_and_drop_discard_old_and_intervening_scopes() {
+        let _mode = legacy_mode();
         let cache = Arc::new(Cache::default());
-        let before = (uuid::Uuid::nil(), cache.era());
+        let before = (uuid::Uuid::nil(), cache.era("docs"));
         assert!(cache.insert("docs", before, [1; 32], "before"));
-        let promotion = cache.promotion();
+        let promotion = cache.promotion("docs");
         assert!(!cache.insert("docs", before, [1; 32], "late-before"));
-        let during = (uuid::Uuid::nil(), cache.era());
+        let during = (uuid::Uuid::nil(), cache.era("docs"));
         assert!(cache.insert("docs", during, [1; 32], "during"));
         drop(promotion); // Includes a canceled promotion handler.
         assert!(!cache.insert("docs", during, [1; 32], "late-during"));
-        let after = (uuid::Uuid::nil(), cache.era());
+        let after = (uuid::Uuid::nil(), cache.era("docs"));
         assert!(cache
             .candidate("docs", after, [1; 32], Instant::now())
             .is_none());
         assert!(cache.insert("docs", after, [1; 32], "after"));
+    }
+    #[test]
+    fn promotion_of_a_preserves_b_disconnected_scope_and_epoch() {
+        let _env = ENV_MUTEX.lock().unwrap();
+        let _mode = EnvVarRestoreGuard::set("FLAPJACK_HA_RETRY_RESULTS", "1");
+        let cache = Arc::new(Cache::default());
+        let before = (uuid::Uuid::nil(), cache.era("b"));
+        let a_before = (uuid::Uuid::nil(), cache.era("a"));
+        assert!(cache.insert("a", a_before, [1; 32], "a-before"));
+        assert!(cache.insert("b", before, [2; 32], "b-before"));
+        assert!(cache.abandon("b", "b-before"));
+        let promotion = cache.promotion("a");
+        assert_eq!(
+            cache
+                .candidate("b", before, [2; 32], Instant::now())
+                .as_deref(),
+            Some("b-before"),
+            "promotion of A discarded B's disconnected save"
+        );
+        assert!(!cache.insert("a", a_before, [1; 32], "a-late"));
+        drop(promotion);
+        assert!(
+            cache.insert("b", before, [3; 32], "b-after"),
+            "promotion Drop advanced B's epoch"
+        );
     }
 }

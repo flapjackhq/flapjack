@@ -818,10 +818,13 @@ fn spawn_analytics_tasks(
         let mut interval = analytics_interval(Duration::from_secs(flush_interval_secs));
         interval.tick().await;
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {},
+                _ = collector.wait_for_flush_request() => {},
+            }
             if !run_analytics_flush_tick(&mutation_fence, &collector).await {
                 tracing::debug!(
-                    "[analytics] Release mutation fence active; periodic flush skipped"
+                    "[analytics] Analytics admission unavailable; periodic flush deferred"
                 );
             }
         }
@@ -869,7 +872,7 @@ fn analytics_interval(period: Duration) -> tokio::time::Interval {
 }
 
 /// One scheduled analytics flush: the body of the `analytics-flush` interval
-/// task. Returns false when the release mutation fence skipped the pass.
+/// task. Returns false when release or native-worker admission is unavailable.
 async fn run_analytics_flush_tick(
     mutation_fence: &crate::pause_registry::GlobalMutationFence,
     collector: &Arc<flapjack::analytics::AnalyticsCollector>,
@@ -877,8 +880,11 @@ async fn run_analytics_flush_tick(
     let Ok(permit) = mutation_fence.admit_mutation().await else {
         return false;
     };
+    let Ok(work) = collector.reserve_native_work() else {
+        return false;
+    };
     let collector = Arc::clone(collector);
-    tokio::task::spawn_blocking(move || {
+    work.run(move || {
         // Keep the permit with the work even if the awaiting task is cancelled.
         let _permit = permit;
         collector.run_periodic_flush_pass();

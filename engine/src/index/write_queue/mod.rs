@@ -936,6 +936,12 @@ pub struct ReplicatedWriteOrigin {
     #[cfg(feature = "s3-snapshots")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ha_task: Option<Box<crate::index::ha_log::task_numbers::TaskFrame>>,
+    #[cfg(feature = "s3-snapshots")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_retry: Option<Box<crate::index::ha_log::task_numbers::retry_results::Record>>,
+    #[cfg(feature = "s3-snapshots")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_retry_row: Option<crate::index::ha_log::task_numbers::retry_results::RowMark>,
 }
 
 impl ReplicatedWriteOrigin {
@@ -946,6 +952,10 @@ impl ReplicatedWriteOrigin {
             origin_seq: None,
             #[cfg(feature = "s3-snapshots")]
             ha_task: None,
+            #[cfg(feature = "s3-snapshots")]
+            ha_retry: None,
+            #[cfg(feature = "s3-snapshots")]
+            ha_retry_row: None,
         }
     }
 
@@ -2806,7 +2816,7 @@ async fn stage_write_op_for_commit(
     if context
         .tasks
         .get(&prepared.task_id)
-        .is_some_and(|task| task.ha_registration_generation.is_some())
+        .is_some_and(|task| task.ha_registration_generation.is_some() || task.ha_retry.is_some())
     {
         let number = prepared
             .numeric_id
@@ -2817,6 +2827,19 @@ async fn stage_write_op_for_commit(
             number,
             prepared.rejected.is_empty(),
         )?;
+    }
+    #[cfg(feature = "s3-snapshots")]
+    if !prepared.oplog_ops.is_empty() {
+        if let Some(record) = context
+            .tasks
+            .get(&prepared.task_id)
+            .and_then(|t| t.ha_retry.clone())
+        {
+            crate::index::ha_log::task_numbers::retry_results::attach(
+                &mut prepared.oplog_ops,
+                &record,
+            )?;
+        }
     }
     let _valid_docs_json = finalization::write_valid_documents(writer, &prepared.valid_docs)?;
     prepared.oplog_receipts = finalization::append_batch_to_oplog(
@@ -3137,6 +3160,15 @@ fn oplog_operation(
                 let mut payload = payload;
                 if let Some(frame) = &origin.ha_task {
                     frame
+                        .insert(&mut payload)
+                        .expect("document payload is an object");
+                }
+                if let Some(mark) = &origin.ha_retry_row {
+                    mark.insert(&mut payload)
+                        .expect("document payload is an object");
+                }
+                if let Some(record) = &origin.ha_retry {
+                    record
                         .insert(&mut payload)
                         .expect("document payload is an object");
                 }

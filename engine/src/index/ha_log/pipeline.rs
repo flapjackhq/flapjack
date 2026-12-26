@@ -120,7 +120,14 @@ impl IndexUpload {
     pub(super) fn set_hold(&self, reason: String) {
         // The held fact is authoritative. Notify after releasing its lock so
         // both stages can observe any canonical hold on this exact generation.
-        *self.held.lock().unwrap() = Some(reason);
+        self.set_hold_cause(reason, false);
+    }
+
+    pub(super) fn set_hold_cause(&self, reason: String, superseded: bool) {
+        let mut held = self.held.lock().unwrap();
+        self.superseded.store(superseded, Ordering::Release);
+        *held = Some(reason);
+        drop(held);
         self.held_wake.notify_waiters();
     }
 }
@@ -202,8 +209,22 @@ impl HaIndexContext {
     /// Retirement stops admission before it joins owned work. A later stage
     /// failure must still wake replay and certify the failed captured owner;
     /// this Arc cannot hold a replacement registration's generation.
-    pub(crate) fn fail_pipeline(&self, error: impl std::fmt::Display) {
-        self.hold(error);
+    pub(crate) fn fail_pipeline(&self, error: &FlapjackError) {
+        // Propagate the checked fence without replacing its cause with a string.
+        // A different stage failure still clears this retirement exception.
+        if !matches!(error, FlapjackError::HaWriterSuperseded)
+            || !self.upload.superseded.load(Ordering::Acquire)
+        {
+            self.hold(error);
+        }
+    }
+
+    pub(super) fn inactive_error(&self, reason: &str) -> FlapjackError {
+        if self.upload.superseded.load(Ordering::Acquire) {
+            FlapjackError::HaWriterSuperseded
+        } else {
+            invalid(reason)
+        }
     }
 
     pub(crate) fn pipeline_check(&self) -> Result<()> {
@@ -214,7 +235,7 @@ impl HaIndexContext {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            return Err(invalid(format!("HA pipeline generation is held: {reason}")));
+            return Err(self.inactive_error(&format!("HA pipeline generation is held: {reason}")));
         }
         Ok(())
     }

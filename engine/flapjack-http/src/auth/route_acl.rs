@@ -108,6 +108,9 @@ fn ha_control_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
 }
 
 fn fixed_path_policy(method: &Method, path: &str) -> Option<RoutePolicy> {
+    if *method == Method::POST && path == "/internal/user-token-deletion" {
+        return Some(required("admin", RouteEffect::Mutation));
+    }
     if path == "/1/dashboard/session" {
         return match *method {
             Method::POST => Some(policy(RouteAcl::Public, RouteEffect::Mutation)),

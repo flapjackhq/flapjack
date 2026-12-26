@@ -436,3 +436,36 @@ fn committed_task_schema_matches_actual_export() {
         );
     }
 }
+
+#[test]
+fn insights_optional_fields_match_wire_null_guards_and_committed_specs() {
+    let actual = exported_openapi_doc();
+    let schemas = actual.pointer("/components/schemas").unwrap();
+    for (schema, field, kind) in [
+        ("InsightEvent", "positions", "array"),
+        ("InsightEvent", "queryID", "string"),
+        ("InsightEventObjectData", "queryID", "string"),
+    ] {
+        assert_eq!(
+            schemas[schema]["properties"][field]["type"], kind,
+            "optional field must reject explicit null"
+        );
+        assert!(!schemas[schema]["required"]
+            .as_array()
+            .is_some_and(|required| required.contains(&serde_json::json!(field))));
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for path in [
+        root.join("../docs2/openapi.json"),
+        root.join("../demo-dualclient/public/openapi.json"),
+    ] {
+        let committed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for name in ["InsightEvent", "InsightEventObjectData"] {
+            assert_eq!(
+                committed["components"]["schemas"][name], schemas[name],
+                "Insights snapshot differs from canonical schema"
+            );
+        }
+    }
+}

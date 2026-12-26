@@ -89,6 +89,7 @@ impl SearchInvocation<'_> {
                     exact_on_single_word_query: self.req.exact_on_single_word_query.as_deref(),
                     disable_exact_on_attributes: self.req.disable_exact_on_attributes.as_deref(),
                     enable_synonyms: self.req.enable_synonyms,
+                    key_enable_synonyms: self.req.key_enable_synonyms,
                     enable_rules: self.params.effective_enable_rules,
                     rule_contexts: self.req.rule_contexts.as_deref(),
                     restrict_searchable_attrs: self.req.restrict_searchable_attributes.as_deref(),
@@ -312,6 +313,7 @@ fn build_interleaved_result(
     let page_slice = &interleaved_docs_with_team[page_start..page_end];
 
     if let Some(context) = experiment_ctx {
+        context.variant_synonyms = variant_result.effective_enable_synonyms;
         context.interleaved_teams = Some(
             page_slice
                 .iter()
@@ -321,6 +323,7 @@ fn build_interleaved_result(
     }
 
     SearchResult {
+        effective_enable_synonyms: control_result.effective_enable_synonyms,
         tag_report: None,
         documents: page_slice.iter().map(|(doc, _)| doc.clone()).collect(),
         total: total_interleaved,

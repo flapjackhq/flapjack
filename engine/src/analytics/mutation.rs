@@ -3,6 +3,7 @@ use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 static INDEX_OPERATION_STATES: Lazy<Mutex<HashMap<PathBuf, Weak<IndexOperationState>>>> =
@@ -75,6 +76,7 @@ struct IndexOperationCounts {
 struct IndexOperationState {
     counts: Mutex<IndexOperationCounts>,
     changed: Condvar,
+    event_epoch: AtomicU64,
 }
 
 impl IndexOperationState {
@@ -82,8 +84,30 @@ impl IndexOperationState {
         Self {
             counts: Mutex::new(IndexOperationCounts::default()),
             changed: Condvar::new(),
+            event_epoch: AtomicU64::new(0),
         }
     }
+}
+
+/// Retain the operation owner so deletion generations cannot reset between retries.
+pub(super) struct EventEpoch {
+    state: Arc<IndexOperationState>,
+    value: u64,
+}
+impl EventEpoch {
+    pub(super) fn is_current(&self) -> bool {
+        self.value == self.state.event_epoch.load(Ordering::Acquire)
+    }
+}
+pub(super) fn event_epoch(config: &AnalyticsConfig, index: &str) -> Result<EventEpoch, String> {
+    let state = operation_state(config.target_artifact_paths(index).index_root)?;
+    let value = state.event_epoch.load(Ordering::Acquire);
+    Ok(EventEpoch { state, value })
+}
+pub(super) fn retire_event_epoch(config: &AnalyticsConfig, index: &str) -> Result<(), String> {
+    let state = operation_state(config.target_artifact_paths(index).index_root)?;
+    state.event_epoch.fetch_add(1, Ordering::AcqRel);
+    Ok(())
 }
 
 pub(super) struct IndexReadGuard {
@@ -114,6 +138,24 @@ pub(super) fn with_index_root_mutation<T>(
     let state = operation_state(index_root)?;
     let _guard = begin_index_mutation(state)?;
     operation()
+}
+
+/// Optional search signals fall back immediately instead of waiting for analytics disk work.
+pub(super) fn try_begin_index_read(
+    config: &AnalyticsConfig,
+    index_name: &str,
+) -> Result<IndexReadGuard, String> {
+    let state = operation_state(config.target_artifact_paths(index_name).index_root)?;
+    let mut counts = state
+        .counts
+        .try_lock()
+        .map_err(|_| "analytics is busy".to_owned())?;
+    if counts.writer_active || counts.waiting_writers > 0 {
+        return Err("analytics is busy".to_owned());
+    }
+    counts.active_readers += 1;
+    drop(counts);
+    Ok(IndexReadGuard { state })
 }
 
 pub(super) async fn begin_index_read(
@@ -467,6 +509,27 @@ mod tests {
             flush_size: 10_000,
             retention_days: 90,
         }
+    }
+
+    #[test]
+    fn optional_read_refuses_active_writer_and_releases_idle_snapshot() {
+        let root = TempDir::new().unwrap();
+        let config = test_config(&root);
+        let state = operation_state(config.target_artifact_paths("docs").index_root).unwrap();
+        let writer = begin_index_mutation(state).unwrap();
+        assert!(
+            try_begin_index_read(&config, "docs").is_err(),
+            "optional CTR read entered an active mutation"
+        );
+        drop(writer);
+        let reader = try_begin_index_read(&config, "docs").unwrap();
+        assert_eq!(operation_counts_for_test(&config, "docs"), (1, 0, false));
+        drop(reader);
+        assert_eq!(
+            operation_counts_for_test(&config, "docs"),
+            (0, 0, false),
+            "optional CTR read leaked its snapshot"
+        );
     }
 
     fn wait_until_waiting_writers(config: &AnalyticsConfig, index_name: &str, target: usize) {

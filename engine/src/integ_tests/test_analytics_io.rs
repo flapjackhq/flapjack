@@ -6,6 +6,7 @@ use crate::analytics::query::AnalyticsQueryEngine;
 use crate::analytics::schema::{InsightEvent, SearchEvent};
 use crate::analytics::writer;
 use std::collections::HashSet;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 // ─── Config helpers ───────────────────────────────────────────────────────────
@@ -182,6 +183,7 @@ fn make_search_ev(query: &str, index: &str, nb_hits: u32) -> SearchEvent {
 /// * `index` - The index name to associate the event with.
 fn make_insight(event_type: &str, index: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: event_type.to_string(),
         event_subtype: None,
         event_name: "Test".to_string(),
@@ -191,6 +193,8 @@ fn make_insight(event_type: &str, index: &str) -> InsightEvent {
         query_id: None,
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -211,6 +215,7 @@ fn make_insight(event_type: &str, index: &str) -> InsightEvent {
 /// * `query_id` - Optional query ID linking the insight to a prior search.
 fn make_insight_ev(event_type: &str, index: &str, query_id: Option<&str>) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: event_type.to_string(),
         event_subtype: None,
         event_name: "Test Event".to_string(),
@@ -220,6 +225,8 @@ fn make_insight_ev(event_type: &str, index: &str, query_id: Option<&str>) -> Ins
         query_id: query_id.map(|s| s.to_string()),
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: if event_type == "click" && query_id.is_some() {
             Some(vec![3])
         } else {
@@ -283,13 +290,26 @@ fn record_search_stores_in_buffer() {
     assert!(tmp.path().join("products").join("searches").exists());
 }
 
-#[test]
-fn auto_flush_at_threshold() {
+#[tokio::test]
+async fn auto_flush_at_threshold() {
     let tmp = TempDir::new().unwrap();
     let collector = AnalyticsCollector::new(collector_config(tmp.path(), 3));
+    let worker = tokio::spawn(Arc::clone(&collector).run_flush_loop());
+    collector.wait_for_periodic_flush_start_for_test().await;
+    let mut completion = collector.subscribe_periodic_flush_completion_for_test();
     collector.record_search(make_search("a", "products", None));
     collector.record_search(make_search("b", "products", None));
     collector.record_search(make_search("c", "products", None));
+    assert!(
+        !tmp.path().join("products").join("searches").exists(),
+        "recording performed inline disk work"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    collector.shutdown();
+    worker.await.unwrap();
     assert!(tmp.path().join("products").join("searches").exists());
 }
 

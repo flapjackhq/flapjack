@@ -1,8 +1,8 @@
 //! Stub summary for engine/flapjack-http/src/server_shutdown_tests.rs.
 use super::{
-    await_plaintext_connection_drain, flush_analytics_before_shutdown,
-    flush_then_wait_for_manager_shutdown, flush_then_wait_for_migration_and_manager_shutdown,
-    full_graceful_shutdown, persist_shutdown_inventory_receipt, require_drained_shutdown,
+    await_server_stop, flush_analytics_before_shutdown, flush_then_wait_for_manager_shutdown,
+    flush_then_wait_for_migration_and_manager_shutdown, full_graceful_shutdown,
+    persist_shutdown_inventory_receipt, require_drained_shutdown,
     run_pre_serve_barrier_with_catchup, shutdown_inventory_receipt_path, ShutdownWaitOutcome,
 };
 use std::sync::{Arc, Mutex};
@@ -101,10 +101,9 @@ async fn persisted_release_fence_skips_every_pre_serve_mutation_owner() {
 async fn plaintext_connection_drain_timeout_is_an_explicit_error() {
     let observed = tokio::time::timeout(
         tokio::time::Duration::from_millis(100),
-        await_plaintext_connection_drain(
+        await_server_stop(
             std::future::pending::<std::io::Result<()>>(),
-            std::future::ready(()),
-            tokio::time::Duration::from_millis(1),
+            std::future::ready(tokio::time::Instant::now() + Duration::from_millis(1)),
         ),
     )
     .await;
@@ -113,18 +112,14 @@ async fn plaintext_connection_drain_timeout_is_an_explicit_error() {
         .expect("the configured drain timeout must terminate the wait")
         .expect_err("a timed-out plaintext connection drain must fail the server stop");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(
-        error.to_string(),
-        "plaintext graceful connection drain timed out after 1ms"
-    );
+    assert_eq!(error.to_string(), "graceful server stop timed out");
 }
 
 #[tokio::test]
 async fn plaintext_connection_drain_preserves_successful_completion() {
-    await_plaintext_connection_drain(
+    await_server_stop(
         std::future::ready(Ok(())),
-        std::future::pending::<()>(),
-        tokio::time::Duration::from_millis(1),
+        std::future::pending::<tokio::time::Instant>(),
     )
     .await
     .unwrap();
@@ -134,10 +129,9 @@ async fn plaintext_connection_drain_preserves_successful_completion() {
 async fn plaintext_connection_drain_has_no_deadline_before_shutdown_starts() {
     let observed = tokio::time::timeout(
         tokio::time::Duration::from_millis(10),
-        await_plaintext_connection_drain(
+        await_server_stop(
             std::future::pending::<std::io::Result<()>>(),
-            std::future::pending::<()>(),
-            tokio::time::Duration::from_millis(1),
+            std::future::pending::<tokio::time::Instant>(),
         ),
     )
     .await;
@@ -479,7 +473,14 @@ async fn graceful_stop_with_an_abandoned_folder_drains_and_stops_cleanly() {
         .await
         .unwrap();
     std::fs::create_dir(data_dir.path().join("zeta")).unwrap();
-    let outcome = super::run_graceful_shutdown(&mut infrastructure, &state, 30).await;
+    let outcome = super::run_graceful_shutdown(
+        &mut infrastructure,
+        &state,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    )
+    .await;
     assert_eq!(outcome, ShutdownWaitOutcome::Drained);
     require_drained_shutdown(outcome).expect("a drained stop is a clean stop");
 }
+
+include!("server_analytics_shutdown_tests.rs");

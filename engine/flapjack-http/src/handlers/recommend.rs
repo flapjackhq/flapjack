@@ -1141,7 +1141,11 @@ fn rule_matches_request(rule: &rules::RecommendRule, req: &RecommendRequest) -> 
         return true;
     };
 
-    if let Some(condition_filters) = condition.filters.as_ref() {
+    if let Some(condition_filters) = condition
+        .filters
+        .as_ref()
+        .filter(|text| !text.trim().is_empty())
+    {
         let requested_filters = get_query_parameter_value(req, "filters");
         match requested_filters.as_deref() {
             Some(requested) if requested == condition_filters.trim() => {}

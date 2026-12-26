@@ -859,6 +859,7 @@ fn automatic_facet_filter_deserializes_negative_field() {
 #[test]
 fn consequence_params_roundtrip_with_all_new_fields() {
     let original = ConsequenceParams {
+        enable_synonyms: Some(false),
         query: Some(ConsequenceQuery::Edits {
             remove: Some(vec!["cheap".to_string()]),
             edits: Some(vec![Edit {
@@ -892,6 +893,14 @@ fn consequence_params_roundtrip_with_all_new_fields() {
     };
 
     let serialized = serde_json::to_value(&original).expect("serialize params");
+    assert_eq!(serialized["synonyms"], false, "written synonym name");
+    assert!(serialized.get("enableSynonyms").is_none());
+    for name in ["synonyms", "enableSynonyms"] {
+        for enabled in [false, true] {
+            let params: ConsequenceParams = serde_json::from_value(json!({name:enabled})).unwrap();
+            assert_eq!(params.enable_synonyms, Some(enabled), "read {name}");
+        }
+    }
     let deserialized: ConsequenceParams =
         serde_json::from_value(serialized).expect("deserialize params");
     assert_eq!(deserialized, original);

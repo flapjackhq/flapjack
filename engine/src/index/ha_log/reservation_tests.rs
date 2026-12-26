@@ -167,7 +167,7 @@ async fn pipeline5_review_rechecks_waiting_epoch_generation_cache_and_hold() {
             "hold" => log
                 .index_context("docs")
                 .unwrap()
-                .fail_pipeline("review wait invalidation"),
+                .hold("review wait invalidation"),
             _ => unreachable!(),
         }
         receiver.recv().await.unwrap();

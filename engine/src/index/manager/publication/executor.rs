@@ -231,6 +231,15 @@ impl PreStagedPublication {
     /// Activate the validated staging tree with the snapshot sidecar policy,
     /// replacing any tree that already occupies the target.
     pub fn activate(self) -> std::result::Result<PublicationJournal, PreStagedActivationError> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .paths
+            .target
+            .parent()
+            .and_then(super::fault::publication_hook_for_test)
+        {
+            return self.activate_with_faults_for_test(&*hook);
+        }
         self.activate_with_mode(ActivationMode::Replace)
     }
 

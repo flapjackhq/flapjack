@@ -635,3 +635,9 @@ async fn ha_snapshot_task_table_raises_the_issuer_floor_without_certifying_futur
     );
     follower.graceful_shutdown().await;
 }
+
+#[path = "client_task_repair_tests.rs"]
+mod repair_tests;
+
+#[path = "client_task_identity_tests.rs"]
+mod identity_tests;

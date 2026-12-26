@@ -24,6 +24,12 @@ use super::schema::{
 };
 
 static PARQUET_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+#[path = "event_erasure_tests.rs"]
+mod event_erasure;
+#[cfg(test)]
+#[path = "user_deletion_tests.rs"]
+mod receipt_deletion;
 const DAY_MS: i64 = 86_400_000;
 
 /// Write search events to a Parquet file with ZSTD compression.
@@ -47,12 +53,26 @@ pub fn flush_insight_events(events: &[InsightEvent], dir: &Path) -> Result<(), S
         return Ok(());
     }
 
-    let path = partitioned_parquet_path(dir, "events", chrono::Utc::now())?;
+    let path = insight_batch_path(dir)?;
+    flush_insight_events_at_path(events, &path)
+}
 
+pub(super) fn insight_batch_path(dir: &Path) -> Result<PathBuf, String> {
+    partitioned_parquet_path(dir, "events", chrono::Utc::now())
+}
+
+/// A retry replaces its original destination, even if a previous rename succeeded.
+pub(super) fn flush_insight_events_at_path(
+    events: &[InsightEvent],
+    path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
     let schema = insight_event_schema();
     let batch = insight_events_to_batch(events, &schema)?;
 
-    write_parquet_file(&path, batch)?;
+    write_parquet_file_atomic(path, batch)?;
     Ok(())
 }
 
@@ -1089,6 +1109,13 @@ pub(crate) fn search_events_to_batch(
     RecordBatch::try_new(schema.clone(), columns).map_err(|e| format!("RecordBatch error: {}", e))
 }
 
+fn json_column<T: serde::Serialize>(value: Option<&T>) -> Result<Option<String>, String> {
+    value
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| e.to_string())
+}
+
 /// Convert a slice of insight events into an Arrow `RecordBatch`.
 ///
 /// Each event field is mapped to a typed Arrow array column. Optional fields produce nullable columns.
@@ -1121,8 +1148,14 @@ pub(crate) fn insight_events_to_batch(
     let mut value = Float64Builder::with_capacity(len);
     let mut currency = StringBuilder::with_capacity(len, len * 3);
     let mut interleaving_team = StringBuilder::with_capacity(len, len * 2);
+    let mut filters = StringBuilder::new();
+    let mut object_data = StringBuilder::new();
+    let mut query_ids = StringBuilder::new();
+    let mut attributed_value = Float64Builder::new();
+    let mut received_at_ms = Int64Builder::with_capacity(len);
 
     for e in events {
+        received_at_ms.append_option(e.received_at_ms);
         let ts = e
             .timestamp
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
@@ -1152,7 +1185,7 @@ pub(crate) fn insight_events_to_batch(
             }
             None => positions.append_null(),
         }
-        match e.value {
+        match e.total_value() {
             Some(v) => value.append_value(v),
             None => value.append_null(),
         }
@@ -1160,6 +1193,11 @@ pub(crate) fn insight_events_to_batch(
             Some(c) => currency.append_value(c),
             None => currency.append_null(),
         }
+        filters.append_option(json_column(e.filters.as_ref())?);
+        object_data.append_option(json_column(e.object_data.as_ref())?);
+        let ids = e.attributed_query_ids();
+        query_ids.append_option(json_column((!ids.is_empty()).then_some(&ids))?);
+        attributed_value.append_option(e.attributed_value());
         match &e.interleaving_team {
             Some(t) => interleaving_team.append_value(t),
             None => interleaving_team.append_null(),
@@ -1180,6 +1218,11 @@ pub(crate) fn insight_events_to_batch(
         Arc::new(value.finish()),
         Arc::new(currency.finish()),
         Arc::new(interleaving_team.finish()),
+        Arc::new(filters.finish()),
+        Arc::new(object_data.finish()),
+        Arc::new(query_ids.finish()),
+        Arc::new(attributed_value.finish()),
+        Arc::new(received_at_ms.finish()),
     ];
 
     RecordBatch::try_new(schema.clone(), columns).map_err(|e| format!("RecordBatch error: {}", e))
@@ -1191,16 +1234,62 @@ pub fn purge_insight_events_for_user_token(
     events_dir: &Path,
     user_token: &str,
 ) -> Result<u64, String> {
+    purge_insight_events_before(events_dir, user_token, None)
+}
+
+pub(crate) fn purge_insight_events_before(
+    events_dir: &Path,
+    user_token: &str,
+    cutoff_ms: Option<i64>,
+) -> Result<u64, String> {
     if !preflight_insight_events_purge(events_dir)? {
         return Ok(0);
     }
 
-    let parquet_files = collect_parquet_files(events_dir)?;
+    let artifacts = collect_event_artifacts(events_dir)?;
     let mut removed_rows = 0_u64;
-    for file_path in parquet_files {
-        removed_rows += purge_user_token_from_file(&file_path, user_token)?;
+    for file_path in artifacts {
+        if is_event_temporary(&file_path) {
+            fs::remove_file(&file_path).map_err(|e| e.to_string())?;
+        } else {
+            removed_rows += purge_user_token_from_file(&file_path, user_token, cutoff_ms)?;
+        }
     }
+    sync_event_directories(events_dir)?;
     Ok(removed_rows)
+}
+
+pub(crate) fn user_tokens_for_purge(
+    events_dir: &Path,
+    user_token: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut tokens = std::collections::BTreeSet::new();
+    if !preflight_insight_events_purge(events_dir)? {
+        return Ok(tokens);
+    }
+    for path in collect_parquet_files(events_dir)? {
+        let file =
+            fs::File::open(path).map_err(|e| format!("failed to open events: {}", e.kind()))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())?;
+        for batch in reader {
+            let batch = batch.map_err(|e| e.to_string())?;
+            let keep = build_keep_mask(&batch, user_token, None)?;
+            if let Some(users) = batch
+                .column_by_name("user_token")
+                .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+            {
+                for row in 0..batch.num_rows() {
+                    if !keep.value(row) && !users.is_null(row) {
+                        tokens.insert(users.value(row).to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(tokens)
 }
 
 /// Validate one events tree without following symlinked roots or descendants.
@@ -1236,7 +1325,15 @@ pub(crate) fn preflight_insight_events_purge(events_dir: &Path) -> Result<bool, 
 /// Recursively collect all `.parquet` file paths under `dir`.
 ///
 /// Returns an empty vec if the directory does not exist.
-fn collect_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn collect_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    collect_files(dir, false)
+}
+
+pub(crate) fn collect_event_artifacts(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    collect_files(dir, true)
+}
+
+fn collect_files(dir: &Path, include_temporaries: bool) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     if !dir.exists() {
         return Ok(files);
@@ -1256,18 +1353,54 @@ fn collect_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
             ));
         }
         if file_type.is_dir() {
-            files.extend(collect_parquet_files(&path)?);
+            files.extend(collect_files(&path, include_temporaries)?);
         } else if file_type.is_file()
-            && path
+            && (path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case("parquet"))
                 .unwrap_or(false)
+                || (include_temporaries && is_event_temporary(&path)))
         {
             files.push(path);
         }
     }
     Ok(files)
+}
+
+fn canonical_number<T: std::str::FromStr + ToString>(value: &str) -> bool {
+    value
+        .parse::<T>()
+        .ok()
+        .is_some_and(|number| number.to_string() == value)
+}
+
+fn is_event_temporary(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".tmp.events_"))
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((destination, suffix)) = name.split_once(".parquet.") else {
+        return false;
+    };
+    let destination: Vec<_> = destination.split('_').collect();
+    let suffix: Vec<_> = suffix.split('.').collect();
+    matches!(destination.as_slice(), [time, pid, sequence] if canonical_number::<i64>(time) && canonical_number::<u32>(pid) && canonical_number::<u64>(sequence))
+        && matches!(suffix.as_slice(), [pid, time, nonce] if canonical_number::<u32>(pid) && canonical_number::<u128>(time) && canonical_number::<u64>(nonce))
+}
+
+fn sync_event_directories(dir: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            sync_event_directories(&entry.path())?;
+        }
+    }
+    crate::index::utils::sync_directory(dir).map_err(|e| e.to_string())
 }
 
 /// Remove all rows whose `user_token` column matches the given token from a single Parquet file.
@@ -1278,7 +1411,11 @@ fn collect_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// # Returns
 ///
 /// The number of rows removed.
-fn purge_user_token_from_file(path: &Path, user_token: &str) -> Result<u64, String> {
+fn purge_user_token_from_file(
+    path: &Path,
+    user_token: &str,
+    cutoff_ms: Option<i64>,
+) -> Result<u64, String> {
     let file = fs::File::open(path)
         .map_err(|e| format!("Failed to open parquet file {}: {}", path.display(), e))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -1296,7 +1433,7 @@ fn purge_user_token_from_file(path: &Path, user_token: &str) -> Result<u64, Stri
     for batch_result in reader {
         let batch = batch_result
             .map_err(|e| format!("Failed to read parquet batch {}: {}", path.display(), e))?;
-        let keep_mask = build_keep_mask(&batch, user_token)?;
+        let keep_mask = build_keep_mask(&batch, user_token, cutoff_ms)?;
         let filtered = filter_record_batch(&batch, &keep_mask)
             .map_err(|e| format!("Failed to filter parquet batch {}: {}", path.display(), e))?;
         removed_rows += (batch.num_rows() - filtered.num_rows()) as u64;
@@ -1325,16 +1462,29 @@ fn purge_user_token_from_file(path: &Path, user_token: &str) -> Result<u64, Stri
     Ok(removed_rows)
 }
 
-/// Build a boolean mask that is `false` for rows whose `user_token` equals the target token.
+/// Exclude rows matching either identity, except internal fallback Recommend identities.
 ///
 /// If the batch has no `user_token` column, returns an all-true mask so no rows are dropped.
-/// Null user-token values are always retained.
+/// Null identities do not match the selected token.
 ///
 /// # Arguments
 ///
 /// * `batch` - The record batch to inspect.
 /// * `user_token` - The token value to exclude.
-fn build_keep_mask(batch: &RecordBatch, user_token: &str) -> Result<BooleanArray, String> {
+fn build_keep_mask(
+    batch: &RecordBatch,
+    user_token: &str,
+    cutoff_ms: Option<i64>,
+) -> Result<BooleanArray, String> {
+    let receipts = batch
+        .column_by_name("received_at_ms")
+        .map(|column| {
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| "received_at_ms column is not Int64".to_string())
+        })
+        .transpose()?;
     let idx = match batch.schema().index_of("user_token") {
         Ok(i) => i,
         Err(_) => return Ok(BooleanArray::from(vec![true; batch.num_rows()])),
@@ -1362,9 +1512,14 @@ fn build_keep_mask(batch: &RecordBatch, user_token: &str) -> Result<BooleanArray
         }) && authenticated_user_token_col.is_some_and(|column| {
             !column.is_null(row) && column.value(row) == RECOMMENDATION_FALLBACK_IDENTITY_MARKER
         });
-        let retain = user_col.is_null(row)
-            || user_col.value(row) != user_token
-            || is_fallback_recommendation;
+        let primary_match = !user_col.is_null(row) && user_col.value(row) == user_token;
+        let authenticated_match = authenticated_user_token_col
+            .is_some_and(|column| !column.is_null(row) && column.value(row) == user_token);
+        let retain = !(primary_match || authenticated_match)
+            || is_fallback_recommendation
+            || cutoff_ms.is_some_and(|cutoff| {
+                receipts.is_some_and(|column| !column.is_null(row) && column.value(row) > cutoff)
+            });
         keep.append_value(retain);
     }
     Ok(keep.finish())

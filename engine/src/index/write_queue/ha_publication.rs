@@ -35,7 +35,8 @@ pub(super) fn publish_with_guard<T>(
             // Cold, unregistered recovery has no serving generation to hold.
             match &result {
                 Ok(Err(error)) => context.fail_pipeline(error),
-                Err(_) => context.fail_pipeline("HA record publication panicked"),
+                Err(_) => context
+                    .fail_pipeline(&FlapjackError::Io("HA record publication panicked".into())),
                 Ok(Ok(_)) => unreachable!(),
             }
             #[cfg(feature = "vector-search")]

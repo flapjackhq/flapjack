@@ -41,6 +41,7 @@ class Proxy:
         self.takeovers = []
         self.before_log_put = None
         self.before_log_get = None
+        self.before_log_list = None
         self.truncate_snapshot_downloads = 0
         self.events = []
         self.data_root = None
@@ -127,7 +128,11 @@ class Proxy:
                         return
                 if self.command=="GET" and "/log/" in self.path and proxy.before_log_get is not None:
                     proxy.before_log_get(self.path)
-                if self.command == "GET" and "/log/" in self.path and proxy.read_error:
+                query = dict(parse_qsl(urlsplit(self.path).query))
+                log_list = self.command == "GET" and query.get("list-type") == "2" and "/log/" in "/" + query.get("prefix", "")
+                if log_list and proxy.before_log_list is not None:
+                    proxy.before_log_list(self.path)
+                if self.command == "GET" and ("/log/" in self.path or log_list) and proxy.read_error:
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
                     self.end_headers()

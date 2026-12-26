@@ -14,9 +14,14 @@ pub struct HaSnapshotLifetime {
 }
 
 impl HaIndexContext {
+    pub(crate) fn retiring_superseded(&self) -> bool {
+        self.upload.retired.load(Ordering::Acquire)
+            && self.upload.superseded.load(Ordering::Acquire)
+    }
+
     pub fn check_not_retired(&self) -> Result<()> {
         if self.upload.retired.load(Ordering::Acquire) {
-            return Err(invalid("HA identity is retired"));
+            return Err(self.inactive_error("HA identity is retired"));
         }
         Ok(())
     }
@@ -203,6 +208,8 @@ impl HaLog {
             .filter(|context| self.owns_context(context))
         {
             context.upload.stopped.store(true, Ordering::Release);
+            // Broadcast to both observers; retain trim's pre-subscribe permit.
+            context.upload.stop_wake.notify_waiters();
             context.upload.stop_wake.notify_one();
             context.upload.ready.store(false, Ordering::Release);
             context.upload.invalidate_end();

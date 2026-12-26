@@ -238,6 +238,60 @@ async fn overview_route_blocks_server_wide_access_for_restricted_keys() {
 }
 
 #[tokio::test]
+async fn analytics_clear_drops_failed_and_buffered_rows_before_reopening() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let event: InsightEvent = serde_json::from_value(serde_json::json!({"eventType":"view", "eventName":"cleared", "index":"docs", "userToken":"customer-1", "objectIDs":["a"]})).unwrap();
+    collector
+        .try_record_insights(vec![event.clone(); 19_000])
+        .unwrap();
+    collector.set_insight_write_hook_for_test(Some(Arc::new(|_| Err("full disk".into()))));
+    collector.flush_insights();
+    collector
+        .try_record_insights(vec![event.clone(); 1000])
+        .unwrap();
+    let app = Router::new()
+        .route("/2/analytics/clear", axum::routing::delete(clear_analytics))
+        .with_state(Arc::new(AnalyticsQueryEngine::new(config.clone())))
+        .layer(axum::Extension(Arc::clone(&collector)));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/2/analytics/clear")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"index":"docs"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        collector.pending_insight_events(),
+        0,
+        "HTTP clear kept retained reservations"
+    );
+    collector.set_insight_write_hook_for_test(None);
+    let mut new_event = event;
+    new_event.event_name = "new".into();
+    collector
+        .try_record_insights(vec![new_event])
+        .expect("HTTP clear did not reopen ingestion");
+    collector.flush_insights();
+    collector.flush_insights();
+    let rows = AnalyticsQueryEngine::new(config)
+        .query_events("docs", "SELECT event_name FROM events")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![serde_json::json!({"event_name":"new"})],
+        "HTTP clear restored cleared rows"
+    );
+}
+
+#[tokio::test]
 async fn analytics_clear_filesystem_failures_return_server_error() {
     let tmp = TempDir::new().unwrap();
     let mut config = test_analytics_config(&tmp);
@@ -246,7 +300,8 @@ async fn analytics_clear_filesystem_failures_return_server_error() {
 
     let app = Router::new()
         .route("/2/analytics/clear", axum::routing::delete(clear_analytics))
-        .with_state(Arc::new(AnalyticsQueryEngine::new(config)));
+        .with_state(Arc::new(AnalyticsQueryEngine::new(config.clone())))
+        .layer(axum::Extension(AnalyticsCollector::new(config)));
 
     let response = app
         .oneshot(
@@ -389,6 +444,7 @@ fn make_search(query: &str, index: &str, query_id: &str) -> SearchEvent {
 /// TODO: Document make_conversion.
 fn make_conversion(query_id: &str, index: &str, subtype: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: Some(subtype.to_string()),
         event_name: "Conversion".to_string(),
@@ -398,6 +454,8 @@ fn make_conversion(query_id: &str, index: &str, subtype: &str) -> InsightEvent {
         query_id: Some(query_id.to_string()),
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: Some(10.0),
@@ -646,6 +704,7 @@ fn make_conversion_at(
     timestamp_ms: i64,
 ) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         timestamp: Some(timestamp_ms),
         ..make_conversion(query_id, index, subtype)
     }
@@ -659,6 +718,7 @@ fn make_conversion_with_currency(
     timestamp_ms: i64,
 ) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         value: Some(value),
         currency: Some(currency.to_string()),
         timestamp: Some(timestamp_ms),
@@ -678,6 +738,7 @@ fn make_conversion_with_currency(
 /// An `InsightEvent` with one object ID and a single click position at index 3.
 fn make_click(query_id: &str, index: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Click".to_string(),
@@ -687,6 +748,8 @@ fn make_click(query_id: &str, index: &str) -> InsightEvent {
         query_id: Some(query_id.to_string()),
         object_ids: vec!["obj1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![3]),
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -1531,6 +1594,7 @@ mod stage_b_contract_parity_tests {
         currency: &str,
     ) -> InsightEvent {
         InsightEvent {
+            received_at_ms: None,
             value: Some(value),
             currency: Some(currency.to_string()),
             ..make_conversion(query_id, index, "purchase")
@@ -2258,4 +2322,226 @@ mod stage3_rollup_http_parity_tests {
             "local-only /2/users/count payload must be identical across raw and rollup backends"
         );
     }
+}
+
+#[tokio::test]
+async fn rate_search_numerators_are_private_on_public_responses() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let qid = "0123456789abcdef0123456789abcdef";
+    collector.record_search(make_search("repeat", "products", qid));
+    for _ in 0..2 {
+        collector.record_insight(make_conversion(qid, "products", "purchase"));
+    }
+    collector.flush_all();
+    let app = Router::new()
+        .route("/2/conversions/purchaseRate", get(get_purchase_rate))
+        .with_state(Arc::new(AnalyticsQueryEngine::new(config)));
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let uri =
+        format!("/2/conversions/purchaseRate?index=products&startDate={today}&endDate={today}");
+    for peer in [false, true] {
+        let mut request = Request::builder().method(Method::GET).uri(&uri);
+        if peer {
+            request = request.header("X-Flapjack-Local-Only", "true");
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["rate"], 1.0);
+        assert_eq!(body["purchaseCount"], 2);
+        let expected_private = peer.then_some(serde_json::json!(1));
+        for row in [&body, &body["dates"][0]] {
+            assert_eq!(row.get("_searchesWithEvent"), expected_private.as_ref(), "only peer payloads carry 1 search numerator; public payloads carry 0 private fields");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fresh_rollup_missing_rate_asks_peer_through_http() {
+    const CHILD: &str = "FLAPJACK_RATE_CACHE_MISS_CHILD";
+    const TEST: &str =
+        "handlers::analytics::tests::fresh_rollup_missing_rate_asks_peer_through_http";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("running 1 test") && stdout.contains("1 passed"),
+            "isolated HTTP cache regression must execute exactly 1 test"
+        );
+        return;
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let body = serde_json::json!({"rate":0,"clickCount":0,"trackedSearchCount":1,"dates":[{"date":today,"rate":0,"clickCount":0,"trackedSearchCount":1}]}).to_string();
+    let spawn_peer = |complete: bool| {
+        let body = body.clone();
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.starts_with("get /2/clicks/clickthroughrate?"));
+                assert!(request.contains("x-flapjack-local-only: true\r\n"));
+                if !complete {
+                    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+                }
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                let sent = if complete { body.len() } else { body.len() - 1 };
+                socket.write_all(&body.as_bytes()[..sent]).await.unwrap();
+                if complete {
+                    socket.shutdown().await.unwrap();
+                }
+                ready_tx.send(()).unwrap();
+                let closed = socket.read(&mut [0u8; 1]).await;
+                assert!(
+                    matches!(&closed, Ok(0))
+                        || closed.is_err_and(|error| matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        )),
+                    "the client must close the request after consuming or cancelling the body"
+                );
+                closed_tx.send(()).unwrap();
+            });
+            (addr, ready_rx, closed_rx, task)
+        }
+    };
+    let (stalled_addr, stalled_ready, stalled_closed, stalled) = spawn_peer(false).await;
+    let (peer_addr, _peer_ready, peer_closed, peer) = spawn_peer(true).await;
+    let config = flapjack_replication::config::NodeConfig {
+        node_id: "local".into(),
+        bind_addr: "127.0.0.1:0".into(),
+        advertise_addr: None,
+        bootstrap_peer: None,
+        peers: vec![
+            flapjack_replication::config::PeerConfig {
+                node_id: "stalled".into(),
+                addr: stalled_addr,
+            },
+            flapjack_replication::config::PeerConfig {
+                node_id: "peer".into(),
+                addr: peer_addr,
+            },
+        ],
+    };
+    crate::analytics_cluster::set_global_cluster(
+        crate::analytics_cluster::AnalyticsClusterClient::new(&config, None).unwrap(),
+    );
+    for node_id in ["stalled", "peer"] {
+        crate::analytics_cluster::get_global_rollup_cache().store(
+            crate::analytics_cluster::AnalyticsRollup {
+                node_id: node_id.into(),
+                index: "products".into(),
+                generated_at_secs: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                results: std::collections::HashMap::from([(
+                    "searches/count".into(),
+                    serde_json::json!({"count":1,"dates":[]}),
+                )]),
+            },
+        );
+    }
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let qid = "0123456789abcdef0123456789abcdef";
+    collector.record_search(make_search("clicked", "products", qid));
+    let mut click = make_conversion(qid, "products", "purchase");
+    click.event_type = "click".into();
+    click.event_subtype = None;
+    click.value = None;
+    click.currency = None;
+    click.positions = Some(vec![1]);
+    collector.record_insight(click);
+    collector.flush_all();
+    let app = Router::new()
+        .route("/2/clicks/clickThroughRate", get(get_click_through_rate))
+        .with_state(Arc::new(AnalyticsQueryEngine::new(config)));
+    let uri =
+        format!("/2/clicks/clickThroughRate?index=products&startDate={today}&endDate={today}");
+    let keep_awake = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let response =
+        tokio::spawn(app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()));
+    stalled_ready.await.unwrap();
+    peer_closed.await.unwrap();
+    assert_eq!(
+        start.elapsed(),
+        std::time::Duration::from_millis(500),
+        "headers must consume 500 ms of the original deadline before the body stalls"
+    );
+    assert!(
+        !response.is_finished(),
+        "the incomplete body must still be pending before the deadline"
+    );
+    keep_awake.abort();
+    let _ = keep_awake.await;
+    let response = response.await.unwrap().unwrap();
+    stalled_closed.await.unwrap();
+    let elapsed = start.elapsed();
+    assert!((std::time::Duration::from_millis(1500)..=std::time::Duration::from_millis(1501)).contains(&elapsed), "headers and cancelled-body closure must finish at the 1500 ms deadline (one timer tick allowed), not 5000 ms: {elapsed:?}");
+    tokio::time::resume();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(
+        body["cluster"]["partial"], true,
+        "1 timed-out peer must mark the answer partial, not complete"
+    );
+    assert_eq!(body["cluster"]["nodes_total"], 3);
+    assert_eq!(body["cluster"]["nodes_responding"], 2);
+    let details = body["cluster"]["node_details"].as_array().unwrap();
+    assert!(details
+        .iter()
+        .any(|node| node["node_id"] == "stalled" && node["status"] == "timeout"));
+    assert!(details
+        .iter()
+        .any(|node| node["node_id"] == "peer" && node["status"] == "ok"));
+    assert_eq!(
+        body["rate"], 0.5,
+        "fresh cache missing the rate must include the unclicked peer: 0.5, not 1"
+    );
+    assert_eq!(
+        body["trackedSearchCount"], 2,
+        "fresh cache must count 2 tracked searches, not local-only 1"
+    );
+    assert_eq!(body["clickCount"], 1);
+    assert_eq!(body["dates"][0]["rate"], 0.5);
+    assert_eq!(body["dates"][0]["trackedSearchCount"], 2);
+    assert!(body.get("_searchesWithEvent").is_none());
+    stalled.await.unwrap();
+    peer.await.unwrap();
 }

@@ -479,14 +479,16 @@ async fn flush_pending_batch_operations(
         .or_default();
     let indexed_count = operation_count.saturating_sub(explicit_delete_count);
     if indexed_count > 0 {
-        entry
-            .documents_indexed_total
-            .fetch_add(indexed_count, std::sync::atomic::Ordering::Relaxed);
+        entry.documents_indexed_total.fetch_add(
+            crate::retry_adoption::usage_delta(indexed_count),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     if explicit_delete_count > 0 {
-        entry
-            .documents_deleted_total
-            .fetch_add(explicit_delete_count, std::sync::atomic::Ordering::Relaxed);
+        entry.documents_deleted_total.fetch_add(
+            crate::retry_adoption::usage_delta(explicit_delete_count),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     Ok(Some(task_id))
@@ -692,13 +694,27 @@ pub(super) fn trigger_replication(
 }
 
 /// Reconstruct response metadata without re-reading or merging stored records.
-pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u64, u64, bool)> {
+pub(crate) struct RetryMetadata {
+    pub ids: Vec<String>,
+    pub indexed: u64,
+    pub deleted: u64,
+    pub task_aware: bool,
+    pub generated: Vec<usize>,
+}
+pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<RetryMetadata> {
     let request = serde_json::from_value::<AddDocumentsRequest>(value.clone()).ok();
     let Some(request) = request else {
         let id = Document::object_id_value(value.get("objectID")).ok()??;
-        return Some((vec![id.into_owned()], 0, 0, true));
+        return Some(RetryMetadata {
+            ids: vec![id.into_owned()],
+            indexed: 0,
+            deleted: 0,
+            task_aware: true,
+            generated: Vec::new(),
+        });
     };
     let mut ids = Vec::new();
+    let mut generated = Vec::new();
     let mut indexed = 0;
     let mut deleted = 0;
     let mut anonymous = HashMap::<String, usize>::new();
@@ -711,6 +727,12 @@ pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u
         let id = match op.action.as_str() {
             "addObject" => {
                 indexed += 1;
+                if Document::object_id_value(body.get("objectID"))
+                    .ok()?
+                    .is_none()
+                {
+                    generated.push(ids.len());
+                }
                 added_object_id(&mut body, &mut anonymous).ok()?
             }
             "updateObject" | "partialUpdateObject" | "partialUpdateObjectNoCreate" => {
@@ -735,7 +757,13 @@ pub(crate) fn retry_metadata(value: serde_json::Value) -> Option<(Vec<String>, u
         }
         ids.push(id);
     }
-    Some((ids, indexed, deleted, !final_deletes.is_empty()))
+    Some(RetryMetadata {
+        ids,
+        indexed,
+        deleted,
+        task_aware: !final_deletes.is_empty(),
+        generated,
+    })
 }
 
 // Shared with retry responses so anonymous IDs retain the original envelope order.

@@ -1003,3 +1003,123 @@ fn test_merge_results_countries_routing() {
     // (merge_category_counts preserves "total" only if present in input)
     assert!(merged.get("total").is_none());
 }
+
+#[test]
+fn older_peer_rates_estimate_search_counts_without_reducing_event_counts() {
+    for (endpoint, field) in [
+        ("clicks/clickThroughRate", "clickCount"),
+        ("conversions/conversionRate", "conversionCount"),
+        ("conversions/purchaseRate", "purchaseCount"),
+        ("conversions/addToCartRate", "addToCartCount"),
+    ] {
+        let old = json!({"rate":1,"trackedSearchCount":1,field:2,"dates":[{"date":"2026-12-25","rate":1,"trackedSearchCount":1,field:2}]});
+        let empty = json!({"rate":null,"trackedSearchCount":0,field:0,"dates":[]});
+        let new = json!({"rate":1,"trackedSearchCount":1,field:2,"_searchesWithEvent":1,"dates":[{"date":"2026-12-25","rate":1,"trackedSearchCount":1,field:2,"_searchesWithEvent":1}]});
+        for (other, events, searches) in [(empty, 2, 1), (new, 4, 2)] {
+            let merged = merge_results(endpoint, &[old.clone(), other], 10);
+            assert_eq!(
+                merged["rate"], 1.0,
+                "an old peer rate of 1 must stay 1, not become 2 or 1.5"
+            );
+            assert_eq!(merged[field], events);
+            assert_eq!(merged["trackedSearchCount"], searches);
+            assert_eq!(merged["dates"][0]["rate"], 1.0);
+            assert_eq!(merged["dates"][0][field], events);
+        }
+    }
+    for rate in [Some(2.0), None] {
+        let mut old = json!({"clickCount":2,"trackedSearchCount":1});
+        if let Some(rate) = rate {
+            old["rate"] = json!(rate);
+        }
+        old["dates"] = json!([old.clone()]);
+        let merged = merge_results("clicks/clickThroughRate", &[old, json!({})], 10);
+        assert_eq!(
+            merged["rate"], 1.0,
+            "legacy numerator must be capped at 1 tracked search, not 2 events"
+        );
+        assert_eq!(merged["dates"][0]["rate"], 1.0);
+        assert_eq!(merged["clickCount"], 2);
+    }
+    let search_rate = json!({"rate":0.333,"noResults":33349,"count":100000,"dates":[]});
+    let unchanged = merge_rates(&[search_rate, json!({})], "noResults", "count", "rate");
+    assert_eq!(
+        unchanged["rate"],
+        33349.0 / 100000.0,
+        "search-based rate components remain exact instead of reconstructing rounded public rates"
+    );
+    let old = json!({"rate":0.333,"clickCount":2,"trackedSearchCount":3,"dates":[{"date":"2026-12-25","rate":0.333,"clickCount":2,"trackedSearchCount":3}]});
+    let merged = merge_results("clicks/clickThroughRate", &[old, json!({})], 10);
+    assert_eq!(
+        merged["rate"],
+        1.0 / 3.0,
+        "legacy estimate must retain 1 clicked search, not 2 events"
+    );
+    assert_eq!(merged["dates"][0]["rate"], 1.0 / 3.0);
+}
+
+#[test]
+fn older_peer_rounded_rates_keep_possible_positive_search_counts() {
+    for (endpoint, field) in [
+        ("clicks/clickThroughRate", "clickCount"),
+        ("conversions/conversionRate", "conversionCount"),
+        ("conversions/purchaseRate", "purchaseCount"),
+        ("conversions/addToCartRate", "addToCartCount"),
+    ] {
+        for (rate, events, tracked, numerator) in [
+            (Some(0.0), 1, 3000, 1),
+            (Some(0.0), 4, 10000, 4),
+            (Some(1.0), 2, 1, 1),
+            (Some(0.5), 9, 10, 5),
+            (Some(0.5), 1, 10, 1),
+            (Some(0.5), 1001, 2000, 1001),
+            (Some(0.062), 125, 2000, 124),
+            (Some(0.1234), 500, 1000, 123),
+            (Some(0.050), 600, 10000, 504),
+            (None, 9, 10, 9),
+            (None, 20, 10, 10),
+            (Some(1.0), 2, 0, 0),
+        ] {
+            let mut old = json!({field:events,"trackedSearchCount":tracked});
+            if let Some(rate) = rate {
+                old["rate"] = json!(rate);
+            }
+            let mut day = old.clone();
+            day["date"] = json!("2026-12-25");
+            old["dates"] = json!([day]);
+            let merged = merge_results(endpoint, &[old, json!({})], 10);
+            let expected = if tracked == 0 {
+                Value::Null
+            } else {
+                json!(numerator as f64 / tracked as f64)
+            };
+            for row in [&merged, &merged["dates"][0]] {
+                assert_eq!(row["rate"], expected, "{endpoint}: rounded rate {rate:?}, {events} events and {tracked} searches must estimate {numerator} event-bearing searches, not lose positive counts or exceed events");
+                assert_eq!(row[field], events);
+                assert_eq!(row["trackedSearchCount"], tracked);
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_rate_estimate_agrees_with_exhaustive_producer_rounding() {
+    for tracked in (1_i64..=256).chain([999, 1000, 1001, 1999, 2000, 2001, 3000, 10000]) {
+        for source in [1, 125, 1001, tracked / 2].map(|n| n.clamp(1, tracked)) {
+            let rate = ((source as f64 / tracked as f64) * 1000.0).round() / 1000.0;
+            for events in [source, (source + 3).min(tracked), tracked, tracked * 2] {
+                let maximum = events.min(tracked);
+                let mut expected = 0;
+                for n in 0..=maximum {
+                    if ((n as f64 / tracked as f64) * 1000.0).round() / 1000.0 == rate {
+                        expected = n;
+                    }
+                }
+                let old = json!({"rate":rate,"clickCount":events,"trackedSearchCount":tracked,"dates":[{"date":"2026-12-25","rate":rate,"clickCount":events,"trackedSearchCount":tracked}]});
+                let local = json!({"rate":0,"clickCount":0,"trackedSearchCount":1,"_searchesWithEvent":0,"dates":[{"date":"2026-12-25","rate":0,"clickCount":0,"trackedSearchCount":1,"_searchesWithEvent":0}]});
+                let merged = merge_results("clicks/clickThroughRate", &[old, local], 10);
+                assert_eq!(merged["rate"], json!(expected as f64 / (tracked + 1) as f64), "producer rounding must retain the largest of {maximum} possible counts: {expected}; 1001/2000 must not lose 1 search to 1000");
+            }
+        }
+    }
+}

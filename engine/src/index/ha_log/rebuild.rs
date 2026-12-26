@@ -24,22 +24,55 @@ pub(super) fn mark(
     journal: &Journal,
     reason: &str,
 ) -> Result<()> {
+    mark_with_cause(manager, tenant, upload, journal, reason, false)
+}
+
+pub(super) fn mark_superseded(
+    manager: &IndexManager,
+    tenant: &str,
+    upload: &IndexUpload,
+    journal: &Journal,
+) -> Result<()> {
+    mark_with_cause(
+        manager,
+        tenant,
+        upload,
+        journal,
+        "writer superseded by a confirmed takeover; rebuild on restart",
+        true,
+    )
+}
+
+fn mark_with_cause(
+    manager: &IndexManager,
+    tenant: &str,
+    upload: &IndexUpload,
+    journal: &Journal,
+    reason: &str,
+    superseded: bool,
+) -> Result<()> {
     // Fence in memory before any blocking disk operation. A failed marker write
     // never leaves this process able to confirm another document operation.
     upload.invalidate_end();
     upload.writable.store(false, Ordering::Release);
-    upload.set_hold(reason.to_owned());
+    upload.set_hold_cause(reason.to_owned(), superseded);
     let mark = RebuildMark {
         format: 1,
         identity: journal.identity.clone(),
         prefix: journal.prefix.clone(),
         reason: reason.into(),
     };
-    atomic_write(
-        &marker_path(&manager.base_path, tenant)?,
-        &serde_json::to_vec(&mark)?,
-    )?;
-    Ok(())
+    let result: Result<()> = (|| {
+        atomic_write(
+            &marker_path(&manager.base_path, tenant)?,
+            &serde_json::to_vec(&mark)?,
+        )?;
+        Ok(())
+    })();
+    if result.is_err() {
+        upload.superseded.store(false, Ordering::Release);
+    }
+    result
 }
 
 /// Called before the existing-folder restore skip, and before any writers open.

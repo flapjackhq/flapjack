@@ -448,7 +448,9 @@ pub async fn authenticate_and_authorize(
     let standard_api_key = standard_api_key_credential.map(|credential| credential.value);
     if matches!(
         path.as_str(),
-        "/internal/application-configuration" | "/internal/application-configuration/prepare"
+        "/internal/application-configuration"
+            | "/internal/application-configuration/prepare"
+            | "/internal/user-token-deletion"
     ) && !standard_api_key
         .as_deref()
         .is_some_and(|key| key_store.is_admin(key))

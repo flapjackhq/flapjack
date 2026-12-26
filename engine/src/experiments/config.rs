@@ -59,6 +59,7 @@ pub struct ExperimentArm {
 pub struct QueryOverrides {
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub typo_tolerance: Option<serde_json::Value>,
+    #[serde(alias = "synonyms")]
     pub enable_synonyms: Option<bool>,
     pub enable_rules: Option<bool>,
     pub rule_contexts: Option<Vec<String>>,

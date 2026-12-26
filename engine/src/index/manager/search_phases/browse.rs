@@ -239,7 +239,7 @@ impl super::IndexManager {
             Box::new(BooleanQuery::union(variants)),
             &resolved.searcher,
         )?;
-        let query = executor.apply_filter(query, opts.filter)?;
+        let query = executor.apply_exact_filter(query, opts.filter)?;
         Ok((resolved, executor, query))
     }
 }

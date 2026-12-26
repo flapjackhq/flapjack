@@ -5,7 +5,14 @@ import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 from step1_probe import api, request
+
+
+def log_identity(path, identities):
+    parsed = urlsplit(path)
+    scope = parsed.path + '/' + dict(parse_qsl(parsed.query)).get('prefix', '')
+    return next((identity for identity in identities if '/log/'+identity+'/' in '/'+scope), None)
 
 
 class ObservedReads:
@@ -79,8 +86,7 @@ class ReadFrontierReview3Cases:
         previous=observed.store
         class GateFirstGroup:
             def request(inner,path,method='GET',body=None,headers=None):
-                identity=next((identity for identity in self.identities.values()
-                    if '/log/'+identity+'/' in path),None) if method=='GET' else None
+                identity=log_identity(path,self.identities.values()) if method=='GET' else None
                 if identity:
                     with lock:
                         started.add(identity)
@@ -127,7 +133,7 @@ class ReadFrontierReview3Cases:
             'elapsed_ms':(time.monotonic()-started)*1000,'delay_each_read_ms':20,
             'maximum_simultaneous_backend_reads':observed.maximum,'backend_reads':observed.calls}
         self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw)['results'],[None]*9)
-        self.assertEqual(observed.calls,27,'one GET and two LISTs per missed index')
+        self.assertEqual(observed.calls,18,'two LISTs per missed index, no failed GET')
 
     def test_read_frontier_sixty_four_indexes_bound_and_last_group_failure(self):
         names,_,follower,proxy,observed,_=self.frontier_pair(indexes=64,delay_ms=5)
@@ -139,12 +145,12 @@ class ReadFrontierReview3Cases:
         self.measurements['frontier_sixty_four']={'healthy':healthy,'probe_bound_per_request':8}
         self.assertEqual(code,200,raw);self.assertEqual(json.loads(raw)['results'],[None]*64)
         self.assertLessEqual(observed.maximum,8,'one request must run no more than eight index proofs')
-        self.assertEqual(observed.calls,192,'exactly one three-read proof per index')
+        self.assertEqual(observed.calls,128,'exactly one two-read proof per index')
         dead=self.identities[names[56]];failed=threading.Event();first_refusal=[]
         previous=observed.store
         class RefuseLastGroup:
             def request(inner,path,method='GET',body=None,headers=None):
-                if method=='GET' and '/log/'+dead+'/' in path:
+                if method=='GET' and log_identity(path,[dead])==dead:
                     if not first_refusal:first_refusal.append(time.monotonic())
                     failed.set();return 503,b'',{}
                 return previous.request(path,method,body,headers)
@@ -170,7 +176,7 @@ class ReadFrontierReview3Cases:
             body=json.loads(raw);replies.append({'status':code,'elapsed_ms':(time.monotonic()-started)*1000})
             self.assertEqual(code,200,body);self.assertEqual(body['results'],expected)
         self.measurements['frontier_thousand_half_missing']={'replies':replies,'backend_reads':observed.calls}
-        self.assertEqual(observed.calls,6,'one proof per index per request, not per missing id')
+        self.assertEqual(observed.calls,4,'one two-read proof per index per request, not per missing id')
 
     def test_read_frontier_fixed_phase_arrivals_have_zero_refusals(self):
         _,_,follower,proxy,_,_=self.frontier_pair();cycles=[]
@@ -182,7 +188,7 @@ class ReadFrontierReview3Cases:
                 if first:
                     reached.set()
                     if not release.wait(2):raise RuntimeError('phase probe was not released')
-            proxy.before_log_get=first_probe
+            proxy.before_log_list=first_probe
             def miss():
                 started=time.monotonic();code,_,_=request(follower.base+'/1/indexes/docs/phase-absent',timeout=2)
                 return {'status':code,'elapsed_ms':(time.monotonic()-started)*1000}
@@ -197,7 +203,7 @@ class ReadFrontierReview3Cases:
                         'phase barrier must observe the trailing native epoch')
                 finally:release.set()
                 a,b=leading.result(),trailing.result()
-            proxy.before_log_get=None
+            proxy.before_log_list=None
             cycles.append({'cycle':i,'leading':a,'trailing':b,'trailing_queued_before_release':True})
         self.measurements['frontier_fixed_phase']={'cycles':cycles,
             'leading_refusals':sum(c['leading']['status']!=404 for c in cycles),

@@ -18,26 +18,78 @@ use flapjack::index::SearchOptions;
 use flapjack::types::field_value_to_json_value;
 
 /// Deserialized body for the browse endpoint, supporting cursor-based pagination, optional query/filter parameters, and an Algolia-compatible `params` query-string override.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct BrowseRequest {
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(flatten, deserialize_with = "deserialize_browse_search")]
+    pub search: SearchRequest,
+}
 
-    #[serde(default)]
-    pub query: String,
+const REFUSED_BROWSE_FIELDS: &[&str] = &[
+    "restrictSearchableAttributes",
+    "similarQuery",
+    "aroundLatLng",
+    "aroundLatLngViaIP",
+    "aroundRadius",
+    "insideBoundingBox",
+    "insidePolygon",
+    "offset",
+    "length",
+    "page",
+];
 
-    #[serde(default)]
-    pub filters: Option<String>,
+fn deserialize_browse_search<'de, D>(deserializer: D) -> Result<SearchRequest, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BrowseFields;
+    impl<'de> serde::de::Visitor<'de> for BrowseFields {
+        type Value = serde_json::Map<String, serde_json::Value>;
 
-    #[serde(default = "default_browse_hits_per_page")]
-    #[serde(rename = "hitsPerPage")]
-    pub hits_per_page: usize,
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("browse fields")
+        }
 
-    #[serde(default, rename = "attributesToRetrieve")]
-    pub attributes_to_retrieve: Option<Vec<String>>,
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut input: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some(name) = input.next_key::<String>()? {
+                if is_browse_search_field(&name) {
+                    if fields.contains_key(&name) {
+                        return Err(serde::de::Error::custom(format!(
+                            "Duplicate browse field {name}"
+                        )));
+                    }
+                    fields.insert(name, input.next_value()?);
+                } else {
+                    input.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(fields)
+        }
+    }
+    let fields = deserializer.deserialize_map(BrowseFields)?;
+    let names = fields.keys().cloned().collect::<Vec<_>>().join(", ");
+    serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|e| serde::de::Error::custom(format!("Invalid browse fields {names}: {e}")))
+}
 
-    #[serde(default)]
-    pub params: Option<String>,
+fn is_browse_search_field(name: &str) -> bool {
+    REFUSED_BROWSE_FIELDS.contains(&name)
+        || matches!(
+            name,
+            "query"
+                | "filters"
+                | "facetFilters"
+                | "numericFilters"
+                | "tagFilters"
+                | "hitsPerPage"
+                | "attributesToRetrieve"
+                | "params"
+        )
 }
 
 fn default_browse_hits_per_page() -> usize {
@@ -64,25 +116,39 @@ struct BrowseCursor {
 }
 
 impl BrowseRequest {
-    /// Merge the URL-encoded `params` query string into the top-level fields.
-    ///
-    /// Delegates to `SearchRequest::apply_params_string` so that key-value pairs inside `params` (e.g. `filters=...&hitsPerPage=50`) override the corresponding fields on this request. Consumes `self.params` in the process.
-    fn apply_params_string(&mut self) {
-        let mut req = SearchRequest {
-            query: self.query.clone(),
-            filters: self.filters.clone(),
-            hits_per_page: Some(self.hits_per_page),
-            attributes_to_retrieve: self.attributes_to_retrieve.clone(),
-            params: self.params.take(),
-            ..Default::default()
-        };
-
-        req.apply_params_string();
-
-        self.query = req.query;
-        self.filters = req.filters;
-        self.hits_per_page = req.hits_per_page.unwrap_or(default_browse_hits_per_page());
-        self.attributes_to_retrieve = req.attributes_to_retrieve;
+    fn apply_params_string(&mut self) -> Result<(), FlapjackError> {
+        let params = self.search.params.clone().unwrap_or_default();
+        for (name, value) in url::form_urlencoded::parse(params.as_bytes()) {
+            if REFUSED_BROWSE_FIELDS.contains(&name.as_ref())
+                && !(name == "page" && value.parse::<usize>() == Ok(0))
+            {
+                return Err(crate::dto::exact_error(&name));
+            }
+            if name == "cursor" {
+                self.cursor = Some(value.to_string());
+            }
+        }
+        self.search.apply_params_string();
+        self.search.validate_exact_geo()?;
+        for (name, active) in [
+            (
+                "restrictSearchableAttributes",
+                self.search.restrict_searchable_attributes.is_some(),
+            ),
+            ("similarQuery", self.search.similar_query.is_some()),
+            (
+                "aroundLatLngViaIP",
+                self.search.around_lat_lng_via_ip == Some(true),
+            ),
+            ("offset", self.search.offset.is_some()),
+            ("length", self.search.length.is_some()),
+            ("page", self.search.page != 0),
+        ] {
+            if active {
+                return Err(crate::dto::exact_error(name));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -106,16 +172,22 @@ fn resolve_browse_params(
     req: &BrowseRequest,
     cursor: Option<&BrowseCursor>,
 ) -> (String, Option<String>, usize) {
-    let mut effective_query = req.query.clone();
-    let mut effective_filters = req.filters.clone();
-    let mut effective_hits_per_page = req.hits_per_page;
+    let mut effective_query = req.search.query.clone();
+    let mut effective_filters = req.search.filters.clone();
+    let mut effective_hits_per_page = req
+        .search
+        .hits_per_page
+        .unwrap_or(default_browse_hits_per_page());
 
     if let Some(cursor) = cursor {
-        effective_query = cursor.query.clone().unwrap_or_else(|| req.query.clone());
+        effective_query = cursor
+            .query
+            .clone()
+            .unwrap_or_else(|| req.search.query.clone());
         // Cursor-driven pagination must keep the original filter context, including
         // "no filters", instead of allowing request-time overrides.
         effective_filters = cursor.filters.clone();
-        effective_hits_per_page = cursor.hits_per_page.unwrap_or(req.hits_per_page);
+        effective_hits_per_page = cursor.hits_per_page.unwrap_or(effective_hits_per_page);
     }
 
     (effective_query, effective_filters, effective_hits_per_page)
@@ -177,15 +249,16 @@ pub async fn browse_index(
     required_configuration: Option<Extension<crate::auth::RequiredApplicationConfiguration>>,
     key: crate::auth::RequestKey,
     headers: axum::http::HeaderMap,
-    Json(mut req): Json<BrowseRequest>,
+    payload: Result<Json<BrowseRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::response::Response, FlapjackError> {
+    let Json(mut req) = payload.map_err(|e| FlapjackError::InvalidQuery(e.body_text()))?;
     let restrictions = super::restrictions::ReadRestrictions::parse(&headers)?;
     let privacy_settings = if restrictions.hide {
         super::restrictions::settings_for_read_async(&state, &index_name).await?
     } else {
         None
     };
-    req.apply_params_string();
+    req.apply_params_string()?;
     let dictionary_snapshot = super::search::capture_required_configuration(
         &state,
         application.as_ref().map(|Extension(id)| id.0.as_str()),
@@ -193,26 +266,31 @@ pub async fn browse_index(
     )?;
 
     let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
-    let (effective_query, effective_filters, effective_hits_per_page) =
+    let (effective_query, mut effective_filters, effective_hits_per_page) =
         resolve_browse_params(&req, cursor.as_ref());
 
-    let filter = if let Some(filter_str) = &effective_filters {
-        Some(
-            parse_filter(filter_str)
-                .map_err(|e| FlapjackError::InvalidQuery(format!("Filter parse error: {}", e)))?,
-        )
+    // Validate supplied predicates even on a continuation; the cursor still
+    // owns the effective first-page predicate.
+    let body_filter = req.search.build_browse_filter()?;
+    let filter = if cursor.is_some() {
+        effective_filters
+            .as_deref()
+            .map(parse_filter)
+            .transpose()
+            .map_err(|_| crate::dto::exact_error("filters"))?
     } else {
-        None
+        effective_filters = body_filter.as_ref().map(|(_, text)| text.clone());
+        body_filter.map(|(filter, _)| filter)
     };
 
     // The key's forced parameters and filter, applied as on search.
     let mut keyed = SearchRequest {
         hits_per_page: Some(effective_hits_per_page),
-        attributes_to_retrieve: req.attributes_to_retrieve.clone(),
+        attributes_to_retrieve: req.search.attributes_to_retrieve.clone(),
         ..Default::default()
     };
     key.apply_to_record_read(&mut keyed)?;
-    req.attributes_to_retrieve = keyed.attributes_to_retrieve;
+    req.search.attributes_to_retrieve = keyed.attributes_to_retrieve;
     let filter = super::restrictions::and_forced(filter, keyed.key_filter.as_ref());
 
     let hits_per_page = keyed
@@ -241,7 +319,10 @@ pub async fn browse_index(
     )?;
     let total = page.count;
 
-    let mut hits = shape_browse_hits(&page.documents, req.attributes_to_retrieve.as_deref());
+    let mut hits = shape_browse_hits(
+        &page.documents,
+        req.search.attributes_to_retrieve.as_deref(),
+    );
     if let Some(settings) = privacy_settings {
         for hit in &mut hits {
             super::restrictions::hide_record(hit, &settings);
@@ -267,7 +348,7 @@ pub async fn browse_index(
         query: effective_query.clone(),
         filters: effective_filters.clone(),
         hits_per_page: Some(hits_per_page),
-        attributes_to_retrieve: req.attributes_to_retrieve.clone(),
+        attributes_to_retrieve: req.search.attributes_to_retrieve.clone(),
         ..Default::default()
     });
 
@@ -345,12 +426,13 @@ mod tests {
 
     fn request() -> BrowseRequest {
         BrowseRequest {
-            cursor: None,
-            query: "from-request".to_string(),
-            filters: Some("brand:acme".to_string()),
-            hits_per_page: 50,
-            attributes_to_retrieve: None,
-            params: None,
+            search: SearchRequest {
+                query: "from-request".into(),
+                filters: Some("brand:acme".into()),
+                hits_per_page: Some(50),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 

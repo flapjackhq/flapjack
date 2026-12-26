@@ -58,29 +58,25 @@ impl super::SearchRequest {
 
     /// TODO: Document SearchRequest.apply_filter_param.
     fn apply_filter_param(&mut self, key: &str, value: &str) -> bool {
+        let filter_value = || match serde_json::from_str::<serde_json::Value>(value) {
+            Ok(v) if !(v.is_number() || v.is_boolean() || key == "tagFilters" && v.is_null()) => v,
+            _ => serde_json::Value::String(value.to_string()),
+        };
         match key {
             "filters" => {
                 self.filters = Some(value.to_string());
             }
             "facetFilters" => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.facet_filters = Some(v);
-                }
+                self.facet_filters = Some(filter_value());
             }
             "numericFilters" => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.numeric_filters = Some(v);
-                }
+                self.numeric_filters = Some(filter_value());
             }
             "tagFilters" => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.tag_filters = Some(v);
-                }
+                self.tag_filters = Some(filter_value());
             }
             "optionalFilters" => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(value) {
-                    self.optional_filters = Some(v);
-                }
+                self.optional_filters = Some(filter_value());
             }
             "sumOrFiltersScores" => {
                 if let Ok(v) = value.parse() {
@@ -367,9 +363,15 @@ impl super::SearchRequest {
                 }
             }
             "restrictSearchableAttributes" => {
-                if let Ok(v) = serde_json::from_str::<Vec<String>>(value) {
-                    self.restrict_searchable_attributes = Some(v);
-                }
+                self.restrict_searchable_attributes = Some(
+                    serde_json::from_str::<Vec<String>>(value).unwrap_or_else(|_| {
+                        if value.is_empty() {
+                            Vec::new()
+                        } else {
+                            value.split(',').map(str::to_string).collect()
+                        }
+                    }),
+                );
             }
             "responseFields" => {
                 if let Ok(v) = serde_json::from_str::<Vec<String>>(value) {
@@ -394,7 +396,7 @@ impl super::SearchRequest {
     /// TODO: Document SearchRequest.apply_feature_toggle_param.
     fn apply_feature_toggle_param(&mut self, key: &str, value: &str) -> bool {
         match key {
-            "enableSynonyms" => {
+            "synonyms" | "enableSynonyms" => {
                 if let Ok(v) = value.parse() {
                     self.enable_synonyms = Some(v);
                 }

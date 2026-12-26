@@ -552,7 +552,7 @@ async fn auth_middleware_marks_only_the_exact_admin_for_internal_recommend_ip() 
 }
 
 #[test]
-fn recommend_click_identity_domain_matches_attributed_events() {
+fn recommend_click_identity_domain_is_a_subset_of_insights_tokens() {
     let attributed = "00000000-0000-4000-8000-000000000001";
     let request: RecommendBatchRequest = serde_json::from_value(serde_json::json!({
         "requests": [{
@@ -566,6 +566,7 @@ fn recommend_click_identity_domain_matches_attributed_events() {
     .unwrap();
     validate_request(&request.requests[0]).unwrap();
     let event = SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Recommend click".to_string(),
@@ -575,6 +576,8 @@ fn recommend_click_identity_domain_matches_attributed_events() {
         query_id: Some("0123456789abcdef0123456789abcdef".to_string()),
         object_ids: vec!["object-1".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(Utc::now().timestamp_millis()),
         value: None,
@@ -596,11 +599,12 @@ fn recommend_click_identity_domain_matches_attributed_events() {
     .unwrap();
     assert!(validate_request(&request.requests[0]).is_err());
     assert!(SchemaInsightEvent {
+        received_at_ms: None,
         user_token: non_uuid.to_string(),
         ..event
     }
     .validate()
-    .is_err());
+    .is_ok());
 }
 
 #[tokio::test]
@@ -982,6 +986,7 @@ async fn http_recommend_publication_survives_restart_with_defaults_opt_out_and_a
     let query_id = body["results"][2]["queryID"].as_str().unwrap();
     let at = Utc::now().timestamp_millis();
     collector.record_insight(SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Recommend click".to_string(),
@@ -991,6 +996,8 @@ async fn http_recommend_publication_survives_restart_with_defaults_opt_out_and_a
         query_id: Some(query_id.to_string()),
         object_ids: vec!["object-1".to_string()],
         object_ids_alt: Vec::new(),
+        filters: None,
+        object_data: None,
         positions: Some(vec![2]),
         timestamp: Some(at),
         value: None,
@@ -998,6 +1005,7 @@ async fn http_recommend_publication_survives_restart_with_defaults_opt_out_and_a
         interleaving_team: None,
     });
     collector.record_insight(SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: None,
         event_name: "Recommend conversion".to_string(),
@@ -1007,6 +1015,8 @@ async fn http_recommend_publication_survives_restart_with_defaults_opt_out_and_a
         query_id: Some(query_id.to_string()),
         object_ids: vec!["object-1".to_string()],
         object_ids_alt: Vec::new(),
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(at),
         value: None,
@@ -1110,6 +1120,7 @@ async fn internal_recommend_analytics_returns_the_exact_frozen_wire() {
         at,
     );
     collector.record_insight(SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Recommend click".to_string(),
@@ -1119,6 +1130,8 @@ async fn internal_recommend_analytics_returns_the_exact_frozen_wire() {
         query_id: Some(query_id.to_string()),
         object_ids: vec!["a".to_string(), "b".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1, 3]),
         timestamp: Some(at),
         value: None,
@@ -1126,6 +1139,7 @@ async fn internal_recommend_analytics_returns_the_exact_frozen_wire() {
         interleaving_team: None,
     });
     collector.record_insight(SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: None,
         event_name: "Recommend conversion".to_string(),
@@ -1135,6 +1149,8 @@ async fn internal_recommend_analytics_returns_the_exact_frozen_wire() {
         query_id: Some(query_id.to_string()),
         object_ids: vec!["a".to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(at),
         value: None,
@@ -1527,6 +1543,7 @@ fn make_conversion_event(
     event_timestamp_ms: i64,
 ) -> SchemaInsightEvent {
     SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: None,
         event_name: event_name.to_string(),
@@ -1536,6 +1553,8 @@ fn make_conversion_event(
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(event_timestamp_ms),
         value: None,
@@ -2701,6 +2720,7 @@ fn make_click_event(
     event_timestamp_ms: i64,
 ) -> SchemaInsightEvent {
     SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Clicked Item".to_string(),
@@ -2710,6 +2730,8 @@ fn make_click_event(
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(event_timestamp_ms),
         value: None,
@@ -2726,6 +2748,7 @@ fn make_purchase_event(
     event_timestamp_ms: i64,
 ) -> SchemaInsightEvent {
     SchemaInsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: Some("purchase".to_string()),
         event_name: "Purchased Item".to_string(),
@@ -2735,6 +2758,8 @@ fn make_purchase_event(
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(event_timestamp_ms),
         value: None,
@@ -3431,6 +3456,67 @@ async fn recommend_looking_similar_index_without_vectors_falls_back_to_term_simi
 
     assert_eq!(status, StatusCode::OK);
     assert_term_fallback_hits(&body, vec!["near", "mid"]);
+}
+
+#[tokio::test]
+async fn recommend_looking_similar_preserves_nested_and_literal_dotted_paths() {
+    for (fields, expected_ids) in [
+        (
+            vec![serde_json::json!({"objectID":"other","detail":{"text":"needle"}})],
+            vec!["other"],
+        ),
+        (
+            vec![serde_json::json!({"objectID":"other","detail.text":"needle"})],
+            vec!["other"],
+        ),
+        (
+            vec![
+                serde_json::json!({"objectID":"other","detail":{"text":"needle"}}),
+                serde_json::json!({"objectID":"flat","detail.text":"needle"}),
+            ],
+            vec!["flat", "other"],
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::test_helpers::TestStateBuilder::new(&tmp).build_shared();
+        let mut documents =
+            vec![
+                Document::from_json(&serde_json::json!({"objectID":"seed","title":"needle"}))
+                    .unwrap(),
+            ];
+        documents.extend(
+            fields
+                .iter()
+                .map(|value| Document::from_json(value).unwrap()),
+        );
+        insert_recommend_docs(&state, "shop", documents).await;
+        if expected_ids.len() == 2 {
+            let mut paths = state
+                .manager
+                .get_or_load("shop")
+                .unwrap()
+                .searchable_paths();
+            paths.sort();
+            assert_eq!(paths, ["detail\u{1}text", "detail.text", "title"]);
+        }
+        let (status, body) = post_recommend(
+            &recommend_router(state),
+            serde_json::json!({"requests":[{
+                "indexName":"shop", "model":"looking-similar", "objectID":"seed",
+                "threshold":0
+            }]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fields:?}: {body}");
+        let mut ids = body["results"][0]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["objectID"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, expected_ids, "{fields:?}: {body}");
+    }
 }
 
 #[tokio::test]

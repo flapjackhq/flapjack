@@ -40,11 +40,21 @@ pub async fn get_experiment_metrics(
 
         // Read insight events
         if events_dir.exists() && has_parquet_files(&events_dir) {
-            let rows = read_event_rows(&ctx, &events_dir).await?;
+            let mut rows = read_event_rows(&ctx, &events_dir).await?;
+            for row in &mut rows {
+                row.event_id = row.event_id.map(|id| id + all_events.len());
+            }
             all_events.extend(rows);
         }
     }
 
+    ensure_single_revenue_currency(
+        all_searches
+            .iter()
+            .filter(|s| matches!(s.assignment_method.as_str(), "user_token" | "session_id"))
+            .filter_map(|s| s.query_id.as_deref()),
+        &all_events,
+    )?;
     Ok(aggregate_experiment_metrics(
         &all_searches,
         &all_events,
@@ -136,7 +146,8 @@ async fn register_parquet_table(
     ))
     .with_file_extension(".parquet");
 
-    ctx.register_listing_table(&table_name, &dir.to_string_lossy(), opts, None, None)
+    let schema = (prefix == "events").then(crate::analytics::schema::insight_event_schema);
+    ctx.register_listing_table(&table_name, &dir.to_string_lossy(), opts, schema, None)
         .await
         .map_err(|e| format!("Failed to register {} table: {}", prefix, e))?;
 
@@ -272,18 +283,21 @@ async fn read_event_rows(
     let has_positions = schema_fields.contains("positions");
     let has_interleaving_team = schema_fields.contains("interleaving_team");
 
-    let mut columns = vec!["query_id", "event_type", "value"];
+    let mut columns = vec![
+        "query_id",
+        "object_data",
+        "event_type",
+        "event_subtype",
+        "currency",
+        "value",
+    ];
     if has_positions {
         columns.push("positions");
     }
     if has_interleaving_team {
         columns.push("interleaving_team");
     }
-    let sql = format!(
-        "SELECT {} FROM {} WHERE query_id IS NOT NULL",
-        columns.join(", "),
-        table_name
-    );
+    let sql = format!("SELECT {} FROM {}", columns.join(", "), table_name);
 
     let df = ctx
         .sql(&sql)
@@ -303,21 +317,35 @@ async fn read_event_rows(
         let interleaving_team_col = batch.column_by_name("interleaving_team").cloned();
 
         for i in 0..batch.num_rows() {
-            let query_id = match arrow_helpers::get_string(&query_id_col, i) {
-                Some(v) => v,
-                None => continue,
-            };
-            rows.push(EventRow {
-                query_id,
-                event_type: arrow_helpers::get_string(&event_type_col, i).unwrap_or_default(),
-                value: arrow_helpers::get_f64_opt(&value_col, i),
-                positions: positions_col
-                    .as_ref()
-                    .and_then(|col| arrow_helpers::get_string(col, i)),
-                interleaving_team: interleaving_team_col
-                    .as_ref()
-                    .and_then(|col| arrow_helpers::get_string(col, i)),
-            });
+            let query_id = arrow_helpers::get_string(&query_id_col, i);
+            let data = batch
+                .column_by_name("object_data")
+                .and_then(|col| arrow_helpers::get_string(col, i));
+            let event_id = Some(rows.len());
+            for (query_id, value) in crate::analytics::schema::stored_event_attribution(
+                query_id.as_deref(),
+                data.as_deref(),
+                arrow_helpers::get_f64_opt(&value_col, i),
+            ) {
+                rows.push(EventRow {
+                    event_id,
+                    query_id,
+                    event_type: arrow_helpers::get_string(&event_type_col, i).unwrap_or_default(),
+                    value,
+                    event_subtype: batch
+                        .column_by_name("event_subtype")
+                        .and_then(|col| arrow_helpers::get_string(col, i)),
+                    currency: batch
+                        .column_by_name("currency")
+                        .and_then(|col| arrow_helpers::get_string(col, i)),
+                    positions: positions_col
+                        .as_ref()
+                        .and_then(|col| arrow_helpers::get_string(col, i)),
+                    interleaving_team: interleaving_team_col
+                        .as_ref()
+                        .and_then(|col| arrow_helpers::get_string(col, i)),
+                });
+            }
         }
     }
 
@@ -361,11 +389,38 @@ pub async fn get_pre_experiment_covariates(
         Vec::new()
     };
 
+    if matches!(metric, PrimaryMetric::RevenuePerSearch) {
+        ensure_single_revenue_currency(
+            pre_searches.iter().filter_map(|s| s.query_id.as_deref()),
+            &pre_events,
+        )?;
+    }
     Ok(compute_pre_experiment_covariates(
         &pre_searches,
         &pre_events,
         metric,
     ))
+}
+
+fn ensure_single_revenue_currency<'a>(
+    query_ids: impl Iterator<Item = &'a str>,
+    events: &[EventRow],
+) -> Result<(), String> {
+    let query_ids: std::collections::HashSet<_> = query_ids.collect();
+    let currencies: std::collections::HashSet<_> = events
+        .iter()
+        .filter(|e| {
+            e.event_type == "conversion"
+                && e.event_subtype.as_deref() == Some("purchase")
+                && e.value.is_some()
+                && query_ids.contains(e.query_id.as_str())
+        })
+        .map(|e| e.currency.as_deref())
+        .collect();
+    if currencies.len() > 1 {
+        return Err("Revenue unavailable: purchases use multiple currencies; no currency conversion is applied".into());
+    }
+    Ok(())
 }
 
 /// Read pre-experiment search rows within a timestamp window.

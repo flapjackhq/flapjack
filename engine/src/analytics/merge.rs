@@ -4,6 +4,8 @@ use super::hll::HllSketch;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+pub const RATE_SEARCH_COUNT: &str = "_searchesWithEvent";
+
 /// Sort a Vec of JSON objects by their "date" string field (chronological).
 fn sort_by_date(dates: &mut [Value]) {
     dates.sort_by(|a, b| {
@@ -151,10 +153,46 @@ pub fn merge_rates(
 ) -> Value {
     let mut total_num: i64 = 0;
     let mut total_den: i64 = 0;
+    let mut total_searches: i64 = 0;
     let mut daily_num: HashMap<String, i64> = HashMap::new();
     let mut daily_den: HashMap<String, i64> = HashMap::new();
+    let mut daily_searches: HashMap<String, i64> = HashMap::new();
+    let search_count = |row: &Value| {
+        if let Some(count) = row.get(RATE_SEARCH_COUNT).and_then(Value::as_i64) {
+            return count;
+        }
+        let events = row
+            .get(numerator_field)
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if denominator_field != "trackedSearchCount" || numerator_field == "noClickCount" {
+            return events;
+        }
+        let tracked = row
+            .get(denominator_field)
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        // Older servers count clicks rather than searches with a click, so their contribution can stay too high until all servers run this version.
+        let maximum = events.min(tracked).max(0);
+        let minimum = i64::from(maximum > 0);
+        row.get(rate_field)
+            .and_then(Value::as_f64)
+            .map(|rate| {
+                let start = maximum
+                    .min((((rate + 0.0005) * tracked as f64).floor() as i64).saturating_add(1));
+                let rounded = |n: i64| ((n as f64 / tracked as f64) * 1000.0).round() / 1000.0;
+                (0..=3)
+                    .map(|step| start.saturating_sub(step))
+                    .find(|&n| n >= 0 && tracked > 0 && rounded(n) == rate)
+                    .unwrap_or_else(|| maximum.min((rate * tracked as f64).round() as i64))
+            })
+            .unwrap_or(maximum)
+            .clamp(minimum, maximum)
+    };
 
     for result in results {
+        total_searches += search_count(result);
         total_num += result
             .get(numerator_field)
             .and_then(|v| v.as_i64())
@@ -180,13 +218,14 @@ pub fn merge_rates(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 *daily_num.entry(date.clone()).or_insert(0) += num;
+                *daily_searches.entry(date.clone()).or_insert(0) += search_count(entry);
                 *daily_den.entry(date).or_insert(0) += den;
             }
         }
     }
 
     let rate = if total_den > 0 {
-        json!(total_num as f64 / total_den as f64)
+        json!(total_searches as f64 / total_den as f64)
     } else {
         Value::Null
     };
@@ -196,7 +235,7 @@ pub fn merge_rates(
         .map(|(date, &num)| {
             let den = daily_den.get(date).copied().unwrap_or(0);
             let r = if den > 0 {
-                json!(num as f64 / den as f64)
+                json!(daily_searches.get(date).copied().unwrap_or(0) as f64 / den as f64)
             } else {
                 Value::Null
             };

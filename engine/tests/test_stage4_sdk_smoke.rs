@@ -436,7 +436,13 @@ async fn insights_to_analytics_full_lifecycle_smoke_has_expected_shapes() {
         sorted_object_keys(&conversion_rate_body),
         vec!["conversionCount", "dates", "rate", "trackedSearchCount"]
     );
-    assert!(conversion_rate_body["conversionCount"].as_i64().unwrap() >= 2);
+    assert_eq!(
+        conversion_rate_body["conversionCount"], 2,
+        "purchase and cart are two events on one converted tracked search"
+    );
+    assert_eq!(conversion_rate_body["trackedSearchCount"], 1);
+    assert_eq!(conversion_rate_body["rate"], 1.0);
+    assert_eq!(conversion_rate_body["dates"][0]["conversionCount"], 2);
 }
 
 #[tokio::test]

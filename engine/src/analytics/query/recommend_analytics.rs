@@ -50,7 +50,7 @@ impl AnalyticsQueryEngine {
     ) -> Result<RecommendAnalyticsSummary, String> {
         let event_type = super::sql_string_literal(RECOMMENDATION_REQUEST_EVENT_TYPE);
         let sql = format!(
-            "SELECT event_type, event_subtype, user_token, query_id, positions FROM events \
+            "SELECT event_type, event_subtype, user_token, query_id, object_data, value, positions FROM events \
              WHERE timestamp_ms >= {start_timestamp_ms} AND timestamp_ms < {end_timestamp_exclusive_ms} \
              AND (event_type = {event_type} OR event_type = 'click' OR event_type = 'conversion')"
         );
@@ -85,15 +85,16 @@ impl AnalyticsQueryEngine {
         let mut position_sum = 0_u64;
         let mut position_count = 0_u64;
 
-        for row in &rows {
+        for (row, query_id) in rows.iter().flat_map(|row| {
+            super::row_query_ids(row)
+                .into_iter()
+                .map(move |qid| (row, qid))
+        }) {
             let Some(event_kind @ ("click" | "conversion")) = string_field(row, "event_type")
             else {
                 continue;
             };
-            let Some(query_id) = string_field(row, "query_id") else {
-                continue;
-            };
-            let Some(expected_identity) = tracked.get(query_id) else {
+            let Some(expected_identity) = tracked.get(&query_id) else {
                 continue;
             };
             if string_field(row, "user_token") != Some(expected_identity.as_str()) {
@@ -195,6 +196,7 @@ mod tests {
     ) -> InsightEvent {
         let object_count = positions.as_ref().map_or(1, Vec::len);
         InsightEvent {
+            received_at_ms: None,
             event_type: event_type.to_string(),
             event_subtype: None,
             event_name: format!("Recommend {event_type}"),
@@ -204,6 +206,8 @@ mod tests {
             query_id: query_id.map(str::to_string),
             object_ids: (0..object_count).map(|i| format!("object-{i}")).collect(),
             object_ids_alt: Vec::new(),
+            filters: None,
+            object_data: None,
             positions,
             timestamp: Some(timestamp_ms),
             value: None,
@@ -219,6 +223,7 @@ mod tests {
         timestamp_ms: i64,
     ) -> InsightEvent {
         InsightEvent {
+            received_at_ms: None,
             event_type: RECOMMENDATION_REQUEST_EVENT_TYPE.to_string(),
             event_subtype: Some(model.to_string()),
             event_name: "Recommend request".to_string(),
@@ -228,6 +233,8 @@ mod tests {
             query_id: query_id.map(str::to_string),
             object_ids: Vec::new(),
             object_ids_alt: Vec::new(),
+            filters: None,
+            object_data: None,
             positions: None,
             timestamp: Some(timestamp_ms),
             value: None,

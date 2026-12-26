@@ -45,6 +45,7 @@ pub struct SearchEvent {
 /// Sent by client via Insights API (click, conversion, view events).
 #[derive(Debug, Clone)]
 pub struct InsightEvent {
+    pub received_at_ms: Option<i64>,
     pub event_type: String,
     pub event_subtype: Option<String>,
     pub event_name: String,
@@ -54,6 +55,8 @@ pub struct InsightEvent {
     pub query_id: Option<String>,
     pub object_ids: Vec<String>,
     pub object_ids_alt: Vec<String>,
+    pub filters: Option<Vec<String>>,
+    pub object_data: Option<Vec<InsightEventObjectData>>,
     pub positions: Option<Vec<u32>>,
     pub timestamp: Option<i64>,
     pub value: Option<f64>,
@@ -64,7 +67,6 @@ pub struct InsightEvent {
 #[derive(serde::Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-/// Wire representation used for both deserialization and generated API schema.
 struct InsightEventWire {
     event_type: String,
     #[serde(default)]
@@ -74,34 +76,109 @@ struct InsightEventWire {
     user_token: String,
     #[serde(default)]
     authenticated_user_token: Option<String>,
-    #[serde(default, rename = "queryID", alias = "queryId")]
+    #[serde(
+        default,
+        rename = "queryID",
+        alias = "queryId",
+        deserialize_with = "optional_value"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     query_id: Option<String>,
-    #[serde(default, rename = "objectIDs", alias = "objectIds")]
-    object_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        rename = "objectIDs",
+        alias = "objectIds",
+        deserialize_with = "optional_value"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    object_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "optional_value")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     positions: Option<Vec<u32>>,
     #[serde(default)]
     timestamp: Option<i64>,
     #[serde(default)]
+    #[serde(deserialize_with = "optional_number")]
+    #[cfg_attr(feature = "openapi", schema(value_type = InsightNumber))]
     value: Option<f64>,
     #[serde(default)]
     currency: Option<String>,
     #[serde(default)]
     interleaving_team: Option<String>,
-    #[serde(default)]
-    object_data: Vec<InsightEventObjectData>,
+    #[serde(default, deserialize_with = "optional_value")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    object_data: Option<Vec<InsightEventObjectData>>,
+    #[serde(default, deserialize_with = "optional_value")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    filters: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InsightEventObjectData {
+    #[serde(
+        default,
+        rename = "queryID",
+        alias = "queryId",
+        deserialize_with = "optional_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub query_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(value_type = InsightNumber))]
+    pub price: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "optional_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(value_type = InsightNumber))]
+    pub discount: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "optional_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub quantity: Option<i32>,
 }
 
 #[derive(serde::Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-struct InsightEventObjectData {
-    #[serde(default, rename = "queryID", alias = "queryId")]
-    query_id: Option<String>,
-    #[serde(default)]
-    price: Option<f64>,
-    #[serde(default)]
-    quantity: Option<u32>,
+#[serde(untagged)]
+enum InsightNumber {
+    Number(f64),
+    String(String),
+}
+
+fn optional_value<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
+}
+
+fn optional_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    use serde::{de::Error, Deserialize};
+    let n = match InsightNumber::deserialize(d)? {
+        InsightNumber::Number(n) => n,
+        InsightNumber::String(s) if s.len() <= 16 => s.parse().map_err(D::Error::custom)?,
+        _ => {
+            return Err(D::Error::custom(
+                "monetary values must have at most 16 characters",
+            ))
+        }
+    };
+    if n.is_finite() {
+        Ok(Some(n))
+    } else {
+        Err(D::Error::custom("monetary values must be finite"))
+    }
 }
 
 #[cfg(feature = "openapi")]
@@ -128,56 +205,23 @@ impl<'de> serde::Deserialize<'de> for InsightEvent {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error as _;
-
         let wire = InsightEventWire::deserialize(deserializer)?;
-        let mut query_id = wire.query_id;
-        if wire.event_subtype.as_deref() == Some("purchase") {
-            if wire.object_ids.len() != 1 || wire.object_data.len() != 1 {
-                return Err(D::Error::custom(
-                    "purchase requires exactly one objectID and one matching objectData entry",
-                ));
-            }
-            let object_data = &wire.object_data[0];
-            let object_query_id = object_data
-                .query_id
-                .as_deref()
-                .ok_or_else(|| D::Error::custom("purchase objectData.queryID is required"))?;
-            if query_id
-                .as_deref()
-                .is_some_and(|top_level| top_level != object_query_id)
-            {
-                return Err(D::Error::custom(
-                    "purchase queryID must match objectData.queryID",
-                ));
-            }
-            object_data
-                .price
-                .filter(|price| price.is_finite() && *price > 0.0)
-                .ok_or_else(|| D::Error::custom("purchase objectData.price must be positive"))?;
-            object_data
-                .quantity
-                .filter(|quantity| *quantity > 0)
-                .ok_or_else(|| D::Error::custom("purchase objectData.quantity must be positive"))?;
-            wire.value
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .ok_or_else(|| D::Error::custom("purchase value must be positive"))?;
-            let currency = wire.currency.as_deref().ok_or_else(|| {
-                D::Error::custom("purchase currency must be an ISO-4217 alphabetic code")
-            })?;
-            if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_uppercase()) {
-                return Err(D::Error::custom(
-                    "purchase currency must be an ISO-4217 alphabetic code",
-                ));
-            }
-            query_id = Some(object_query_id.to_string());
-        } else if !wire.object_data.is_empty() {
-            return Err(D::Error::custom(
-                "objectData is supported only for purchase conversion events",
+        if wire.filters.is_some() && wire.object_ids.is_some() {
+            return Err(serde::de::Error::custom(
+                "filters and objectIDs are mutually exclusive",
             ));
         }
+        // A common per-object query retains the legacy scalar correlation column.
+        let query_id = wire.query_id.or_else(|| {
+            let data = wire.object_data.as_deref()?;
+            let qid = data.first()?.query_id.as_ref()?;
+            data.iter()
+                .all(|o| o.query_id.as_ref() == Some(qid))
+                .then(|| qid.clone())
+        });
 
         Ok(Self {
+            received_at_ms: None,
             event_type: wire.event_type,
             event_subtype: wire.event_subtype,
             event_name: wire.event_name,
@@ -185,8 +229,10 @@ impl<'de> serde::Deserialize<'de> for InsightEvent {
             user_token: wire.user_token,
             authenticated_user_token: wire.authenticated_user_token,
             query_id,
-            object_ids: wire.object_ids,
+            object_ids: wire.object_ids.unwrap_or_default(),
             object_ids_alt: Vec::new(),
+            filters: wire.filters,
+            object_data: wire.object_data,
             positions: wire.positions,
             timestamp: wire.timestamp,
             value: wire.value,
@@ -206,23 +252,78 @@ impl InsightEvent {
         }
     }
 
+    pub(crate) fn attributed_query_ids(&self) -> Vec<String> {
+        event_attribution(
+            self.query_id.as_deref(),
+            self.object_data.as_deref(),
+            self.value,
+        )
+        .into_keys()
+        .collect()
+    }
+
+    pub(crate) fn total_value(&self) -> Option<f64> {
+        self.value
+            .or_else(|| self.object_data.as_ref()?.iter().map(item_value).sum())
+            .filter(|value| value.is_finite())
+    }
+
+    pub(crate) fn attributed_value(&self) -> Option<f64> {
+        let attributed = event_attribution(
+            self.query_id.as_deref(),
+            self.object_data.as_deref(),
+            self.value,
+        );
+        (!attributed.is_empty())
+            .then(|| attributed.values().copied().sum::<Option<f64>>())
+            .flatten()
+            .filter(|value| value.is_finite())
+    }
+
     /// Validate per Algolia spec.
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(self.event_type.as_str(), "click" | "conversion" | "view") {
             return Err(format!("Invalid eventType: {}", self.event_type));
         }
-        if self.event_name.is_empty() || self.event_name.len() > 64 {
+        if self.event_name.is_empty()
+            || self.event_name.len() > 64
+            || !self.event_name.bytes().all(|b| (32..=126).contains(&b))
+        {
             return Err("eventName must be 1-64 characters".to_string());
         }
         validate_user_token(&self.user_token)?;
+        if let Some(token) = &self.authenticated_user_token {
+            validate_user_token(token)?;
+        }
         let oids = self.effective_object_ids();
-        if oids.is_empty() || oids.len() > 20 {
+        if let Some(filters) = &self.filters {
+            if filters.is_empty()
+                || filters.len() > 20
+                || !oids.is_empty()
+                || self.query_id.is_some()
+                || self.positions.is_some()
+                || self.object_data.is_some()
+                || self.event_subtype.is_some()
+                || self.value.is_some()
+                || self.currency.is_some()
+            {
+                return Err(
+                    "filters must have 1-20 items and cannot accompany object or search fields"
+                        .into(),
+                );
+            }
+        } else if oids.is_empty() || oids.len() > 20 {
             return Err("objectIDs must have 1-20 items".to_string());
         }
-        // For click events, positions are required and must match objectIDs length.
+        if self.event_type != "click" && self.positions.is_some() {
+            return Err("positions are only valid for click events".to_string());
+        }
+        // Only linked clicks require positions; supplied positions must remain meaningful.
         if self.event_type == "click" {
             match &self.positions {
-                None => return Err("positions required for click events".to_string()),
+                None if self.query_id.is_some() => {
+                    return Err("positions required for click events".to_string())
+                }
                 Some(pos) if pos.len() != oids.len() => {
                     return Err("positions length must match objectIDs length".to_string());
                 }
@@ -240,13 +341,35 @@ impl InsightEvent {
                 return Err("eventSubtype must be addToCart or purchase".to_string());
             }
         }
-        if let Some(ref qid) = self.query_id {
+        let data = self.object_data.as_deref().unwrap_or_default();
+        if self.object_data.is_some() && (data.is_empty() || data.len() != oids.len()) {
+            return Err("objectData length must match objectIDs length".into());
+        }
+        if (self.object_data.is_some() || self.value.is_some() || self.currency.is_some())
+            && self.event_type != "conversion"
+        {
+            return Err("commerce fields are only valid for conversion events".into());
+        }
+        let priced = self.value.is_some()
+            || data
+                .iter()
+                .any(|o| o.price.is_some() || o.discount.is_some());
+        if priced && self.currency.is_none()
+            || self
+                .currency
+                .as_ref()
+                .is_some_and(|c| c.len() != 3 || !c.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            return Err("pricing requires an ISO-4217 alphabetic currency code".into());
+        }
+        for qid in self
+            .query_id
+            .iter()
+            .chain(data.iter().filter_map(|o| o.query_id.as_ref()))
+        {
             if qid.len() != 32 || !qid.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err("queryID must be 32-char hex string".to_string());
             }
-        }
-        if matches!(self.event_type.as_str(), "click" | "conversion") && self.query_id.is_some() {
-            validate_attributed_user_token(&self.user_token)?;
         }
         // Reject events older than 4 days
         if let Some(ts) = self.timestamp {
@@ -269,22 +392,72 @@ impl InsightEvent {
     }
 }
 
-pub fn validate_user_token(user_token: &str) -> Result<(), String> {
-    if user_token.is_empty() || user_token.len() > 129 {
-        return Err("userToken must be 1-129 characters".to_string());
-    }
-    if !user_token
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err("userToken must contain only [a-zA-Z0-9\\-_]".to_string());
-    }
-    Ok(())
+fn item_value(item: &InsightEventObjectData) -> Option<f64> {
+    item.price
+        .map(|price| price * f64::from(item.quantity.unwrap_or(1)))
+        .filter(|value| value.is_finite())
 }
 
-/// Validate the user identity shared by Recommend click-attribution and
-/// after-search Events. Keeping the domain here prevents Recommend from
-/// issuing a queryID that the Events endpoint cannot consume.
+/// Attribute each event once per effective query ID, sharing its revenue without duplication.
+pub(crate) fn event_attribution(
+    query_id: Option<&str>,
+    object_data: Option<&[InsightEventObjectData]>,
+    value: Option<f64>,
+) -> std::collections::BTreeMap<String, Option<f64>> {
+    let Some(data) = object_data else {
+        return query_id
+            .map(|qid| (qid.to_owned(), value))
+            .into_iter()
+            .collect();
+    };
+    let mut result = std::collections::BTreeMap::<String, Option<f64>>::new();
+    for item in data {
+        if let Some(qid) = item.query_id.as_deref().or(query_id) {
+            let amount = item_value(item);
+            let total = result.entry(qid.to_owned()).or_insert(Some(0.0));
+            *total = total
+                .zip(amount)
+                .map(|(sum, amount)| sum + amount)
+                .filter(|v| v.is_finite());
+        }
+    }
+    if !result.is_empty()
+        && data
+            .iter()
+            .all(|o| o.query_id.as_deref().or(query_id).is_some())
+    {
+        if let Some(value) = value {
+            let total: Option<f64> = result.values().copied().sum();
+            let groups = result.len() as f64;
+            for amount in result.values_mut() {
+                *amount = Some(match (total, *amount) {
+                    (Some(total), Some(part)) if total != 0.0 => value * (part / total),
+                    _ => value / groups,
+                })
+                .filter(|amount| amount.is_finite());
+            }
+        }
+    }
+    result
+}
+
+/// Decode optional appended metadata; old rows use the scalar columns unchanged.
+pub(crate) fn stored_event_attribution(
+    query_id: Option<&str>,
+    object_data: Option<&str>,
+    value: Option<f64>,
+) -> std::collections::BTreeMap<String, Option<f64>> {
+    let data: Option<Vec<InsightEventObjectData>> =
+        object_data.and_then(|s| serde_json::from_str(s).ok());
+    event_attribution(query_id, data.as_deref(), value)
+}
+
+pub fn validate_user_token(user_token: &str) -> Result<(), String> {
+    crate::personalization::profile::validate_user_token_component(user_token)
+}
+
+/// Validate UUID identities eligible for Recommend click attribution.
+/// Insights ingestion accepts the broader `validate_user_token` domain.
 pub fn validate_attributed_user_token(user_token: &str) -> Result<(), String> {
     validate_user_token(user_token)?;
     let parsed = uuid::Uuid::parse_str(user_token)
@@ -364,6 +537,11 @@ pub fn insight_event_schema() -> Arc<Schema> {
         Field::new("value", DataType::Float64, true),
         Field::new("currency", DataType::Utf8, true),
         Field::new("interleaving_team", DataType::Utf8, true),
+        Field::new("filters", DataType::Utf8, true),
+        Field::new("object_data", DataType::Utf8, true),
+        Field::new("query_ids", DataType::Utf8, true),
+        Field::new("attributed_value", DataType::Float64, true),
+        Field::new("received_at_ms", DataType::Int64, true),
     ]))
 }
 
@@ -374,6 +552,7 @@ mod tests {
     /// Construct a minimal valid click `InsightEvent` for use as a test fixture.
     fn valid_event() -> InsightEvent {
         InsightEvent {
+            received_at_ms: None,
             event_type: "click".to_string(),
             event_subtype: None,
             event_name: "Product Clicked".to_string(),
@@ -383,6 +562,8 @@ mod tests {
             query_id: None,
             object_ids: vec!["obj1".to_string()],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: Some(vec![1]),
             timestamp: None,
             value: None,
@@ -420,6 +601,7 @@ mod tests {
     fn validate_conversion_ok() {
         let mut e = valid_event();
         e.event_type = "conversion".to_string();
+        e.positions = None;
         assert!(e.validate().is_ok());
     }
 
@@ -427,6 +609,7 @@ mod tests {
     fn validate_view_ok() {
         let mut e = valid_event();
         e.event_type = "view".to_string();
+        e.positions = None;
         assert!(e.validate().is_ok());
     }
 
@@ -527,12 +710,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_click_without_query_id_needs_positions() {
+    fn validate_click_without_query_id_accepts_missing_positions() {
         let mut e = valid_event();
         e.event_type = "click".to_string();
         e.query_id = None;
         e.positions = None;
-        assert!(e.validate().is_err());
+        assert_eq!(e.validate(), Ok(()));
     }
 
     #[test]
@@ -568,6 +751,7 @@ mod tests {
     fn validate_event_subtype_rejects_invalid_conversion_value() {
         let mut e = valid_event();
         e.event_type = "conversion".to_string();
+        e.positions = None;
         e.event_subtype = Some("invalid".to_string());
         assert!(e.validate().is_err());
     }
@@ -576,6 +760,7 @@ mod tests {
     fn validate_event_subtype_accepts_purchase_on_conversion() {
         let mut e = valid_event();
         e.event_type = "conversion".to_string();
+        e.positions = None;
         e.event_subtype = Some("purchase".to_string());
         assert!(e.validate().is_ok());
     }
@@ -584,6 +769,7 @@ mod tests {
     fn validate_event_subtype_accepts_add_to_cart_on_conversion() {
         let mut e = valid_event();
         e.event_type = "conversion".to_string();
+        e.positions = None;
         e.event_subtype = Some("addToCart".to_string());
         assert!(e.validate().is_ok());
     }
@@ -609,6 +795,7 @@ mod tests {
         let mut e = valid_event();
         // Don't need positions since this is not a click-after-search
         e.event_type = "view".to_string();
+        e.positions = None;
         e.query_id = Some("abcdef0123456789abcdef0123456789".to_string());
         assert!(e.validate().is_ok());
     }
@@ -664,9 +851,9 @@ mod tests {
     }
 
     #[test]
-    fn insight_event_schema_has_13_fields() {
+    fn insight_event_schema_has_18_fields() {
         let schema = insight_event_schema();
-        assert_eq!(schema.fields().len(), 13);
+        assert_eq!(schema.fields().len(), 18);
     }
 
     #[test]
@@ -819,19 +1006,19 @@ mod tests {
         missing_object_data
             .as_object_mut()
             .unwrap()
-            .remove("objectData");
+            .insert("objectData".into(), serde_json::json!([]));
         invalid_cases.push(missing_object_data);
 
         let mut zero_price = valid.clone();
-        zero_price["objectData"][0]["price"] = serde_json::json!(0);
+        zero_price["objectData"][0]["price"] = serde_json::json!("bad");
         invalid_cases.push(zero_price);
 
         let mut zero_quantity = valid.clone();
-        zero_quantity["objectData"][0]["quantity"] = serde_json::json!(0);
+        zero_quantity["objectData"][0]["quantity"] = serde_json::json!(0.5);
         invalid_cases.push(zero_quantity);
 
         let mut zero_value = valid.clone();
-        zero_value["value"] = serde_json::json!(0);
+        zero_value["value"] = serde_json::json!("bad");
         invalid_cases.push(zero_value);
 
         let mut malformed_currency = valid;
@@ -839,24 +1026,26 @@ mod tests {
         invalid_cases.push(malformed_currency);
 
         for invalid in invalid_cases {
-            assert!(serde_json::from_value::<InsightEvent>(invalid).is_err());
+            if let Ok(event) = serde_json::from_value::<InsightEvent>(invalid) {
+                assert!(event.validate().is_err());
+            }
         }
     }
 
     #[test]
-    fn pbv3_click_after_search_requires_positive_position_and_uuid() {
+    fn click_after_search_accepts_customer_token_and_requires_positive_position() {
         let mut event = valid_event();
+        event.user_token = "customer-123".to_string();
         event.query_id = Some("abcdef0123456789abcdef0123456789".to_string());
         event.positions = Some(vec![0]);
         assert!(event.validate().is_err());
 
         event.positions = Some(vec![1]);
-        event.user_token = "not-a-uuid".to_string();
-        assert!(event.validate().is_err());
+        assert_eq!(event.validate(), Ok(()));
     }
 
     #[test]
-    fn attributed_conversion_requires_hyphenated_uuid_user_token_for_every_subtype() {
+    fn attributed_conversion_accepts_customer_token_for_every_subtype() {
         for subtype in [None, Some("addToCart"), Some("purchase")] {
             let mut event = valid_event();
             event.event_type = "conversion".to_string();
@@ -864,7 +1053,7 @@ mod tests {
             event.positions = None;
             event.query_id = Some("abcdef0123456789abcdef0123456789".to_string());
             event.user_token = "not-a-uuid".to_string();
-            assert!(event.validate().is_err(), "accepted subtype {subtype:?}");
+            assert_eq!(event.validate(), Ok(()), "rejected subtype {subtype:?}");
 
             event.user_token = "018f6b5e-4d3c-7a21-8b9c-0123456789ab".to_string();
             assert!(event.validate().is_ok(), "rejected subtype {subtype:?}");

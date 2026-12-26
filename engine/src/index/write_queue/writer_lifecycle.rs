@@ -159,6 +159,7 @@ impl WriteTaskHandle {
             tokio::spawn(async move {
                 let result = match handle.await {
                     Ok(Ok(())) => Ok(()),
+                    Ok(Err(error @ FlapjackError::HaWriterSuperseded)) => Err(error),
                     Ok(Err(error)) => Err(write_queue_drain_error(&tenant_id, error)),
                     Err(error) => Err(write_queue_drain_error(&tenant_id, error)),
                 };

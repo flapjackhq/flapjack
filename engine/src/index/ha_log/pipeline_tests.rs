@@ -3,12 +3,19 @@ use crate::index::oplog::OpLogOperation;
 use crate::index::write_queue::{fail_next_finalization_for_test, FinalizationFaultPoint};
 use crate::types::{Document, TaskStatus};
 
+#[path = "pipeline_add_diagnostics.rs"]
+mod add_diagnostics;
+use add_diagnostics::add_durable;
+
 pub(super) struct PipelineOn(Option<std::ffi::OsString>);
 
 impl PipelineOn {
     pub(super) fn new() -> Self {
+        Self::set(true)
+    }
+    pub(super) fn set(enabled: bool) -> Self {
         let previous = std::env::var_os("FLAPJACK_HA_PIPELINE");
-        std::env::set_var("FLAPJACK_HA_PIPELINE", "1");
+        std::env::set_var("FLAPJACK_HA_PIPELINE", if enabled { "1" } else { "0" });
         Self(previous)
     }
 }
@@ -537,16 +544,15 @@ async fn capture_named_vector_writer_fixture(
         .wait_for_write_durable(&configured.id)
         .await
         .unwrap();
-    manager
-        .add_documents_durable(
-            tenant,
-            vec![Document::from_json(&serde_json::json!({
-                "objectID":"vector-baseline", "_vectors":{"default":[1.,0.,0.]}
-            }))
-            .unwrap()],
-        )
-        .await
-        .unwrap();
+    add_durable(
+        &manager,
+        tenant,
+        vec![Document::from_json(&serde_json::json!({
+            "objectID":"vector-baseline", "_vectors":{"default":[1.,0.,0.]}
+        }))
+        .unwrap()],
+    )
+    .await;
     assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
     (server, manager, log, index)
 }
@@ -611,7 +617,7 @@ async fn vector_save_error_fixture(pipeline: bool, watermark: bool, early_hold: 
     let mut early = early_hold.then(|| {
         let captured = context.clone();
         native_phase_test_gate::NativePhaseGate::new(tenant, move || {
-            captured.fail_pipeline("test: unrelated diagnostic hold before vector persistence");
+            captured.hold("test: unrelated diagnostic hold before vector persistence");
         })
     });
     let early_hook = early.as_ref().map(|gate| {
@@ -737,16 +743,15 @@ async fn pipeline4_held_replay_has_no_admission_record_releases_gate_and_can_be_
     let log = Arc::clone(follower.ha_log().unwrap());
     let context = log.index_context("docs").unwrap();
     let gate = context.upload.apply_gate.lock().await;
-    writer
-        .add_documents_durable(
-            "docs",
-            vec![Document::from_json(&serde_json::json!({
-                "objectID":"replay-tail", "marker":"acknowledged"
-            }))
-            .unwrap()],
-        )
-        .await
-        .unwrap();
+    add_durable(
+        &writer,
+        "docs",
+        vec![Document::from_json(&serde_json::json!({
+            "objectID":"replay-tail", "marker":"acknowledged"
+        }))
+        .unwrap()],
+    )
+    .await;
     let _fault = fail_next_finalization_for_test(
         "docs",
         FinalizationFaultPoint::AfterOplogAppendBeforeTantivyCommit,
@@ -988,16 +993,15 @@ async fn assert_replay_failure_after_retirement_stop(late_source: bool) {
     let context = log.index_context("docs").unwrap();
     let gate = context.upload.apply_gate.lock().await;
     let late_source_gate = late_source.then(|| LateSourceApplyGate::arm(source_root.path()));
-    writer
-        .add_documents_durable(
-            "docs",
-            vec![Document::from_json(
-                &serde_json::json!({"objectID":"retirement-replay-tail","marker":"acknowledged"}),
-            )
-            .unwrap()],
+    add_durable(
+        &writer,
+        "docs",
+        vec![Document::from_json(
+            &serde_json::json!({"objectID":"retirement-replay-tail","marker":"acknowledged"}),
         )
-        .await
-        .unwrap();
+        .unwrap()],
+    )
+    .await;
     if let Some(gate) = &late_source_gate {
         let source_context = source_log.index_context("docs").unwrap();
         assert!(
@@ -1105,16 +1109,15 @@ async fn pipeline4_review_off_follower_vector_failure_holds_returns_and_removes(
         operation:"settings".into(), payload:serde_json::json!({"embedders":{"default":{"source":"userProvided","dimensions":3}}}), replay:None, client:None,
     }, None).await.unwrap();
     writer.wait_for_write_durable(&configured.id).await.unwrap();
-    writer
-        .add_documents_durable(
-            "docs",
-            vec![Document::from_json(&serde_json::json!({
-                "objectID":"vector-baseline", "_vectors":{"default":[1.,0.,0.]}
-            }))
-            .unwrap()],
-        )
-        .await
-        .unwrap();
+    add_durable(
+        &writer,
+        "docs",
+        vec![Document::from_json(&serde_json::json!({
+            "objectID":"vector-baseline", "_vectors":{"default":[1.,0.,0.]}
+        }))
+        .unwrap()],
+    )
+    .await;
     let root = tempfile::tempdir().unwrap();
     let follower = IndexManager::new(root.path());
     follower.create_tenant("docs").unwrap();
@@ -1127,16 +1130,15 @@ async fn pipeline4_review_off_follower_vector_failure_holds_returns_and_removes(
     let oplog = follower.get_existing_oplog("docs").unwrap().unwrap();
     let before = oplog.committed_seq().unwrap();
     let fault = crate::index::fail_next_directory_sync_for_test(&root.path().join("docs/vectors"));
-    writer
-        .add_documents_durable(
-            "docs",
-            vec![Document::from_json(&serde_json::json!({
-                "objectID":"vector-tail", "_vectors":{"default":[0.,1.,0.]}
-            }))
-            .unwrap()],
-        )
-        .await
-        .unwrap();
+    add_durable(
+        &writer,
+        "docs",
+        vec![Document::from_json(&serde_json::json!({
+            "objectID":"vector-tail", "_vectors":{"default":[0.,1.,0.]}
+        }))
+        .unwrap()],
+    )
+    .await;
     let followed = tokio::time::timeout(
         Duration::from_secs(3),
         roles::follow_once(&follower, context.config(), "docs", &context.upload),
@@ -1602,16 +1604,15 @@ async fn pipeline4_review3_corrupt_settings_hold_only_the_affected_index() {
             let log = manager.ha_log().unwrap();
             assert!(log.promote(&manager, "healthy", 1).await.unwrap());
             for value in ["before", "after"] {
-                manager
-                    .add_documents_durable(
-                        "healthy",
-                        vec![Document::from_json(&serde_json::json!({
-                            "objectID":value, "marker":"healthy"
-                        }))
-                        .unwrap()],
-                    )
-                    .await
-                    .unwrap();
+                add_durable(
+                    &manager,
+                    "healthy",
+                    vec![Document::from_json(&serde_json::json!({
+                        "objectID":value, "marker":"healthy"
+                    }))
+                    .unwrap()],
+                )
+                .await;
                 let document = manager.get_document("healthy", value).unwrap().unwrap();
                 assert_eq!(document.to_json()["marker"], "healthy");
             }
@@ -1661,16 +1662,15 @@ async fn pipeline4_review3_delete_saves_vectors_after_embedders_removed() {
             .await
             .unwrap();
         if !embedders.as_object().unwrap().is_empty() {
-            manager
-                .add_documents_durable(
-                    "docs",
-                    vec![Document::from_json(&serde_json::json!({
-                        "objectID":"deleted-vector", "_vectors":{"default":[1.,0.,0.]}
-                    }))
-                    .unwrap()],
-                )
-                .await
-                .unwrap();
+            add_durable(
+                &manager,
+                "docs",
+                vec![Document::from_json(&serde_json::json!({
+                    "objectID":"deleted-vector", "_vectors":{"default":[1.,0.,0.]}
+                }))
+                .unwrap()],
+            )
+            .await;
             let stored = crate::vector::index::VectorIndex::load(
                 &root.path().join("docs/vectors"),
                 usearch::ffi::MetricKind::Cos,
@@ -1962,16 +1962,15 @@ async fn pipeline_wait_cancel_apply_across_process_restart() {
                 manager.enable_ha_log(config).await.unwrap();
                 let log = manager.ha_log().unwrap();
                 assert!(log.promote(&manager, "docs", 1).await.unwrap());
-                manager
-                    .add_documents_durable(
-                        "docs",
-                        vec![Document::from_json(
-                            &serde_json::json!({"objectID":"seed","marker":"kept"}),
-                        )
-                        .unwrap()],
+                add_durable(
+                    &manager,
+                    "docs",
+                    vec![Document::from_json(
+                        &serde_json::json!({"objectID":"seed","marker":"kept"}),
                     )
-                    .await
-                    .unwrap();
+                    .unwrap()],
+                )
+                .await;
                 assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
                 let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
                 let baseline = oplog.committed_seq().unwrap().unwrap();
@@ -2036,16 +2035,15 @@ async fn pipeline_wait_cancel_apply_across_process_restart() {
                         .to_json()["marker"],
                     "retained-numbered-row"
                 );
-                manager
-                    .add_documents_durable(
-                        "docs",
-                        vec![Document::from_json(
-                            &serde_json::json!({"objectID":"after-process-restart"}),
-                        )
-                        .unwrap()],
+                add_durable(
+                    &manager,
+                    "docs",
+                    vec![Document::from_json(
+                        &serde_json::json!({"objectID":"after-process-restart"}),
                     )
-                    .await
-                    .unwrap();
+                    .unwrap()],
+                )
+                .await;
                 // Pipeline acknowledgement certifies the log before local APPLY finishes.
                 assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
                 assert!(manager
@@ -2389,10 +2387,7 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
     let doc = |id: &str| {
         Document::from_json(&serde_json::json!({"objectID": id, "title": "c# guide"})).unwrap()
     };
-    manager
-        .add_documents_durable("docs", vec![doc("before")])
-        .await
-        .unwrap();
+    add_durable(&manager, "docs", vec![doc("before")]).await;
     let index = manager.get_or_load("docs").unwrap();
     let payload = serde_json::json!({"searchableAttributes": ["title"], "separatorsToIndex": "#"});
     let task = manager
@@ -2419,10 +2414,7 @@ async fn ha_tokenizer_setting_rewrites_records_written_before_it() {
     })
     .await
     .is_ok();
-    manager
-        .add_documents_durable("docs", vec![doc("after")])
-        .await
-        .unwrap();
+    add_durable(&manager, "docs", vec![doc("after")]).await;
     assert!(manager.wait_for_pending_tasks(Duration::from_secs(5)).await);
     let found = manager.search("docs", "#", None, None, 10).unwrap();
     let mut ids: Vec<_> = found
@@ -2486,15 +2478,12 @@ async fn no_effect_writer_tasks_never_commit_or_reload_in_either_pipeline_mode()
             .unwrap()
             .read_since(before)
             .unwrap();
-        manager
-            .add_documents_durable(
-                tenant,
-                vec![
-                    Document::from_json(&serde_json::json!({"objectID":"after-markers"})).unwrap(),
-                ],
-            )
-            .await
-            .unwrap();
+        add_durable(
+            &manager,
+            tenant,
+            vec![Document::from_json(&serde_json::json!({"objectID":"after-markers"})).unwrap()],
+        )
+        .await;
         manager.graceful_shutdown().await;
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|row| row.op_type == "task_complete"));

@@ -69,6 +69,8 @@ fn clamp_limit(limit: usize) -> usize {
 /// Supports Hive-style date partitioning for efficient range queries.
 pub struct AnalyticsQueryEngine {
     config: AnalyticsConfig,
+    #[cfg(test)]
+    frozen_event_schema: Option<arrow::datatypes::SchemaRef>,
     /// Per index: when click-event presence was read, and the answer.
     event_presence: dashmap::DashMap<String, (std::time::Instant, bool)>,
     /// Test-only count of calls to `events_dir`: `has_event_files` reading
@@ -186,10 +188,18 @@ impl AnalyticsQueryEngine {
     pub fn new(config: AnalyticsConfig) -> Self {
         Self {
             config,
+            #[cfg(test)]
+            frozen_event_schema: None,
             event_presence: dashmap::DashMap::new(),
             #[cfg(any(test, feature = "test-support"))]
             event_dir_reads: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_frozen_event_schema(mut self, schema: arrow::datatypes::SchemaRef) -> Self {
+        self.frozen_event_schema = Some(schema);
+        self
     }
 
     /// Whether `index` has any click-event file, read from disk at most once
@@ -327,7 +337,14 @@ impl AnalyticsQueryEngine {
         .with_file_extension(".parquet");
 
         let table_path = dir.to_string_lossy().to_string();
-        ctx.register_listing_table(table_name, &table_path, opts, None, None)
+        let schema = (table_name == "events").then(super::schema::insight_event_schema);
+        #[cfg(test)]
+        let schema = if table_name == "events" {
+            self.frozen_event_schema.clone().or(schema)
+        } else {
+            schema
+        };
+        ctx.register_listing_table(table_name, &table_path, opts, schema, None)
             .await
             .map_err(|e| format!("Failed to register table: {}", e))?;
 
@@ -567,6 +584,15 @@ impl AnalyticsQueryEngine {
         index_name: &str,
     ) -> Result<AnalyticsSession, String> {
         let snapshot = super::mutation::begin_index_read(&self.config, index_name).await?;
+        self.events_session_with_snapshot(index_name, snapshot)
+            .await
+    }
+
+    async fn events_session_with_snapshot(
+        &self,
+        index_name: &str,
+        snapshot: super::mutation::IndexReadGuard,
+    ) -> Result<AnalyticsSession, String> {
         let ctx = SessionContext::new_with_config(
             datafusion::prelude::SessionConfig::new().with_collect_statistics(false),
         );
@@ -649,9 +675,15 @@ impl AnalyticsQueryEngine {
         ))
         .with_file_extension(".parquet");
         let table_path = dir.to_string_lossy().to_string();
-        ctx.register_listing_table("events", &table_path, opts, None, None)
-            .await
-            .map_err(|e| format!("Failed to register events: {}", e))?;
+        ctx.register_listing_table(
+            "events",
+            &table_path,
+            opts,
+            Some(super::schema::insight_event_schema()),
+            None,
+        )
+        .await
+        .map_err(|e| format!("Failed to register events: {}", e))?;
         Ok(())
     }
 
@@ -688,8 +720,28 @@ impl AnalyticsQueryEngine {
         let conversion_rows = self
             .query_rows_or_empty(ctx, &conversion_counts_sql(start_ms, end_ms))
             .await?;
-        let conversions_by_query =
-            aggregate_counts_by_query_id(&conversion_rows, &qid_to_query, "conv_count");
+        let mut conversions_by_query = HashMap::new();
+        for row in &conversion_rows {
+            let queries: HashSet<_> = row_query_ids(row)
+                .iter()
+                .filter_map(|qid| qid_to_query.get(qid))
+                .cloned()
+                .collect();
+            for query in queries {
+                *conversions_by_query.entry(query).or_insert(0) += 1;
+            }
+        }
+        let distinct_counts = |rows: &[serde_json::Value]| {
+            let mut counts = HashMap::new();
+            for qid in rows.iter().flat_map(row_query_ids).collect::<HashSet<_>>() {
+                if let Some(query) = qid_to_query.get(&qid) {
+                    *counts.entry(query.clone()).or_insert(0) += 1;
+                }
+            }
+            counts
+        };
+        let clicked_by_query = distinct_counts(&clicks_rows);
+        let converted_by_query = distinct_counts(&conversion_rows);
 
         let position_rows = self
             .query_rows_or_empty(ctx, &click_positions_sql(start_ms, end_ms))
@@ -702,6 +754,7 @@ impl AnalyticsQueryEngine {
             &tracked_by_query,
             &clicks_by_query,
             &conversions_by_query,
+            (&clicked_by_query, &converted_by_query),
             &position_sums,
             &position_counts,
         ))
@@ -811,8 +864,10 @@ fn overview_users_sql(start_ms: i64, end_ms: i64) -> String {
 
 fn overview_clicks_sql(start_ms: i64, end_ms: i64) -> String {
     format!(
-        "SELECT COUNT(*) as count FROM events \
-         WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND event_type = 'click'",
+        "SELECT COUNT(DISTINCT events.query_id) as count FROM events \
+         INNER JOIN searches ON events.query_id = searches.query_id \
+         WHERE events.timestamp_ms >= {0} AND events.timestamp_ms <= {1} AND event_type = 'click' \
+         AND searches.timestamp_ms >= {0} AND searches.timestamp_ms <= {1}",
         start_ms, end_ms
     )
 }
@@ -848,11 +903,10 @@ fn click_counts_sql(start_ms: i64, end_ms: i64) -> String {
 
 fn conversion_counts_sql(start_ms: i64, end_ms: i64) -> String {
     format!(
-        "SELECT query_id, COUNT(*) as conv_count \
+        "SELECT query_id, object_data, value \
          FROM events \
          WHERE timestamp_ms >= {} AND timestamp_ms <= {} \
-           AND event_type = 'conversion' AND query_id IS NOT NULL \
-         GROUP BY query_id",
+           AND event_type = 'conversion'",
         start_ms, end_ms
     )
 }
@@ -891,6 +945,16 @@ fn map_query_ids_to_queries(rows: &[serde_json::Value]) -> HashMap<String, Strin
         .collect()
 }
 
+fn row_query_ids(row: &serde_json::Value) -> Vec<String> {
+    super::schema::stored_event_attribution(
+        row["query_id"].as_str(),
+        row["object_data"].as_str(),
+        row["value"].as_f64(),
+    )
+    .into_keys()
+    .collect()
+}
+
 /// Sum a numeric field (e.g. click_count) across rows, grouping by the resolved query
 /// text via the query-ID-to-query mapping.
 fn aggregate_counts_by_query_id(
@@ -899,14 +963,14 @@ fn aggregate_counts_by_query_id(
     count_field: &str,
 ) -> HashMap<String, i64> {
     let mut counts_by_query = HashMap::new();
-    for row in rows {
-        let Some(query_id) = row.get("query_id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
+    for (row, query_id) in rows
+        .iter()
+        .flat_map(|row| row_query_ids(row).into_iter().map(move |qid| (row, qid)))
+    {
         let Some(count) = row.get(count_field).and_then(serde_json::Value::as_i64) else {
             continue;
         };
-        if let Some(query) = qid_to_query.get(query_id) {
+        if let Some(query) = qid_to_query.get(&query_id) {
             *counts_by_query.entry(query.clone()).or_insert(0) += count;
         }
     }
@@ -950,6 +1014,7 @@ fn enrich_rows_with_click_metrics(
     tracked_by_query: &HashMap<String, i64>,
     clicks_by_query: &HashMap<String, i64>,
     conversions_by_query: &HashMap<String, i64>,
+    rate_counts: (&HashMap<String, i64>, &HashMap<String, i64>),
     position_sums: &HashMap<String, f64>,
     position_counts: &HashMap<String, i64>,
 ) -> Vec<serde_json::Value> {
@@ -966,8 +1031,12 @@ fn enrich_rows_with_click_metrics(
             let tracked = tracked_by_query.get(&query).copied().unwrap_or(0);
             let clicks = clicks_by_query.get(&query).copied().unwrap_or(0);
             let conversions = conversions_by_query.get(&query).copied().unwrap_or(0);
-            let click_through_rate = rounded_ratio(clicks, tracked).unwrap_or(0.0);
-            let conversion_rate = rounded_ratio(conversions, tracked).unwrap_or(0.0);
+            let click_through_rate =
+                rounded_ratio(rate_counts.0.get(&query).copied().unwrap_or(0), tracked)
+                    .unwrap_or(0.0);
+            let conversion_rate =
+                rounded_ratio(rate_counts.1.get(&query).copied().unwrap_or(0), tracked)
+                    .unwrap_or(0.0);
             let average_click_position =
                 match (position_sums.get(&query), position_counts.get(&query)) {
                     (Some(sum), Some(count)) if *count > 0 => {

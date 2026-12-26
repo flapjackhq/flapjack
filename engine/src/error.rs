@@ -89,6 +89,9 @@ pub enum FlapjackError {
     #[error("This operation is not available on a high-availability index")]
     HaOperationRefused,
 
+    #[error("writer superseded by a confirmed takeover; rebuild on restart")]
+    HaWriterSuperseded,
+
     #[error("Write queue full")]
     QueueFull,
 
@@ -324,7 +327,9 @@ impl FlapjackError {
             FlapjackError::Acme(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
             FlapjackError::MemoryPressure { .. } => StatusCode::SERVICE_UNAVAILABLE,
-            FlapjackError::IndexPaused(_) => StatusCode::SERVICE_UNAVAILABLE,
+            FlapjackError::IndexPaused(_) | FlapjackError::HaWriterSuperseded => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             FlapjackError::SearchBudgetExhausted => StatusCode::SERVICE_UNAVAILABLE,
             FlapjackError::SnapshotAlreadyRunning => StatusCode::CONFLICT,
             FlapjackError::Forbidden(_) => StatusCode::FORBIDDEN,
@@ -1011,7 +1016,9 @@ impl FlapjackError {
             FlapjackError::MemoryPressure { .. } => {
                 "Server under memory pressure, retry later".to_string()
             }
-            FlapjackError::IndexPaused(_) => "Index is temporarily unavailable".to_string(),
+            FlapjackError::IndexPaused(_) | FlapjackError::HaWriterSuperseded => {
+                "Index is temporarily unavailable".to_string()
+            }
             FlapjackError::SearchBudgetExhausted => "Server busy, retry later".to_string(),
             FlapjackError::SnapshotAlreadyRunning => "Snapshot already running".into(),
             FlapjackError::ApplicationConfigurationUnavailable(_) => {

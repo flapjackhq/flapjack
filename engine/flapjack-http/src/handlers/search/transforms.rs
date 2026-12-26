@@ -295,6 +295,7 @@ fn apply_geo_filtering(
         .collect();
 
     *result = SearchResult {
+        effective_enable_synonyms: result.effective_enable_synonyms,
         tag_report: None,
         documents: docs,
         total: total_geo,

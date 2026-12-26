@@ -1,4 +1,5 @@
 mod filter_parsing;
+pub(crate) use filter_parsing::exact_error;
 mod request_params;
 mod response_types;
 
@@ -196,6 +197,10 @@ pub struct SearchRequest {
     #[serde(skip)]
     #[schema(ignore)]
     pub key_filter: Option<flapjack::types::Filter>,
+    /// Key-bound synonym setting, kept apart from request and experiment tuning.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub key_enable_synonyms: Option<bool>,
     /// `attributesToRetrieve` when the request's key forces it; highlights and
     /// snippets are trimmed to it too. Never accepted through JSON or echoed.
     #[serde(skip)]
@@ -256,7 +261,7 @@ pub struct SearchRequest {
     pub remove_words_if_no_results: Option<String>,
     #[serde(default, rename = "optionalFilters")]
     pub optional_filters: Option<serde_json::Value>,
-    #[serde(default, rename = "enableSynonyms")]
+    #[serde(default, rename = "synonyms", alias = "enableSynonyms")]
     pub enable_synonyms: Option<bool>,
     #[serde(default, rename = "enableRules")]
     pub enable_rules: Option<bool>,
@@ -571,11 +576,18 @@ pub struct GetObjectRequest {
     pub attributes_to_retrieve: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteByQueryRequest {
     #[serde(default)]
     pub filters: Option<String>,
+    pub facet_filters: Option<serde_json::Value>,
+    pub numeric_filters: Option<serde_json::Value>,
+    pub tag_filters: Option<serde_json::Value>,
+    /// Unsupported fields are refused by name before any write is admitted.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub unsupported: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

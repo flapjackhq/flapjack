@@ -474,6 +474,8 @@ fn run(state: Arc<State>) {
                 return;
             };
             while pending.is_empty() {
+                #[cfg(test)]
+                worker_liveness_tests::signal(worker_liveness_tests::Signal::Parked);
                 let Ok(ready) = state.wake.wait(pending) else {
                     return;
                 };
@@ -485,7 +487,13 @@ fn run(state: Arc<State>) {
         let Some(request) = state.turn(request, || Instant::now() < deadline) else {
             continue;
         };
+        #[cfg(test)]
+        let completed_owner = worker_liveness_tests::slice_done(&request, deadline);
         next = state.schedule(request);
+        #[cfg(test)]
+        if let Some(owner) = completed_owner {
+            worker_liveness_tests::signal(worker_liveness_tests::Signal::Complete(owner));
+        }
     }
 }
 
@@ -692,3 +700,7 @@ mod slice_tests;
 #[cfg(test)]
 #[path = "geo_queue_tests.rs"]
 mod queue_tests;
+
+#[cfg(test)]
+#[path = "geo_worker_liveness_tests.rs"]
+mod worker_liveness_tests;

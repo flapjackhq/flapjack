@@ -1,5 +1,7 @@
 //! Client task evidence is carried by whole, consecutive row frames.
 use super::*;
+#[path = "retry_results.rs"]
+pub mod retry_results;
 
 const FIELD: &str = "_flapjack_ha_task";
 
@@ -84,10 +86,14 @@ pub(super) fn expected_rows(task: &crate::types::TaskInfo) -> usize {
 }
 
 /// At most one unfinished frame: one admitted task's rows are contiguous.
-/// A restart can discard this progress, as it discards the in-memory task map.
-#[derive(Default)]
-pub(super) struct ReplayProgress(Option<Progress>);
+/// Recovery can seed it from the checkpoint's validated, expiring frame proof.
+#[derive(Clone, Default)]
+pub(super) struct ReplayProgress {
+    frame: Option<Progress>,
+    expires: Option<u64>,
+}
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Progress {
     number: i64,
     total: usize,
@@ -97,6 +103,35 @@ struct Progress {
 }
 
 impl ReplayProgress {
+    fn resume(prefix: FramePrefix) -> Self {
+        Self {
+            frame: Some(prefix.frame),
+            expires: Some(prefix.expires),
+        }
+    }
+
+    fn forget(&mut self) {
+        self.frame = None;
+        self.expires = None;
+    }
+
+    fn expire(&mut self) {
+        if self
+            .expires
+            .is_some_and(|end| end <= retry_results::now_ms())
+        {
+            self.forget();
+        }
+    }
+
+    fn covers(&self, sequence: u64) -> bool {
+        self.expires.is_some()
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|frame| sequence <= frame.sequence)
+    }
+
     pub(super) fn apply(&mut self, entries: &[OpLogEntry]) -> Result<Vec<(i64, u64)>> {
         self.apply_payloads(entries.iter().map(|entry| (entry.seq, &entry.payload)))
     }
@@ -107,12 +142,19 @@ impl ReplayProgress {
     ) -> Result<Vec<(i64, u64)>> {
         let mut completed = Vec::new();
         for (sequence, payload) in entries {
+            self.expire();
+            // A saved remote cursor can lag the native checkpoint. Replaying
+            // already covered objects must not discard its valid frame proof.
+            if self.covers(sequence) {
+                continue;
+            }
             let Some(frame) = TaskFrame::read(payload)? else {
-                self.0 = None;
+                self.forget();
                 continue;
             };
             if frame.ordinal == 0 {
-                self.0 = Some(Progress {
+                self.expires = None;
+                self.frame = Some(Progress {
                     number: frame.number,
                     total: frame.total,
                     seen: 0,
@@ -120,28 +162,103 @@ impl ReplayProgress {
                     eligible: frame.eligible,
                 });
             }
-            let Some(progress) = self.0.as_mut() else {
+            let Some(progress) = self.frame.as_mut() else {
                 continue;
             };
-            if progress.number != frame.number
-                || progress.total != frame.total
-                || progress.seen != frame.ordinal
-                || progress.sequence.checked_add(1) != Some(sequence)
-                || progress.eligible != frame.eligible
-            {
-                self.0 = None;
+            if !progress.advance(&frame, sequence) {
+                self.forget();
                 continue;
             }
-            progress.seen += 1;
-            progress.sequence = sequence;
             if progress.seen == progress.total {
                 if progress.eligible {
                     completed.push((progress.number, sequence));
                 }
-                self.0 = None;
+                self.forget();
             }
         }
         Ok(completed)
+    }
+}
+
+impl Progress {
+    fn advance(&mut self, frame: &TaskFrame, sequence: u64) -> bool {
+        if self.number != frame.number
+            || self.total != frame.total
+            || self.seen != frame.ordinal
+            || self.sequence.checked_add(1) != Some(sequence)
+            || self.eligible != frame.eligible
+        {
+            return false;
+        }
+        self.seen += 1;
+        self.sequence = sequence;
+        true
+    }
+}
+
+/// One unfinished eligible frame, frozen at a checkpoint's exact prefix.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FramePrefix {
+    index: String,
+    frame: Progress,
+    started: u64,
+    expires: u64,
+}
+impl FramePrefix {
+    pub(super) fn valid_at(&self, path: &Path, through: u64) -> bool {
+        crate::validate_index_name(&self.index).is_ok()
+            && path.ends_with(&self.index)
+            && self.frame.number > 0
+            && self.frame.number < i64::MAX
+            && self.frame.eligible
+            && self.frame.seen > 0
+            && self.frame.seen < self.frame.total
+            && self.frame.sequence == through
+            && through >= self.frame.seen as u64
+            && self.started > 0
+            && self.expires > self.started
+            && self.expires - self.started <= retry_results::RETENTION_MS
+    }
+    pub(super) fn cost(&self) -> usize {
+        256 + 4 * self.index.len()
+    }
+    pub(super) fn live(&self) -> bool {
+        self.expires > retry_results::now_ms()
+    }
+    pub(super) fn observe(slot: &mut Option<Self>, row: &OpLogEntry) -> Result<Option<i64>> {
+        let Some(frame) = TaskFrame::read(&row.payload)?.filter(|frame| frame.eligible) else {
+            *slot = None;
+            return Ok(None);
+        };
+        if frame.ordinal == 0 {
+            let started = row.timestamp_ms.min(retry_results::now_ms());
+            *slot = Some(Self {
+                index: row.tenant_id.clone(),
+                frame: Progress {
+                    number: frame.number,
+                    total: frame.total,
+                    seen: 0,
+                    sequence: row.seq.saturating_sub(1),
+                    eligible: frame.eligible,
+                },
+                started,
+                expires: started.saturating_add(retry_results::RETENTION_MS),
+            });
+        }
+        let Some(prefix) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if !prefix.live() || prefix.index != row.tenant_id || !prefix.frame.advance(&frame, row.seq)
+        {
+            *slot = None;
+            return Ok(None);
+        }
+        if prefix.frame.seen == prefix.frame.total {
+            *slot = None;
+            return Ok(Some(frame.number));
+        }
+        Ok(None)
     }
 }
 
@@ -152,6 +269,7 @@ pub(crate) fn applied_client_rows<'a>(
     entries: impl IntoIterator<Item = (u64, &'a serde_json::Value)>,
 ) -> Result<Vec<crate::index::version_store::ClientTaskRow>> {
     let entries: Vec<_> = entries.into_iter().collect();
+    let mut recovered = None;
     let mut completed = Vec::new();
     for &(sequence, payload) in &entries {
         let Some(frame) = TaskFrame::read(payload)? else {
@@ -166,30 +284,27 @@ pub(crate) fn applied_client_rows<'a>(
         else {
             continue;
         };
-        let local = entries
-            .first()
-            .and_then(|(start, _)| first_seq.checked_sub(*start))
-            .and_then(|offset| usize::try_from(offset).ok())
-            .and_then(|offset| entries.get(offset))
-            .filter(|(seq, _)| *seq == first_seq);
-        let first = if let Some((_, payload)) = local {
-            TaskFrame::read(payload)?
-        } else if let Some(oplog) = oplog {
-            oplog
-                .read_retained_row(first_seq)?
-                .map(|row| TaskFrame::read(&row.payload))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        };
+        let first = first_task_frame(oplog, &entries, first_seq)?;
         if first
             != Some(TaskFrame {
                 ordinal: 0,
                 ..frame.clone()
             })
         {
-            continue;
+            // A retained contradictory first row cannot be overridden by a cache.
+            if first.is_some() || !retry_results_enabled() {
+                continue;
+            }
+            if recovered.is_none() {
+                recovered = Some(replayed_completions(oplog, &entries)?);
+            }
+            if !recovered
+                .as_ref()
+                .unwrap()
+                .contains(&(frame.number, sequence))
+            {
+                continue;
+            }
         }
         i64::try_from(sequence)
             .map_err(|_| invalid("client task sequence exceeds its store representation"))?;
@@ -199,6 +314,46 @@ pub(crate) fn applied_client_rows<'a>(
         });
     }
     Ok(completed)
+}
+
+fn first_task_frame(
+    oplog: Option<&crate::index::oplog::OpLog>,
+    entries: &[(u64, &serde_json::Value)],
+    first_seq: u64,
+) -> Result<Option<TaskFrame>> {
+    let local = entries
+        .first()
+        .and_then(|(start, _)| first_seq.checked_sub(*start))
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| entries.get(offset))
+        .filter(|(seq, _)| *seq == first_seq);
+    if let Some((_, payload)) = local {
+        TaskFrame::read(payload)
+    } else if let Some(oplog) = oplog {
+        oplog
+            .read_retained_row(first_seq)?
+            .map(|row| TaskFrame::read(&row.payload))
+            .transpose()
+            .map(Option::flatten)
+    } else {
+        Ok(None)
+    }
+}
+
+fn replayed_completions(
+    oplog: Option<&crate::index::oplog::OpLog>,
+    entries: &[(u64, &serde_json::Value)],
+) -> Result<std::collections::BTreeSet<(i64, u64)>> {
+    let Some(context) = oplog.and_then(|log| log.ha_index_context()) else {
+        return Ok(Default::default());
+    };
+    // Startup owns the only disk read. Native certification clones bounded
+    // per-index progress without filesystem IO or changing replay's cursor.
+    let mut progress = context.upload.task_progress.lock().unwrap().clone();
+    Ok(progress
+        .apply_payloads(entries.iter().copied())?
+        .into_iter()
+        .collect())
 }
 
 /// Persist evidence before the native owner advances its applied watermark.
@@ -265,8 +420,22 @@ pub(crate) fn max_number(entries: &[OpLogEntry]) -> Result<i64> {
     })
 }
 
-/// Rebuild only complete eligible frames in the recovered, searchable prefix.
-/// A frame starting before the opening bound deliberately remains unknown.
+fn retry_results_enabled() -> bool {
+    std::env::var("FLAPJACK_HA_RETRY_RESULTS").as_deref() == Ok("1")
+}
+
+fn recovery_prefix(oplog: &crate::index::oplog::OpLog, path: &Path) -> Result<Option<FramePrefix>> {
+    // OFF uses the base's opening bound even when protected history remains.
+    // Retirement owns that history; task reconstruction must not open it.
+    if !retry_results_enabled() {
+        return Ok(None);
+    }
+    retry_results::stored_frame(oplog, path).map(|prefix| prefix.filter(FramePrefix::live))
+}
+
+/// Rebuild complete eligible tasks using the same frozen unfinished-frame proof.
+/// SQLite already owns completed tasks at/below that checkpoint; retain its
+/// unfinished progress for the remote catch-up which follows registration.
 pub(super) fn register_recovered(
     manager: &IndexManager,
     tenant: &str,
@@ -282,8 +451,16 @@ pub(super) fn register_recovered(
             "HA recovery task bound is above the applied prefix",
         ));
     }
-    let mut through = after;
-    let mut progress = ReplayProgress::default();
+    let path = manager.base_path.join(tenant);
+    let prefix = recovery_prefix(&oplog, &path)?;
+    let seed = prefix.as_ref().map(|prefix| prefix.frame.number);
+    let mut through = prefix
+        .as_ref()
+        .map_or(after, |prefix| prefix.frame.sequence);
+    let mut progress = prefix.map(ReplayProgress::resume).unwrap_or_default();
+    if let Some(number) = seed {
+        manager.raise_ha_task_floor(number)?;
+    }
     while through < committed {
         let entries = oplog.read_committed_bounded(through, MAX_ENTRIES_BYTES)?;
         let last = entries
@@ -297,9 +474,28 @@ pub(super) fn register_recovered(
         }
         manager.raise_ha_task_floor(max_number(&entries)?)?;
         for (number, sequence) in progress.apply(&entries)? {
+            if seed == Some(number) {
+                i64::try_from(sequence).map_err(|_| {
+                    invalid("client task sequence exceeds its store representation")
+                })?;
+                // Local recovery can precede HA registration. Repair that one
+                // now-durable certificate, not only its process-local task map.
+                crate::index::version_store::VersionStore::record_client_tasks(
+                    &path,
+                    &[crate::index::version_store::ClientTaskRow {
+                        number,
+                        last_seq: sequence,
+                    }],
+                )?;
+            }
             manager.register_ha_replayed_task(tenant, number, sequence, upload.generation);
         }
         through = last;
+    }
+    // Base discarded registration-local progress. Only protected recovery may
+    // seed the later remote suffix or native certificate fallback from it.
+    if retry_results_enabled() {
+        *upload.task_progress.lock().unwrap() = progress;
     }
     Ok(committed)
 }
@@ -314,6 +510,62 @@ pub enum HaTaskRead {
     /// This admitted writer just checked the log end, but has no retained
     /// complete task certificate for this number.
     Unknown,
+}
+
+/// A live recovered answer repairs exactly one existing bounded task row.
+/// Called in the HTTP owner's blocking pool; the publication pin covers IO.
+pub fn repair_retry_task(
+    manager: &IndexManager,
+    context: &HaIndexContext,
+    number: i64,
+    sequence: u64,
+) -> Result<()> {
+    if !retry_results_enabled() {
+        return Ok(());
+    }
+    let log = manager.ha_log().ok_or(FlapjackError::WriteAckTimeout)?;
+    let _pin = context.pin(manager, log)?;
+    if number <= 0 || !retry_results::published(log, context, sequence) {
+        return Err(FlapjackError::WriteAckTimeout);
+    }
+    let resident = manager
+        .ha_client_task(Some(&context.registration().tenant_id), &number.to_string())
+        .is_ok_and(|task| task.ha_registration_generation == Some(context.generation()));
+    let path = manager.base_path.join(&context.registration().tenant_id);
+    if resident
+        && crate::index::version_store::VersionStore::read_client_task(&path, number)
+            == crate::index::version_store::ClientTaskRead::Published(sequence)
+    {
+        return Ok(());
+    }
+    crate::index::version_store::VersionStore::record_client_tasks(
+        &path,
+        &[crate::index::version_store::ClientTaskRow {
+            number,
+            last_seq: sequence,
+        }],
+    )?;
+    if crate::index::version_store::VersionStore::read_client_task(&path, number)
+        != crate::index::version_store::ClientTaskRead::Published(sequence)
+    {
+        crate::index::version_store::VersionStore::record_client_tasks(
+            &path,
+            &[crate::index::version_store::ClientTaskRow {
+                number,
+                last_seq: sequence,
+            }],
+        )?;
+    }
+    if resident {
+        return context.check_current(log);
+    }
+    manager.register_ha_replayed_task(
+        &context.registration().tenant_id,
+        number,
+        sequence,
+        context.generation(),
+    );
+    context.check_current(log)
 }
 
 /// How long the log-end check of a no-row read may take before it answers
@@ -372,7 +624,7 @@ impl HaLog {
                 }
                 let probe = tokio::time::timeout(
                     UNKNOWN_PROBE_BUDGET,
-                    fencing::observe_writer(manager, &upload.config, tenant, upload, true),
+                    fencing::observe_running_writer(manager, &upload.config, tenant, upload, true),
                 )
                 .await;
                 if matches!(probe, Ok(Ok(())))

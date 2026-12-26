@@ -499,6 +499,7 @@ fn generate_insights(
     let query_id = search.query_id.clone();
     let user_token = search.user_token.clone().unwrap_or_default();
     let mut events = vec![InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Result Clicked".to_string(),
@@ -508,6 +509,8 @@ fn generate_insights(
         query_id: query_id.clone(),
         object_ids: vec![object_id.clone()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![generate_click_position(rng)]),
         timestamp: Some(search.timestamp_ms + rng.range(500, 5000) as i64),
         value: None,
@@ -516,6 +519,7 @@ fn generate_insights(
     }];
     if rng.next_f64() < 0.15 {
         events.push(InsightEvent {
+            received_at_ms: None,
             event_type: "conversion".to_string(),
             event_subtype: None,
             event_name: "Product Purchased".to_string(),
@@ -525,6 +529,8 @@ fn generate_insights(
             query_id,
             object_ids: vec![object_id],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: None,
             timestamp: Some(search.timestamp_ms + rng.range(10_000, 120_000) as i64),
             value: Some((rng.range(500, 15000) as f64) / 100.0),

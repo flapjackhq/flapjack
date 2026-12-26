@@ -235,23 +235,17 @@ async fn event_ingress_rate_limit_allows_exact_allowance_then_rejects_without_si
     );
     let mut analytics_counts = BTreeMap::new();
     for row in analytics_hits {
-        let object_ids: Vec<String> = serde_json::from_str(
-            row["hit"]
-                .as_str()
-                .expect("analytics hit must encode object IDs"),
-        )
-        .expect("analytics hit object IDs must be valid JSON");
-        assert_eq!(
-            object_ids.len(),
-            1,
-            "SEC_EVENTS_2_ASSERT_ANALYTICS_ACCEPTED each event sent one object ID: {analytics_body}"
-        );
+        let object_id = row["hit"]
+            .as_str()
+            .expect("analytics hit must be a plain object ID")
+            .to_owned();
         let count = row["count"]
             .as_u64()
             .expect("analytics hit count must be an unsigned integer");
-        for object_id in object_ids {
-            *analytics_counts.entry(object_id).or_insert(0) += count;
-        }
+        assert!(
+            analytics_counts.insert(object_id, count).is_none(),
+            "duplicate analytics object ID"
+        );
     }
     assert_eq!(
         analytics_counts,
@@ -493,13 +487,10 @@ async fn event_ingress_idempotency_replay_has_no_duplicate_or_cross_index_side_e
             .expect("analytics hits must be an array");
         assert_eq!(hits.len(), 1, "analytics body: {analytics_body}");
         assert_eq!(hits[0]["count"], 1, "analytics body: {analytics_body}");
-        let object_ids: Vec<String> = serde_json::from_str(
-            hits[0]["hit"]
-                .as_str()
-                .expect("analytics hit must encode object IDs"),
-        )
-        .expect("analytics hit must be valid JSON");
-        assert_eq!(object_ids, vec![expected_object]);
+        assert_eq!(
+            hits[0]["hit"], expected_object,
+            "analytics hit must be the plain object ID"
+        );
     }
 }
 
@@ -612,13 +603,10 @@ async fn event_idempotency_does_not_replay_object_response_from_colliding_index_
         .expect("analytics hits must be an array");
     assert_eq!(hits.len(), 1, "analytics body: {analytics_body}");
     assert_eq!(hits[0]["count"], 1, "analytics body: {analytics_body}");
-    let object_ids: Vec<String> = serde_json::from_str(
-        hits[0]["hit"]
-            .as_str()
-            .expect("analytics hit must encode object IDs"),
-    )
-    .expect("analytics hit must be valid JSON");
-    assert_eq!(object_ids, vec!["cross_route_object"]);
+    assert_eq!(
+        hits[0]["hit"], "cross_route_object",
+        "analytics hit must be the plain object ID"
+    );
 }
 
 #[tokio::test]

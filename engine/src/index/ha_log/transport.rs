@@ -216,9 +216,11 @@ where
         if tokio::time::Instant::now() + delay >= deadline {
             return Err(failed(operation, identity, attempt, error));
         }
+        // Anchor the chosen wait before publishing it to concurrent observers.
+        let backoff = tokio::time::sleep(delay);
         warning(operation, identity, attempt, Some(delay_ms), &error);
         last_cause = error.to_string();
-        tokio::time::sleep(delay).await;
+        backoff.await;
     }
     unreachable!("the final attempt returns its result")
 }

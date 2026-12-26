@@ -21,11 +21,14 @@ from stores import CredentialFile, S3Store, safe_prefix
 class HarnessTests(unittest.TestCase):
     def test_first_hop_includes_single_node_and_both_existing_pair_cases(self):
         import first_hop
-        with tempfile.TemporaryDirectory() as root, patch.object(first_hop,'run_single_node',create=True,return_value={'passed':True}) as single, patch.object(first_hop,'run_case',return_value={'passed':True}) as pair:
+        with tempfile.TemporaryDirectory() as root, patch.object(first_hop,'run_single_node',create=True,return_value={'passed':True}) as single, patch.object(first_hop,'run_case',return_value={'passed':True}) as pair, patch.object(first_hop,'run_new_follower',return_value={'passed':True}) as follower:
             result=first_hop.run_first_hop('old','new',None,Path(root),None)
             single.assert_called_once_with('old','new',Path(root),None)
             self.assertEqual([c.args[-1] for c in pair.call_args_list],[False,True])
-            self.assertTrue(result['passed']);self.assertIn('single_node',result['cases'])
+            self.assertEqual([c.args[-1] for c in follower.call_args_list],[False,True])
+            self.assertEqual(set(result['cases']), {'single_node', 'acknowledged_prefix', 'unconfirmed_suffix',
+                                                   'new-follower-planned', 'new-follower-crash'})
+            self.assertTrue(result['passed'])
 
     def test_single_node_same_directory_preserves_data_and_accepts_new_writes(self):
         import copy

@@ -231,6 +231,10 @@ _SCOPE_CENSUS = (
         ('POST', '/2/analytics/flush'),
         ('POST', '/2/analytics/seed'),
     )),
+    ('Body customerPrefix and exact deletion.indexes[] physical index names',
+     'Node administrator key in x-algolia-api-key header only; no dashboard session; validated customer prefix and exact-index collector owner (route_acl)', (
+        ('POST', '/internal/user-token-deletion'),
+    )),
     ('Internal path/body/query names, if any',
      'Admin or configured replication-peer capability; no ordinary scoped-key access (route_acl)', (
         ('DELETE', '/internal/cluster/peers/:node_id'),

@@ -92,6 +92,21 @@ fn audited(index: &Index) {
     }
 }
 
+fn audited_owned(index: &Index) {
+    enqueue(index.geo_source());
+    // Own STATE and join its queued work before using the deliberately
+    // nonblocking query accessor; retain the original two-second bound.
+    let (done, completed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        super::tests::finish_enqueued_audits();
+        done.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(2))
+        .expect("bounded background audit did not finish");
+    worker.join().unwrap();
+}
+
 fn run(index: &Index, geo: &GeoParams, accelerated: bool, filtered: bool) -> SearchResult {
     let settings = Arc::new(IndexSettings {
         ranking: Some(vec!["geo".into(), "custom".into()]),
@@ -271,6 +286,13 @@ fn compare(index: &Index, phase: &str) {
 
 #[test]
 fn geo_audit_randomized_scan_equivalence_survives_updates_gaps_and_merge() {
+    if !super::tests::own_audit_worker(
+        module_path!(),
+        "geo_audit_randomized_scan_equivalence_survives_updates_gaps_and_merge",
+    ) {
+        return;
+    }
+    let _on = super::tests::SettingGuard::set(Some("1"));
     let root = TempDir::new().unwrap();
     let index = Index::create_in_dir(root.path()).unwrap();
     let mut seed = 465u64;
@@ -304,7 +326,7 @@ fn geo_audit_randomized_scan_equivalence_survives_updates_gaps_and_merge() {
     docs.push(json!({"objectID":"legacy_string","_geoloc":{"lat":"45","lng":"90"}}));
     index.add_documents_simple(&docs[..128]).unwrap();
     index.add_documents_simple(&docs[128..]).unwrap();
-    audited(&index);
+    audited_owned(&index);
     assert!(index
         .reader()
         .searcher()
@@ -350,7 +372,7 @@ fn geo_audit_randomized_scan_equivalence_survives_updates_gaps_and_merge() {
     writer.commit().unwrap();
     drop(writer);
     index.reload().unwrap().build();
-    audited(&index);
+    audited_owned(&index);
     assert!(
         index
             .reader()
@@ -375,7 +397,7 @@ fn geo_audit_randomized_scan_equivalence_survives_updates_gaps_and_merge() {
     drop(writer);
     index.reload().unwrap().build();
     assert_eq!(index.reader().searcher().segment_readers().len(), 1);
-    audited(&index);
+    audited_owned(&index);
     assert!(certificate(&index.reader().searcher().segment_readers()[0]).is_none());
     compare(&index, "merged_gap");
 }
@@ -447,4 +469,283 @@ fn geo_audit_unindexed_cell_field_keeps_exact_scan() {
         ids(run(&index, &geo, true, false)),
         ["unindexed_3", "unindexed_4"]
     );
+}
+
+fn zero_radius(lat: f64, lng: f64) -> GeoParams {
+    GeoParams {
+        around: Some(GeoPoint { lat, lng }),
+        around_radius: Some(AroundRadius::Meters(0)),
+        ..Default::default()
+    }
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_cold_unsigned_coordinates_match_stored_number_decoder() {
+    let _off = super::tests::SettingGuard::set(Some("0"));
+    let root = TempDir::new().unwrap();
+    let index = Index::create_in_dir(root.path()).unwrap();
+    let mut docs = (0..3)
+        .map(|n| {
+            json!({"objectID":n.to_string(), "price":n,
+        "_geoloc":{"lat":-1,"lng":0}})
+        })
+        .collect::<Vec<_>>();
+    docs.push(json!({"objectID":"x", "price":3,
+        "_geoloc":{"lat":18446744073709551615u64,"lng":0}}));
+    docs.push(json!({"objectID":"far", "price":4, "_geoloc":{"lat":45,"lng":90}}));
+    index.add_documents_simple(&docs).unwrap();
+    let geo = zero_radius(-1., 0.);
+    let main = run(&index, &geo, false, false);
+    assert_eq!(main.total, 4);
+    assert_eq!(main.documents[0].document.id, "x");
+    QUERY_STATS.with(|s| s.set((0, 0, 0)));
+    let proven = run(&index, &geo, true, false);
+    assert_eq!(
+        proven.total, main.total,
+        "unsigned coordinate lost a main hit"
+    );
+    assert_eq!(proven.documents[0].document.id, "x");
+    let (segments, stored, _) = QUERY_STATS.with(|s| s.get());
+    assert!(segments > 0, "unsigned row must use the proven path");
+    assert_eq!(stored, 0);
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_cold_segments_use_exact_coordinates_without_audit_or_stored_scan() {
+    let _off = super::tests::SettingGuard::set(Some("0"));
+    let root = TempDir::new().unwrap();
+    let mut index = Index::create_in_dir(root.path()).unwrap();
+    let mut docs = vec![
+        json!({"objectID":"second", "category":"even", "price":2, "_geoloc":[
+            {"lat":1e-12,"lng":-1e-12}, {"lat":45.000000000001,"lng":90.000000000001},
+            {"lat":-90,"lng":-180}, {"lat":90,"lng":180}, {"lat":1e-12,"lng":-1e-12}]}),
+        json!({"objectID":"invalid", "category":"even", "_geoloc":[
+            {"lat":"45","lng":"90"}, {"lat":91,"lng":0}, null, {"lat":0}]}),
+        json!({"objectID":"empty", "category":"odd", "_geoloc":[]}),
+        json!({"objectID":"missing", "category":"even"}),
+    ];
+    docs.extend((0..32).map(|n| {
+        json!({"objectID":format!("repeat_{n}"),
+        "category":"even", "price":n, "_geoloc":{"lat":45,"lng":90}})
+    }));
+    index.add_documents_simple(&docs).unwrap();
+    let mut writer = index.writer().unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    index
+        .add_documents(
+            &mut writer,
+            vec![crate::types::Document::from_json(
+                &json!({"objectID":"converter", "category":"even", "_geoloc":[
+            {"lat":-0.0,"lng":0}, {"lat":45,"lng":90}]}),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    index.reload().unwrap().build();
+    for phase in ["new", "reopened", "merged"] {
+        if phase == "reopened" {
+            drop(index);
+            index = Index::open(root.path()).unwrap();
+        }
+        if phase == "merged" {
+            let ids = index.inner().searchable_segment_ids().unwrap();
+            assert!(ids.len() > 1);
+            let mut writer = index.writer().unwrap();
+            writer.delete_term(Term::from_field_text(
+                index.inner().schema().get_field("_id").unwrap(),
+                "empty",
+            ));
+            writer.commit().unwrap();
+            writer.merge(&ids).wait().unwrap();
+            drop(writer);
+            index.reload().unwrap().build();
+        }
+        assert!(index
+            .reader()
+            .searcher()
+            .segment_readers()
+            .iter()
+            .all(|r| certificate(r).is_none()));
+        QUERY_STATS.with(|s| s.set((0, 0, 0)));
+        let geo = zero_radius(1e-12, -1e-12);
+        let result = run(&index, &geo, true, false);
+        assert_eq!(result.total, 1, "sub-quantization exact match: {phase}");
+        assert_eq!(
+            QUERY_STATS.with(|s| s.get().1),
+            0,
+            "cold geo decoded stored records: {phase}"
+        );
+        compare(&index, phase);
+    }
+}
+
+#[cfg(feature = "s3-snapshots")]
+#[tokio::test]
+#[serial_test::serial(geo_acceleration_setting)]
+async fn geo_cold_ha_replay_derives_the_writers_exact_coordinates() {
+    let _off = super::tests::SettingGuard::set(Some("0"));
+    let root = TempDir::new().unwrap();
+    let manager = crate::IndexManager::new(root.path());
+    manager.create_tenant("writer").unwrap();
+    manager.create_tenant("follower").unwrap();
+    let input = json!({"objectID":"point", "category":"even", "_geoloc":[
+        {"lat":1e-12,"lng":-1e-12}, {"lat":45,"lng":90}, {"lat":360,"lng":0}]});
+    manager
+        .add_documents_sync(
+            "writer",
+            vec![crate::types::Document::from_json(&input).unwrap()],
+        )
+        .await
+        .unwrap();
+    manager
+        .replay_ha_entries(
+            "follower",
+            &[crate::index::oplog::OpLogEntry {
+                seq: 1,
+                timestamp_ms: 1000,
+                node_id: "writer".into(),
+                tenant_id: "follower".into(),
+                op_type: "upsert".into(),
+                payload: json!({"objectID":"point","body":input}),
+            }],
+        )
+        .await
+        .unwrap();
+    for tenant in ["writer", "follower"] {
+        let index = manager.get_or_load(tenant).unwrap();
+        QUERY_STATS.with(|s| s.set((0, 0, 0)));
+        let result = run(&index, &zero_radius(1e-12, -1e-12), true, false);
+        assert_eq!(result.total, 1, "{tenant}");
+        assert_eq!(
+            QUERY_STATS.with(|s| s.get().1),
+            0,
+            "{tenant} scanned stored coordinates"
+        );
+        compare(&index, tenant);
+    }
+    manager.graceful_shutdown().await;
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_cold_incomplete_schema_does_not_claim_written_cell_coverage() {
+    let _off = super::tests::SettingGuard::set(Some("0"));
+    let root = TempDir::new().unwrap();
+    let mut builder = tantivy::schema::Schema::builder();
+    for (_, entry) in crate::index::schema::Schema::builder()
+        .build()
+        .to_tantivy()
+        .fields()
+    {
+        if entry.name() != "_geo_points" {
+            builder.add_field(entry.clone());
+        }
+    }
+    drop(tantivy::Index::create_in_dir(root.path(), builder.build()).unwrap());
+    let index = Index::open(root.path()).unwrap();
+    index
+        .add_documents_simple(&[
+            json!({"objectID":"old", "category":"even", "_geoloc":{"lat":45,"lng":90}}),
+        ])
+        .unwrap();
+    compare(&index, "schema without point/cell projection");
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_cold_legacy_segments_upgrade_on_normal_rewrite() {
+    let _off = super::tests::SettingGuard::set(Some("0"));
+    let root = TempDir::new().unwrap();
+    let index = super::tests::legacy_index(root.path());
+    let input = json!({"objectID":"legacy", "_geoloc":{"lat":45,"lng":90}});
+    super::tests::legacy_documents(&index, std::slice::from_ref(&input));
+    let geo = zero_radius(45., 90.);
+    let search = || {
+        QUERY_STATS.with(|s| s.set((0, 0, 0)));
+        assert_eq!(run(&index, &geo, true, false).total, 1);
+        QUERY_STATS.with(|s| s.get().1)
+    };
+    assert_eq!(search(), 1, "legacy segment must scan");
+    let mut writer = index.writer().unwrap();
+    let id = index.inner().schema().get_field("_id").unwrap();
+    writer.delete_term(Term::from_field_text(id, "legacy"));
+    let document = crate::types::Document::from_json(&input).unwrap();
+    index.add_documents(&mut writer, vec![document]).unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    index.reload().unwrap().build();
+    assert_eq!(search(), 0, "normal rewrite did not upgrade legacy geo");
+}
+
+#[test]
+#[serial_test::serial(geo_acceleration_setting)]
+fn geo_legacy_schema_and_mixed_segments_survive_reopen_merge_and_snapshot() {
+    let _off = super::tests::SettingGuard::set(Some("0"));
+    let root = TempDir::new().unwrap();
+    let index = super::tests::legacy_index(root.path());
+    let legacy_schema = index.inner().schema();
+    assert_eq!(
+        legacy_schema,
+        crate::index::schema::Schema::builder().build().to_tantivy(),
+        "the released nine-field schema must not change during a rolling update"
+    );
+    let record = |id| {
+        json!({"objectID":id,"_geoloc":[
+        {"lat":1e-12,"lng":-1e-12},{"lat":45,"lng":90}]})
+    };
+    super::tests::legacy_documents(&index, &[record("before-upgrade")]);
+    drop(index);
+    let index = Index::open(root.path()).unwrap();
+    index.add_documents_simple(&[record("new-writer")]).unwrap();
+    // An old writer can still append packed-only values without a version posting.
+    super::tests::legacy_documents(&index, &[record("older-writer")]);
+    let mut writer = index.writer().unwrap();
+    writer
+        .merge(&index.inner().searchable_segment_ids().unwrap())
+        .wait()
+        .unwrap();
+    writer.wait_merging_threads().unwrap();
+    index.reload().unwrap().build();
+    let geo = zero_radius(1e-12, -1e-12);
+    let check = |index: &Index| {
+        assert_eq!(index.inner().schema(), legacy_schema);
+        QUERY_STATS.with(|s| s.set((0, 0, 0)));
+        assert_eq!(run(index, &geo, true, false).total, 3);
+        assert_eq!(
+            QUERY_STATS.with(|s| s.get().1),
+            3,
+            "mixed proof must keep the exact scan"
+        );
+        for reader in index.reader().searcher().segment_readers() {
+            assert!(crate::index::geo_coordinates::open(reader)
+                .unwrap()
+                .is_none());
+            let store = reader.get_store_reader(0).unwrap();
+            for id in reader.doc_ids_alive() {
+                let stored = store.get(id).unwrap();
+                let document = index
+                    .converter()
+                    .from_tantivy(stored, reader.schema(), String::new())
+                    .unwrap();
+                // The released reader's JSON path does not depend on fast-field triples.
+                assert_eq!(document.to_json()["_geoloc"], record("ignored")["_geoloc"]);
+                let locations =
+                    crate::query::geo::extract_all_geolocs(document.fields.get("_geoloc"));
+                assert!(crate::query::geo::best_geoloc_for_filter(&locations, &geo).is_some());
+            }
+        }
+    };
+    check(&index);
+    #[cfg(feature = "s3-snapshots")]
+    {
+        let bytes = crate::index::snapshot::export_to_bytes_with_key(root.path(), None).unwrap();
+        let restored = TempDir::new().unwrap();
+        crate::index::snapshot::import_from_bytes_with_key(&bytes, restored.path(), None).unwrap();
+        let reopened = Index::open(restored.path()).unwrap();
+        check(&reopened);
+    }
 }

@@ -37,6 +37,7 @@ pub mod indices;
 pub mod insights;
 pub mod internal;
 mod internal_ops;
+pub(crate) mod internal_user_deletion;
 pub mod keys;
 pub mod metrics;
 pub mod migration;
@@ -51,6 +52,8 @@ pub mod recommend_rules;
 pub mod replicas;
 pub(crate) mod restrictions;
 pub mod rules;
+#[cfg(test)]
+mod save_during_erasure_tests;
 pub mod search;
 pub mod security_sources;
 pub mod settings;

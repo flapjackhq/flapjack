@@ -20,7 +20,7 @@ use crate::idempotency::{
 };
 
 // Same bounded ownership pattern as Recommend: an owner spans lookup,
-// recording and response storage, including a detached blocking recorder.
+// recording and response storage, including a detached native recorder.
 const EVENT_IDEMPOTENCY_LOCK_STRIPES: usize = 64;
 static EVENT_IDEMPOTENCY_LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> = LazyLock::new(|| {
     (0..EVENT_IDEMPOTENCY_LOCK_STRIPES)
@@ -50,8 +50,18 @@ pub async fn post_events(
     authenticated_app_id: Option<Extension<AuthenticatedAppId>>,
     idempotency_cache: Option<Extension<Arc<IdempotencyCache>>>,
     headers: HeaderMap,
-    Json(body): Json<InsightsRequest>,
+    Json(mut body): Json<InsightsRequest>,
 ) -> Result<Response, FlapjackError> {
+    let Ok(admission) = collector.insight_request_gate().try_read_owned() else {
+        return Ok(crate::error_response::json_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Event deletion is in progress. Repeat the request.",
+        ));
+    };
+    let receipt = chrono::Utc::now().timestamp_millis();
+    for event in &mut body.events {
+        event.received_at_ms = Some(receipt);
+    }
     if body.events.len() > 1000 {
         return Err(FlapjackError::InvalidQuery(
             "Maximum 1000 events per request".to_string(),
@@ -103,28 +113,24 @@ pub async fn post_events(
                 .and_then(|value| value.to_str().ok())
         });
     let idempotency_scope = event_idempotency_scope(&body.events);
+    #[cfg(test)]
+    reservation_test_hook::checkpoint(&collector);
+    let reservation = collector.reserve_insights(body.events)?;
+    let native_work = collector.reserve_native_work()?;
     let idempotency_owner = if let Some(key) = idempotency_key {
         let app_id = app_id.ok_or_else(|| {
             FlapjackError::InvalidQuery(
                 "X-Algolia-Application-Id is required with an idempotency key".to_string(),
             )
         })?;
-        let cache = idempotency_cache
-            .as_ref()
-            .ok_or_else(|| FlapjackError::Io("idempotency cache is unavailable".to_string()))?;
+        if idempotency_cache.is_none() {
+            return Err(FlapjackError::Io(
+                "idempotency cache is unavailable".to_owned(),
+            ));
+        }
         let owner = event_idempotency_lock(app_id, &idempotency_scope, key)
             .lock()
             .await;
-        match cache.lookup_scoped(app_id, &idempotency_scope, key) {
-            Ok(Some(record)) => return Ok(record.into_response()),
-            Ok(None) => {}
-            Err(err) => {
-                tracing::error!(error = %err, "event idempotency cache lookup failed");
-                return Err(FlapjackError::Io(
-                    "idempotency persistence lookup failed".to_string(),
-                ));
-            }
-        }
         Some(owner)
     } else {
         None
@@ -133,25 +139,43 @@ pub async fn post_events(
     let idempotency_key = idempotency_key.map(str::to_owned);
     let app_id = app_id.map(str::to_owned);
     let permit = crate::pause_registry::request_mutation_permit();
-    tokio::task::spawn_blocking(move || {
+    native_work.run(move || {
+        let _admission = admission;
         let _permit = permit;
         let _idempotency_owner = idempotency_owner;
+        let receipt = if let (Some(key), Some(app), Some(Extension(cache))) =
+            (idempotency_key.as_deref(), app_id.as_deref(), idempotency_cache.as_ref())
+        {
+            match cache.lookup_scoped(app, &idempotency_scope, key) {
+                Ok(Some(record)) => return Ok(record.into_response()),
+                Ok(None) => {},
+                Err(err) => {
+                    tracing::error!(error = %err, "event idempotency cache lookup failed");
+                    return Err(FlapjackError::Io("idempotency persistence lookup failed".to_owned()));
+                }
+            }
+            Some(cache.reserve_event_receipt(app, &idempotency_scope, key)?)
+        } else { None };
+        let events = reservation.record()?;
         let now_ms = chrono::Utc::now().timestamp_millis();
-        for event in body.events {
+        for event in events {
             let debug_entry = |http_code: u16, validation_errors: Vec<String>| DebugEvent {
+                received_at_ms: event.received_at_ms,
                 timestamp_ms: event.timestamp.unwrap_or(now_ms),
                 index: event.index.clone(),
                 event_type: event.event_type.clone(),
                 event_subtype: event.event_subtype.clone(),
                 event_name: event.event_name.clone(),
                 user_token: event.user_token.clone(),
+                authenticated_user_token: event.authenticated_user_token.clone(),
                 object_ids: event.effective_object_ids().to_vec(),
+                filters: event.filters.clone(),
+                object_data: event.object_data.clone(),
                 http_code,
                 validation_errors,
             };
 
             collector.record_debug_event(debug_entry(200, vec![]));
-            collector.record_insight(event);
         }
 
         let response_body = serde_json::json!({
@@ -159,31 +183,16 @@ pub async fn post_events(
             "message": "OK"
         });
 
-        if let (Some(key), Some(app_id), Some(Extension(cache))) = (
-            idempotency_key.as_deref(),
-            app_id.as_deref(),
-            idempotency_cache,
-        ) {
+        if let Some(receipt) = receipt {
             let response_bytes = serde_json::to_vec(&response_body).unwrap_or_default();
-            if let Err(err) = cache.store_scoped(
-                app_id,
-                &idempotency_scope,
-                key,
-                IdempotencyRecord::json(axum::http::StatusCode::OK, response_bytes.into()),
-            ) {
-                tracing::error!(
-                    error = %err,
-                    app_id,
-                    idempotency_scope,
-                    "event idempotency cache store failed after accepted events; returning success"
-                );
+            if let Err(err) = receipt.store(IdempotencyRecord::json(axum::http::StatusCode::OK, response_bytes.into())) {
+                tracing::error!(error = %err, "event receipt retained in memory after persistent storage failed");
             }
         }
 
         Ok(Json(response_body).into_response())
     })
-    .await
-    .map_err(|error| FlapjackError::Io(format!("Insights recording worker failed: {error}")))?
+    .await?
 }
 
 fn event_idempotency_scope(events: &[InsightEvent]) -> String {
@@ -325,27 +334,31 @@ pub async fn delete_usertoken(
 
     // A full deletion must prove the profile target is safe before analytics
     // mutation starts. Restricted deletion has no global profile scope.
-    let (profile_store, _profile_operation) = if index_restricted {
-        (None, None)
+    let (profile_store, _profile_operations, profile_tokens) = if index_restricted {
+        (None, Vec::new(), Default::default())
     } else {
+        let collector = state.analytics_collector.clone();
+        let token = user_token.clone();
+        let tokens = tokio::task::spawn_blocking(move || collector.user_tokens_for_purge(&token))
+            .await
+            .map_err(|_| FlapjackError::Io("failed to collect user profile identities".into()))?
+            .map_err(|_| FlapjackError::Io("failed to collect user profile identities".into()))?;
         let store = flapjack::personalization::PersonalizationProfileStore::new(
             &state.profile_store_base_path,
         );
-        let operation = store.begin_user_operation(&user_token).await.map_err(|e| {
-            tracing::warn!(
-                user_token_len = user_token.len(),
-                "GDPR delete: failed to order personalization profile deletion: {e}"
+        let mut operations = Vec::new();
+        // Every deletion acquires profile owners in token order, before analytics mutation.
+        for token in &tokens {
+            operations.push(
+                store.begin_user_operation(token).await.map_err(|_| {
+                    FlapjackError::Io("failed to order user profile deletion".into())
+                })?,
             );
-            FlapjackError::Io("failed to order user profile deletion".to_string())
-        })?;
-        store.preflight_delete_profile(&user_token).map_err(|e| {
-            tracing::warn!(
-                user_token_len = user_token.len(),
-                "GDPR delete: unsafe personalization profile target: {e}"
-            );
-            FlapjackError::Io("failed to validate user profile deletion".to_string())
-        })?;
-        (Some(store), Some(operation))
+            store.preflight_delete_profile(token).map_err(|_| {
+                FlapjackError::Io("failed to validate user profile deletion".into())
+            })?;
+        }
+        (Some(store), operations, tokens)
     };
 
     let api_key = api_key.cloned();
@@ -353,7 +366,15 @@ pub async fn delete_usertoken(
     let permit = crate::pause_registry::request_mutation_permit();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let _profile_operation = _profile_operation;
+        let _profile_operations = _profile_operations;
+        // Keep discovery links until every derived profile has been erased.
+        if let Some(store) = &profile_store {
+            for token in &profile_tokens {
+                store
+                    .delete_profile(token)
+                    .map_err(|_| FlapjackError::Io("failed to delete user profile".into()))?;
+            }
+        }
         // Restricted keys can purge only their authorized event partitions. The
         // unscoped profile and notification remain reserved for a full deletion.
         let purge_result = if index_restricted {
@@ -365,7 +386,9 @@ pub async fn delete_usertoken(
                     })
                 })
         } else {
-            state.analytics_collector.purge_user_token(&user_token)
+            state
+                .analytics_collector
+                .purge_user_token_with_profile_tokens(&user_token, &profile_tokens)
         };
         purge_result.map_err(|e| {
             tracing::warn!(
@@ -375,16 +398,7 @@ pub async fn delete_usertoken(
             FlapjackError::Io("failed to purge user analytics".to_string())
         })?;
 
-        if let Some(profile_store) = profile_store {
-            // Delete the global personalization profile only for a full deletion.
-            profile_store.delete_profile(&user_token).map_err(|e| {
-                tracing::warn!(
-                    user_token_len = user_token.len(),
-                    "GDPR delete: failed to remove personalization profile: {e}"
-                );
-                FlapjackError::Io("failed to delete user profile".to_string())
-            })?;
-
+        if profile_store.is_some() {
             if let Some(notifier) = &state.gdpr_notifier {
                 notifier.send_gdpr_confirmation(&user_token);
             }
@@ -469,6 +483,10 @@ pub struct GdprDeleteState {
 pub struct InsightsRequest {
     pub events: Vec<InsightEvent>,
 }
+
+#[cfg(test)]
+#[path = "insights_reservation_test_hook.rs"]
+mod reservation_test_hook;
 
 #[cfg(test)]
 #[path = "insights_tests.rs"]

@@ -72,26 +72,6 @@ async function createConfigViaUi(page: Page, configName: string) {
   await expect(page.getByText('Config created', { exact: true })).toBeVisible({ timeout: 5000 });
 }
 
-async function waitForConfigNotVisible(
-  page: Page,
-  configName: string,
-  timeoutMs: number = 30_000,
-) {
-  const deadline = Date.now() + timeoutMs;
-  const targetConfig = page.getByTestId('qs-config-name').filter({ hasText: configName });
-
-  while (Date.now() < deadline) {
-    if ((await targetConfig.count()) === 0) {
-      return;
-    }
-
-    await page.reload();
-    await goToQsPage(page);
-  }
-
-  await expect(targetConfig).toHaveCount(0);
-}
-
 async function deleteConfigViaUi(page: Page, configName: string) {
   page.once('dialog', async (dlg) => {
     if (dlg.type() === 'confirm') await dlg.accept();
@@ -101,7 +81,10 @@ async function deleteConfigViaUi(page: Page, configName: string) {
     card.getByRole('button', { name: 'Rebuild suggestions index', exact: true }),
   ).toBeEnabled({ timeout: 30_000 });
   await card.getByRole('button', { name: /delete config/i }).click();
-  await waitForConfigNotVisible(page, configName);
+  // Navigation can cancel the pending DELETE before it reaches the engine.
+  // Stay here until the mutation acknowledges success and its refetch removes the card.
+  await expect(page.getByText('Config deleted', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('qs-config-name').filter({ hasText: configName })).toHaveCount(0);
 }
 
 async function deleteConfigViaUiIfPresent(page: Page, configName: string) {
@@ -314,6 +297,25 @@ test.describe('Query Suggestions Page', () => {
 
     // CLEANUP
     await deleteConfigViaUi(page, configName);
+  });
+
+  test('delete confirms success without reloading the page', async ({ page }) => {
+    const configName = `qs-delete-in-place-${Date.now()}`;
+    await goToQsPage(page);
+    await createConfigViaUi(page, configName);
+    await assertConfigNameVisible(page, configName);
+
+    const navigations: string[] = [];
+    const recordNavigation = () => navigations.push(page.url());
+    page.on('framenavigated', recordNavigation);
+    try {
+      await deleteConfigViaUi(page, configName);
+      expect(navigations).toEqual([]);
+      await expect(page.getByText('Config deleted', { exact: true })).toBeVisible();
+      await expect(page.getByTestId('qs-config-name').filter({ hasText: configName })).toHaveCount(0);
+    } finally {
+      page.off('framenavigated', recordNavigation);
+    }
   });
 
   // ── Rebuild button ───────────────────────────────────────────────────────────

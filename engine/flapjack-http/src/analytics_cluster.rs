@@ -72,11 +72,12 @@ impl AnalyticsClusterClient {
     }
 
     /// Query all peers in parallel for an analytics endpoint.
-    async fn query_peers(
+    pub(crate) async fn query_peers(
         &self,
         path: &str,
         query_string: &str,
         headers: &axum::http::HeaderMap,
+        deadline: Option<tokio::time::Instant>,
     ) -> Vec<PeerResult> {
         let mut handles = Vec::new();
 
@@ -122,50 +123,64 @@ impl AnalyticsClusterClient {
 
             handles.push(tokio::spawn(async move {
                 let start = Instant::now();
-                let req = Self::with_peer_identity(
-                    client.get(&url).header("X-Flapjack-Local-Only", "true"),
-                    api_key.as_deref(),
-                    app_id.as_deref(),
-                );
-                let result = req.send().await;
+                let timeout_id = peer_id.clone();
+                let question = async {
+                    let req = Self::with_peer_identity(
+                        client.get(&url).header("X-Flapjack-Local-Only", "true"),
+                        api_key.as_deref(),
+                        app_id.as_deref(),
+                    );
+                    let result = req.send().await;
 
-                let latency_ms = start.elapsed().as_millis() as u64;
+                    let latency_ms = start.elapsed().as_millis() as u64;
 
-                match result {
-                    Ok(response) => {
-                        if response.status().is_success() {
-                            match response.json::<serde_json::Value>().await {
-                                Ok(data) => PeerResult {
+                    match result {
+                        Ok(response) => {
+                            if response.status().is_success() {
+                                match response.json::<serde_json::Value>().await {
+                                    Ok(data) => PeerResult {
+                                        node_id: peer_id,
+                                        latency_ms,
+                                        data: Ok(data),
+                                    },
+                                    Err(e) => PeerResult {
+                                        node_id: peer_id,
+                                        latency_ms,
+                                        data: Err(format!("parse error: {}", e)),
+                                    },
+                                }
+                            } else {
+                                PeerResult {
                                     node_id: peer_id,
                                     latency_ms,
-                                    data: Ok(data),
-                                },
-                                Err(e) => PeerResult {
-                                    node_id: peer_id,
-                                    latency_ms,
-                                    data: Err(format!("parse error: {}", e)),
-                                },
+                                    data: Err(format!("HTTP {}", response.status())),
+                                }
                             }
-                        } else {
+                        }
+                        Err(e) => {
+                            let err = if e.is_timeout() {
+                                "timeout".to_string()
+                            } else {
+                                format!("{}", e)
+                            };
                             PeerResult {
                                 node_id: peer_id,
                                 latency_ms,
-                                data: Err(format!("HTTP {}", response.status())),
+                                data: Err(err),
                             }
                         }
                     }
-                    Err(e) => {
-                        let err = if e.is_timeout() {
-                            "timeout".to_string()
-                        } else {
-                            format!("{}", e)
-                        };
-                        PeerResult {
-                            node_id: peer_id,
-                            latency_ms,
-                            data: Err(err),
-                        }
-                    }
+                };
+                if let Some(deadline) = deadline {
+                    tokio::time::timeout_at(deadline, question)
+                        .await
+                        .unwrap_or_else(|_| PeerResult {
+                            node_id: timeout_id,
+                            latency_ms: start.elapsed().as_millis() as u64,
+                            data: Err("timeout".into()),
+                        })
+                } else {
+                    question.await
                 }
             }));
         }
@@ -255,8 +270,17 @@ impl AnalyticsClusterClient {
         limit: usize,
         headers: &axum::http::HeaderMap,
     ) -> serde_json::Value {
-        let peer_results = self.query_peers(path, query_string, headers).await;
+        let peer_results = self.query_peers(path, query_string, headers, None).await;
+        self.merge_peer_results(endpoint, local_result, limit, &peer_results)
+    }
 
+    pub(crate) fn merge_peer_results(
+        &self,
+        endpoint: &str,
+        local_result: serde_json::Value,
+        limit: usize,
+        peer_results: &[PeerResult],
+    ) -> serde_json::Value {
         // Collect all results: local + successful peers
         let mut all_results = vec![local_result];
         let mut node_details = vec![NodeDetail {
@@ -265,7 +289,7 @@ impl AnalyticsClusterClient {
             latency_ms: Some(0),
         }];
 
-        for pr in &peer_results {
+        for pr in peer_results {
             match &pr.data {
                 Ok(data) => {
                     all_results.push(data.clone());
@@ -499,6 +523,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fan_out_two_clicks_and_an_empty_peer_keep_ctr_at_one() {
+        let peer =
+            spawn_json_peer(json!({"rate":null,"clickCount":0,"trackedSearchCount":0,"dates":[]}))
+                .await;
+        let cluster = cluster_for_peer(peer, None);
+        let local = json!({"rate":1,"clickCount":2,"trackedSearchCount":1,"_searchesWithEvent":1,"dates":[{"date":"2026-12-25","rate":1,"clickCount":2,"trackedSearchCount":1,"_searchesWithEvent":1}]});
+        let result = cluster
+            .fan_out_and_merge(
+                "clicks/clickThroughRate",
+                "/2/clicks/clickThroughRate",
+                "index=products",
+                local.clone(),
+                10,
+                &axum::http::HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(
+            result["rate"], 1.0,
+            "one clicked search plus an empty peer must have CTR 1, not 2"
+        );
+        assert_eq!(result["clickCount"], 2);
+        assert_eq!(result["dates"][0]["rate"], 1.0);
+        assert_eq!(result["dates"][0]["clickCount"], 2);
+        assert_eq!(result["cluster"]["nodes_responding"], 2);
+        let cache = RollupCache::new();
+        cache.store(AnalyticsRollup {
+            node_id: "peer".into(),
+            index: "products".into(),
+            generated_at_secs: 0,
+            results: HashMap::from([("clicks/clickThroughRate".into(), local)]),
+        });
+        let cached = cache.get("peer", "products").unwrap();
+        let merged = merge::merge_results(
+            "clicks/clickThroughRate",
+            &[
+                cached.results["clicks/clickThroughRate"].clone(),
+                json!({"clickCount":0,"trackedSearchCount":0,"dates":[]}),
+            ],
+            10,
+        );
+        assert_eq!(
+            merged["rate"], 1.0,
+            "cached event counts must not turn CTR 1 into 2"
+        );
+        assert_eq!(merged["clickCount"], 2);
+        assert_eq!(merged["dates"][0]["rate"], 1.0);
+    }
+
+    #[tokio::test]
     async fn fan_out_top_searches_has_deterministic_ties_and_global_average() {
         let peer_addr = spawn_json_peer(json!({"searches": [
             {
@@ -569,7 +642,7 @@ mod tests {
         );
 
         let query_results = query_cluster
-            .query_peers("/internal/test-analytics", "", &query_headers)
+            .query_peers("/internal/test-analytics", "", &query_headers, None)
             .await;
         assert_eq!(query_results.len(), 1, "query peer must respond");
         assert!(

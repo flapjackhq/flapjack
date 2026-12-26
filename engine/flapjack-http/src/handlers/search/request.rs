@@ -90,8 +90,14 @@ pub(crate) fn apply_key_restrictions(
     let secured_forced = secured.map(|restrictions| restrictions.forced_params.clone());
     let mut forces_retrieval = false;
     for forced in [secured_forced, parent_forced].into_iter().flatten() {
-        forces_retrieval |= url::form_urlencoded::parse(forced.as_bytes())
-            .any(|(name, _)| name == "attributesToRetrieve");
+        for (name, value) in url::form_urlencoded::parse(forced.as_bytes()) {
+            forces_retrieval |= name == "attributesToRetrieve";
+            if matches!(name.as_ref(), "synonyms" | "enableSynonyms") {
+                if let Ok(enabled) = value.parse() {
+                    req.key_enable_synonyms = Some(enabled);
+                }
+            }
+        }
         req.params = Some(forced);
         req.apply_params_string();
     }
@@ -139,6 +145,7 @@ pub(super) fn can_see_unretrievable_attributes(api_key: &Option<crate::auth::Api
 
 #[derive(Clone, Copy)]
 pub(super) struct ParamsEchoOptions {
+    pub enable_synonyms: Option<bool>,
     pub hits_per_page: Option<usize>,
     pub include_sort: bool,
     pub include_empty_facets: bool,
@@ -231,6 +238,13 @@ where
     if let Some(around_lat_lng) = req.around_lat_lng.as_deref() {
         push_encoded_param(&mut parts, "aroundLatLng", around_lat_lng, &encode);
     }
+    if let Some(enabled) = req
+        .key_enable_synonyms
+        .or(options.enable_synonyms)
+        .or(req.enable_synonyms)
+    {
+        parts.push(format!("synonyms={enabled}"));
+    }
     if let Some(enable_re_ranking) = req.enable_re_ranking {
         parts.push(format!("enableReRanking={enable_re_ranking}"));
     }
@@ -242,6 +256,7 @@ pub(crate) fn build_params_echo(req: &SearchRequest) -> String {
     build_params_string(
         req,
         ParamsEchoOptions {
+            enable_synonyms: None,
             hits_per_page: req.hits_per_page,
             include_sort: false,
             include_empty_facets: true,

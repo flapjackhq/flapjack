@@ -55,6 +55,7 @@ fn opt_in_to_re_ranking(state: &Arc<AppState>, index: &str) {
 
 fn insight_event(event_type: &str, index: &str, object_id: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: event_type.to_string(),
         event_name: format!("Product {event_type}"),
         ..make_click_event(

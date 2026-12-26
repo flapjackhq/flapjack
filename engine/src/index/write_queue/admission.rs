@@ -67,6 +67,9 @@ pub(crate) struct WriteAdmissionRecord {
     #[serde(default)]
     pub epoch_evidence: WriteAdmissionEpochEvidence,
     pub actions: Vec<WriteAction>,
+    #[cfg(feature = "s3-snapshots")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_retry: Option<crate::index::ha_log::task_numbers::retry_results::Record>,
 }
 
 impl WriteAdmissionRecord {
@@ -85,6 +88,8 @@ impl WriteAdmissionRecord {
             created_at_ms: system_time_ms(SystemTime::now()),
             epoch_evidence: ticket.evidence(),
             actions,
+            #[cfg(feature = "s3-snapshots")]
+            ha_retry: None,
         }
     }
 
@@ -94,6 +99,13 @@ impl WriteAdmissionRecord {
             self.numeric_id,
             self.received_documents,
         );
+        #[cfg(feature = "s3-snapshots")]
+        {
+            task.ha_retry = self
+                .ha_retry
+                .clone()
+                .map(|r| std::sync::Arc::new(r.for_actions(&self.actions, false)));
+        }
         task.status = TaskStatus::Enqueued;
         task.created_at = UNIX_EPOCH + Duration::from_millis(self.created_at_ms);
         task

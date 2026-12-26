@@ -50,7 +50,9 @@ mod inventory;
 mod load_lock;
 #[cfg(test)]
 pub(crate) use load_lock::live_name_holds_for_test;
-pub(crate) use load_lock::{index_load_lock, live_folder_after_renames, read_between_renames};
+pub(crate) use load_lock::{
+    index_load_lock, live_folder_after_renames, live_folder_or_renaming, read_between_renames,
+};
 mod policy;
 #[cfg(test)]
 mod pre_staged_epoch_tests;

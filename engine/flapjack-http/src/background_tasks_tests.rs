@@ -1340,6 +1340,7 @@
             // The second must have its own work: it takes the insight buffer
             // and waits on the same index, rather than returning for no work.
             collector.record_insight(flapjack::analytics::schema::InsightEvent {
+                received_at_ms: None,
                 event_type: "click".into(),
                 event_subtype: None,
                 event_name: "gate fixture".into(),
@@ -1349,6 +1350,8 @@
                 query_id: None,
                 object_ids: vec!["x".into()],
                 object_ids_alt: vec![],
+                filters: None,
+                object_data: None,
                 positions: Some(vec![1]),
                 timestamp: Some(chrono::Utc::now().timestamp_millis()),
                 value: None,

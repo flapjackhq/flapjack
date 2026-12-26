@@ -128,6 +128,28 @@ pub(crate) fn live_folder_after_renames(live: &Path) -> bool {
     }
 }
 
+/// Whether the index at `live` is in place, counting a folder that is absent
+/// only because renames of it run now. Unlike `live_folder_after_renames` it
+/// never waits, so a caller may hold locks that a load-lock holder wants.
+pub(crate) fn live_folder_or_renaming(live: &Path) -> bool {
+    if live.is_dir() {
+        return true;
+    }
+    // Held while looking, so the count cannot be dropped and restarted.
+    let Some(_lock) = existing_index_load_lock(live) else {
+        return live.is_dir();
+    };
+    loop {
+        let before = renames_of(live);
+        if !before.is_multiple_of(2) || live.is_dir() {
+            return true;
+        }
+        if renames_of(live) == before {
+            return false;
+        }
+    }
+}
+
 /// Run `renames` holding the load lock of the live index folder `live`.
 /// Between a rename out of the live name and the next one into it the folder
 /// is absent; a loader that finds it absent waits on this lock for the second

@@ -26,7 +26,10 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 mod algolia_ranking;
+mod analytics_disk;
+mod analytics_rerank_admission;
 mod distinct_groups;
+mod empty_params;
 mod facet_modifiers;
 mod facet_table;
 mod filter_names_and_values;
@@ -36,9 +39,11 @@ mod ha_parity_view_gate;
 mod key_header_restrictions;
 mod multiword_recall;
 mod numeric_sort_paths;
+mod page_window;
 mod rank_wait;
 mod rule_counts;
 mod secondary_sort;
+mod synonyms_parameter;
 mod tagged_route;
 mod variant_early_stop;
 
@@ -108,6 +113,7 @@ async fn release_fence_keeps_search_available_without_analytics_persistence() {
     assert!(super::response::record_search_analytics_if_admitted(
         &state, &collector, event,
     ));
+    collector.flush_all();
     assert!(config.searches_dir("fenced-search").exists());
 }
 
@@ -1512,6 +1518,7 @@ fn make_click_event(
     timestamp_ms: i64,
 ) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Product Clicked".to_string(),
@@ -1521,6 +1528,8 @@ fn make_click_event(
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(timestamp_ms),
         value: None,
@@ -1599,6 +1608,7 @@ fn make_conversion_event(
     timestamp_ms: i64,
 ) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: None,
         event_name: "Product Purchased".to_string(),
@@ -1608,6 +1618,8 @@ fn make_conversion_event(
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(timestamp_ms),
         value: None,
@@ -1624,6 +1636,7 @@ fn make_purchase_event(
     timestamp_ms: i64,
 ) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "conversion".to_string(),
         event_subtype: Some("purchase".to_string()),
         event_name: "Purchased Item".to_string(),
@@ -1633,6 +1646,8 @@ fn make_purchase_event(
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(timestamp_ms),
         value: None,
@@ -2234,6 +2249,18 @@ async fn personalized_search_and_full_delete_share_user_ordering() {
     let first_delete_poll =
         std::future::poll_fn(|cx| Poll::Ready(full_delete.as_mut().poll(cx))).await;
     assert!(matches!(first_delete_poll, Poll::Pending));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::select! {
+            _ = &mut full_delete => panic!("deletion completed while the profile owner was held"),
+            _ = async {
+                while probe.admission_count() < 4 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("deletion must reach the held profile owner after collecting identities");
     assert_eq!(
         probe.admission_count(),
         4,
@@ -4690,6 +4717,7 @@ fn search_event_includes_experiment_fields() {
             variant_id: "variant".to_string(),
             assignment_method: "user_token".to_string(),
             interleaving_variant_index: None,
+            variant_synonyms: None,
             interleaved_teams: None,
         }),
         country: None,
@@ -4724,6 +4752,7 @@ fn search_event_mode_b_uses_effective_index() {
             variant_id: "variant".to_string(),
             assignment_method: "user_token".to_string(),
             interleaving_variant_index: None,
+            variant_synonyms: None,
             interleaved_teams: None,
         }),
         country: None,

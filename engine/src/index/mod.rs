@@ -2,6 +2,7 @@
 pub mod document;
 mod facet_cache;
 pub mod format_gate;
+pub(crate) mod geo_coordinates;
 pub use facet_cache::FacetCache;
 pub mod facet_translation;
 #[cfg(feature = "s3-snapshots")]
@@ -230,6 +231,7 @@ pub struct SearchOptions<'a> {
 
     // Rules & synonyms
     pub enable_synonyms: Option<bool>,
+    pub key_enable_synonyms: Option<bool>,
     pub enable_rules: Option<bool>,
     pub rule_contexts: Option<&'a [String]>,
 
@@ -319,6 +321,7 @@ impl<'a> Default for SearchOptions<'a> {
             exact_on_single_word_query: None,
             disable_exact_on_attributes: None,
             enable_synonyms: None,
+            key_enable_synonyms: None,
             enable_rules: None,
             rule_contexts: None,
             restrict_searchable_attrs: None,

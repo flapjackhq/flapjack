@@ -277,6 +277,26 @@ impl QueryExecutor {
         }
     }
 
+    /// Apply browse/delete predicates with complete validation, even when a
+    /// text facet is unconfigured. Ranked search keeps its existing shortcut.
+    pub(crate) fn apply_exact_filter(
+        &self,
+        query: Box<dyn TantivyQuery>,
+        filter: Option<&Filter>,
+    ) -> Result<Box<dyn TantivyQuery>> {
+        if let Some(filter) = filter {
+            let filter_query = self
+                .filter_compiler
+                .compile_exact(filter, self.settings.as_deref())?;
+            Ok(Box::new(BooleanQuery::new(vec![
+                (Occur::Must, query),
+                (Occur::Must, filter_query),
+            ])))
+        } else {
+            Ok(query)
+        }
+    }
+
     /// Wraps the query with Should + BoostQuery clauses for optional filters.
     /// Documents matching the optional filters get a score boost; non-matching
     /// documents are NOT excluded from results.
@@ -529,6 +549,7 @@ impl QueryExecutor {
             geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
+            effective_enable_synonyms: None,
             exhaustive_nb_hits: self.tagged.as_ref().is_none_or(|r| r.count.exhaustive()),
         }
     }

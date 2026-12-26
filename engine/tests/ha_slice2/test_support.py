@@ -10,6 +10,7 @@ from stores import S3Store
 from http_proof import Proxy
 from step1_probe import request
 from test_engine_startup import EngineStartupTests
+from test_empty_metadata_poll import MetadataPollTests
 from test_startup_replay_fixtures import StartupReplayFixtureTest
 
 from test_isolation_budgets import IsolationBudgetTests
@@ -179,6 +180,98 @@ class MetadataAdmissionSnapshotTests(unittest.TestCase):
 
 
 class MutationPublicationTests(unittest.TestCase):
+    def test_token_deletion_event_files_rejects_missing_or_wrong_root(self):
+        import tempfile
+        from mutation_cases import MutationCases
+
+        class Fixture(MutationCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix='token-snapshot-') as folder:
+            correct = Path(folder)/'analytics/customer/events'
+            correct.mkdir(parents=True)
+            (correct/'events.parquet').write_bytes(b'PAR1seeded event bytesPAR1')
+            wrong = correct.with_name('event')
+            wrong.mkdir()
+            (wrong/'unrelated.parquet').write_bytes(b'PAR1wrong rootPAR1')
+            for root in [correct.parent/'missing/events', wrong]:
+                with self.subTest(root=root), self.assertRaisesRegex(AssertionError, 'event snapshot root'):
+                    Fixture().token_deletion_event_files(root)
+            self.assertEqual(Fixture().token_deletion_event_files(correct),
+                             {'events.parquet': b'PAR1seeded event bytesPAR1'})
+
+    def test_token_deletion_event_files_rejects_empty_folder(self):
+        import tempfile
+        from mutation_cases import MutationCases
+
+        class Fixture(MutationCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix='token-snapshot-') as folder:
+            root = Path(folder)/'analytics/_fj_index_deletion_quarantine/customer/events'
+            root.mkdir(parents=True)
+            for added in [None, 'unrelated.txt', 'empty.parquet']:
+                if added:
+                    (root/added).write_bytes(b'' if added.endswith('.parquet') else b'not an event')
+                with self.subTest(added=added), self.assertRaisesRegex(AssertionError, 'event snapshot has no nonempty Parquet file'):
+                    Fixture().token_deletion_event_files(root)
+            (root/'events.parquet').write_bytes(b'PAR1seeded event bytesPAR1')
+            self.assertEqual(Fixture().token_deletion_event_files(root)['events.parquet'], b'PAR1seeded event bytesPAR1')
+
+    def test_token_deletion_isolation_rejects_foreign_and_remote_observation_faults(self):
+        from copy import deepcopy
+        from mutation_cases import MutationCases
+
+        class Fixture(MutationCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        fixture = Fixture()
+        target, foreign = 'customer_events', 'other_customer_events'
+        state = {folder: {index: {'events': {'target-event': 1, 'second-target-event': 1, 'neighbor-event': 1},
+                                  'files': {'events/hour.parquet': b'original event bytes'}}
+                          for index in [target, foreign]} for folder in ['data', 'follower']}
+        for selected, event in [('data', 'target-event'), ('follower', 'second-target-event')]:
+            for operation in ['Check', 'Apply']:
+                before, after = deepcopy(state), deepcopy(state)
+                changed = selected if operation == 'Apply' else None
+                if changed:
+                    del after[changed][target]['events'][event]
+                    after[changed][target]['files']['events/hour.parquet'] = b'only selected token removed'
+                fixture.assert_token_deletion_isolation(before, after, foreign, changed)
+                for folder in before:
+                    for index in [foreign, target]:
+                        if index == target and folder == changed:
+                            continue
+                        role = 'other-customer' if index == foreign else ('untouched-node' if changed else 'pair')
+                        for field, label in [('events', 'events'), ('files', 'event files')]:
+                            damaged = deepcopy(after)
+                            if field == 'events':
+                                del damaged[folder][index][field][event]
+                            else:
+                                damaged[folder][index][field]['events/hour.parquet'] += b'changed receipt or token'
+                            with self.subTest(node=selected, operation=operation, folder=folder, index=index, field=field):
+                                with self.assertRaisesRegex(AssertionError, f'valid {operation} changed {role} {label} on {folder}'):
+                                    fixture.assert_token_deletion_isolation(before, damaged, foreign, changed)
+                state = after
+
+    def test_token_deletion_observation_preserves_plain_and_json_looking_hit_ids(self):
+        from mutation_cases import MutationCases
+        from types import SimpleNamespace
+
+        class Fixture(MutationCases, unittest.TestCase):
+            def runTest(self):
+                pass
+
+        node = SimpleNamespace(base='http://fixture-only')
+        hits = [{'hit': 'target-event', 'count': 1}, {'hit': '["literal-id"]', 'count': 2}]
+        with patch('mutation_cases.api', return_value={'hits': hits}) as observed:
+            self.assertEqual(Fixture().token_deletion_event_counts(node, 'customer_events'),
+                             {'target-event': 1, '["literal-id"]': 2})
+        observed.assert_called_once_with(node.base, '/2/hits?index=customer_events')
+
     def test_successful_delete_query_publishes_before_reading_primary_or_restore(self):
         from mutation_cases import MutationCases
         from types import SimpleNamespace
@@ -755,6 +848,24 @@ print('bounded-backtrace')
 
 
 class MultipartProxyTests(unittest.TestCase):
+    def test_log_list_frontier_fault_and_phase_hook(self):
+        store=Mock();store.request.return_value=(200,b'<response/>',{})
+        proxy=Proxy(store);seen=[]
+        path='/local-bucket/ha/run?list-type=2&prefix=ha%2Frun%2Flog%2Fdocs%2F'
+        proxy.before_log_list=seen.append
+        try:
+            proxy.read_error=True
+            self.assertEqual(request(proxy.base+path)[0],503)
+            self.assertEqual(seen,[path]);store.request.assert_not_called()
+            proxy.read_error=False
+            self.assertEqual(request(proxy.base+path)[0],200)
+            self.assertEqual(seen,[path,path]);store.request.assert_called_once()
+            proxy.read_error=True
+            snapshot=path.replace('log%2Fdocs','snapshots%2Fdocs')
+            self.assertEqual(request(proxy.base+snapshot)[0],200)
+            self.assertEqual(seen,[path,path])
+        finally:proxy.close()
+
     def store(self):
         store = S3Store.__new__(S3Store)
         store.bucket, store.run_prefix, store.client = 'local-bucket', 'ha/run', Mock()
@@ -951,6 +1062,29 @@ class RequestScopeCensusTests(unittest.TestCase):
         for row in classified:
             self.assertTrue(row['names'], row)
             self.assertTrue(row['check'], row)
+
+    def test_internal_deletion_entry_does_not_classify_unlisted_or_similar_routes(self):
+        import re
+        import tempfile
+        from route_inventory import scope_inventory
+        engine = Path(__file__).resolve().parents[2]
+        scope_inventory(engine)
+        source = (engine/'flapjack-http/src/router.rs').read_text()
+        migration = (engine/'flapjack-http/src/handlers/migration/mod.rs').read_text()
+        for method, path in [('POST', '/internal/unlisted-token-operation'),
+                             ('POST', '/internal/user-token-deletion/second-pass'),
+                             ('PUT', '/internal/user-token-deletion')]:
+            with self.subTest(method=method, path=path), tempfile.TemporaryDirectory(prefix='token-scope-census-') as folder:
+                root = Path(folder)
+                router = root/'flapjack-http/src/router.rs'
+                router.parent.mkdir(parents=True)
+                router.write_text(source+f'\nfn new_routes() -> Router {{ Router::new().route("{path}", {method.lower()}(new_write)) }}\n')
+                providers = root/'flapjack-http/src/handlers/migration/mod.rs'
+                providers.parent.mkdir(parents=True)
+                providers.write_text(migration)
+                expected = 'unclassified request scope: '+repr([(method, path)])
+                with self.assertRaisesRegex(ValueError, re.escape(expected)):
+                    scope_inventory(root)
 
     def test_runtime_exemptions_are_explicit_and_new_ones_need_review(self):
         from route_inventory import scope_inventory

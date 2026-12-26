@@ -183,6 +183,25 @@ pub(super) async fn trim(
         if through == 0 || through <= oplog.ha_trim_limit() {
             return Ok((0, through));
         }
+        let path = manager.base_path.join(&index);
+        #[cfg(all(test, feature = "s3-snapshots"))]
+        super::snapshot_capture::retry_projection_capture_tests::checkpoint(
+            &path,
+            super::snapshot_capture::retry_projection_capture_tests::Point::TrimAttempt,
+        );
+        // Retain the same owner through physical retirement, not only export.
+        let projection_owner =
+            crate::index::snapshot::HaSnapshotStage::retry_owner_blocking(&oplog, &path)?;
+        if let Some(owner) = projection_owner.as_ref() {
+            crate::index::snapshot::HaSnapshotStage::checkpoint_retry_owned(
+                owner, &oplog, &path, through,
+            )?;
+        }
+        #[cfg(all(test, feature = "s3-snapshots"))]
+        super::snapshot_capture::retry_projection_capture_tests::checkpoint(
+            &path,
+            super::snapshot_capture::retry_projection_capture_tests::Point::AfterProjection,
+        );
         let removed = oplog.truncate_before(through.saturating_add(1))?;
         oplog.set_ha_trim_limit(through);
         Ok::<_, FlapjackError>((removed, through))

@@ -3,6 +3,62 @@ use super::*;
 use crate::types::Document;
 use tokio::sync::Notify;
 
+// Retry only availability refusals; every attempt creates its own unchanged
+// product deadline. Unexpected errors and successful-but-wrong replies stop here.
+async fn expect_frontier<T, F, Fut>(mut request: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match request().await {
+                Err(FlapjackError::IndexPaused(_)) => tokio::task::yield_now().await,
+                result => return result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("fresh read frontier unavailable after 5s")
+}
+
+// Deadline identity is retained by the proof even though its cohort is private.
+// Reject older replies before turning scheduling-only expiry into a refusal.
+fn check_request_proof(
+    proof: &ReadFrontierProof,
+    log: &HaLog,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    assert_eq!(
+        proof.deadline_for_test(),
+        deadline,
+        "proof belongs to an older request"
+    );
+    let result = proof.check(log);
+    if matches!(result, Err(FlapjackError::IndexPaused(_))) {
+        proof.check_current(log).unwrap();
+        assert!(tokio::time::Instant::now() >= deadline);
+    }
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+#[should_panic(expected = "proof belongs to an older request")]
+async fn read_frontier_old_proof_fails_without_retry() {
+    let _credentials = tests::Credentials::local();
+    let root = tempfile::tempdir().unwrap();
+    let (_store, _writer, log) = tests::capture_writer_fixture(root.path()).await;
+    let old_deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+    let mut old_proof = log.task_history_read_proof("docs", old_deadline);
+    expect_frontier(|| {
+        let deadline = HaLog::read_miss_deadline();
+        let proof = old_proof.take().expect("an old proof was retried");
+        std::future::ready(check_request_proof(&proof, &log, deadline))
+    })
+    .await;
+}
+
 async fn follower(source: &HaLog, root: &Path) -> Arc<IndexManager> {
     let manager = IndexManager::new(root);
     manager.create_tenant("docs").unwrap();
@@ -60,8 +116,12 @@ async fn read_frontier_end_before_request_cannot_certify_a_later_miss() {
     let reader = {
         let log = Arc::clone(&log);
         tokio::spawn(async move {
-            log.read_miss_frontier("docs", HaLog::read_miss_deadline())
-                .await
+            let deadline = HaLog::read_miss_deadline();
+            let proof = log.read_miss_frontier("docs", deadline).await?;
+            if let Some(proof) = &proof {
+                check_request_proof(proof, &log, deadline)?;
+            }
+            Ok::<_, FlapjackError>(proof)
         })
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -75,8 +135,7 @@ async fn read_frontier_end_before_request_cannot_certify_a_later_miss() {
     let result = reader.await.unwrap();
     // A bounded refusal is safe under a busy host. A successful proof MUST
     // cover the append after the old probe, never reuse that older End.
-    if let Ok(Some(proof)) = result {
-        proof.check(&log).unwrap();
+    if let Ok(Some(_)) = result {
         assert!(
             follower
                 .get_document("docs", "after-old-end")
@@ -95,7 +154,7 @@ async fn read_frontier_end_before_request_cannot_certify_a_later_miss() {
         }
     })
     .await
-    .expect("the later request must drive its own fresh probe, not wait for the 60s poll");
+    .expect("a pre-request End certified stale absence: no fresh probe before the 60s poll");
     follower.graceful_shutdown().await;
     writer.graceful_shutdown().await;
 }
@@ -103,6 +162,19 @@ async fn read_frontier_end_before_request_cannot_certify_a_later_miss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn read_frontier_timeout_does_not_cancel_owned_native_apply() {
+    timeout_does_not_cancel_apply(false).await;
+}
+
+// Negative control: cancel publication at the native commit after the waiter
+// expires. Retrying proofs must not rescue the earlier APPLY assertion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+#[should_panic(expected = "timed-out waiter cancelled follower APPLY")]
+async fn read_frontier_detects_cancelled_apply() {
+    timeout_does_not_cancel_apply(true).await;
+}
+
+async fn timeout_does_not_cancel_apply(cancel_apply: bool) {
     let _credentials = tests::Credentials::local();
     let source_root = tempfile::tempdir().unwrap();
     let (_store, writer, source) = tests::capture_writer_fixture(source_root.path()).await;
@@ -122,28 +194,38 @@ async fn read_frontier_timeout_does_not_cancel_owned_native_apply() {
     };
     let entered = gate.reached().await;
     let refused = matches!(reader.await.unwrap(), Err(FlapjackError::IndexPaused(_)));
+    let cancel = cancel_apply.then(|| crate::index::write_queue::fail_next_commit_for_test("docs"));
     gate.release();
     assert!(entered, "fixture must block the actual native commit");
     assert!(refused, "HTTP wait must expire independently of APPLY");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let publication = tokio::time::timeout(Duration::from_secs(5), async {
         while follower
-            .get_document("docs", "held-native-apply")
-            .unwrap()
+            .get_document("docs", "held-native-apply")?
             .is_none()
         {
             tokio::task::yield_now().await;
         }
+        Ok::<_, FlapjackError>(())
     })
-    .await
-    .expect("timed-out waiter cancelled follower APPLY");
+    .await;
+    if let Some(cancel) = &cancel {
+        assert!(cancel.was_triggered(), "native commit fault did not fire");
+    }
+    publication
+        .expect("timed-out waiter cancelled follower APPLY")
+        .expect("timed-out waiter cancelled follower APPLY: publication unreadable");
     // The next cohort gets a fresh probe immediately. The timed-out cohort's
     // End is never reused, and native APPLY still belongs to the follower.
-    let proof = log
-        .read_miss_frontier("docs", HaLog::read_miss_deadline())
-        .await
-        .unwrap()
-        .unwrap();
-    proof.check(&log).unwrap();
+    let proof = expect_frontier(|| async {
+        let deadline = HaLog::read_miss_deadline();
+        let proof = log
+            .read_miss_frontier("docs", deadline)
+            .await?
+            .expect("follower must return an absence proof");
+        check_request_proof(&proof, &log, deadline)?;
+        Ok(proof)
+    })
+    .await;
     // A later local registration removal must invalidate even a proved miss.
     log.indexes.write().unwrap().remove("docs");
     assert!(matches!(

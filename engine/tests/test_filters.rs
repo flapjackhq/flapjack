@@ -96,9 +96,19 @@ mod params {
         let req =
             make_request(serde_json::json!({"query": "test", "numericFilters": ["price>=10.50"]}));
         let filter = req.build_combined_filter().unwrap().unwrap();
-        assert!(
-            matches!(filter, Filter::GreaterThanOrEqual { ref field, value: FieldValue::Float(f) } if field == "price" && f == 10.50)
-        );
+        match filter {
+            Filter::DecimalComparison {
+                field,
+                operator,
+                value,
+            } => {
+                assert_eq!(field, "price");
+                assert_eq!(operator, flapjack::types::NumericOperator::GreaterEqual);
+                assert_eq!(value.as_f64(), 10.50);
+                assert_eq!(value.to_string(), "10.50");
+            }
+            other => panic!("Expected decimal GreaterThanOrEqual, got {other:?}"),
+        }
     }
 
     #[test]

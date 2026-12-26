@@ -459,6 +459,57 @@ mod tests {
         assert!(!root.path().join("price").exists());
     }
 
+    /// Removing a replica erases its folder without a deletion of its analytics.
+    #[tokio::test]
+    async fn removed_replica_gives_back_the_room_of_its_waiting_events() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let manager = crate::IndexManager::new(&data);
+        let collector =
+            crate::analytics::AnalyticsCollector::new(crate::analytics::AnalyticsConfig {
+                enabled: true,
+                data_dir: root.path().join("analytics"),
+                flush_interval_secs: 3600,
+                flush_size: 10_000,
+                retention_days: 90,
+            });
+        manager.set_analytics_collector(std::sync::Arc::clone(&collector));
+        manager.create_tenant("docs").unwrap();
+        let apply = |settings| {
+            let settings = manager
+                .prepare_ha_replica_settings("docs", settings)
+                .unwrap();
+            manager
+                .apply_ha_replica_settings("docs", &settings)
+                .unwrap();
+        };
+        let event = |name: &str| {
+            serde_json::from_value(json!({"eventType": "view", "eventName": name,
+                "index": "price", "userToken": "customer-1", "objectIDs": ["sku"]}))
+            .unwrap()
+        };
+        apply(settings_with_view());
+        collector.record_insight(event("waiting"));
+        assert_eq!(collector.pending_insight_events(), 1);
+
+        apply(serde_json::from_value(json!({"replicas": []})).unwrap());
+        assert!(!data.join("price").exists());
+        collector.flush_insights();
+        assert_eq!(collector.pending_insight_events(), 0);
+        let dropped = collector.analytics_metrics_snapshot().dropped_events_total;
+        assert_eq!(dropped, 1);
+
+        apply(settings_with_view());
+        collector.record_insight(event("new"));
+        collector.flush_insights();
+        let stored = crate::analytics::AnalyticsQueryEngine::new(collector.config().clone())
+            .query_events("price", "SELECT event_name FROM events")
+            .await
+            .unwrap();
+        assert_eq!(stored, [json!({"event_name": "new"})]);
+    }
+
     #[test]
     fn ordinary_default_settings_have_no_private_replica_map() {
         let value = serde_json::to_value(IndexSettings::default()).unwrap();

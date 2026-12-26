@@ -58,6 +58,17 @@ pub enum NextLogObject {
 }
 
 impl HaLogConfig {
+    /// Fresh LIST precedes snapshot evidence to catch racing trims; neither is cached.
+    pub(super) async fn next_read_log_object(
+        &self,
+        tenant: &str,
+        identity: &str,
+        cursor: &Cursor,
+    ) -> Result<NextLogObject> {
+        self.next_log_object_with_listing(tenant, identity, cursor, true)
+            .await
+    }
+
     /// A 404 alone never establishes the end of a log. Both metadata and every
     /// page of higher slots are checked before a reader or candidate can stop.
     pub async fn next_log_object(
@@ -66,13 +77,31 @@ impl HaLogConfig {
         identity: &str,
         cursor: &Cursor,
     ) -> Result<NextLogObject> {
+        self.next_log_object_with_listing(tenant, identity, cursor, false)
+            .await
+    }
+
+    async fn next_log_object_with_listing(
+        &self,
+        tenant: &str,
+        identity: &str,
+        cursor: &Cursor,
+        list_first: bool,
+    ) -> Result<NextLogObject> {
         let next = cursor
             .slot
             .checked_add(1)
             .ok_or_else(|| invalid("slot exhausted"))?;
+        let mut listed = if list_first {
+            Some(self.log_slots_after(identity, cursor.slot).await?)
+        } else {
+            None
+        };
         for _ in 0..3 {
-            if let Some(bytes) = self.get(&log_key(identity, next)).await? {
-                return Ok(NextLogObject::Object(bytes));
+            if listed.as_ref().is_none_or(|slots| slots.contains(&next)) {
+                if let Some(bytes) = self.get(&log_key(identity, next)).await? {
+                    return Ok(NextLogObject::Object(bytes));
+                }
             }
             let advertised = if let Some(note) = self.latest_snapshot_note(tenant, identity).await?
             {
@@ -83,8 +112,16 @@ impl HaLogConfig {
             } else {
                 0
             };
-            let slots = self.log_slots_after(identity, cursor.slot).await?;
+            let slots = match listed.take() {
+                Some(slots) => slots,
+                None => self.log_slots_after(identity, cursor.slot).await?,
+            };
             if slots.contains(&next) {
+                if list_first {
+                    return Err(invalid(
+                        "listed log slot disappeared during fresh read proof",
+                    ));
+                }
                 // A racing conditional create appeared after our GET. Read it
                 // before treating another higher slot as evidence of a hole.
                 continue;
@@ -338,7 +375,7 @@ pub(super) async fn follow_once(
     tenant: &str,
     upload: &IndexUpload,
 ) -> Result<bool> {
-    follow_group(manager, config, tenant, upload, false)
+    follow_group(manager, config, tenant, upload, false, false)
         .await
         .map(|(advanced, _, _)| advanced)
 }
@@ -350,7 +387,7 @@ pub(super) async fn follow_read_once(
     tenant: &str,
     upload: &IndexUpload,
 ) -> Result<(bool, bool)> {
-    follow_group(manager, config, tenant, upload, true)
+    follow_group(manager, config, tenant, upload, true, true)
         .await
         .map(|(advanced, _, checked_end)| (advanced, checked_end))
 }
@@ -362,6 +399,7 @@ async fn follow_group(
     tenant: &str,
     upload: &IndexUpload,
     startup: bool,
+    read_frontier: bool,
 ) -> Result<(bool, bool, bool)> {
     let _gate = upload.apply_gate.lock().await;
     let mut journal = upload.journal.lock().await.clone();
@@ -371,7 +409,12 @@ async fn follow_group(
     {
         return Ok((false, false, false));
     }
-    let bytes = match upload.probe_next(config, tenant, &journal, startup).await? {
+    let probe = if read_frontier {
+        upload.probe_read_frontier(config, tenant, &journal).await?
+    } else {
+        upload.probe_next(config, tenant, &journal, startup).await?
+    };
+    let bytes = match probe {
         Some(NextLogObject::Object(bytes)) => bytes,
         Some(NextLogObject::End) => {
             super::replay::require_committed_end(manager, tenant, upload, &journal)?;
@@ -415,10 +458,16 @@ async fn follow_group(
         // The prefix is checked before its commit; otherwise continuous new
         // arrivals can keep a follower from ever observing its own post-commit
         // cursor at End. Never refresh this evidence from a cheap prefetch miss.
-        match config
-            .next_log_object(tenant, &journal.identity, &group.cursor)
-            .await?
-        {
+        let probe = if read_frontier {
+            config
+                .next_read_log_object(tenant, &journal.identity, &group.cursor)
+                .await?
+        } else {
+            config
+                .next_log_object(tenant, &journal.identity, &group.cursor)
+                .await?
+        };
+        match probe {
             NextLogObject::End => Some((
                 std::time::Instant::now(),
                 chrono::Utc::now().timestamp_millis(),
@@ -588,7 +637,7 @@ pub(super) async fn catch_up_on_start(
                 if upload.stopped.load(Ordering::Acquire) {
                     return Err(invalid("startup replay stopped"));
                 }
-                let (advanced, missing, _) = follow_group(manager, config, tenant, upload, true).await?;
+                let (advanced, missing, _) = follow_group(manager, config, tenant, upload, true, false).await?;
                 if upload.stopped.load(Ordering::Acquire) {
                     return Err(invalid("startup replay stopped"));
                 }
@@ -767,7 +816,6 @@ mod tests {
         upload.stopped.store(true, Ordering::Release);
         let result = catch_up_on_start(&manager, &config, "docs", &upload).await;
         let requests = server.received_requests().await.unwrap();
-        manager.graceful_shutdown().await;
         assert!(
             result.is_err(),
             "stopped startup replay began another group"
@@ -776,6 +824,39 @@ mod tests {
             requests.is_empty(),
             "stopped replay performed another storage request"
         );
+        upload.stopped.store(false, Ordering::Release); // Resume into three byte-bounded groups.
+        let mut cursor = Cursor::default();
+        for seq in 1..=64 {
+            let row = serde_json::from_value(serde_json::json!({"seq":seq,"timestamp_ms":1,
+                "node_id":"source","tenant_id":"docs","op_type":"upsert",
+                "payload":{"objectID":seq.to_string(),"body":{"_id":seq.to_string(),"padding":"x".repeat(MAX_ENTRIES_BYTES/32)}}})).unwrap();
+            let obj =
+                LogObject::new("docs", "unique-docs", &cursor, vec![row], "source", 0).unwrap();
+            let bytes = serde_json::to_vec(&obj).unwrap();
+            cursor = LogObject::decode_stored_after(&bytes, "docs", "unique-docs", &cursor)
+                .unwrap()
+                .1;
+            let key = log_key("unique-docs", seq);
+            config.create(&key, &bytes).await.unwrap();
+        }
+        let before = server.received_requests().await.unwrap().len();
+        let replay = catch_up_on_start(&manager, &config, "docs", &upload);
+        replay.await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let reads = &requests[before..];
+        assert_eq!(reads[0].method.as_str(), "GET");
+        assert!(reads[0].url.path().ends_with("00000000000000000001"));
+        let lists = reads.iter().filter(|r| r.url.query().is_some()).count();
+        let gets = |seq| {
+            reads
+                .iter()
+                .filter(|r| r.url.path().ends_with(&log_key("unique-docs", seq)))
+                .count()
+        };
+        // All slots, only End LISTs, and eight-way lookahead across the byte boundary.
+        let slot = upload.journal.lock().await.cursor.slot;
+        assert_eq!((slot, lists, gets(33), gets(65)), (64, 2, 2, 2));
+        manager.graceful_shutdown().await;
     }
 
     #[tokio::test]

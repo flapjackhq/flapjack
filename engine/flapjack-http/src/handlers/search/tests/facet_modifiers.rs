@@ -2,9 +2,538 @@
 //! in any nesting, as a stock Algolia client declares them (reproduced on 1.0.31).
 use super::*;
 
+async fn filter_contract_records(params: Vec<Value>, rows: Vec<Value>) -> (TempDir, Router) {
+    let tmp = TempDir::new().unwrap();
+    let state = make_basic_search_state(&tmp);
+    state.manager.create_tenant("forms").unwrap();
+    let mut settings = settings_with(&["brand", "note", "tenant", "price", "searchable(label)"]);
+    settings.custom_ranking = Some(vec!["asc(price)".into()]);
+    save_index_settings(&state, "forms", &settings);
+    let rules: Vec<_> = params
+        .into_iter()
+        .enumerate()
+        .map(|(i, params)| {
+            json!({
+                "objectID":format!("forms-{i}"), "conditions":[{"context":format!("forms-{i}")}],
+                "consequence":{"params":params}
+            })
+        })
+        .collect();
+    save_rules_json(&state, "forms", &json!(rules));
+    add(&state, "forms", 1, rows).await;
+    (tmp, router(state))
+}
+
+async fn filter_contract_index(params: Vec<Value>) -> (TempDir, Router) {
+    filter_contract_records(params, vec![
+            json!({"label":"1", "price":-2.5,"brand":"Nike","note":"ACME, Inc","_tags":["red","sale"]}),
+            json!({"label":"2", "price":1.0,"brand":"Adidas","note":"O'Reilly","_tags":["blue","sale"]}),
+            json!({"label":"3", "price":5.0,"brand":"-Nike","note":"ACME (US)","_tags":["-red","red,blue","O'Reilly","123","true"]}),
+            json!({"label":"4", "price":9.0,"brand":"Nike","_tags":["red"]}),
+        ]).await
+}
+
+async fn filter_contract_response(
+    app: &Router,
+    mode: &str,
+    params: Value,
+    case_index: usize,
+) -> (StatusCode, Value) {
+    let encoded = || {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params.as_object().unwrap().iter().map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            }))
+            .finish()
+    };
+    let (uri, body) = match mode {
+        "raw-params" => ("/1/indexes/forms/query", json!({"params":encoded()})),
+        "multi" => (
+            "/1/indexes/*/queries",
+            json!({"requests":[{"indexName":"forms", "params":encoded()}]}),
+        ),
+        "multi-facet" => (
+            "/1/indexes/*/queries",
+            json!({"requests":[{"indexName":"forms", "type":"facet", "facet":"label", "params":encoded()}]}),
+        ),
+        "facet" => ("/1/indexes/forms/facets/label/query", params),
+        "rule" => (
+            "/1/indexes/forms/query",
+            json!({"ruleContexts":[format!("forms-{case_index}")]}),
+        ),
+        _ => ("/1/indexes/forms/query", params),
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let mut body = body_json(response).await;
+    if mode.starts_with("multi") && status == StatusCode::OK {
+        body = body["results"][0].clone();
+    }
+    (status, body)
+}
+
+#[tokio::test]
+async fn documented_filter_forms_match_ids() {
+    let mut failures = Vec::new();
+    let cases: Vec<(Value, Vec<String>)> = serde_json::from_str(
+        r#"[
+        [{"numericFilters":"price:1 TO 5"},["2","3"]],
+        [{"numericFilters":"price:1 to 5"},["2","3"]],
+        [{"numericFilters":"(price < 0,price >= 5),price <= 5"},["1","3"]],
+        [{"numericFilters":"price = 1"},["2"]],
+        [{"numericFilters":"price != 1"},["1","3","4"]],
+        [{"numericFilters":"price < 1"},["1"]],
+        [{"numericFilters":"price <= 1"},["1","2"]],
+        [{"numericFilters":"price > 1"},["3","4"]],
+        [{"numericFilters":"price >= 5"},["3","4"]],
+        [{"facetFilters":"-brand:Nike"},["2","3"]],
+        [{"facetFilters":"brand:--Nike"},["1","2","4"]],
+        [{"facetFilters":"brand:-\\-Nike"},["1","2","4"]],
+        [{"facetFilters":"note:O'Reilly"},["2"]],
+        [{"facetFilters":"note:ACME (US)"},["3"]],
+        [{"facetFilters":["note:ACME, Inc"]},["1"]],
+        [{"facetFilters":"note:'ACME, Inc'"},["1"]],
+        [{"facetFilters":[[],"brand:Adidas"]},["2"]],
+        [{"tagFilters":"sale"},["1","2"]],
+        [{"tagFilters":"--red"},["1","2","4"]],
+        [{"tagFilters":"123"},["3"]],
+        [{"tagFilters":"true"},["3"]],
+        [{"facetFilters":"price:\\-2.5"},["1"]],
+        [{"facetFilters":"price:1"},["2"]],
+        [{"tagFilters":[["red","blue"]]},["1","2","4"]],
+        [{"tagFilters":["red,blue"]},["3"]],
+        [{"tagFilters":"O'Reilly"},["3"]],
+        [{"numericFilters":[" price : -2.5 TO 1 "]},["1","2"]],
+        [{"numericFilters":["price:-2.5 TO 1"]},["1","2"]],
+        [{"numericFilters":["price:1 TO 5.5"]},["2","3"]],
+        [{"numericFilters":["price:-2 TO 5.5"]},["2","3"]],
+        [{"filters":"price:-2.5 TO 1"},["1","2"]],
+        [{"filters":"price:1 TO 5.5"},["2","3"]],
+        [{"filters":"note:\"ACME (US)\""},["3"]],
+        [{"filters":"note:\"ACME, Inc\""},["1"]],
+        [{"filters":"brand:Adidas AND price >= 1"},["2"]],
+        [{"filters":"brand:Adidas OR price >= 9"},["2","4"]],
+        [{"filters":"(brand:Adidas OR brand:Nike) AND price <= 5"},["1","2"]],
+        [{"filters":"NOT (brand:Nike) AND price >= 1"},["2","3"]],
+        [{"facetFilters":"[\"note:ACME (US)\"]"},["3"]],
+        [{"tagFilters":"[\"sale\",[\"red\",\"blue\"]]"},["1","2"]],
+        [{"numericFilters":"price >= -2.5,price < 5"},["1","2"]],
+        [{"numericFilters":"[\"price > 1\",[\"price = 5\",\"price=9\"]]"},["3","4"]],
+        [{"numericFilters":[["price <= -2.5","price!=9"],"price > 0"]},["2","3"]],
+        [{"numericFilters":"price:5 TO 1"},[]],
+        [{"numericFilters":" price : -2.5 TO -2.5 "},["1"]],
+        [{"facetFilters":" brand : Adidas "},[]],
+        [{"facetFilters":" brand :Adidas"},["2"]],
+        [{"tagFilters":" sale , -red "},["2"]],
+        [{"numericFilters":[],"facetFilters":"[]","tagFilters":"","optionalFilters":[]},["1","2","3","4"]],
+        [{"facetFilters":"brand:-Nike"},["2","3"]],
+        [{"facetFilters":"brand:\\-Nike"},["3"]],
+        [{"facetFilters":"(brand:Adidas,brand:\\-Nike),brand:-Nike"},["2","3"]],
+        [{"facetFilters":[["brand:Nike","brand:Adidas"]]},["1","2","4"]],
+        [{"facetFilters":"[\"brand:Adidas\"]"},["2"]],
+        [{"tagFilters":"sale,-red"},["2"]],
+        [{"tagFilters":[["blue","\\-red"]]},["2","3"]],
+        [{"tagFilters":"sale,(red,blue)"},["1","2"]],
+        [{"tagFilters":"[\"sale\",\"-red\"]"},["2"]]
+    ]"#,
+    )
+    .unwrap();
+    let (_tmp, app) =
+        filter_contract_index(cases.iter().map(|(params, _)| params.clone()).collect()).await;
+    for (case_index, (params, expected)) in cases.into_iter().enumerate() {
+        for mode in [
+            "single",
+            "raw-params",
+            "multi",
+            "facet",
+            "multi-facet",
+            "rule",
+        ] {
+            let (status, body) =
+                filter_contract_response(&app, mode, params.clone(), case_index).await;
+            let key = if mode.contains("facet") {
+                "facetHits"
+            } else {
+                "hits"
+            };
+            let id = if mode.contains("facet") {
+                "value"
+            } else {
+                "objectID"
+            };
+            let mut ids: Vec<_> = body[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v[id].as_str())
+                .collect();
+            ids.sort();
+            if status != StatusCode::OK || ids != expected {
+                failures.push(format!(
+                    "{mode} {params}: expected {expected:?}, got {status} IDs {ids:?}, message {}",
+                    body["message"]
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "wrong matching IDs:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn optional_filter_forms_rank_ids() {
+    let mut failures = Vec::new();
+    let cases: Vec<(Value, Vec<String>)> = serde_json::from_str(
+        r#"[
+        ["brand:-Nike",["2","3","1","4"]],
+        ["brand:--Nike",["1","2","4","3"]],
+        ["brand:-\\-Nike",["1","2","4","3"]],
+        ["-brand:Nike",["2","3","1","4"]],
+        ["brand:Nike",["1","4","2","3"]],
+        [[],["1","2","3","4"]],
+        ["brand:Nike<score=0>",["1","2","3","4"]],
+        ["brand:Nike<score=65535>",["1","4","2","3"]],
+        [["brand:Nike<score=2>","brand:Adidas<score=3>","brand:\\-Nike<score=65535>"],["3","2","1","4"]],
+        ["brand:Nike<score=NaN>",["1","4","2","3"]],
+        ["brand:Nike<score=inf>",["1","4","2","3"]],
+        ["-brand:Nike<score=inf>",["2","3","1","4"]],
+        ["brand:Nike<score=-2>",["1","4","2","3"]],
+        ["brand:\\-Nike",["3","1","2","4"]],
+        [["brand:-Nike<score=2>","brand:Adidas"],["2","3","1","4"]],
+        ["[\"brand:\\\\-Nike<score=3>\"]",["3","1","2","4"]],
+        ["brand:Adidas,brand:-Nike",["2","3","1","4"]],
+        [["note:ACME (US)<score=3>","brand:Adidas<score=2>"],["3","2","1","4"]],
+        ["[\"note:ACME (US)<score=3>\",\"brand:Adidas<score=2>\"]",["3","2","1","4"]],
+        [[["brand:Adidas","brand:\\-Nike"],"brand:-Nike"],["2","3","1","4"]]
+    ]"#,
+    )
+    .unwrap();
+    let (_tmp, app) = filter_contract_index(
+        cases
+            .iter()
+            .map(|(spec, _)| json!({"optionalFilters":spec}))
+            .collect(),
+    )
+    .await;
+    for (case_index, (spec, expected)) in cases.into_iter().enumerate() {
+        for mode in ["single", "raw-params", "multi", "rule"] {
+            let (status, body) =
+                filter_contract_response(&app, mode, json!({"optionalFilters":spec}), case_index)
+                    .await;
+            let ids: Vec<_> = body["hits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["objectID"].as_str())
+                .collect();
+            if status != StatusCode::OK || ids != expected {
+                failures.push(format!(
+                    "{mode} {spec}: expected {expected:?}; got {status} IDs {ids:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "wrong ranking IDs:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn malformed_filter_forms_return_400() {
+    let mut failures = Vec::new();
+    let cases: Vec<(String, Vec<Value>)> = serde_json::from_str(r#"[
+        ["numericFilters",["price","price>1 AND price<5","price:1 TO nope","price>=NaN","=1",["price>0","bad"],[["price>0","bad"]],[[["price>0"]]]]],
+        ["facetFilters",["brand",":Nike","brand:",["brand:Nike",7],[["brand:Nike",7]],"brand:Nike,","[broken"]],
+        ["tagFilters",[{},["sale",null],[[[]]],"sale,(red,blue","-","sale,,red"]],
+        ["optionalFilters",["brand","brand:",[false],["brand:Nike","bad"],[["brand:Nike",false]],[[[]]],"brand:Nike<score=oops>","brand:Nike<score=2>junk","brand:Nike<score=2"]]
+    ]"#).unwrap();
+    let cases: Vec<Value> = cases
+        .into_iter()
+        .flat_map(|(key, bad)| bad.into_iter().map(move |spec| json!({key.clone():spec})))
+        .collect();
+    let (_tmp, app) = filter_contract_index(cases.clone()).await;
+    for (case_index, params) in cases.into_iter().enumerate() {
+        let key = params.as_object().unwrap().keys().next().unwrap();
+        for mode in [
+            "single",
+            "raw-params",
+            "multi",
+            "facet",
+            "multi-facet",
+            "rule",
+        ] {
+            let (status, body) =
+                filter_contract_response(&app, mode, params.clone(), case_index).await;
+            if status != StatusCode::BAD_REQUEST
+                || !body["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(key.as_str()))
+            {
+                failures.push(format!("{mode} {params}: expected 400 with parameter message; got {status}, message {}", body["message"]));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "malformed filters accepted:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn literal_filter_atoms_keep_exact_values_and_key_boundaries() {
+    let cases = vec![
+        (
+            json!({"optionalFilters":["brand : -Nike<score=3> "]}),
+            vec!["4", "1", "2", "3"],
+        ),
+        (
+            json!({"optionalFilters":["brand : Nike "]}),
+            vec!["1", "2", "3", "4"],
+        ),
+        (
+            json!({"optionalFilters":[" -brand:'Nike"]}),
+            vec!["1", "2", "4", "3"],
+        ),
+        (
+            json!({"optionalFilters":[" - brand : Nike <score=3> "]}),
+            vec!["1", "3", "4", "2"],
+        ),
+        (
+            json!({"optionalFilters":["brand: -Nike<score=3> "]}),
+            vec!["4", "1", "2", "3"],
+        ),
+        (
+            json!({"optionalFilters":[" brand : ' -Nike'<score=3> "]}),
+            vec!["4", "1", "2", "3"],
+        ),
+        (
+            json!({"optionalFilters":" brand : ' -Nike'<score=3> "}),
+            vec!["4", "1", "2", "3"],
+        ),
+        (json!({"facetFilters":["brand: Nike "]}), vec!["1"]),
+        (json!({"facetFilters":["brand:'Nike"]}), vec!["3"]),
+        (json!({"facetFilters":["brand: -Nike"]}), vec!["4"]),
+        (json!({"facetFilters":["tenant: -staff"]}), vec!["1", "4"]),
+        (json!({"facetFilters":"tenant: -staff"}), vec!["1", "4"]),
+        (json!({"tagFilters":" sale "}), vec!["1"]),
+        (json!({"tagFilters":[" sale "]}), vec!["1"]),
+        (json!({"tagFilters":[" sale"]}), vec!["4"]),
+        (json!({"tagFilters":["sale "]}), vec!["4"]),
+        (
+            json!({"optionalFilters":["brand: Nike "]}),
+            vec!["1", "2", "3", "4"],
+        ),
+        (
+            json!({"optionalFilters":["brand:'Nike"]}),
+            vec!["3", "1", "2", "4"],
+        ),
+        (
+            json!({"optionalFilters":["brand: -Nike"]}),
+            vec!["4", "1", "2", "3"],
+        ),
+        (json!({"tagFilters":["'90s"]}), vec!["1"]),
+        (json!({"tagFilters":[" -staff"]}), vec!["1"]),
+        (json!({"tagFilters":"null"}), vec!["1"]),
+        (json!({"tagFilters":["\\-staff"]}), vec!["2"]),
+    ];
+    let rows = vec![
+        json!({"label":"1","price":1,"tenant":" -staff","brand":" Nike ","_tags":[" sale ","'90s"," -staff","null"]}),
+        json!({"label":"2","price":2,"tenant":"customer","brand":"Nike","_tags":["sale","90s","-staff","123","true"]}),
+        json!({"label":"3","price":3,"tenant":"staff","brand":"'Nike","_tags":["staff"]}),
+        json!({"label":"4","price":4,"tenant":" -staff","brand":" -Nike","_tags":[" sale","sale "]}),
+    ];
+    let (_tmp, app) =
+        filter_contract_records(cases.iter().map(|(p, _)| p.clone()).collect(), rows).await;
+    let mut failures = Vec::new();
+    for (case_index, (params, expected)) in cases.into_iter().enumerate() {
+        let optional = params.get("optionalFilters").is_some();
+        let modes = if optional {
+            &["single", "raw-params", "multi", "rule"][..]
+        } else {
+            &[
+                "single",
+                "raw-params",
+                "multi",
+                "facet",
+                "multi-facet",
+                "rule",
+            ][..]
+        };
+        for mode in modes {
+            let (status, body) =
+                filter_contract_response(&app, mode, params.clone(), case_index).await;
+            let key = if mode.contains("facet") {
+                "facetHits"
+            } else {
+                "hits"
+            };
+            let id = if mode.contains("facet") {
+                "value"
+            } else {
+                "objectID"
+            };
+            let mut ids: Vec<_> = body[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| hit[id].as_str())
+                .collect();
+            if !optional {
+                ids.sort();
+            }
+            if status != StatusCode::OK || ids != expected {
+                failures.push(format!(
+                    "{mode} {params}: expected {expected:?}, got {status} IDs {ids:?}, message {}",
+                    body["message"]
+                ));
+            }
+        }
+    }
+    literal_key_boundaries(&app, &mut failures).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/1/indexes/forms?tagFilters=null&attributesToHighlight=%5B%5D")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = body_json(response).await;
+    let ids: Vec<_> = body["hits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|hit| hit["objectID"].as_str())
+        .collect();
+    if status != StatusCode::OK || ids != vec!["1"] {
+        failures.push(format!(
+            "GET tagFilters=null: expected [1], got {status} IDs {ids:?}"
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "literal atoms changed records or widened key access:\n{}",
+        failures.join("\n")
+    );
+}
+
+async fn literal_key_boundaries(app: &Router, failures: &mut Vec<String>) {
+    for (parameter, atom, array, expected) in [
+        ("facetFilters", "tenant: -staff", true, vec!["1", "4"]),
+        ("facetFilters", "tenant: -staff", false, vec!["1", "4"]),
+        ("tagFilters", "'90s", true, vec!["1"]),
+        ("tagFilters", "'90s", false, vec!["1"]),
+    ] {
+        let value = if array {
+            json!([atom]).to_string()
+        } else {
+            atom.to_string()
+        };
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(parameter, &value)
+            .finish();
+        let api_key:crate::auth::ApiKey=serde_json::from_value(json!({"hash":"fixture","salt":"fixture","createdAt":0,"acl":["search"],"queryParameters":encoded})).unwrap();
+        for secured in [false, true] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/1/indexes/forms/query")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"attributesToHighlight":[]}"#))
+                .unwrap();
+            if secured {
+                request
+                    .extensions_mut()
+                    .insert(crate::auth::SecuredKeyRestrictions::from_params(&encoded).unwrap());
+            } else {
+                request.extensions_mut().insert(api_key.clone());
+            }
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = body_json(response).await;
+            let ids: Vec<_> = body["hits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| hit["objectID"].as_str())
+                .collect();
+            if status != StatusCode::OK || ids != expected {
+                failures.push(format!("key secured={secured} {parameter}={atom:?}: expected {expected:?}, got {status} IDs {ids:?}"));
+            }
+        }
+    }
+    for (parameter, atom, array) in [
+        ("facetFilters", "brand:'Nike", true),
+        ("facetFilters", "brand:Nike ", true),
+        ("tagFilters", " sale ", true),
+        ("tagFilters", " -staff", true),
+        ("facetFilters", "brand:'Nike", false),
+        ("facetFilters", "brand:Nike ", false),
+        ("tagFilters", " sale ", false),
+        ("tagFilters", " -staff", false),
+    ] {
+        let value = if array {
+            json!([atom]).to_string()
+        } else {
+            atom.to_string()
+        };
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(parameter, &value)
+            .finish();
+        let api_key: crate::auth::ApiKey = serde_json::from_value(json!({"hash":"fixture","salt":"fixture","createdAt":0,"acl":["search"],"queryParameters":encoded})).unwrap();
+        assert!(
+            crate::auth::key_filter(Some(&api_key), None).is_err(),
+            "ambiguous {parameter}={atom:?} must not create a wider secured restriction"
+        );
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/1/indexes/forms/query")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"attributesToHighlight":[]}"#))
+            .unwrap();
+        request.extensions_mut().insert(api_key);
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = body_json(response).await;
+        if status != StatusCode::BAD_REQUEST
+            || !body["message"]
+                .as_str()
+                .is_some_and(|s| s.contains(parameter))
+        {
+            failures.push(format!(
+                "ambiguous key {parameter}={atom:?}: expected named 400, got {status} {body}"
+            ));
+        }
+    }
+}
+
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/1/indexes/:indexName/query", post(search))
+        .route("/1/indexes/:indexName", get(search_get))
         .route("/1/indexes/:indexName/queries", post(batch_search))
         .route(
             "/1/indexes/:indexName/settings",
@@ -411,4 +940,33 @@ async fn records_written_before_the_parser_change_are_not_counted_until_rewritte
         json!({"brand": {"Acme": 1}})
     );
     assert_eq!(nb_hits(&app, "old", "brand:Acme").await, json!(4));
+}
+
+#[tokio::test]
+async fn optional_trailing_space_promotes_later_record() {
+    let params = json!({"optionalFilters":["brand: Tail "]});
+    let (_tmp, app) = filter_contract_records(
+        vec![params.clone()],
+        vec![
+            json!({"label":"1","price":1,"brand":"Other"}),
+            json!({"label":"2","price":2,"brand":" Tail "}),
+            json!({"label":"3","price":3,"brand":" Tail"}),
+        ],
+    )
+    .await;
+    for mode in ["single", "raw-params", "multi", "rule"] {
+        let (status, body) = filter_contract_response(&app, mode, params.clone(), 0).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<_> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["objectID"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["2", "1", "3"],
+            "trailing-space optional value failed to promote later record: {mode} {body}"
+        );
+    }
 }

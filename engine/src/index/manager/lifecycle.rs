@@ -2160,20 +2160,25 @@ impl super::IndexManager {
             }
             Err(error) => {
                 #[cfg(feature = "s3-snapshots")]
-                if self
+                if let Some(context) = self
                     .ha_log()
                     .and_then(|log| log.index_context(tenant_id))
-                    .is_some_and(|context| {
+                    .filter(|context| {
                         context.stopped()
                             && context.pipeline_check().is_err()
                             && handle.closed_ha_pipeline_generation() == Some(context.generation())
                     })
                 {
-                    // Keep reporting the failure on this drain. Its completed,
-                    // generation-matched owner must not poison every later
-                    // local removal after both stages and native merges ended.
+                    // Both stages and native merges ended for this exact owner.
+                    // ACKed rows are canonical before takeover, even if old APPLY
+                    // was unfinished. Only its expected fence may be discarded.
                     self.write_task_handles
                         .remove_if(tenant_id, |_, current| current.same_handle(&handle));
+                    if matches!(error, FlapjackError::HaWriterSuperseded)
+                        && context.retiring_superseded()
+                    {
+                        return Ok(());
+                    }
                 }
                 Err(error)
             }

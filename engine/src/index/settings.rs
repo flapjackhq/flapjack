@@ -1,11 +1,15 @@
 //! Stub summary for settings.rs.
 use crate::query::plurals::IgnorePluralsValue;
+
 use crate::query::stopwords::RemoveStopWordsValue;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+
+/// Default maximum result window exposed through search pagination.
+pub const DEFAULT_PAGINATION_LIMIT: u32 = 1000;
 
 /// Strip the `unordered(...)` wrapper from a searchable attribute if present.
 /// Returns the inner attribute name (e.g., `"title"` from `"unordered(title)"`).
@@ -533,7 +537,7 @@ impl Default for IndexSettings {
             min_word_size_for_1_typo: 4,
             min_word_size_for_2_typos: 8,
             max_values_per_facet: 100,
-            pagination_limited_to: 1000,
+            pagination_limited_to: DEFAULT_PAGINATION_LIMIT,
             exact_on_single_word_query: "attribute".to_string(),
             query_type: "prefixLast".to_string(),
             remove_words_if_no_results: "none".to_string(),

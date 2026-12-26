@@ -9818,6 +9818,8 @@ mod load_tests;
 #[path = "write_to_missing_index_tests.rs"]
 mod write_to_missing_index_tests;
 
+#[path = "publication_gap_event_tests.rs"]
+mod publication_gap_event_tests;
 #[path = "publication_gap_tests.rs"]
 mod publication_gap_tests;
 

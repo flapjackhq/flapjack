@@ -313,6 +313,16 @@ impl Highlighter {
         }
     }
 
+    pub fn with_tags(mut self, pre: Option<&str>, post: Option<&str>) -> Self {
+        if let Some(tag) = pre {
+            self.pre_tag = tag.to_owned();
+        }
+        if let Some(tag) = post {
+            self.post_tag = tag.to_owned();
+        }
+        self
+    }
+
     pub fn with_snippet_ellipsis(mut self, text: String) -> Self {
         self.snippet_ellipsis_text = text;
         self
@@ -485,7 +495,7 @@ impl Highlighter {
 
     /// Insert `<em>`/`</em>` tags around the given byte-position ranges in the text,
     /// merging overlapping ranges and preserving surrounding content.
-    fn apply_highlights(&self, text: &str, positions: &[(usize, usize)]) -> String {
+    pub fn apply_highlights(&self, text: &str, positions: &[(usize, usize)]) -> String {
         if positions.is_empty() {
             return text.to_string();
         }

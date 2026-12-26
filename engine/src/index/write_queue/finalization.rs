@@ -803,6 +803,10 @@ pub(super) fn mark_task_succeeded(
             }
             task.committed_oplog_seqs = sequences.clone();
             task.status = TaskStatus::Succeeded;
+            #[cfg(feature = "s3-snapshots")]
+            {
+                task.ha_retry = None;
+            }
             task.indexed_documents = prepared.indexed_document_count();
             task.rejected_documents = rejected_documents.clone();
             task.rejected_count = total_rejected;
@@ -859,6 +863,10 @@ fn apply_failed_status(
     tasks.alter(task_id, |_, mut task| {
         timing = task.write_timing.take();
         task.status = TaskStatus::Failed(message.to_string());
+        #[cfg(feature = "s3-snapshots")]
+        {
+            task.ha_retry = None;
+        }
         task.indexed_documents = 0;
         task.rejected_documents.clear();
         task.rejected_count = 0;
@@ -867,6 +875,10 @@ fn apply_failed_status(
     tasks.alter(numeric_id, |_, mut task| {
         task.write_timing = None;
         task.status = TaskStatus::Failed(message.to_string());
+        #[cfg(feature = "s3-snapshots")]
+        {
+            task.ha_retry = None;
+        }
         task.indexed_documents = 0;
         task.rejected_documents.clear();
         task.rejected_count = 0;

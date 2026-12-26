@@ -13,6 +13,8 @@ pub use middleware::authenticate_and_authorize;
 pub(crate) use middleware::{extract_index_name, is_public_path, route_exposure, RouteExposure};
 pub(crate) use route_acl::is_acme_challenge_path;
 pub use route_acl::required_acl_for_route;
+#[cfg(test)]
+pub(crate) use route_acl::RouteAcl;
 pub(crate) use route_acl::{route_policy, RouteEffect};
 
 #[cfg(test)]
@@ -530,7 +532,7 @@ impl SecuredKeyRestrictions {
     /// A parameter the engine cannot enforce, a value that does not parse, or
     /// a repeated non-filter parameter (a later value could widen an earlier
     /// one) is an error, never dropped.
-    fn from_params(params: &str) -> Result<Self, String> {
+    pub(crate) fn from_params(params: &str) -> Result<Self, String> {
         let mut filters = Vec::new();
         let mut forced_params = url::form_urlencoded::Serializer::new(String::new());
         let mut seen = std::collections::HashSet::new();
@@ -546,7 +548,12 @@ impl SecuredKeyRestrictions {
                 .map_err(|_| format!("parameter {name} is not a number"))
         }
         for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
-            if !key_filter::is_filter_param(&key) && !seen.insert(key.clone()) {
+            let canonical = if key == "enableSynonyms" {
+                "synonyms"
+            } else {
+                key.as_ref()
+            };
+            if !key_filter::is_filter_param(&key) && !seen.insert(canonical.to_owned()) {
                 return Err(format!("parameter {key} is repeated"));
             }
             match key.as_ref() {

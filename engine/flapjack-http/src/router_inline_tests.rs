@@ -28,6 +28,8 @@ use tower::ServiceExt;
 
 #[path = "router_fence_refusal_tests.rs"]
 mod fence_refusals;
+#[path = "router_internal_user_deletion_tests.rs"]
+mod internal_user_deletion;
 
 fn build_test_router_for_data_dir(
     tmp: &TempDir,
