@@ -293,7 +293,8 @@ fn compute_term_similar(
     };
 
     let settings = manager.get_settings(index_name);
-    let (attributes, restrict_paths) = resolve_searchable_attributes(index, settings.as_deref());
+    let (attributes, mut restrict_paths) =
+        resolve_searchable_attributes(index, settings.as_deref());
     if restrict_paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -319,6 +320,11 @@ fn compute_term_similar(
     );
     if terms.is_empty() {
         return Ok(Vec::new());
+    }
+
+    // Only selectors use dotted names; the index keeps both raw dictionary paths.
+    for path in &mut restrict_paths {
+        tantivy::json_utils::json_path_sep_to_dot(path);
     }
 
     let result = manager

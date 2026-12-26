@@ -5,6 +5,26 @@ from step1_probe import api, request
 
 
 class EmptyMetadataCases:
+    def wait_empty_metadata_task(self, engine, tenant, task):
+        # A follower may spend its 100ms freshness budget before replay finishes.
+        # Retry only that refusal, honoring its hint inside the existing 15s bound.
+        deadline = time.monotonic() + 15
+        while True:
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, 'metadata task did not publish within 15s')
+            code, raw, headers = request(
+                engine.base + f'/1/indexes/{tenant}/task/{task}', timeout=remaining)
+            self.assertLess(time.monotonic(), deadline, raw)
+            if code == 503:
+                self.assertEqual(json.loads(raw), {
+                    'message': 'Index is temporarily unavailable', 'status': 503})
+                self.assertEqual({k.lower(): v for k, v in headers.items()}.get('retry-after'), '1')
+            else:
+                self.assertIn(code, (200, 404), raw)
+                if code == 200 and json.loads(raw)['status'] == 'published':
+                    return
+            time.sleep(min(1 if code == 503 else .02, max(0, deadline - time.monotonic())))
+
     def empty_metadata_first(self, promoted):
         env = {'FLAPJACK_HA_INDEX_IDENTITIES': None}
         original = self.engine('empty-original', promote=False, extra_env=env)
@@ -64,14 +84,7 @@ class EmptyMetadataCases:
                 elif name == 'delete-missing-synonym':
                     self.assertIsInstance(reply['deletedAt'], str)
                 for engine in [writer, observer]:
-                    deadline = time.monotonic() + 15
-                    while True:
-                        code, raw, _ = request(engine.base + f'/1/indexes/{tenant}/task/{task}')
-                        self.assertIn(code, (200, 404), raw)
-                        if code == 200 and json.loads(raw)['status'] == 'published':
-                            break
-                        self.assertLess(time.monotonic(), deadline, raw)
-                        time.sleep(.02)
+                    self.wait_empty_metadata_task(engine, tenant, task)
                     if name == 'settings':
                         settings = api(engine.base, f'/1/indexes/{tenant}/settings')
                         for field, value in body.items():

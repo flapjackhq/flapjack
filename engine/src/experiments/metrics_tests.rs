@@ -15,8 +15,11 @@ fn search(user: &str, variant: &str, qid: Option<&str>, nb_hits: u32, method: &s
 /// Helper to build a click EventRow (no positions).
 fn click(qid: &str) -> EventRow {
     EventRow {
+        event_id: None,
         query_id: qid.to_string(),
         event_type: "click".to_string(),
+        event_subtype: None,
+        currency: None,
         value: None,
         positions: None,
         interleaving_team: None,
@@ -26,8 +29,11 @@ fn click(qid: &str) -> EventRow {
 /// Helper to build a click EventRow with positions.
 fn click_at(qid: &str, positions: &[u32]) -> EventRow {
     EventRow {
+        event_id: None,
         query_id: qid.to_string(),
         event_type: "click".to_string(),
+        event_subtype: None,
+        currency: None,
         value: None,
         positions: Some(serde_json::to_string(positions).unwrap()),
         interleaving_team: None,
@@ -37,8 +43,11 @@ fn click_at(qid: &str, positions: &[u32]) -> EventRow {
 /// Helper to build an interleaving click EventRow with team attribution.
 fn interleaving_click(qid: &str, team: &str) -> EventRow {
     EventRow {
+        event_id: None,
         query_id: qid.to_string(),
         event_type: "click".to_string(),
+        event_subtype: None,
+        currency: None,
         value: None,
         positions: None,
         interleaving_team: Some(team.to_string()),
@@ -48,8 +57,11 @@ fn interleaving_click(qid: &str, team: &str) -> EventRow {
 /// Helper to build a conversion EventRow with revenue.
 fn conversion(qid: &str, value: f64) -> EventRow {
     EventRow {
+        event_id: None,
         query_id: qid.to_string(),
         event_type: "conversion".to_string(),
+        event_subtype: Some("purchase".into()),
+        currency: Some("USD".into()),
         value: Some(value),
         positions: None,
         interleaving_team: None,
@@ -105,11 +117,10 @@ fn arm_metrics_contains_per_user_ids_aligned_with_tuples() {
 
 // ── CTR per arm ─────────────────────────────────────────────────
 
-/// Verify CTR computation for uniform per-user click rates (control 1.0, variant 2.0) across 5-user arms.
+/// Repeated clicks keep event counts while every clicked search contributes once to CTR.
 #[test]
 fn metrics_returns_correct_ctr_per_arm() {
-    // Control: 5 users, each does 10 searches, each gets 1 click = CTR ~0.10
-    // Variant: 5 users, each does 10 searches, each gets 2 clicks = CTR ~0.20
+    // Both arms click every search; the variant sends twice as many events.
     let mut searches = Vec::new();
     let mut events = Vec::new();
 
@@ -149,14 +160,33 @@ fn metrics_returns_correct_ctr_per_arm() {
     assert_eq!(m.control.searches, 50);
     assert_eq!(m.control.clicks, 50);
     assert_eq!(m.control.users, 5);
-    assert!((m.control.ctr - 1.0).abs() < 0.001); // 50 clicks / 50 searches = 1.0
-                                                  // Wait — each search gets 1 click, so CTR = clicks/searches = 50/50 = 1.0 raw
-                                                  // But per-user: each user has 10 clicks / 10 searches = 1.0
+    assert_eq!(m.control.ctr, 1.0);
 
     assert_eq!(m.variant.searches, 50);
     assert_eq!(m.variant.clicks, 100); // 2 clicks per search * 50 searches
     assert_eq!(m.variant.users, 5);
-    assert!((m.variant.ctr - 2.0).abs() < 0.001); // 100/50 = 2.0
+    assert_eq!(
+        m.variant.ctr, 1.0,
+        "100 clicks on 50 searches must have CTR 1, not 2"
+    );
+    let pre_searches: Vec<_> = searches
+        .iter()
+        .map(|s| PreSearchRow {
+            user_token: s.user_token.clone(),
+            query_id: s.query_id.clone(),
+            nb_hits: s.nb_hits,
+            has_results: s.has_results,
+        })
+        .collect();
+    let cov = compute_pre_experiment_covariates(
+        &pre_searches,
+        &events,
+        &crate::experiments::config::PrimaryMetric::Ctr,
+    );
+    assert!(
+        cov.values().all(|&v| v == 1.0),
+        "click covariates must be 1, never 2"
+    );
 }
 
 /// Verify CTR computation with heterogeneous per-user click counts across 10-user arms (control 0.125, variant 0.175).
@@ -366,7 +396,7 @@ fn per_user_revenues_returned_for_welch_test() {
 
 // ── Conversions and revenue ─────────────────────────────────────
 
-/// Verify conversion counts and revenue accumulate correctly, including multiple conversions on a single search.
+/// Count conversion events while using converted searches only for the rate.
 #[test]
 fn conversions_and_revenue_tracked() {
     let searches = vec![
@@ -384,7 +414,11 @@ fn conversions_and_revenue_tracked() {
 
     assert_eq!(m.control.conversions, 1);
     assert!((m.control.revenue - 10.0).abs() < 0.001);
-    assert_eq!(m.variant.conversions, 2);
+    assert_eq!(
+        m.variant.conversions, 2,
+        "two conversion events must count 2, not 1 search"
+    );
+    assert_eq!(m.variant.conversion_rate, 1.0);
     assert!((m.variant.revenue - 40.0).abs() < 0.001);
 }
 
@@ -552,8 +586,11 @@ fn mean_click_rank_ignores_negative_positions() {
     // Malformed payload may contain negatives; ignore them and keep valid 1-indexed values.
     let searches = vec![search("u1", "control", Some("q1"), 5, "user_token")];
     let events = vec![EventRow {
+        event_id: None,
         query_id: "q1".to_string(),
         event_type: "click".to_string(),
+        event_subtype: None,
+        currency: None,
         value: None,
         positions: Some("[-3, 4, 2]".to_string()),
         interleaving_team: None,
@@ -727,6 +764,7 @@ mod parquet_tests {
     /// * `user_token` - Simulated user identifier.
     fn make_click_event(query_id: &str, user_token: &str) -> InsightEvent {
         InsightEvent {
+            received_at_ms: None,
             event_type: "click".to_string(),
             event_subtype: None,
             event_name: "Click".to_string(),
@@ -736,6 +774,8 @@ mod parquet_tests {
             query_id: Some(query_id.to_string()),
             object_ids: vec!["obj1".to_string()],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: Some(vec![1]),
             timestamp: Some(chrono::Utc::now().timestamp_millis()),
             value: None,
@@ -972,8 +1012,11 @@ fn aggregate_interleaving_ignores_non_click_events() {
         interleaving_click("q1", "control"),
         // conversion event with interleaving_team — should be ignored
         EventRow {
+            event_id: None,
             query_id: "q1".to_string(),
             event_type: "conversion".to_string(),
+            event_subtype: Some("purchase".into()),
+            currency: Some("USD".into()),
             value: Some(10.0),
             positions: None,
             interleaving_team: Some("variant".to_string()),
@@ -1055,4 +1098,23 @@ fn safe_div_zero_denominator_returns_zero() {
 #[test]
 fn safe_div_normal_division() {
     assert!((safe_div(10.0, 4.0) - 2.5).abs() < f64::EPSILON);
+}
+
+#[test]
+fn one_basket_counts_one_experiment_event_and_two_converted_searches() {
+    let searches = vec![
+        search("u1", "control", Some("q1"), 1, "user_token"),
+        search("u1", "control", Some("q2"), 1, "user_token"),
+    ];
+    let mut first = conversion("q1", 10.0);
+    first.event_id = Some(0);
+    let mut second = conversion("q2", 20.0);
+    second.event_id = Some(0);
+    let result = aggregate_experiment_metrics(&searches, &[first, second], None);
+    assert_eq!(
+        result.control.conversions, 1,
+        "one basket must count 1 conversion event, not 2 attributions"
+    );
+    assert_eq!(result.control.conversion_rate, 1.0);
+    assert_eq!(result.control.revenue, 30.0);
 }

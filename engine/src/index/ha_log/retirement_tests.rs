@@ -348,3 +348,361 @@ async fn registration_refuses_while_retirement_operation_owns_identity() {
         );
     }
 }
+
+use super::super::{pipeline_tests::PipelineOn, tests::Credentials};
+use crate::types::Document;
+
+struct RetireFixture {
+    root: tempfile::TempDir,
+    _next_root: tempfile::TempDir,
+    _store: wiremock::MockServer,
+    manager: Arc<IndexManager>,
+    next: Arc<IndexManager>,
+    log: Arc<HaLog>,
+    context: HaIndexContext,
+    apply_hold: Option<tokio::sync::OwnedSemaphorePermit>,
+    ack: Value,
+    _env: (Grace, Credentials, PipelineOn),
+}
+
+impl RetireFixture {
+    async fn new(pipeline: bool) -> Self {
+        let env = (Grace::seconds("2"), Credentials::local(), PipelineOn::new());
+        std::env::set_var("FLAPJACK_HA_PIPELINE", if pipeline { "1" } else { "0" });
+        let root = tempfile::tempdir().unwrap();
+        let (store, manager, log) = super::super::tests::capture_writer_fixture(root.path()).await;
+        let oplog = manager.get_existing_oplog("docs").unwrap().unwrap();
+        let apply_hold = if pipeline {
+            Some(oplog.acquire_snapshot().await.unwrap())
+        } else {
+            None
+        };
+        let task = manager
+            .add_documents(
+                "docs",
+                vec![Document::from_json(&json!({"objectID":"queued-ack", "counter":19})).unwrap()],
+            )
+            .unwrap();
+        manager.wait_for_write_durable(&task.id).await.unwrap();
+        if pipeline {
+            assert!(
+                !log.task_published(&manager.get_task(&task.id).unwrap())
+                    .unwrap(),
+                "fixture must acknowledge while old APPLY is blocked"
+            );
+        }
+        let context = log.index_context("docs").unwrap();
+        let next_root = tempfile::tempdir().unwrap();
+        let next = IndexManager::new(next_root.path());
+        Self {
+            root,
+            _next_root: next_root,
+            _store: store,
+            manager,
+            next,
+            log,
+            context,
+            apply_hold,
+            ack: Value::Null,
+            _env: env,
+        }
+    }
+
+    async fn takeover(&mut self) {
+        self.next.create_tenant("docs").unwrap();
+        self.next
+            .enable_ha_log(self.log.config.clone())
+            .await
+            .unwrap();
+        assert!(self
+            .next
+            .ha_log()
+            .unwrap()
+            .promote(&self.next, "docs", 2)
+            .await
+            .unwrap());
+        self.ack = self
+            .next
+            .get_document("docs", "queued-ack")
+            .unwrap()
+            .unwrap()
+            .to_json();
+    }
+
+    async fn fence(&mut self) {
+        fencing::observe_writer(
+            &self.manager,
+            &self.log.config,
+            "docs",
+            &self.context.upload,
+            true,
+        )
+        .await
+        .unwrap();
+        drop(self.apply_hold.take());
+        assert!(!self.context.upload.writable.load(Ordering::Acquire));
+    }
+
+    async fn finish(mut self, removed: bool) -> String {
+        drop(self.apply_hold.take());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.log
+                .retire_index(&self.manager, "docs", "unique-docs", ()),
+        )
+        .await;
+        let detail = match &result {
+            Ok(Ok(_)) => "completed".to_owned(),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        let absent =
+            self.log.index_context("docs").is_none() && !self.root.path().join("docs").exists();
+        let retained =
+            self.log.index_context("docs").is_some() && self.root.path().join("docs").exists();
+        self.manager.graceful_shutdown().await;
+        self.next.graceful_shutdown().await;
+        assert_eq!(self.ack["counter"], 19, "ACK survived in the successor");
+        let outcome = result.expect("retirement leaked a live operation");
+        if removed {
+            assert!(
+                matches!(outcome, Ok(RemovalOutcome::Removed)) && absent,
+                "first retirement failed for confirmed takeover: {detail}"
+            );
+        } else {
+            assert!(
+                outcome.is_err() && retained,
+                "retirement discarded a different failed drain/upload: {detail}"
+            );
+        }
+        detail
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn retirement_first_call_discards_only_a_confirmed_superseded_queue() {
+    confirmed_retirement(true).await;
+    confirmed_retirement(false).await;
+    unconfirmed_hold_refuses_retirement().await;
+    different_failure_refuses_retirement().await;
+    uncertain_upload_refuses_retirement().await;
+}
+
+async fn confirmed_retirement(pipeline: bool) {
+    let mut f = RetireFixture::new(pipeline).await;
+    f.takeover().await;
+    f.fence().await;
+    f.finish(true).await;
+}
+
+async fn unconfirmed_hold_refuses_retirement() {
+    let mut f = RetireFixture::new(true).await;
+    f.context
+        .hold("writer superseded by a confirmed takeover; rebuild on restart");
+    f.takeover().await;
+    f.fence().await;
+    f.finish(false).await;
+}
+
+async fn different_failure_refuses_retirement() {
+    let mut f = RetireFixture::new(true).await;
+    f.takeover().await;
+    f.fence().await;
+    f.context.fail_pipeline(&FlapjackError::Io(
+        "unrelated storage failure after takeover".into(),
+    ));
+    f.finish(false).await;
+}
+
+async fn uncertain_upload_refuses_retirement() {
+    let mut f = RetireFixture::new(true).await;
+    f.takeover().await;
+    f.fence().await;
+    barrier(
+        f.root.path(),
+        ".ha-log-put-uncertain.json",
+        "docs",
+        "unique-docs",
+        None,
+    );
+    assert!(f
+        .finish(false)
+        .await
+        .contains("remote upload outcome is uncertain"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn retirement_pending_put_loses_to_takeover_without_acknowledgement() {
+    let mut f = RetireFixture::new(true).await;
+    let upload = Arc::clone(&f.context.upload);
+    let gate = upload.apply_gate.lock().await;
+    let oplog = f.manager.get_existing_oplog("docs").unwrap().unwrap();
+    let before = oplog.committed_read_ceiling().unwrap();
+    let task = f
+        .manager
+        .add_documents(
+            "docs",
+            vec![Document::from_json(&json!({"objectID":"unacknowledged", "counter":1})).unwrap()],
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while oplog.committed_read_ceiling().unwrap() <= before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.takeover().await;
+    // Persist the old batch; its conditional PUT loses to the stored takeover.
+    let result = upload_once(&f.manager, &f.log.config, "docs", &upload).await;
+    assert!(
+        matches!(result, Err(FlapjackError::HaWriterSuperseded)),
+        "{result:?}"
+    );
+    let journal = upload.journal.lock().await;
+    let key = log_key("unique-docs", journal.pending.as_ref().unwrap().slot);
+    let own_wire = journal.pending_wire.clone().unwrap();
+    drop(journal);
+    let canonical = f.log.config.get(&key).await.unwrap().unwrap();
+    assert_ne!(canonical, own_wire.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&canonical).unwrap()["record_type"],
+        "takeover"
+    );
+    assert!(
+        matches!(
+            f.log.confirm_client_task(&f.manager, &task.id).await,
+            Err(FlapjackError::WriteAckTimeout)
+        ),
+        "unconfirmed save must return ambiguous503"
+    );
+    assert!(f
+        .next
+        .get_document("docs", "unacknowledged")
+        .unwrap()
+        .is_none());
+    assert!(!upload.writable.load(Ordering::Acquire));
+    drop(gate);
+    f.finish(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn retirement_failed_superseded_mark_revokes_the_drain_exception() {
+    let mut f = RetireFixture::new(true).await;
+    let upload = Arc::clone(&f.context.upload);
+    let gate = upload.apply_gate.lock().await;
+    f.takeover().await;
+    let mark = f.root.path().join(".ha-rebuild-docs.json");
+    std::fs::create_dir(&mark).unwrap();
+    let journal = upload.journal.lock().await;
+    let wire = f
+        .log
+        .config
+        .get(&log_key("unique-docs", journal.cursor.slot + 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let observed = fencing::fence_takeover(&f.manager, "docs", &upload, &journal, &wire);
+    assert!(
+        observed.is_err(),
+        "marker persistence unexpectedly succeeded"
+    );
+    assert!(!upload.superseded.load(Ordering::Acquire));
+    assert!(!upload.writable.load(Ordering::Acquire));
+    drop(journal);
+    // Remove the obstruction: only the failed drain may refuse retirement.
+    std::fs::remove_dir(mark).unwrap();
+    drop(gate);
+    f.finish(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn superseded_stopped_queue_refuses_drain_until_retirement() {
+    let mut f = RetireFixture::new(true).await;
+    f.takeover().await;
+    f.fence().await;
+    f.context.upload.stopped.store(true, Ordering::Release);
+    assert!(!f.context.retiring_superseded());
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.manager.drain_target_write_queue(&"docs".into()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(FlapjackError::HaWriterSuperseded)),
+        "{result:?}"
+    );
+    f.finish(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn superseded_retiring_generation_refuses_an_older_queue_certificate() {
+    let mut f = RetireFixture::new(true).await;
+    f.takeover().await;
+    f.fence().await;
+    let owner = f
+        .manager
+        .write_task_handles
+        .get("docs")
+        .unwrap()
+        .value()
+        .clone();
+    let result = tokio::time::timeout(Duration::from_secs(5), owner.drain("docs".into()))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(FlapjackError::HaWriterSuperseded)));
+    assert_eq!(
+        owner.closed_ha_pipeline_generation(),
+        Some(f.context.generation())
+    );
+    // A replacement registration must not borrow the previous owner's close proof.
+    let replacement = Arc::new(IndexUpload::new(
+        &f.log.config,
+        f.context.registration(),
+        uuid::Uuid::new_v4(),
+    ));
+    let journal = f.context.upload.journal.lock().await;
+    let wire = f
+        .log
+        .config
+        .get(&log_key("unique-docs", journal.cursor.slot + 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fencing::fence_takeover(&f.manager, "docs", &replacement, &journal, &wire).unwrap());
+    drop(journal);
+    replacement.stopped.store(true, Ordering::Release);
+    replacement.retired.store(true, Ordering::Release);
+    let current = HaIndexContext {
+        upload: replacement,
+    };
+    assert!(current.retiring_superseded() && current.stopped());
+    f.log
+        .indexes
+        .write()
+        .unwrap()
+        .insert("docs".into(), Arc::clone(&current.upload));
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.manager.drain_target_write_queue(&"docs".into()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(FlapjackError::HaWriterSuperseded)),
+        "{result:?}"
+    );
+    assert!(f.manager.write_task_handles.contains_key("docs"));
+    f.log
+        .indexes
+        .write()
+        .unwrap()
+        .insert("docs".into(), Arc::clone(&f.context.upload));
+    f.finish(true).await;
+}

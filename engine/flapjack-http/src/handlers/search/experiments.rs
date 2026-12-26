@@ -11,6 +11,7 @@ pub(super) struct ExperimentContext {
     pub(super) variant_id: String,
     pub(super) assignment_method: String,
     pub(super) interleaving_variant_index: Option<String>,
+    pub(super) variant_synonyms: Option<bool>,
     pub(super) interleaved_teams: Option<HashMap<String, String>>,
 }
 
@@ -95,6 +96,7 @@ pub(super) fn resolve_experiment_context(
                     variant_id: "interleaved".to_string(),
                     assignment_method: "interleaved".to_string(),
                     interleaving_variant_index: Some(variant_index_name),
+                    variant_synonyms: None,
                     interleaved_teams: None,
                 }),
             );
@@ -128,6 +130,7 @@ pub(super) fn resolve_experiment_context(
             variant_id: variant_id.to_string(),
             assignment_method: assignment_method_str(&assignment.method).to_string(),
             interleaving_variant_index: None,
+            variant_synonyms: None,
             interleaved_teams: None,
         }),
     )

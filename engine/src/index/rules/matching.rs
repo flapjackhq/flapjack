@@ -105,7 +105,11 @@ impl Rule {
             }
         }
 
-        if let Some(condition_filters) = condition.filters.as_deref() {
+        if let Some(condition_filters) = condition
+            .filters
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
             if !self.matches_condition_filters(condition_filters, active_filters) {
                 return false;
             }

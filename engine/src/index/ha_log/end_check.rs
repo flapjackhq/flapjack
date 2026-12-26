@@ -86,6 +86,20 @@ impl IndexUpload {
             .interval(Instant::now(), config.poll_interval)
     }
 
+    pub(super) async fn probe_read_frontier(
+        &self,
+        config: &HaLogConfig,
+        tenant: &str,
+        journal: &Journal,
+    ) -> Result<Option<NextLogObject>> {
+        let result = config
+            .next_read_log_object(tenant, &journal.identity, &journal.cursor)
+            .await
+            .map(Some);
+        self.record_probe(&result);
+        result
+    }
+
     /// None is a cheap miss, deliberately distinct from authoritative End.
     /// Promotion always forces the full rule 9 operation. Runtime evidence is
     /// reset on every process start and is never restored from a journal.
@@ -96,8 +110,20 @@ impl IndexUpload {
         journal: &Journal,
         force_full: bool,
     ) -> Result<Option<NextLogObject>> {
-        let full = force_full || self.end_check.lock().unwrap().full_due(Instant::now());
-        let result = if full {
+        let result = self.read_next(config, tenant, journal, force_full).await;
+        self.record_probe(&result);
+        result
+    }
+
+    // Read-only: running observers publish evidence only after revalidation.
+    pub(super) async fn read_next(
+        &self,
+        config: &HaLogConfig,
+        tenant: &str,
+        journal: &Journal,
+        force_full: bool,
+    ) -> Result<Option<NextLogObject>> {
+        if force_full || self.full_check_due() {
             config
                 .next_log_object(tenant, &journal.identity, &journal.cursor)
                 .await
@@ -107,21 +133,20 @@ impl IndexUpload {
                 .cursor
                 .slot
                 .checked_add(1)
-                .ok_or_else(|| invalid("slot exhausted"));
-            match next {
-                Ok(next) => config
-                    .get(&log_key(&journal.identity, next))
-                    .await
-                    .map(|bytes| bytes.map(NextLogObject::Object)),
-                Err(error) => Err(error),
-            }
-        };
+                .ok_or_else(|| invalid("slot exhausted"))?;
+            config
+                .get(&log_key(&journal.identity, next))
+                .await
+                .map(|bytes| bytes.map(NextLogObject::Object))
+        }
+    }
+
+    pub(super) fn record_probe(&self, result: &Result<Option<NextLogObject>>) {
         self.end_check.lock().unwrap().observe(
-            &result,
+            result,
             Instant::now(),
             chrono::Utc::now().timestamp_millis(),
         );
-        result
     }
 }
 

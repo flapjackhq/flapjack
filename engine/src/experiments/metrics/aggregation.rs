@@ -27,9 +27,12 @@ pub(super) fn aggregate_experiment_metrics(
     }
 
     // 2. Build query_id -> event lookup for click/conversion join
-    let mut events_by_qid: HashMap<&str, Vec<&EventRow>> = HashMap::new();
-    for e in events {
-        events_by_qid.entry(&e.query_id).or_default().push(e);
+    let mut events_by_qid: HashMap<&str, Vec<(usize, &EventRow)>> = HashMap::new();
+    for (ordinal, e) in events.iter().enumerate() {
+        events_by_qid
+            .entry(&e.query_id)
+            .or_default()
+            .push((e.event_id.unwrap_or(ordinal), e));
     }
 
     // 3. Per-user aggregation: (user_token, variant_id) -> PerUserAgg
@@ -47,9 +50,10 @@ pub(super) fn aggregate_experiment_metrics(
 
         // Join with events via query_id
         let mut search_got_click = false;
+        let mut search_converted = false;
         if let Some(ref qid) = s.query_id {
             if let Some(matched_events) = events_by_qid.get(qid.as_str()) {
-                for ev in matched_events {
+                for (event_id, ev) in matched_events {
                     match ev.event_type.as_str() {
                         "click" => {
                             agg.clicks += 1;
@@ -74,14 +78,22 @@ pub(super) fn aggregate_experiment_metrics(
                             }
                         }
                         "conversion" => {
-                            agg.conversions += 1;
-                            agg.revenue += ev.value.unwrap_or(0.0);
+                            search_converted = true;
+                            if agg.conversion_events.insert(*event_id) {
+                                agg.conversions += 1;
+                            }
+                            if ev.event_subtype.as_deref() == Some("purchase") {
+                                agg.revenue += ev.value.unwrap_or(0.0);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
         }
+
+        agg.clicked_searches += u64::from(search_got_click);
+        agg.converted_searches += u64::from(search_converted);
 
         // Abandoned = has results but no click
         if s.has_results && !search_got_click {
@@ -142,6 +154,7 @@ fn build_arm_metrics(
     let mut total_searches: u64 = 0;
     let mut total_clicks: u64 = 0;
     let mut total_conversions: u64 = 0;
+    let mut converted_searches: u64 = 0;
     let mut total_revenue: f64 = 0.0;
     let mut total_zero_result: u64 = 0;
     let mut total_abandoned: u64 = 0;
@@ -157,12 +170,13 @@ fn build_arm_metrics(
         total_searches += agg.searches;
         total_clicks += agg.clicks;
         total_conversions += agg.conversions;
+        converted_searches += agg.converted_searches;
         total_revenue += agg.revenue;
         total_zero_result += agg.zero_result_searches;
         total_abandoned += agg.abandoned_searches;
 
-        per_user_ctrs.push((agg.clicks as f64, agg.searches as f64));
-        per_user_conversion_rates.push((agg.conversions as f64, agg.searches as f64));
+        per_user_ctrs.push((agg.clicked_searches as f64, agg.searches as f64));
+        per_user_conversion_rates.push((agg.converted_searches as f64, agg.searches as f64));
         per_user_zero_result_rates.push((agg.zero_result_searches as f64, agg.searches as f64));
         let searches_with_results = agg.searches.saturating_sub(agg.zero_result_searches);
         per_user_abandonment_rates
@@ -198,7 +212,7 @@ fn build_arm_metrics(
             .sum::<f64>(),
         per_user_ctrs.len() as f64,
     );
-    let conversion_rate = safe_div(total_conversions as f64, total_searches as f64);
+    let conversion_rate = safe_div(converted_searches as f64, total_searches as f64);
     let revenue_per_search = safe_div(total_revenue, total_searches as f64);
     let zero_result_rate = safe_div(total_zero_result as f64, total_searches as f64);
     let abandonment_rate = safe_div(total_abandoned as f64, searches_with_results as f64);
@@ -262,9 +276,12 @@ pub(super) fn compute_pre_experiment_covariates(
     }
 
     // Build query_id -> event lookup
-    let mut events_by_qid: HashMap<&str, Vec<&EventRow>> = HashMap::new();
-    for e in events {
-        events_by_qid.entry(&e.query_id).or_default().push(e);
+    let mut events_by_qid: HashMap<&str, Vec<(usize, &EventRow)>> = HashMap::new();
+    for (ordinal, e) in events.iter().enumerate() {
+        events_by_qid
+            .entry(&e.query_id)
+            .or_default()
+            .push((e.event_id.unwrap_or(ordinal), e));
     }
 
     // Per-user aggregation
@@ -278,17 +295,23 @@ pub(super) fn compute_pre_experiment_covariates(
         }
 
         let mut search_got_click = false;
+        let mut search_converted = false;
         if let Some(ref qid) = s.query_id {
             if let Some(matched_events) = events_by_qid.get(qid.as_str()) {
-                for ev in matched_events {
+                for (event_id, ev) in matched_events {
                     match ev.event_type.as_str() {
                         "click" => {
                             agg.clicks += 1;
                             search_got_click = true;
                         }
                         "conversion" => {
-                            agg.conversions += 1;
-                            agg.revenue += ev.value.unwrap_or(0.0);
+                            search_converted = true;
+                            if agg.conversion_events.insert(*event_id) {
+                                agg.conversions += 1;
+                            }
+                            if ev.event_subtype.as_deref() == Some("purchase") {
+                                agg.revenue += ev.value.unwrap_or(0.0);
+                            }
                         }
                         _ => {}
                     }
@@ -296,6 +319,8 @@ pub(super) fn compute_pre_experiment_covariates(
             }
         }
 
+        agg.clicked_searches += u64::from(search_got_click);
+        agg.converted_searches += u64::from(search_converted);
         if s.has_results && !search_got_click {
             agg.abandoned_searches += 1;
         }
@@ -307,9 +332,9 @@ pub(super) fn compute_pre_experiment_covariates(
         .filter(|(_, agg)| agg.searches > 0)
         .map(|(user, agg)| {
             let value = match metric {
-                PrimaryMetric::Ctr => safe_div(agg.clicks as f64, agg.searches as f64),
+                PrimaryMetric::Ctr => safe_div(agg.clicked_searches as f64, agg.searches as f64),
                 PrimaryMetric::ConversionRate => {
-                    safe_div(agg.conversions as f64, agg.searches as f64)
+                    safe_div(agg.converted_searches as f64, agg.searches as f64)
                 }
                 PrimaryMetric::RevenuePerSearch => safe_div(agg.revenue, agg.searches as f64),
                 PrimaryMetric::ZeroResultRate => {

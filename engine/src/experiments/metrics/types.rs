@@ -5,7 +5,10 @@ use crate::experiments::stats;
 pub(super) struct PerUserAgg {
     pub(super) searches: u64,
     pub(super) clicks: u64,
+    pub(super) clicked_searches: u64,
     pub(super) conversions: u64,
+    pub(super) converted_searches: u64,
+    pub(super) conversion_events: std::collections::HashSet<usize>,
     pub(super) revenue: f64,
     pub(super) zero_result_searches: u64,
     /// Searches that returned results (nb_hits > 0) but got no click.
@@ -105,8 +108,11 @@ pub(super) struct SearchRow {
 /// A single insight event row relevant to experiment metrics.
 #[derive(Debug, Clone)]
 pub(super) struct EventRow {
+    pub(super) event_id: Option<usize>,
     pub(super) query_id: String,
     pub(super) event_type: String,
+    pub(super) event_subtype: Option<String>,
+    pub(super) currency: Option<String>,
     pub(super) value: Option<f64>,
     /// JSON-encoded positions array from click events (e.g. "[1,3,5]").
     /// 1-indexed per Algolia API convention.

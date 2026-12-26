@@ -13,7 +13,8 @@ pub(super) fn delete_query_actions(
         .map_err(|error| FlapjackError::InvalidQuery(format!("Filter parse error: {error}")))?;
     let settings = load_write_settings(&ctx.base_path, &ctx.tenant_id)?;
     let schema = ctx.index.inner().schema();
-    let query = crate::query::FilterCompiler::new(schema).compile(&filter, settings.as_ref())?;
+    let query =
+        crate::query::FilterCompiler::new(schema).compile_exact(&filter, settings.as_ref())?;
     let searcher = ctx.index.reader().searcher();
     let ids = crate::IndexManager::matching_object_ids_on_searcher(
         &searcher,

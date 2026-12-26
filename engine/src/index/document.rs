@@ -85,9 +85,7 @@ pub fn json_to_tantivy_doc(
     let (id, id_is_internal) = crate::types::Document::json_identity(obj)?;
 
     tantivy_doc.add_text(id_field, &id);
-    if let Some(geoloc) = obj.get("_geoloc") {
-        add_geo_points(&mut tantivy_doc, geo_fields, geoloc);
-    }
+    add_geo_points(&mut tantivy_doc, geo_fields, obj.get("_geoloc"));
 
     let mut json_fields = Map::new();
     for (key, val) in obj {
@@ -131,8 +129,6 @@ pub struct DocumentConverter {
     json_filter_field: Field,
     json_exact_field: Field,
     facets_field: Field,
-    geo_lat_field: Option<Field>,
-    geo_lng_field: Option<Field>,
     geo_fields: Option<(Field, Field)>,
     #[cfg(test)]
     decoded_documents: std::sync::atomic::AtomicUsize,
@@ -226,7 +222,7 @@ impl DocumentConverter {
 
     /// Create a converter by resolving the required Tantivy field handles from the schema.
     ///
-    /// Geo-location fields (`_geo_lat`, `_geo_lng`) are optional; all other fields must be present.
+    /// Geo projection fields are optional; the shared ID, JSON and facet fields are required.
     ///
     /// # Errors
     ///
@@ -247,8 +243,6 @@ impl DocumentConverter {
         let facets_field = tantivy_schema
             .get_field("_facets")
             .map_err(|_| FlapjackError::FieldNotFound("_facets".to_string()))?;
-        let geo_lat_field = tantivy_schema.get_field("_geo_lat").ok();
-        let geo_lng_field = tantivy_schema.get_field("_geo_lng").ok();
         let geo_fields = tantivy_schema
             .get_field(GEO_POINTS_FIELD)
             .ok()
@@ -260,8 +254,6 @@ impl DocumentConverter {
             json_filter_field,
             json_exact_field,
             facets_field,
-            geo_lat_field,
-            geo_lng_field,
             geo_fields,
             #[cfg(test)]
             decoded_documents: std::sync::atomic::AtomicUsize::new(0),
@@ -345,6 +337,11 @@ impl DocumentConverter {
         tantivy_doc.add_text(self.id_field, &doc.id);
 
         let mut json_fields = fields_to_json(&doc.fields);
+        add_geo_points(
+            &mut tantivy_doc,
+            self.geo_fields,
+            json_fields.get("_geoloc"),
+        );
 
         if let Value::Object(ref mut map) = json_fields {
             // A write never has a top-level `objectID` field (`Document::from_json`
@@ -355,15 +352,6 @@ impl DocumentConverter {
             // filter copy is re-injected from `doc.id` below.
             map.remove("objectID");
             if let Some(geoloc) = map.remove("_geoloc") {
-                add_geo_points(&mut tantivy_doc, self.geo_fields, &geoloc);
-                if let Some((lat, lng)) = extract_geoloc(&geoloc) {
-                    if let Some(f) = self.geo_lat_field {
-                        tantivy_doc.add_f64(f, lat);
-                    }
-                    if let Some(f) = self.geo_lng_field {
-                        tantivy_doc.add_f64(f, lng);
-                    }
-                }
                 if let Value::Object(ref mut filter_map) = json_fields {
                     filter_map.insert("_geoloc".to_string(), geoloc.clone());
                 }
@@ -883,26 +871,26 @@ fn json_value_to_owned(value: &Value) -> Result<OwnedValue> {
     }
 }
 
-/// Write every valid point without changing the stored JSON or legacy geo fields.
-fn add_geo_points(doc: &mut TantivyDocument, fields: Option<(Field, Field)>, value: &Value) {
+/// Write exact point triples, cells and their version proof in the same segment.
+fn add_geo_points(
+    doc: &mut TantivyDocument,
+    fields: Option<(Field, Field)>,
+    value: Option<&Value>,
+) {
     let Some((points_field, cells_field)) = fields else {
         return;
     };
-    let points = value
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_else(|| std::slice::from_ref(value));
-    for point in points {
-        let coordinate = |name: &str| {
-            let value = point.get(name)?;
-            value.as_f64()
-        };
-        let (Some(lat), Some(lng)) = (coordinate("lat"), coordinate("lng")) else {
-            continue;
-        };
-        if !crate::query::geo::coordinates_in_range(lat, lng) {
-            continue;
-        }
+    // Use exactly the stored JSON conversion, including historical U64 casts.
+    let Ok(stored) = value.map(json_value_to_owned).transpose() else {
+        return; // Unreadable coordinates must not certify the row.
+    };
+    let decoded = stored.as_ref().and_then(owned_to_field_value);
+    if stored.is_some() && decoded.is_none() {
+        return;
+    }
+    doc.add_u64(cells_field, super::geo_coordinates::PROOF);
+    for (lat, lng) in crate::query::geo::extract_all_geolocs(decoded.as_ref()) {
+        let exact = [lat.to_bits(), lng.to_bits()];
         // Signed floor quantization, biased to unsigned so increasing coordinates
         // have increasing codes. Clamp the inclusive north/east endpoint.
         let encode = |number: f64, span: f64| {
@@ -914,6 +902,8 @@ fn add_geo_points(doc: &mut TantivyDocument, fields: Option<(Field, Field)>, val
         let lat = encode(lat, 180.0);
         let lng = encode(lng, 360.0);
         doc.add_u64(points_field, ((lat as u64) << 32) | lng as u64);
+        doc.add_u64(points_field, exact[0]);
+        doc.add_u64(points_field, exact[1]);
 
         // Leading 1 identifies the level; each pair appends the next lat/lng
         // bits. Emit levels 0, 2, ... 16 in one pass over the encoded point.
@@ -932,6 +922,7 @@ fn add_geo_points(doc: &mut TantivyDocument, fields: Option<(Field, Field)>, val
 /// Extract a latitude/longitude pair from a `_geoloc` JSON value.
 ///
 /// Accepts an object with `lat` and `lng` numeric fields, or an array whose first element is such an object. Returns `None` if the value is missing, malformed, or outside the valid coordinate range (lat \[-90, 90\], lng \[-180, 180\]).
+#[cfg(test)]
 fn extract_geoloc(value: &Value) -> Option<(f64, f64)> {
     match value {
         Value::Object(map) => {

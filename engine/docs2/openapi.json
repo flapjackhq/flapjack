@@ -9017,12 +9017,15 @@
       "DeleteByQueryRequest": {
         "type": "object",
         "properties": {
+          "facetFilters": {},
           "filters": {
             "type": [
               "string",
               "null"
             ]
-          }
+          },
+          "numericFilters": {},
+          "tagFilters": {}
         }
       },
       "DeleteIndexResponse": {
@@ -9830,7 +9833,6 @@
       },
       "InsightEvent": {
         "type": "object",
-        "description": "Wire representation used for both deserialization and generated API schema.",
         "required": [
           "eventType",
           "eventName",
@@ -9862,6 +9864,12 @@
           "eventType": {
             "type": "string"
           },
+          "filters": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "index": {
             "type": "string"
           },
@@ -9884,10 +9892,7 @@
             }
           },
           "positions": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
               "type": "integer",
               "format": "int32",
@@ -9895,10 +9900,7 @@
             }
           },
           "queryID": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "timestamp": {
             "type": [
@@ -9911,39 +9913,39 @@
             "type": "string"
           },
           "value": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
+            "$ref": "#/components/schemas/InsightNumber"
           }
         }
       },
       "InsightEventObjectData": {
         "type": "object",
         "properties": {
+          "discount": {
+            "$ref": "#/components/schemas/InsightNumber"
+          },
           "price": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
+            "$ref": "#/components/schemas/InsightNumber"
           },
           "quantity": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32",
-            "minimum": 0
+            "type": "integer",
+            "format": "int32"
           },
           "queryID": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
+      },
+      "InsightNumber": {
+        "oneOf": [
+          {
+            "type": "number",
+            "format": "double"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "InsightsRequest": {
         "type": "object",
@@ -11871,12 +11873,6 @@
               "null"
             ]
           },
-          "enableSynonyms": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "exactOnSingleWordQuery": {
             "type": [
               "string",
@@ -12203,6 +12199,12 @@
             ]
           },
           "sumOrFiltersScores": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "synonyms": {
             "type": [
               "boolean",
               "null"

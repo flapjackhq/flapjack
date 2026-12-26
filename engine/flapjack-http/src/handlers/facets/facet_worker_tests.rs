@@ -1170,3 +1170,158 @@ async fn direct_facet_retains_the_configured_body_limit() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn facet_worker_panics_remain_internal_errors_on_both_routes() {
+    for inline in [false, true] {
+        let index = if inline {
+            "facet-inline-refused-worker"
+        } else {
+            "facet-direct-refused-worker"
+        };
+        let (_tmp, app) = fixture(index).await;
+        let (entered, entries) = mpsc::channel();
+        drop(entries);
+        // A closed signal reproduces the query worker unwind without changing
+        // a production query or introducing another fault-injection owner.
+        GATES.get_or_init(Default::default).lock().unwrap().insert(
+            index.into(),
+            Arc::new(Gate {
+                entered,
+                released: Mutex::new(true),
+                release: Condvar::new(),
+            }),
+        );
+        let params = json!({"numericFilters":["price:1 TO 50"]});
+        let (path, body) = if inline {
+            (
+                format!("/1/indexes/{index}/queries"),
+                json!({"requests":[{"indexName":index,"type":"facet","facet":"brand","params":url::form_urlencoded::Serializer::new(String::new()).append_pair("numericFilters",&params["numericFilters"].to_string()).finish()}]}),
+            )
+        } else {
+            (format!("/1/indexes/{index}/facets/brand/query"), params)
+        };
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        GATES.get().unwrap().lock().unwrap().remove(index);
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "facet worker panic lost its 500: inline={inline} {body}"
+        );
+        assert_eq!(body["message"], "Internal server error");
+    }
+}
+
+#[tokio::test]
+async fn refused_facet_filters_return_named_400_before_either_worker() {
+    for inline in [false, true] {
+        let index = if inline {
+            "facet-inline-refused-filter"
+        } else {
+            "facet-direct-refused-filter"
+        };
+        let (_tmp, app) = fixture(index).await;
+        let (entered, entries) = mpsc::channel();
+        let gate_key = format!("dispatch:{index}");
+        GATES.get_or_init(Default::default).lock().unwrap().insert(
+            gate_key.clone(),
+            Arc::new(Gate {
+                entered,
+                released: Mutex::new(true),
+                release: Condvar::new(),
+            }),
+        );
+        for (params, name) in [
+            (
+                json!({"numericFilters":["price:1 TO 18446744073709551616"]}),
+                "numericFilters",
+            ),
+            (
+                json!({"numericFilters":["price:1 TO nope"]}),
+                "numericFilters",
+            ),
+            (
+                json!({"numericFilters":["price..amount>=0"]}),
+                "price..amount",
+            ),
+            (json!({"facetFilters":["brand"]}), "facetFilters"),
+            (json!({"tagFilters":[null]}), "tagFilters"),
+            (
+                json!({"optionalFilters":["brand:Acme<score=oops>"]}),
+                "optionalFilters",
+            ),
+        ] {
+            let (path, body) = if inline {
+                let encoded = url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(
+                        params
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .map(|(k, v)| (k, v.to_string())),
+                    )
+                    .finish();
+                (
+                    format!("/1/indexes/{index}/queries"),
+                    json!({"requests":[{"indexName":index,"type":"facet","facet":"brand","params":encoded}]}),
+                )
+            } else {
+                (
+                    format!("/1/indexes/{index}/facets/brand/query"),
+                    params.clone(),
+                )
+            };
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = body_json(response).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "refused filter reached facet worker: inline={inline} {params} {body}"
+            );
+            assert!(
+                body["message"].as_str().is_some_and(|s| s.contains(name)),
+                "missing {name}: {body}"
+            );
+            assert!(
+                matches!(entries.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "refused {name} entered the blocking worker: inline={inline}"
+            );
+        }
+        let valid = call(
+            app.clone(),
+            index,
+            inline,
+            json!({"numericFilters":["price>=10"]}),
+        )
+        .await;
+        assert!(!valid["facetHits"].as_array().unwrap().is_empty());
+        entries
+            .try_recv()
+            .expect("valid request proves the closure-entry observation works");
+        GATES.get().unwrap().lock().unwrap().remove(&gate_key);
+    }
+}

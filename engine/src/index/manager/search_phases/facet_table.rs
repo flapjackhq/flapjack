@@ -88,6 +88,7 @@ pub(super) fn eligible<'a>(
         exact_on_single_word_query: _,
         disable_exact_on_attributes: _,
         enable_synonyms: _,
+        key_enable_synonyms: _,
         restrict_searchable_attrs: _,
         decompound_query: _,
         dictionary_application_id: _,
@@ -164,6 +165,7 @@ pub(super) fn eligible<'a>(
 /// and their counts alone. Every field is named so a new effect is judged.
 fn rules_keep_every_match(effects: &RuleEffects) -> bool {
     let RuleEffects {
+        enable_synonyms: _,
         pins,
         hidden,
         filters,

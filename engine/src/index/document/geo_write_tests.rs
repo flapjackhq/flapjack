@@ -57,7 +57,22 @@ fn assert_points(index: &Index, id: &str, expected: &[u64]) {
         Err(_) if expected.is_empty() => vec![],
         Err(error) => panic!("missing point column for {id}: {error}"),
     };
-    assert_eq!(actual_points, expected, "point order for {id}");
+    let complete: Vec<_> = expected
+        .iter()
+        .flat_map(|&point| {
+            let (lat, lng): (f64, f64) = match point {
+                NE => (45., 90.),
+                SW => (-45., -90.),
+                CENTRE => (0., 0.),
+                0x7fff_ffff_7fff_ffff => (-1e-16, -1e-16),
+                u64::MAX => (90., 180.),
+                0 => (-90., -180.),
+                _ => panic!("missing independent coordinate oracle"),
+            };
+            [point, lat.to_bits(), lng.to_bits()]
+        })
+        .collect();
+    assert_eq!(actual_points, complete, "complete coordinates for {id}");
     let expected_cells = expected
         .iter()
         .flat_map(|point| (0..=16).step_by(2).map(|level| cell(*point, level)))
@@ -76,6 +91,9 @@ fn assert_cells(index: &Index, id: &str, expected: &BTreeSet<u64>) {
         let mut terms = inverted.terms().stream().unwrap();
         while terms.advance() {
             let cell = u64::from_be_bytes(terms.key().try_into().unwrap());
+            if cell == u64::MAX {
+                continue;
+            } // version proof, never a geographic cell
             let query = BooleanQuery::new(vec![
                 (
                     Occur::Must,
@@ -475,3 +493,48 @@ async fn geo_bounds_accept_write_but_ignore_invalid_locations_during_search() {
 
 #[path = "geo_admission_legacy_tests.rs"]
 mod geo_admission_legacy_tests;
+
+#[test]
+fn geo_write_proof_uses_legacy_schema_and_omits_duplicate_floats() {
+    let root = tempfile::tempdir().unwrap();
+    let index = Index::create_in_dir(root.path()).unwrap();
+    let input = record("exact");
+    let native = index
+        .converter()
+        .to_tantivy(&Document::from_json(&input).unwrap(), None)
+        .unwrap();
+    for name in ["_geo_lat", "_geo_lng"] {
+        assert!(
+            native
+                .get_first(index.inner().schema().get_field(name).unwrap())
+                .is_none(),
+            "unused {name} duplicates exact fast coordinates and stored JSON"
+        );
+    }
+    index
+        .add_documents_simple(&[input.clone(), json!({"objectID":"absent"})])
+        .unwrap();
+    let schema = index.inner().schema();
+    assert!(
+        schema.get_field("_geo_written").is_err(),
+        "rolling pairs must retain the nine-field schema"
+    );
+    for reader in index.reader().searcher().segment_readers() {
+        assert_eq!(
+            reader
+                .inverted_index(schema.get_field("_geo_cells").unwrap())
+                .unwrap()
+                .doc_freq(&Term::from_field_u64(
+                    schema.get_field("_geo_cells").unwrap(),
+                    u64::MAX
+                ))
+                .unwrap(),
+            reader.max_doc()
+        );
+    }
+    let stored = index
+        .converter()
+        .from_tantivy(native, &schema, String::new())
+        .unwrap();
+    assert_eq!(fields_to_json(&stored.fields)["_geoloc"], input["_geoloc"]);
+}

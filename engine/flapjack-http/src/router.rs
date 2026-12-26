@@ -182,6 +182,7 @@ fn build_router_with_resource_bounds(
             Arc::clone(&state.idempotency_cache),
             data_dir,
             state.notification_service.clone(),
+            auth_enabled,
         ))
         .merge(build_internal_routes(
             state.clone(),
@@ -794,7 +795,7 @@ async fn fault_panic() -> &'static str {
 }
 
 /// Builds analytics API routes for top searches, click-through, and conversion rates.
-fn build_analytics_routes(state: Arc<AppState>, _collector: Arc<AnalyticsCollector>) -> Router {
+fn build_analytics_routes(state: Arc<AppState>, collector: Arc<AnalyticsCollector>) -> Router {
     let analytics_engine = state
         .analytics_engine
         .as_ref()
@@ -851,7 +852,9 @@ fn build_analytics_routes(state: Arc<AppState>, _collector: Arc<AnalyticsCollect
         .route("/2/analytics/clear", delete(analytics::clear_analytics))
         .route("/2/analytics/flush", post(analytics::flush_analytics));
 
-    let analytics_routes = analytics_routes.with_state(Arc::clone(analytics_engine));
+    let analytics_routes = analytics_routes
+        .with_state(Arc::clone(analytics_engine))
+        .layer(Extension(collector));
 
     let analytics_cleanup_routes = Router::new()
         .route("/2/analytics/cleanup", post(analytics::cleanup_analytics))
@@ -903,6 +906,7 @@ fn build_insights_routes(
     idempotency_cache: Arc<crate::idempotency::IdempotencyCache>,
     data_dir: &Path,
     notification_service: Option<Arc<crate::notifications::NotificationService>>,
+    auth_enabled: bool,
 ) -> Router {
     let gdpr_delete_state = GdprDeleteState {
         analytics_collector: analytics_collector.clone(),
@@ -910,7 +914,18 @@ fn build_insights_routes(
         gdpr_notifier: notification_service,
     };
 
+    let internal = if auth_enabled {
+        Router::new()
+            .route(
+                "/internal/user-token-deletion",
+                post(handlers::internal_user_deletion::user_token_deletion),
+            )
+            .with_state(gdpr_delete_state.clone())
+    } else {
+        Router::new()
+    };
     Router::new()
+        .merge(internal)
         .route("/1/events", post(handlers::insights::post_events))
         .route("/1/events/debug", get(handlers::insights::get_debug_events))
         .layer(Extension(idempotency_cache))

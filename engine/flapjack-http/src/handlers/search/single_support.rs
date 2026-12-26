@@ -3,6 +3,7 @@ use crate::dto::SearchRequest;
 use flapjack::error::{FlapjackError, Result};
 use flapjack::index::settings::IndexSettings;
 use flapjack::index::DEFAULT_RELEVANCY_STRICTNESS;
+use flapjack::query::algolia_filters::OptionalFilterGroups;
 use flapjack::types::{FacetRequest, Sort, SortOrder};
 
 use super::personalization::PERSONALIZATION_RERANK_BUFFER;
@@ -137,11 +138,13 @@ pub(super) fn resolve_typo_tolerance(req: &SearchRequest) -> Option<bool> {
 
 pub(super) fn resolve_optional_filter_groups(
     req: &SearchRequest,
-) -> Option<Vec<Vec<(String, String, f32)>>> {
-    req.optional_filters
+) -> Result<Option<OptionalFilterGroups>> {
+    Ok(req
+        .optional_filters
         .as_ref()
         .map(crate::dto::parse_optional_filters_grouped)
-        .filter(|groups| !groups.is_empty())
+        .transpose()?
+        .filter(|groups| !groups.is_empty()))
 }
 
 pub(super) fn apply_similar_query_override(req: &mut SearchRequest) -> bool {

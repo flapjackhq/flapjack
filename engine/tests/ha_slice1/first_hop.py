@@ -1,4 +1,4 @@
-"""Published36 -> capable candidate, same root and fence; no reverse hop."""
+"""Published36 forward hops: fenced same-root upgrade and empty-follower takeover."""
 import json
 from contextlib import ExitStack
 from pathlib import Path
@@ -188,6 +188,201 @@ def run_single_node(predecessor, candidate, output, work_dir):
     return result
 
 
+def retire_old_copy(old, build, body, result, allow_released_followup):
+    log = Path(old.log.name)
+    offset = log.stat().st_size
+    code, raw, _ = request(old.base + '/internal/ha/indexes', 'DELETE', body)
+    result['retirement_responses'] = [{'code': code, 'body': raw.decode()}]
+    if code == 503:
+        assert allow_released_followup and (build['version'], build['profile'], build['revision']) == (
+            '1.0.36', 'release', 'fab7c36d041e137114d58535d8a7695b05ae8773'), (build, code, raw)
+        assert json.loads(raw) == {'message': 'Retirement is held; an earlier remote upload cannot be proven finished', 'status': 503}, raw
+        prefix = ('S3 error: HA log: Tantivy error: destination write queue drain failed for docs: '
+                  'S3 error: HA log: HA pipeline generation is held: ')
+        # The pinned writer can detect takeover in its idle probe or while
+        # settling a pending PUT that lost the same slot. Both close this queue.
+        causes = tuple('error=' + prefix + reason for reason in (
+            'writer superseded by a confirmed takeover; rebuild on restart',
+            'S3 error: HA log: slot occupied by takeover or different batch; stopping'))
+        warnings = [line for line in log.read_bytes()[offset:].decode(errors='replace').splitlines()
+                    if 'HA local removal is not settled' in line]
+        assert len(warnings) == 1 and warnings[0].endswith(causes), warnings
+        result['released_36_drain_followup'] = warnings[0]
+        state = api(old.base, '/internal/ha/status?tenant_id=docs')
+        assert state['identity'] == body['identity'] and not state['writable'], state
+        # Match the controller's next pass, not a general retry policy.
+        code, raw, _ = request(old.base + '/internal/ha/indexes', 'DELETE', body)
+        result['retirement_responses'].append({'code': code, 'body': raw.decode()})
+    assert code == 200 and json.loads(raw) == {'tenant_id': 'docs', 'status': 'removed'}, (code, raw)
+
+
+def run_new_follower(predecessor, candidate, store, output, work_dir, crash):
+    label = 'new-follower-crash' if crash else 'new-follower-planned'
+    bucket, prefix = store.case(label)
+    proxy = Proxy(store)
+    engines, killed, expected = [], set(), {}
+    result = {'passed': False, 'phase': 'old-writer', 'crash': crash, 'acknowledgements': []}
+    environment = {**store.env(proxy), 'FLAPJACK_HA_S3_LOG': '1', 'FLAPJACK_HA_PIPELINE': '1',
+        'FLAPJACK_S3_BUCKET': bucket, 'FLAPJACK_S3_REGION': store.region,
+        'FLAPJACK_HA_S3_PREFIX': prefix, 'FLAPJACK_HA_INDEX_IDENTITIES': json.dumps({'docs': label}),
+        'FLAPJACK_SNAPSHOT_INTERVAL': '0', 'RAYON_NUM_THREADS': '2', 'TOKIO_WORKER_THREADS': '2'}
+    with tempfile.TemporaryDirectory(prefix=label + '-', dir=work_dir) as temporary:
+        root = Path(temporary)
+        def start(binary, path):
+            engine = Engine(binary, path, environment, startup_timeout=120)
+            engines.append(engine)
+            return engine
+        def acknowledge(engine, suffix, method='POST', body=None):
+            reply = api(engine.base, '/1/indexes/docs/' + suffix, method, body)
+            # Record the HTTP acknowledgement before waiting for publication; never resend.
+            result['acknowledgements'].append({'path': suffix, 'method': method, 'body': body, 'reply': reply})
+            if 'taskID' in reply:
+                published(engine, reply['taskID'])
+            return reply
+        def add(engine, name, group):
+            row = {'objectID': name, 'title': name, 'group': group, 'counter': 1}
+            acknowledge(engine, 'batch', body={'requests': [{'action': 'addObject', 'body': row}]})
+            expected[name] = row
+        def parity(engine, metadata):
+            actual = view(engine)
+            assert actual['documents'] == expected, ('ACK ledger effects differ', expected, actual)
+            assert {key: actual[key] for key in ('settings', 'rules', 'synonyms')} == metadata, actual
+            query = api(engine.base, '/1/indexes/docs/query', 'POST', {
+                'query': '', 'hitsPerPage': 1000, 'facets': ['group']})
+            counts = {}
+            for row in expected.values():
+                counts[row['group']] = counts.get(row['group'], 0) + 1
+            ids = [hit['objectID'] for hit in query['hits']]
+            assert len(ids) == len(set(ids)) == query['nbHits'] == len(expected), query
+            assert set(ids) == set(expected) and query['facets'] == {'group': counts}, query
+            assert query['exhaustiveNbHits'] is True and query['exhaustiveFacetsCount'] is True, query
+        try:
+            old = start(predecessor, root / 'old')
+            build = api(old.base, '/internal/build-info')
+            assert (build['version'], build['profile'], build['revision']) == (
+                '1.0.36', 'release', 'fab7c36d041e137114d58535d8a7695b05ae8773'), build
+            result['old_build'] = build
+            ensure_writer(old)
+            acknowledge(old, 'settings', 'PUT', {'attributesForFaceting': ['group'], 'hitsPerPage': 17})
+            for n in range(4):
+                add(old, 'snapshot-' + str(n), 'snapshot')
+            acknowledge(old, 'rules/snapshot', 'PUT', {'objectID': 'snapshot', 'consequence': {'userData': {'marker': 'snapshot'}}})
+            acknowledge(old, 'synonyms/snapshot', 'PUT', {'objectID': 'snapshot', 'type': 'synonym', 'synonyms': ['old', 'legacy']})
+            result['phase'] = 'old-snapshot'
+            code, raw, _ = request(old.base + '/1/indexes/docs/snapshot', 'POST', {})
+            assert code == 200, ('old snapshot', code, raw)
+            snapshot = result['snapshot'] = json.loads(raw)
+            fresh = root / 'candidate'
+            assert not fresh.exists(), 'candidate must begin with an empty data root'
+            result['empty_follower'] = True
+            before = len(proxy.snapshot_requests)
+            result['phase'] = 'empty-candidate-restore'
+            new = start(candidate, fresh)
+            result['candidate_build'] = api(new.base, '/internal/build-info')
+            result['restored_pair'] = pair(old, new)
+            downloads = [r for r in proxy.snapshot_requests[before:] if r['method'] == 'GET'
+                         and r.get('status') == 200 and r['path'].split('?')[0].endswith('/' + snapshot['key'])]
+            assert downloads and all(r['response_bytes'] > 0 for r in downloads), 'candidate did not fetch the old snapshot'
+            result['snapshot_downloads'] = downloads
+            result['phase'] = 'old-suffix'
+            for n in range(4):
+                add(old, 'suffix-' + str(n), 'suffix')
+            acknowledge(old, 'snapshot-0/partial', body={'counter': {'_operation': 'Increment', 'value': 7}})
+            expected['snapshot-0']['counter'] += 7
+            acknowledge(old, 'settings', 'PUT', {'hitsPerPage': 19})
+            acknowledge(old, 'rules/suffix', 'PUT', {'objectID': 'suffix', 'consequence': {'userData': {'marker': 'suffix'}}})
+            acknowledge(old, 'synonyms/suffix', 'PUT', {'objectID': 'suffix', 'type': 'synonym', 'synonyms': ['new', 'modern']})
+            result['followed_pair'] = pair(old, new)
+            assert result['followed_pair'][0]['source_seq'] > result['restored_pair'][0]['source_seq']
+            metadata = {key: value for key, value in view(old).items() if key != 'documents'}
+            assert metadata['settings']['hitsPerPage'] == 19
+            assert [r['objectID'] for r in metadata['rules']] == ['snapshot', 'suffix']
+            assert [r['objectID'] for r in metadata['synonyms']] == ['snapshot', 'suffix']
+            for engine in (old, new):
+                parity(engine, metadata)
+            # No graceful shutdown/fence or final follower wait in the crash variant.
+            add(old, 'last-old-ack', 'suffix')
+            result['phase'] = 'takeover'
+            if crash:
+                old.process.kill()
+                assert old.process.wait(timeout=15) == -9, 'old writer was not SIGKILLed'
+                killed.add(old)
+                result['old_kill_exit'] = old.process.returncode
+            number = result['followed_pair'][0]['promotion_number'] + 1
+            result['promotion'] = api(new.base, '/internal/ha/promote', 'POST', {'tenant_id': 'docs', 'promotion_number': number})
+            leader = api(new.base, '/internal/ha/status?tenant_id=docs')
+            assert leader['state'] == 'writer' and leader['writable'] and leader['held'] is None, leader
+            assert leader['promotion_number'] == number and leader['writer_id'] != result['followed_pair'][0]['writer_id'], leader
+            parity(new, metadata)
+            add(new, 'new-writer-ack', 'candidate')
+            acknowledge(new, 'snapshot-0/partial', body={'counter': {'_operation': 'Increment', 'value': 11}})
+            expected['snapshot-0']['counter'] += 11
+            parity(new, metadata)
+            result['phase'] = 'old-writer-fencing'
+            if crash:
+                old = start(predecessor, root / 'old')
+            probe = {'requests': [{'action': 'addObject', 'body': {'objectID': 'must-refuse-old'}}]}
+            code, raw, _ = request(old.base + '/1/indexes/docs/batch', 'POST', probe)
+            result['old_write_response'] = {'code': code, 'body': raw.decode()}
+            assert code == 503, ('old writer accepted or did not fence a valid write', code, raw)
+            stale = api(old.base, '/internal/ha/status?tenant_id=docs')
+            # A fenced .36 journal keeps role=writer; its runtime state is needs_rebuild.
+            assert not stale['writable'] and stale['state'] in ('needs_rebuild', 'following'), stale
+            result['old_fenced'] = stale
+            code, raw, _ = request(old.base + '/1/indexes/docs/query', 'POST', {'query': ''})
+            result['old_search_response'] = {'code': code, 'body': raw.decode()}
+            assert code == 503, ('fenced old copy answered a search', code, raw)
+            result['phase'] = 'old-retirement'
+            retire_old_copy(old, build, {'tenant_id': 'docs', 'identity': stale['identity'], 'retire': True},
+                            result, allow_released_followup=not crash)
+            deadline = time.monotonic() + 15
+            while request(old.base + '/internal/ha/status?tenant_id=docs')[0] != 404:
+                assert time.monotonic() < deadline, 'old retirement did not complete'
+                time.sleep(.02)
+            assert not (root / 'old' / 'docs').exists(), 'retired old data still exists'
+            assert request(old.base + '/1/indexes/docs/batch', 'POST', probe)[0] != 200
+            result['old_retired'] = True
+            stop_gracefully(old)
+            result['phase'] = 'candidate-restart'
+            stop_gracefully(new)
+            new = start(candidate, fresh)
+            restarted = api(new.base, '/internal/ha/status?tenant_id=docs')
+            for key in ('identity', 'promotion_number', 'writer_id', 'own_writer_id'):
+                assert restarted[key] == leader[key], ('restart changed leadership', key, restarted)
+            assert restarted['state'] == 'writer' and restarted['writable'], restarted
+            parity(new, metadata)
+            add(new, 'after-restart-ack', 'candidate')
+            parity(new, metadata)
+            result.update(passed=True, phase='complete', records=len(expected), restart_verified=True,
+                          metadata=metadata, expected_documents=expected)
+            return result
+        except BaseException as error:
+            result['error'] = str(error)
+            raise
+        finally:
+            errors = []
+            for engine in reversed(engines):
+                try:
+                    if engine.process.poll() is None:
+                        stop_gracefully(engine)
+                    elif engine not in killed:
+                        assert engine.process.returncode == 0, engine.process.returncode
+                except Exception as error:
+                    errors.append(str(error))
+                finally:
+                    engine.close()
+            proxy.close()
+            if errors:
+                result.update(passed=False, cleanup_errors=errors)
+            for log in root.glob('*.log'):
+                lines = log.read_text(errors='replace').splitlines()
+                # Status polls can displace the error that caused a held retirement.
+                diagnostics = [line for line in lines if ' WARN ' in line or ' ERROR ' in line or line.startswith('Error:')]
+                (output / (label + '-' + log.name)).write_text('\n'.join(diagnostics[-100:] + lines[-100:]) + '\n')
+            (output / (label + '.json')).write_text(json.dumps(result, indent=2) + '\n')
+            assert not errors, ('new-follower cleanup failed', errors)
+
+
 def run_first_hop(predecessor, candidate, store, output, work_dir):
     output = Path(output)
     results = {'single_node': run_single_node(predecessor, candidate, output, work_dir)}
@@ -196,4 +391,12 @@ def run_first_hop(predecessor, candidate, store, output, work_dir):
         result = run_case(predecessor, candidate, store, output, work_dir, tail)
         result['seconds'] = time.monotonic() - started
         results['unconfirmed_suffix' if tail else 'acknowledged_prefix'] = result
+    failures = []
+    for crash in (False, True):
+        label = 'new-follower-crash' if crash else 'new-follower-planned'
+        try:
+            results[label] = run_new_follower(predecessor, candidate, store, output, work_dir, crash)
+        except Exception as error:
+            failures.append((label, str(error)))
+    assert not failures, ('new follower qualification failed', failures)
     return {'passed': all(row['passed'] for row in results.values()), 'cases': results}

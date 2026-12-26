@@ -7,6 +7,49 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.42] - 2026-12-26
+
+### Added
+- Optional protection that lets a save repeated with the same request ID return its first answer after a restart or takeover. It is new and off by default. It covers indexes kept on more than one server (HA), lasts ten minutes, and does not cover batches that touch several indexes (#692).
+
+### Fixed
+- Let a bulk index replacement finish successfully when a new write arrives while the live index refreshes; it could report a failure although all records were kept (#535; included in 1.0.41 but missing from its notes).
+- Return a completed task that becomes visible during a replica's task lookup, instead of a temporary 503 error (#536; included in 1.0.41 but missing from its notes).
+- Stop a former writer that can reach its storage from serving stale results after another copy takes over, including after restart with an uncertain save; keep remote takeover checks from holding the locks needed by new saves (#576).
+- Clean up a safely stopped former writer on the first removal request after a confirmed takeover (#545).
+- Keep one index's slow startup from delaying the startup of other indexes, and reduce remote reads needed to verify a missing record or task on a replica (#540, #546).
+- Preserve numeric ranges, exclusions and grouped filter expressions across searches, saved rules, restricted keys, facet searches, browsing and delete-by-query. Reject unsupported or malformed clauses instead of ignoring them (#548, #551).
+- Accept facet, numeric and tag filters in delete-by-query, and refuse unknown fields with a 400 error (#551).
+- Accept empty filter parameters sent by standard clients as no filter (#622).
+- Honour synonym switches across supported request forms and use the correct synonym dictionary for virtual replicas and search highlighting (#552).
+- Keep searches restricted to the requested searchable fields when those fields are unavailable; preserve nested field names in similar-item recommendations (#563).
+- Honour custom highlight tags in facet-value searches, with the same escaping and precedence as search hits (#626).
+- Limit the reported number of pages to the configured retrievable window while keeping the full matching-hit count (#627).
+- Retain accepted analytics events when writing them to disk fails, keep retry batches from duplicating events, and drain accepted analytics work during shutdown (#554).
+- Accept standard click, conversion and view event shapes, including filter events and purchase details; correct event attribution and combined click and conversion rates (#555, #581).
+- Keep events and search analytics that arrive at the moment a copy replaces their index; they could be dropped (#805).
+- Keep answering saves and searches while the deletion of a user's data waits for a running analytics query; as many saves at once as the server has worker threads could stop it for good (#790).
+- Keep user-data deletion scoped to the requested user and indexes, including buffered analytics events and events waiting to be written (#570).
+
+### Changed
+- Answer event requests with 429 and a retry time when the room for events waiting to be stored is full, instead of accepting events that could be lost (#554).
+- Refuse events with these fields, which 1.0.41 accepted (#555):
+  - `positions` on events that are not clicks;
+  - `value` or `currency` on events that are not conversions, a `value` without `currency`, or a `currency` that is not three capital letters;
+  - `filters` together with `objectIDs`;
+  - an empty `objectData` list, or unknown fields inside `objectData`;
+  - an `objectData` `discount` that is `null`, not a finite number or longer than 16 characters as text, or a `quantity` above 2147483647;
+  - an `authenticatedUserToken` that breaks the `userToken` rules;
+  - an `eventName` with characters outside printable ASCII;
+  - `null` for `queryID`, `positions`, `value` or `filters`.
+- Save verified map coordinates with records and reuse them for geographic searches, reducing stored-record decoding while retaining the exact fallback when coverage cannot be verified (#549).
+- Keep analytics disk work outside the workers used to answer searches (#554).
+- Update GeoIP and dashboard dependencies, including the dashboard HTTP client (#533, #534; included in 1.0.41 but missing from its notes).
+
+### Known limitations
+- Events that wait to be stored for an index when it is moved away are dropped. If the name is created again before they are dropped, usually within a minute, they appear in the new index. Both are as in 1.0.41.
+- Very rarely, events that arrive while their index is being deleted can appear in a new index created later with the same name. The cure follows in the next version (#806).
+
 ## [1.0.41] - 2026-12-21
 
 ### Changed

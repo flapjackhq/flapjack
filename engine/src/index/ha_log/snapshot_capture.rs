@@ -85,6 +85,7 @@ impl IndexUpload {
             journal.cursor.source_seq
         };
         self.prune_confirmed(applied);
+        self.probe_progress.notify_waiters();
     }
 }
 
@@ -123,6 +124,33 @@ async fn wait<T>(
             }
         }
     }
+}
+
+async fn prepare_retry_owner(
+    log: &HaLog,
+    manager: &Arc<IndexManager>,
+    context: &HaIndexContext,
+    owner: Option<task_numbers::retry_results::ProjectionOwner>,
+    source: PathBuf,
+) -> Result<Option<task_numbers::retry_results::ProjectionOwner>> {
+    if HaSnapshotStage::retry_enabled() {
+        return Ok(owner);
+    }
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let pin = context.pin(manager, log)?;
+    let oplog = manager.get_or_create_oplog_result(&context.registration().tenant_id)?;
+    // Keep both owners in actual IO if the lifecycle/deadline waiter cancels.
+    wait(log, context, async move {
+        tokio::task::spawn_blocking(move || {
+            let _pin = pin;
+            HaSnapshotStage::prepare_retry_owner(owner, &oplog, &source)
+        })
+        .await
+        .map_err(|error| invalid(error.to_string()))?
+    })
+    .await
 }
 
 fn checked_index(
@@ -168,6 +196,28 @@ impl HaLog {
         let guard = Arc::clone(&upload.snapshot_capture)
             .try_lock_owned()
             .map_err(|_| FlapjackError::SnapshotAlreadyRunning)?;
+        let retry_source = manager.base_path.join(&tenant);
+        let retry_wait = Instant::now();
+        // Acquire before native/apply guards; keep ownership in blocking IO.
+        let projection_owner = if HaSnapshotStage::retry_history(&retry_source)? {
+            HaSnapshotStage::retry_result(
+                wait(
+                    self,
+                    context,
+                    task_numbers::retry_results::ProjectionOwner::acquire(&retry_source),
+                )
+                .await
+                .map(Some),
+                None,
+            )?
+        } else {
+            None
+        };
+        let projection_owner = HaSnapshotStage::retry_result(
+            prepare_retry_owner(self, manager, context, projection_owner, retry_source).await,
+            None,
+        )?;
+        metrics.wait_ms += retry_wait.elapsed().as_secs_f64() * 1000.0;
         let hold = Duration::from_millis(
             std::env::var("FLAPJACK_HA_SNAPSHOT_HOLD_MS")
                 .ok()
@@ -280,6 +330,11 @@ impl HaLog {
             let deadline = hold_started + hold;
             let result = tokio::task::spawn_blocking(move || {
                 let guards = (apply, permit, pin);
+                #[cfg(all(test, feature = "s3-snapshots"))]
+                retry_projection_capture_tests::checkpoint(
+                    index.path(),
+                    retry_projection_capture_tests::Point::NativeHold,
+                );
                 let result = crate::index::snapshot::stage_ha_commit(
                     &index,
                     &stage_note,
@@ -291,8 +346,18 @@ impl HaLog {
                 // Task proof at/below contents is immutable. A concurrent trim
                 // may omit older proof, never certify a row outside this tree.
                 // SQLite scan/serialization run without the write/apply hold.
+                #[cfg(all(test, feature = "s3-snapshots"))]
+                retry_projection_capture_tests::checkpoint(
+                    index.path(),
+                    retry_projection_capture_tests::Point::BeforeExport,
+                );
                 let result = result.and_then(|mut stage| {
                     stage.capture_tasks(index.path(), contents)?;
+                    if let Some(owner) = projection_owner.as_ref() {
+                        stage.capture_retry_owned(&oplog, contents, owner)?;
+                    } else if HaSnapshotStage::retry_enabled() {
+                        stage.capture_retry(index.path(), &oplog, contents)?;
+                    }
                     Ok(stage)
                 });
                 (result, hold_ms)
@@ -451,3 +516,11 @@ mod tests {
         assert_eq!(upload.snapshot_give_ups(), 0);
     }
 }
+
+#[cfg(all(test, feature = "s3-snapshots"))]
+#[path = "retry_projection_capture_tests.rs"]
+pub(crate) mod retry_projection_capture_tests;
+
+#[cfg(all(test, feature = "s3-snapshots"))]
+#[path = "../snapshot/retry_off_retirement_tests.rs"]
+mod retry_off_retirement_tests;

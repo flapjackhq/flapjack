@@ -236,7 +236,7 @@ pub(super) fn prepare_search_filters(
     } = *opts;
 
     let rules_enabled = enable_rules.unwrap_or(true);
-    let synonyms_enabled = enable_synonyms.unwrap_or(true);
+    let synonyms_enabled = opts.key_enable_synonyms.or(enable_synonyms).unwrap_or(true);
     let synonym_store = if synonyms_enabled {
         manager.get_synonyms(tenant_id)
     } else {
@@ -280,12 +280,19 @@ pub(super) fn prepare_search_filters(
     })?;
 
     let parsed_query = query_text_rewritten.clone();
-    let expanded_queries = if synonyms_enabled {
-        if let Some(store) = synonym_store.as_ref() {
-            store.expand_query(&query_text_rewritten)
-        } else {
-            vec![query_text_rewritten.clone()]
-        }
+    let effective_enable_synonyms = opts
+        .key_enable_synonyms
+        .or(rule_effects
+            .as_ref()
+            .and_then(|effects| effects.enable_synonyms))
+        .or(enable_synonyms);
+    let synonym_store = match effective_enable_synonyms {
+        Some(false) => None,
+        Some(true) if !synonyms_enabled => manager.get_synonyms(tenant_id),
+        _ => synonym_store,
+    };
+    let expanded_queries = if let Some(store) = synonym_store.as_ref() {
+        store.expand_query(&query_text_rewritten)
     } else {
         vec![query_text_rewritten.clone()]
     };
@@ -312,6 +319,7 @@ pub(super) fn prepare_search_filters(
     );
 
     Ok(PreparedSearchFilters {
+        effective_enable_synonyms,
         effective_params,
         query_text_rewritten,
         parsed_query,
@@ -642,6 +650,7 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         exact_on_single_word_query,
         disable_exact_on_attributes,
         enable_synonyms,
+        key_enable_synonyms,
         enable_rules,
         rule_contexts,
         restrict_searchable_attrs,
@@ -677,6 +686,7 @@ fn facet_cache_supports_options(opts: &SearchOptions<'_>) -> bool {
         && exact_on_single_word_query.is_none()
         && disable_exact_on_attributes.is_none()
         && enable_synonyms.is_none()
+        && key_enable_synonyms.is_none()
         && enable_rules.is_none()
         && rule_contexts.is_none()
         && restrict_searchable_attrs.is_none()
@@ -859,6 +869,7 @@ fn finalize_search_result(
         };
 
     SearchResult {
+        effective_enable_synonyms: prepared.effective_enable_synonyms,
         tag_report: None,
         documents: final_docs,
         total: ruled_result.total,
@@ -880,27 +891,27 @@ fn finalize_search_result(
 }
 
 /// Filter the searchable paths and weights to only include attributes listed in
-/// `restrictSearchableAttributes`. Falls back to the full set if the restriction
-/// yields no matches.
+/// `restrictSearchableAttributes`. Unavailable names cannot widen a text query.
 fn apply_restrict_searchable_attrs(
     searchable_paths: Vec<String>,
     field_weights: Vec<f32>,
     restrict_searchable_attrs: Option<&[String]>,
 ) -> (Vec<String>, Vec<f32>) {
-    if let Some(restrict) = restrict_searchable_attrs {
+    if let Some(restrict) = restrict_searchable_attrs.filter(|attrs| !attrs.is_empty()) {
+        let configured: Vec<_> = restrict
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| (name.as_str(), rank, false))
+            .collect();
         let mut filtered_paths = Vec::new();
         let mut filtered_weights = Vec::new();
         for (index, path) in searchable_paths.iter().enumerate() {
-            if restrict.iter().any(|value| value == path) {
+            if resolve_searchable_attribute(path, &configured).is_some() {
                 filtered_paths.push(path.clone());
                 filtered_weights.push(field_weights[index]);
             }
         }
-        if filtered_paths.is_empty() {
-            (searchable_paths, field_weights)
-        } else {
-            (filtered_paths, filtered_weights)
-        }
+        (filtered_paths, filtered_weights)
     } else {
         (searchable_paths, field_weights)
     }

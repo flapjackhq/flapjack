@@ -1,5 +1,5 @@
 name: Fenced published predecessor proof
-description: Verify the candidate, pinned predecessor and both first-hop case receipts
+description: Verify the candidate, pinned predecessor and all first-hop case receipts
 runs:
   using: composite
   steps:
@@ -32,7 +32,7 @@ runs:
           --pattern flapjack-x86_64-unknown-linux-musl.tar.gz.sha256 \
           --pattern flapjack-x86_64-unknown-linux-musl.manifest.json
         env -u GH_TOKEN -u GITHUB_TOKEN python3 .github/scripts/verify_first_hop_predecessor.py "$RUNNER_TEMP/published36" "$RUNNER_TEMP/published36-runtime" > "$RUNNER_TEMP/first-hop-published-identity.json"
-    - name: Run the two first-hop cases
+    - name: Run all first-hop cases
       working-directory: engine
       shell: bash
       run: |

@@ -13,6 +13,14 @@ use serde_json::json;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+include!("insights_durability_tests.rs");
+
+#[path = "insights_contract_tests.rs"]
+mod contract;
+
+#[path = "insights_unknown_index_tests.rs"]
+mod unknown_index;
+
 fn test_analytics_config(tmp: &TempDir) -> AnalyticsConfig {
     AnalyticsConfig {
         enabled: true,
@@ -159,13 +167,13 @@ async fn pbv3_authed_event_request(
 }
 
 #[tokio::test]
-async fn pbv3_official_after_search_click_and_purchase_persist_correlation_and_rates() {
+async fn customer_token_events_preserve_correlation_rates_and_deletion() {
     let tmp = TempDir::new().unwrap();
     let config = test_analytics_config(&tmp);
     let collector = AnalyticsCollector::new(config.clone());
     let app = app_router(Arc::clone(&collector));
     let index = "tenant__products";
-    let user_token = "018f6b5e-4d3c-7a21-8b9c-0123456789ab";
+    let user_token = "anonymous-018f6b5e-4d3c-7a21-8b9c-0123456789ab";
     let click_query_id = "0123456789abcdef0123456789abcdef";
     let purchase_query_id = "abcdef0123456789abcdef0123456789";
 
@@ -252,6 +260,258 @@ async fn pbv3_official_after_search_click_and_purchase_persist_correlation_and_r
     assert_eq!(purchase_rate["trackedSearchCount"], 2);
     assert_eq!(purchase_rate["purchaseCount"], 1);
     assert_eq!(purchase_rate["rate"], 0.5);
+
+    let manager = flapjack::IndexManager::new(tmp.path());
+    manager.create_tenant(index).unwrap();
+    manager
+        .add_documents_sync(
+            index,
+            vec![flapjack::Document {
+                id: "sku-1".to_string(),
+                fields: [(
+                    "brand".to_string(),
+                    flapjack::FieldValue::Facet("Example".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+            }],
+        )
+        .await
+        .unwrap();
+    let strategy = serde_json::from_value(json!({
+        "eventsScoring": [{"eventName": "PBV3 Click", "eventType": "click", "score": 10}],
+        "facetsScoring": [{"facetName": "brand", "score": 10}],
+        "personalizationImpact": 80
+    }))
+    .unwrap();
+    let profile = flapjack::personalization::profile::compute_profile_from_storage(
+        &manager,
+        &query,
+        &strategy,
+        user_token,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap()
+    .to_profile(user_token);
+    assert_eq!(profile.scores["brand"]["Example"], 20);
+    let profiles = flapjack::personalization::PersonalizationProfileStore::new(tmp.path());
+    profiles.save_profile(&profile).unwrap();
+    assert_eq!(profiles.load_profile(user_token).unwrap(), Some(profile));
+
+    let position = query
+        .average_click_position(index, &today, &today)
+        .await
+        .unwrap();
+    assert_eq!(position["average"], 7.0);
+    assert_eq!(position["clickCount"], 1);
+    let debug = body_json(send_empty_request(&app, Method::GET, "/1/events/debug").await).await;
+    assert_eq!(debug["count"], 2);
+    assert!(debug["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|event| event["userToken"] == user_token));
+
+    let other = send_json_request(
+        &app,
+        Method::POST,
+        "/1/events",
+        json!({"events": [{
+            "eventType": "view", "eventName": "Viewed", "index": index,
+            "userToken": "another-customer", "objectIDs": ["sku-2"]
+        }]}),
+    )
+    .await;
+    assert_eq!(other.status(), StatusCode::OK);
+    collector.flush_all();
+    let deleted =
+        send_empty_request(&app, Method::DELETE, &format!("/1/usertokens/{user_token}")).await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(profiles.load_profile(user_token).unwrap().is_none());
+    let rows = query
+        .query_events(index, "SELECT user_token FROM events")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![json!({"user_token": "another-customer"})]);
+    let debug = body_json(send_empty_request(&app, Method::GET, "/1/events/debug").await).await;
+    assert_eq!(debug["count"], 1);
+    assert_eq!(debug["events"][0]["userToken"], "another-customer");
+}
+
+#[tokio::test]
+async fn official_linked_event_bodies_accept_and_store_customer_tokens() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let app = app_router(Arc::clone(&collector));
+    let query_id = "43b15df305339e827f0ac0bdc5ebcaa7";
+    let shapes = [
+        ("click", None, json!({"positions": [7]})),
+        ("conversion", None, json!({})),
+        ("conversion", Some("addToCart"), json!({})),
+        (
+            "conversion",
+            Some("purchase"),
+            json!({
+                "objectData": [{"queryID": query_id, "price": 19.95, "quantity": 2}],
+                "value": 39.90, "currency": "USD"
+            }),
+        ),
+    ];
+    let tokens = [
+        "user-123456".to_string(),
+        "anonymous-018f6b5e-4d3c-7a21-8b9c-0123456789ab".to_string(),
+        "x".repeat(129),
+    ];
+    let query = AnalyticsQueryEngine::new(config);
+    for (token_number, token) in tokens.iter().enumerate() {
+        for (shape_number, (kind, subtype, extra)) in shapes.iter().enumerate() {
+            let name = format!("Official {token_number} {shape_number}");
+            let mut event = json!({
+                "eventType": kind, "eventName": name, "index": "products",
+                "userToken": token, "authenticatedUserToken": "customer-123",
+                "queryID": query_id, "objectIDs": ["sku-1"]
+            });
+            if let Some(subtype) = subtype {
+                event["eventSubtype"] = json!(subtype);
+            }
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let response =
+                send_json_request(&app, Method::POST, "/1/events", json!({"events": [event]}))
+                    .await;
+            let status = response.status();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{name} rejected: {:?}",
+                body_json(response).await
+            );
+        }
+    }
+    collector.flush_all();
+    let rows = query.query_events("products", "SELECT event_name, event_type, event_subtype, user_token, authenticated_user_token, query_id, object_ids, positions, value, currency FROM events ORDER BY event_name").await.unwrap();
+    assert_eq!(rows.len(), tokens.len() * shapes.len());
+    for (row, (token, (kind, subtype, _))) in rows.iter().zip(
+        tokens
+            .iter()
+            .flat_map(|token| shapes.iter().map(move |shape| (token, shape))),
+    ) {
+        assert_eq!(row["user_token"], *token);
+        assert_eq!(row["authenticated_user_token"], "customer-123");
+        assert_eq!(row["event_type"], *kind);
+        assert_eq!(row["event_subtype"], json!(subtype));
+        assert_eq!(row["query_id"], query_id);
+        assert_eq!(row["object_ids"], "[\"sku-1\"]");
+        assert_eq!(
+            row["positions"],
+            if *kind == "click" {
+                json!("[7]")
+            } else {
+                json!(null)
+            }
+        );
+        if *subtype == Some("purchase") {
+            assert_eq!(row["value"], 39.90);
+            assert_eq!(row["currency"], "USD");
+        }
+    }
+    assert_eq!(
+        collector.analytics_metrics_snapshot().accepted_events_total,
+        rows.len() as u64
+    );
+}
+
+#[tokio::test]
+async fn invalid_linked_event_bodies_reject_whole_batch_with_existing_error_form() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let app = app_router(Arc::clone(&collector));
+    let valid = json!({
+        "eventType": "click", "eventName": "Clicked", "index": "products",
+        "userToken": "user-123456", "queryID": "43b15df305339e827f0ac0bdc5ebcaa7",
+        "objectIDs": ["sku-1"], "positions": [1]
+    });
+    for (field, value, error) in [
+        (
+            "positions",
+            json!(null),
+            "positions required for click events",
+        ),
+        (
+            "positions",
+            json!([]),
+            "positions length must match objectIDs length",
+        ),
+        (
+            "positions",
+            json!([0]),
+            "positions must be one-based positive integers",
+        ),
+        (
+            "queryID",
+            json!("bad"),
+            "queryID must be 32-char hex string",
+        ),
+        ("userToken", json!(""), "userToken must be 1-129 characters"),
+        (
+            "userToken",
+            json!("x".repeat(130)),
+            "userToken must be 1-129 characters",
+        ),
+        (
+            "userToken",
+            json!("../other"),
+            "userToken must contain only [a-zA-Z0-9_=/+-]",
+        ),
+        ("objectIDs", json!([]), "objectIDs must have 1-20 items"),
+        (
+            "objectIDs",
+            json!(vec!["sku"; 21]),
+            "objectIDs must have 1-20 items",
+        ),
+        (
+            "eventType",
+            json!("_flapjack_recommendation_request"),
+            "Invalid eventType: _flapjack_recommendation_request",
+        ),
+    ] {
+        let mut invalid = valid.clone();
+        if field == "positions" && value.is_null() {
+            invalid.as_object_mut().unwrap().remove(field);
+        } else {
+            invalid[field] = value;
+        }
+        let response = send_json_request(
+            &app,
+            Method::POST,
+            "/1/events",
+            json!({"events": [valid.clone(), invalid]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+        assert_eq!(
+            body_json(response).await,
+            json!({"message": format!("Event batch rejected: event 1: {error}"), "status": 400})
+        );
+    }
+    assert!(collector
+        .get_debug_events(100, None, None, None, None, None)
+        .is_empty());
+    collector.flush_all();
+    let rows = AnalyticsQueryEngine::new(config)
+        .query_events("products", "SELECT event_name FROM events")
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(
+        collector.analytics_metrics_snapshot().accepted_events_total,
+        0
+    );
 }
 
 #[tokio::test]
@@ -582,7 +842,7 @@ async fn delete_index_usertoken_purges_only_the_exact_index_and_preserves_profil
 
 /// Verify that click events without a `positions` array are rejected with 400 or 422.
 #[tokio::test]
-async fn post_events_rejects_click_without_positions() {
+async fn post_events_rejects_linked_click_without_positions() {
     let tmp = TempDir::new().unwrap();
     let collector = AnalyticsCollector::new(test_analytics_config(&tmp));
     let app = app_router(collector);
@@ -593,7 +853,8 @@ async fn post_events_rejects_click_without_positions() {
             "eventName": "Product Clicked",
             "index": "products",
             "userToken": "018f6b5e-4d3c-7a21-8b9c-0123456789ab",
-            "objectIDs": ["obj1"]
+            "objectIDs": ["obj1"],
+            "queryID": "0123456789abcdef0123456789abcdef"
         }]
     });
 
@@ -1065,6 +1326,150 @@ async fn debug_endpoint_rejects_negative_limit() {
 #[path = "insights_tests_gdpr.rs"]
 mod gdpr;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_receipt_precedes_reservation_and_ignores_customer_clock() {
+    use std::time::Duration;
+    let root = TempDir::new().unwrap();
+    let config = test_analytics_config(&root);
+    let collector = AnalyticsCollector::new(config.clone());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let signal = Arc::clone(&entered);
+    let wait = Arc::clone(&release);
+    let _hook = reservation_test_hook::set(
+        &collector,
+        Arc::new(move || {
+            signal.notify_one();
+            wait.wait();
+        }),
+    );
+    let request: InsightsRequest = serde_json::from_value(json!({"events":[{
+        "eventType":"view","eventName":"Viewed","index":"docs","userToken":"receipt-user",
+        "objectIDs":["a"],"timestamp":chrono::Utc::now().timestamp_millis()-1000,"receivedAtMs":1
+    }]}))
+    .unwrap();
+    let before = chrono::Utc::now().timestamp_millis();
+    let recording = Arc::clone(&collector);
+    let task = tokio::spawn(async move {
+        post_events(
+            State(recording),
+            None,
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(request),
+        )
+        .await
+    });
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let cutoff = chrono::Utc::now().timestamp_millis();
+    release.wait();
+    assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::OK);
+    collector.flush_all();
+    let rows = AnalyticsQueryEngine::new(config)
+        .query_events("docs", "SELECT received_at_ms FROM events")
+        .await
+        .unwrap();
+    let receipt = rows[0]["received_at_ms"].as_i64().unwrap();
+    assert!(receipt>=before && receipt<cutoff,"receipt must precede reservation, not be assigned after validation: {receipt}, {before}, {cutoff}");
+}
+
+#[tokio::test]
+async fn cutoff_apply_drains_an_ingress_request_waiting_for_its_recording_owner() {
+    use std::{future::Future, task::Poll, time::Duration};
+    let root = TempDir::new().unwrap();
+    let config = test_analytics_config(&root);
+    let prefix = "0123456789abcdef0123456789abcde0_";
+    let index = format!("{prefix}docs");
+    let state = TestStateBuilder::new(&root).build_shared();
+    state.manager.create_tenant(&index).unwrap();
+    let collector = AnalyticsCollector::new(config.clone());
+    state
+        .manager
+        .set_analytics_collector(Arc::clone(&collector));
+    let cache = Arc::new(IdempotencyCache::new(Duration::from_secs(60)));
+    let request:InsightsRequest=serde_json::from_value(json!({"events":[{"eventType":"view","eventName":"Viewed","index":index,"userToken":"drained-user","objectIDs":["a"]}]})).unwrap();
+    let scope = event_idempotency_scope(&request.events);
+    let owner = event_idempotency_lock("drain-ingress-test", &scope, "drained-key")
+        .lock()
+        .await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-algolia-application-id",
+        "drain-ingress-test".parse().unwrap(),
+    );
+    headers.insert(IDEMPOTENCY_HEADER, "drained-key".parse().unwrap());
+    let mut response = Box::pin(post_events(
+        State(Arc::clone(&collector)),
+        None,
+        None,
+        None,
+        Some(Extension(cache)),
+        headers,
+        Json(request),
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(response.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let cutoff = chrono::Utc::now().timestamp_millis();
+    let deletion=serde_json::from_value(json!({"operation":"apply","customerPrefix":prefix,"deletion":{"userToken":"drained-user","indexes":[index],"cutoffMs":cutoff}})).unwrap();
+    let mut deletion = Box::pin(
+        crate::handlers::internal_user_deletion::user_token_deletion(
+            State(GdprDeleteState {
+                analytics_collector: Arc::clone(&collector),
+                profile_store_base_path: root.path().to_path_buf(),
+                gdpr_notifier: None,
+            }),
+            Json(deletion),
+        ),
+    );
+    assert!(tokio::time::timeout(Duration::from_secs(1),deletion.as_mut()).await.is_err(),"Apply acknowledged while an earlier-receipt request was still waiting for native admission");
+    drop(owner);
+    assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+    assert!(deletion.await.is_ok(), "drained deletion did not finish");
+    collector.flush_all();
+    assert!(
+        AnalyticsQueryEngine::new(config)
+            .query_events(&index, "SELECT * FROM events")
+            .await
+            .unwrap()
+            .is_empty(),
+        "an in-flight earlier receipt reappeared after Apply acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn insight_deletion_admission_refuses_excess_without_waiting_for_disk() {
+    let root = TempDir::new().unwrap();
+    let collector = AnalyticsCollector::new(test_analytics_config(&root));
+    let _deletion = collector.insight_request_gate().write_owned().await;
+    let request=serde_json::from_value(json!({"events":[{"eventType":"view","eventName":"Viewed","index":"docs","userToken":"refused-user","objectIDs":["a"]}]})).unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        post_events(
+            State(collector),
+            None,
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(request),
+        ),
+    )
+    .await
+    .expect("event ingress waited behind deletion disk work")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(response).await,
+        json!({"status":503,"message":"Event deletion is in progress. Repeat the request."})
+    );
+}
+
 mod gate_progress {
     use super::*;
     use flapjack::analytics::{hold_index_read_for_test, operation_counts_for_test};
@@ -1153,6 +1558,10 @@ mod gate_progress {
             .enable_all()
             .build()
             .unwrap();
+        let flush_loop = threshold.then(|| runtime.spawn(Arc::clone(&collector).run_flush_loop()));
+        if threshold {
+            runtime.block_on(collector.wait_for_periodic_flush_start_for_test());
+        }
         let (admitted_tx, admitted_rx) = mpsc::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (reader_tx, reader_rx) = mpsc::channel();
@@ -1224,6 +1633,10 @@ mod gate_progress {
         let statuses: Vec<_> = (0..2)
             .filter_map(|_| done_rx.recv_timeout(Duration::from_secs(2)).ok())
             .collect();
+        if let Some(flush_loop) = flush_loop {
+            collector.shutdown();
+            runtime.block_on(flush_loop).unwrap();
+        }
         runtime.shutdown_background();
         assert_eq!(entered.load(Ordering::SeqCst), 2);
         assert!(
@@ -1375,6 +1788,23 @@ mod gate_progress {
             .enable_all()
             .build()
             .unwrap();
+        let config = test_analytics_config(&tmp);
+        std::fs::create_dir_all(config.events_dir("docs")).unwrap();
+        let reader = runtime
+            .block_on(flapjack::analytics::hold_index_read_for_test(
+                &config, "docs",
+            ))
+            .unwrap();
+        let purge_collector = Arc::clone(&collector);
+        let purge = std::thread::spawn(move || purge_collector.purge_user_token("blocking-user"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while operation_counts_for_test(&config, "docs") != (1, 1, false) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "purge did not reach its disk admission"
+            );
+            std::thread::yield_now();
+        }
         let (blocked_tx, blocked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let blocker = runtime.spawn_blocking(move || {
@@ -1403,8 +1833,8 @@ mod gate_progress {
                             Json(body),
                         ));
                         // Poll through the real handler's first scheduling point.
-                        // Its recorder cannot run while the sole blocking thread
-                        // is held; the retry must wait on its key owner instead.
+                        // Its native recorder waits behind a held GDPR mutation;
+                        // the retry must wait on its key owner instead.
                         std::future::poll_fn(|cx| {
                             assert!(handler.as_mut().poll(cx).is_pending());
                             polled.send(()).unwrap();
@@ -1437,6 +1867,8 @@ mod gate_progress {
         }
         let retry = runtime.spawn(app.oneshot(request()));
         polled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(reader);
+        purge.join().unwrap().unwrap();
         release_tx.send(()).unwrap();
         runtime.block_on(blocker).unwrap();
         let first = first.map(|task| runtime.block_on(task).unwrap().unwrap());

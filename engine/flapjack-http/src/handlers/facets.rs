@@ -35,10 +35,14 @@ fn apply_facet_params(req: &mut SearchFacetValuesRequest, params_str: &str) {
     }
 }
 
-/// Wrap the first case-insensitive occurrence of `query` in the facet `value` with `<em>` tags.
+/// Highlight the first case-insensitive facet match with the ordinary hit tag owner.
 ///
 /// Returns the original value unchanged when `query` is empty or not found. The match preserves the original casing of the value.
-fn highlight_facet_match(value: &str, query: &str) -> String {
+fn highlight_facet_match(
+    value: &str,
+    query: &str,
+    highlighter: &flapjack::query::highlighter::Highlighter,
+) -> String {
     if query.is_empty() {
         return value.to_string();
     }
@@ -48,12 +52,7 @@ fn highlight_facet_match(value: &str, query: &str) -> String {
         // The match is found in the lowercase value; map it back onto `value`
         // so both ends sit on its character boundaries.
         let (start, end) = lowered.original_range(pos, pos + query_lower.len());
-        format!(
-            "{}<em>{}</em>{}",
-            &value[..start],
-            &value[start..end],
-            &value[end..]
-        )
+        highlighter.apply_highlights(value, &[(start, end)])
     } else {
         value.to_string()
     }
@@ -104,6 +103,27 @@ fn facet_settings(
     }
 }
 
+// Validate the wire grammar and compiler limits before dispatching a query
+// worker. The canonical filter schema needs no index or settings I/O here.
+fn validate_facet_filters(request: &crate::dto::SearchRequest) -> Result<(), FlapjackError> {
+    let filter = super::restrictions::and_forced(
+        request.build_combined_filter()?,
+        request.forced_filter.as_ref(),
+    );
+    if let Some(filter) = filter {
+        let schema = flapjack::index::schema::SchemaBuilder::new()
+            .build()
+            .to_tantivy();
+        let _ = flapjack::query::FilterCompiler::new(schema)
+            .compile_exact(&filter, None)
+            .map_err(|error| FlapjackError::InvalidQuery(format!("Invalid filters: {error}")))?;
+    }
+    if let Some(optional) = &request.optional_filters {
+        let _ = flapjack::query::algolia_filters::parse_optional_filters_grouped(optional)?;
+    }
+    Ok(())
+}
+
 /// Search for facet values from a multi-search `type: "facet"` query.
 /// Called by the batch_search handler when a request has `type: "facet"`.
 pub async fn search_facet_values_inline(
@@ -115,9 +135,12 @@ pub async fn search_facet_values_inline(
     let start = Instant::now();
     let index_name = index_name.to_owned();
     let request = request.clone();
+    validate_facet_filters(&request)?;
     // Ordinary searches use this runtime's blocking pool too. Keep settings
     // reads, engine execution and facet formatting off async workers.
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        facet_worker_tests::hold_search(&format!("dispatch:{index_name}"));
         search_facet_values_inline_sync(
             state,
             &index_name,
@@ -206,6 +229,7 @@ fn search_facet_values_inline_sync(
     );
     sort_facet_counts(&mut matching, sort_alpha);
 
+    let highlighter = super::search::build_highlighter(request, Some(&settings));
     let hits: Vec<serde_json::Value> = matching
         .into_iter()
         .take(max_facet_hits)
@@ -214,7 +238,7 @@ fn search_facet_values_inline_sync(
             let highlighted = if facet_query.is_empty() {
                 value.clone()
             } else {
-                highlight_facet_match(&value, facet_query)
+                highlight_facet_match(&value, facet_query, &highlighter)
             };
             serde_json::json!({
                 "value": value,
@@ -265,6 +289,21 @@ pub async fn search_facet_values(
         Ok(body) => body,
         Err(rejection) => return Ok(rejection.into_response()),
     };
+    let mut filter_request: crate::dto::SearchRequest = if body.is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| FlapjackError::InvalidQuery(error.to_string()))?
+    };
+    filter_request.apply_params_string();
+    super::search::request::apply_key_restrictions(
+        &mut filter_request,
+        key.api_key.as_ref(),
+        key.secured.as_ref(),
+    )?;
+    filter_request.forced_filter =
+        super::restrictions::ReadRestrictions::parse(&headers)?.forced_filter;
+    validate_facet_filters(&filter_request)?;
     let scope = (
         key,
         application.map(|axum::Extension(id)| id.0),
@@ -272,6 +311,8 @@ pub async fn search_facet_values(
         user_ip,
     );
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        facet_worker_tests::hold_search(&format!("dispatch:{index_name}"));
         search_facet_values_sync(state, index_name, facet_name, headers, body, start, scope)
     })
     .await
@@ -431,6 +472,7 @@ fn search_facet_values_sync(
     );
     sort_facet_counts(&mut matching, sort_alpha);
 
+    let highlighter = super::search::build_highlighter(&search_request, Some(&settings));
     let hits: Vec<FacetHit> = matching
         .into_iter()
         .take(max_facet_hits)
@@ -439,7 +481,7 @@ fn search_facet_values_sync(
             let highlighted = if facet_query.is_empty() {
                 value.clone()
             } else {
-                highlight_facet_match(&value, facet_query)
+                highlight_facet_match(&value, facet_query, &highlighter)
             };
 
             FacetHit {
@@ -469,13 +511,16 @@ mod tests {
 
     #[test]
     fn highlight_exact_match() {
-        assert_eq!(highlight_facet_match("Nike", "Nike"), "<em>Nike</em>");
+        assert_eq!(
+            highlight_facet_match("Nike", "Nike", &Default::default()),
+            "<em>Nike</em>"
+        );
     }
 
     #[test]
     fn highlight_prefix_match() {
         assert_eq!(
-            highlight_facet_match("Nike Air", "Nike"),
+            highlight_facet_match("Nike Air", "Nike", &Default::default()),
             "<em>Nike</em> Air"
         );
     }
@@ -483,7 +528,7 @@ mod tests {
     #[test]
     fn highlight_suffix_match() {
         assert_eq!(
-            highlight_facet_match("Air Nike", "Nike"),
+            highlight_facet_match("Air Nike", "Nike", &Default::default()),
             "Air <em>Nike</em>"
         );
     }
@@ -491,25 +536,31 @@ mod tests {
     #[test]
     fn highlight_case_insensitive() {
         assert_eq!(
-            highlight_facet_match("NIKE Shoes", "nike"),
+            highlight_facet_match("NIKE Shoes", "nike", &Default::default()),
             "<em>NIKE</em> Shoes"
         );
     }
 
     #[test]
     fn highlight_no_match() {
-        assert_eq!(highlight_facet_match("Adidas", "Nike"), "Adidas");
+        assert_eq!(
+            highlight_facet_match("Adidas", "Nike", &Default::default()),
+            "Adidas"
+        );
     }
 
     #[test]
     fn highlight_empty_query() {
-        assert_eq!(highlight_facet_match("Nike", ""), "Nike");
+        assert_eq!(
+            highlight_facet_match("Nike", "", &Default::default()),
+            "Nike"
+        );
     }
 
     #[test]
     fn highlight_middle_match() {
         assert_eq!(
-            highlight_facet_match("Air Nike Max", "Nike"),
+            highlight_facet_match("Air Nike Max", "Nike", &Default::default()),
             "Air <em>Nike</em> Max"
         );
     }
@@ -520,15 +571,15 @@ mod tests {
     #[test]
     fn highlight_maps_lowercase_offsets_back_to_original_characters() {
         assert_eq!(
-            highlight_facet_match("\u{130}\u{e9}", "\u{e9}"),
+            highlight_facet_match("\u{130}\u{e9}", "\u{e9}", &Default::default()),
             "\u{130}<em>\u{e9}</em>"
         );
         assert_eq!(
-            highlight_facet_match("kx\u{e9}", "\u{212A}"),
+            highlight_facet_match("kx\u{e9}", "\u{212A}", &Default::default()),
             "<em>k</em>x\u{e9}"
         );
         assert_eq!(
-            highlight_facet_match("\u{212A}elvin", "kel"),
+            highlight_facet_match("\u{212A}elvin", "kel", &Default::default()),
             "<em>\u{212A}el</em>vin"
         );
     }
@@ -650,3 +701,7 @@ mod tests {
 
 #[cfg(test)]
 mod facet_worker_tests;
+
+#[cfg(test)]
+#[path = "facets/highlight_tags_http_tests.rs"]
+mod highlight_tags_http_tests;

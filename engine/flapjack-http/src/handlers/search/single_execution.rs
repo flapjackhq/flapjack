@@ -143,7 +143,7 @@ pub(super) fn prepare_search_params(
     let facet_requests = build_facet_requests(req, loaded_settings.as_deref());
     let distinct_count = resolve_distinct_count(req, loaded_settings.as_deref());
     let geo_params = req.build_geo_params();
-    let optional_filter_groups = resolve_optional_filter_groups(req);
+    let optional_filter_groups = resolve_optional_filter_groups(req)?;
     let search_window = resolve_search_window(
         req,
         has_personalization && sort.is_none() && !geo_params.has_geo_filter(),

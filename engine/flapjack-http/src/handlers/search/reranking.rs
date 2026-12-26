@@ -116,7 +116,7 @@ pub(super) fn optional_filter_matches_field_value(field_value: &FieldValue, targ
 
 /// Check whether a document matches a filter, returning None for unsupported filter types.
 ///
-/// Supports Equals (text and facet values only), And, Or, and Not filters. Returns Some(false) if the document lacks the required field or if Equals uses a non-text value. Recursively evaluates nested filters.
+/// Supports Equals (text and facet values only), And, Or, and Not filters. Returns Some(false) if the document lacks an equality field, and None for a present numeric equality. Recursively evaluates nested filters.
 ///
 /// # Arguments
 ///
@@ -128,6 +128,13 @@ pub(super) fn optional_filter_matches_field_value(field_value: &FieldValue, targ
 /// Some(true) if the document matches, Some(false) if it doesn't, None if the filter type is unsupported.
 pub(super) fn document_matches_filter_supported(doc: &Document, filter: &Filter) -> Option<bool> {
     match filter {
+        // Numeric equality is unsupported here, but a missing field is known
+        // false, as with the legacy Equals(Float) representation.
+        Filter::DecimalComparison {
+            field,
+            operator: flapjack::types::NumericOperator::Equal,
+            ..
+        } => (!doc.fields.contains_key(field)).then_some(false),
         Filter::Equals { field, value } => {
             let Some(field_value) = doc.fields.get(field) else {
                 return Some(false);
@@ -261,4 +268,47 @@ pub(super) fn rerank_documents_by_optional_filters(
         .take(hits_per_page)
         .map(|(_, _, doc)| doc)
         .collect()
+}
+
+#[cfg(test)]
+mod decimal_filter_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decimal_equality_keeps_missing_field_reranking_semantics() {
+        let records = [
+            json!({"objectID":"missing","kind":"match"}),
+            json!({"objectID":"float","n":1.5,"kind":"match"}),
+            json!({"objectID":"other","n":2.5,"kind":"other"}),
+        ]
+        .map(|record| Document::from_json(&record).unwrap());
+        let decimal = flapjack::filter_parser::parse_filter("n=1.5").unwrap();
+        let legacy = Filter::Equals {
+            field: "n".into(),
+            value: FieldValue::Float(1.5),
+        };
+        for record in &records {
+            assert_eq!(
+                document_matches_filter_supported(record, &decimal),
+                document_matches_filter_supported(record, &legacy),
+                "{}",
+                record.id
+            );
+        }
+        for (text, expected) in [
+            ("n=1.5", vec![]),
+            ("NOT (n=1.5)", vec!["missing"]),
+            ("n=1.5 OR kind:match", vec!["missing"]),
+            ("n=1.5 AND kind:match", vec![]),
+        ] {
+            let filter = flapjack::filter_parser::parse_filter(text).unwrap();
+            let actual: Vec<_> = records
+                .iter()
+                .filter(|record| document_matches_filter(record, &filter))
+                .map(|record| record.id.as_str())
+                .collect();
+            assert_eq!(actual, expected, "{text}");
+        }
+    }
 }

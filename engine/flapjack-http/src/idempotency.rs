@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use dashmap::DashMap;
 use rusqlite::{params, Connection, OpenFlags};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -14,6 +14,7 @@ use thiserror::Error;
 pub const IDEMPOTENCY_HEADER: &str = "x-flapjack-idempotency-key";
 pub const BATCH_INDEX_WILDCARD: &str = "*";
 const EVENT_INDEX_SET_PREFIX: &str = "/events/";
+const MAX_EVENT_RECEIPTS: usize = 1024;
 
 const DEFAULT_TTL_SECS: u64 = 300;
 const MIN_TTL_SECS: u64 = 1;
@@ -498,10 +499,43 @@ impl IdempotencyStore for DeferredSqliteStore {
 }
 
 pub struct IdempotencyCache {
+    event_receipts: Mutex<HashMap<CompositeKey, Option<TimedRecord>>>,
     pub(crate) retry_adoption: std::sync::Arc<crate::retry_adoption::Cache>,
     store: Box<dyn IdempotencyStore>,
     ttl: Duration,
     sqlite_path: Option<PathBuf>,
+}
+
+pub(crate) struct EventReceipt<'a> {
+    cache: &'a IdempotencyCache,
+    key: CompositeKey,
+    keep: bool,
+}
+impl EventReceipt<'_> {
+    pub(crate) fn store(mut self, record: IdempotencyRecord) -> Result<(), IdempotencyStoreError> {
+        let value = TimedRecord {
+            record,
+            inserted_at_unix_ms: now_unix_ms(),
+        };
+        self.cache
+            .event_receipts
+            .lock()
+            .unwrap()
+            .insert(self.key.clone(), Some(value.clone()));
+        let result = self
+            .cache
+            .store
+            .store(self.key.clone(), value, self.cache.ttl);
+        self.keep = result.is_err();
+        result
+    }
+}
+impl Drop for EventReceipt<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.cache.event_receipts.lock().unwrap().remove(&self.key);
+        }
+    }
 }
 
 impl IdempotencyCache {
@@ -511,6 +545,7 @@ impl IdempotencyCache {
 
     pub fn memory(ttl: Duration) -> Self {
         Self {
+            event_receipts: Default::default(),
             store: Box::new(MemoryStore::new()),
             retry_adoption: Default::default(),
             ttl,
@@ -522,6 +557,7 @@ impl IdempotencyCache {
         let store = SqliteStore::open(db_path)?;
         let persisted_path = store.path().to_path_buf();
         Ok(Self {
+            event_receipts: Default::default(),
             store: Box::new(store),
             retry_adoption: Default::default(),
             ttl,
@@ -561,6 +597,7 @@ impl IdempotencyCache {
         if persistent_mode_enabled_from_env() {
             let path = Self::canonical_db_path(data_dir);
             Self {
+                event_receipts: Default::default(),
                 store: Box::new(DeferredSqliteStore::new(path.clone())),
                 retry_adoption: Default::default(),
                 ttl,
@@ -586,7 +623,43 @@ impl IdempotencyCache {
         idempotency_key: &str,
     ) -> Result<Option<IdempotencyRecord>, IdempotencyStoreError> {
         let key = CompositeKey::new(application_id, index_segment, idempotency_key);
+        {
+            let mut receipts = self.event_receipts.lock().unwrap();
+            if let Some(Some(timed)) = receipts.get(&key) {
+                if now_unix_ms().saturating_sub(timed.inserted_at_unix_ms)
+                    <= self.ttl.as_millis() as i64
+                {
+                    return Ok(Some(timed.record.clone()));
+                }
+                receipts.remove(&key);
+            }
+        }
         self.store.lookup(&key, self.ttl)
+    }
+
+    pub(crate) fn reserve_event_receipt(
+        &self,
+        app: &str,
+        scope: &str,
+        key: &str,
+    ) -> Result<EventReceipt<'_>, flapjack::FlapjackError> {
+        let mut receipts = self.event_receipts.lock().unwrap();
+        let cutoff = now_unix_ms().saturating_sub(self.ttl.as_millis() as i64);
+        receipts.retain(|_, timed| {
+            timed
+                .as_ref()
+                .is_none_or(|timed| timed.inserted_at_unix_ms >= cutoff)
+        });
+        if receipts.len() >= MAX_EVENT_RECEIPTS {
+            return Err(flapjack::FlapjackError::QueueFull);
+        }
+        let key = CompositeKey::new(app, scope, key);
+        receipts.insert(key.clone(), None);
+        Ok(EventReceipt {
+            cache: self,
+            key,
+            keep: false,
+        })
     }
 
     /// TODO: Document IdempotencyCache.store_scoped.
@@ -674,6 +747,71 @@ fn persistent_mode_enabled_from_env() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_event_receipts_stay_bounded_until_expiry_and_are_lost_on_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("receipts.db");
+        let cache = IdempotencyCache::persistent(Duration::from_secs(60), &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON idempotency_cache BEGIN SELECT RAISE(FAIL, 'disk full'); END;").unwrap();
+        drop(
+            cache
+                .reserve_event_receipt("app", "/events/test", "cancelled")
+                .unwrap(),
+        );
+        assert!(
+            cache.event_receipts.lock().unwrap().is_empty(),
+            "abandoned receipt reservation leaked capacity"
+        );
+        for n in 0..MAX_EVENT_RECEIPTS {
+            cache
+                .reserve_event_receipt("app", "/events/test", &n.to_string())
+                .unwrap()
+                .store(IdempotencyRecord::json(
+                    StatusCode::OK,
+                    Bytes::from_static(b"{}"),
+                ))
+                .expect_err("receipt write must fail");
+        }
+        assert!(
+            cache
+                .reserve_event_receipt("app", "/events/test", "overflow")
+                .is_err(),
+            "failed receipts exceeded their bound"
+        );
+        assert!(
+            cache
+                .lookup_scoped("app", "/events/test", "0")
+                .unwrap()
+                .is_some(),
+            "failed receipt vanished before expiry"
+        );
+        let restarted = IdempotencyCache::persistent(Duration::from_secs(60), &path).unwrap();
+        assert!(
+            restarted
+                .lookup_scoped("app", "/events/test", "0")
+                .unwrap()
+                .is_none(),
+            "restart unexpectedly retained an unwritten receipt"
+        );
+        for entry in cache.event_receipts.lock().unwrap().values_mut().flatten() {
+            entry.inserted_at_unix_ms -= 61_000;
+        }
+        assert!(
+            cache
+                .lookup_scoped("app", "/events/test", "0")
+                .unwrap()
+                .is_none(),
+            "expired fallback receipt was replayed"
+        );
+        assert!(
+            cache
+                .reserve_event_receipt("app", "/events/test", "replacement")
+                .is_ok(),
+            "expired receipts stranded capacity"
+        );
+    }
 
     #[test]
     fn lookup_returns_none_when_key_missing() {

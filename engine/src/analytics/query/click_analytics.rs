@@ -15,7 +15,7 @@ impl super::AnalyticsQueryEngine {
     /// # Returns
     ///
     /// JSON object containing:
-    /// - `rate`: aggregate CTR (clicks / tracked searches), or null if no tracked searches
+    /// - `rate`: aggregate CTR (clicked searches / tracked searches), or null if no tracked searches
     /// - `clickCount`: total clicks in period
     /// - `trackedSearchCount`: total searches with query IDs in period
     /// - `dates`: daily breakdown array, each with `date`, `rate`, `clickCount`, `trackedSearchCount`
@@ -29,120 +29,15 @@ impl super::AnalyticsQueryEngine {
         start_date: &str,
         end_date: &str,
     ) -> Result<serde_json::Value, String> {
-        let start_ms = date_to_start_ms(start_date)?;
-        let end_ms = date_to_end_ms(end_date)?;
-
-        // Get tracked search count (searches with queryID)
-        let ctx = self
-            .create_session_with_searches_and_events(index_name)
-            .await?;
-        let search_sql = format!(
-            "SELECT COUNT(*) as count FROM searches \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND query_id IS NOT NULL",
-            start_ms, end_ms
-        );
-        let df = ctx
-            .sql(&search_sql)
-            .await
-            .map_err(|e| format!("SQL error: {}", e))?;
-        let batches = df
-            .collect()
-            .await
-            .map_err(|e| format!("Exec error: {}", e))?;
-        let tracked_searches = batches_to_json(&batches)?
-            .first()
-            .and_then(|r| r.get("count"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        // Daily tracked searches
-        let daily_search_sql = format!(
-            "SELECT CAST(timestamp_ms / 86400000 * 86400000 AS BIGINT) as day_ms, \
-             COUNT(*) as count \
-             FROM searches \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND query_id IS NOT NULL \
-             GROUP BY day_ms ORDER BY day_ms",
-            start_ms, end_ms
-        );
-        let df = ctx
-            .sql(&daily_search_sql)
-            .await
-            .map_err(|e| format!("SQL error: {}", e))?;
-        let batches = df
-            .collect()
-            .await
-            .map_err(|e| format!("Exec error: {}", e))?;
-        let daily_searches = batches_to_json(&batches)?;
-
-        // Get click count + daily clicks
-        let click_sql = format!(
-            "SELECT COUNT(*) as count FROM events \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND event_type = 'click'",
-            start_ms, end_ms
-        );
-        let click_count = match ctx.sql(&click_sql).await {
-            Ok(df) => {
-                let batches = df
-                    .collect()
-                    .await
-                    .map_err(|e| format!("Exec error: {}", e))?;
-                batches_to_json(&batches)?
-                    .first()
-                    .and_then(|r| r.get("count"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-            }
-            Err(_) => 0,
-        };
-
-        let daily_click_sql = format!(
-            "SELECT CAST(timestamp_ms / 86400000 * 86400000 AS BIGINT) as day_ms, \
-             COUNT(*) as count \
-             FROM events \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND event_type = 'click' \
-             GROUP BY day_ms ORDER BY day_ms",
-            start_ms, end_ms
-        );
-        let daily_clicks: std::collections::HashMap<i64, i64> =
-            match ctx.sql(&daily_click_sql).await {
-                Ok(df) => {
-                    let batches = df
-                        .collect()
-                        .await
-                        .map_err(|e| format!("Exec error: {}", e))?;
-                    batches_to_json(&batches)?
-                        .iter()
-                        .filter_map(|r| {
-                            let ms = r.get("day_ms")?.as_i64()?;
-                            let c = r.get("count")?.as_i64()?;
-                            Some((ms, c))
-                        })
-                        .collect()
-                }
-                Err(_) => std::collections::HashMap::new(),
-            };
-
-        let dates: Vec<serde_json::Value> = daily_searches
-            .iter()
-            .filter_map(|row| {
-                let ms = row.get("day_ms")?.as_i64()?;
-                let tracked = row.get("count")?.as_i64()?;
-                let clicks = daily_clicks.get(&ms).copied().unwrap_or(0);
-                Some(serde_json::json!({
-                    "date": ms_to_date_string(ms),
-                    "rate": rounded_rate_or_null(clicks, tracked),
-                    "clickCount": clicks,
-                    "trackedSearchCount": tracked
-                }))
-            })
-            .collect();
-
-        Ok(serde_json::json!({
-            "rate": rounded_rate_or_null(click_count, tracked_searches),
-            "clickCount": click_count,
-            "trackedSearchCount": tracked_searches,
-            "dates": dates
-        }))
+        self.search_event_rate(
+            index_name,
+            start_date,
+            end_date,
+            "click",
+            None,
+            "clickCount",
+        )
+        .await
     }
 
     /// Average click position with daily breakdown.
@@ -161,7 +56,7 @@ impl super::AnalyticsQueryEngine {
             "SELECT positions, timestamp_ms \
              FROM events \
              WHERE timestamp_ms >= {} AND timestamp_ms <= {} \
-               AND event_type = 'click' AND positions IS NOT NULL",
+               AND event_type = 'click' AND query_id IS NOT NULL AND positions IS NOT NULL",
             start_ms, end_ms
         );
 
@@ -244,7 +139,7 @@ impl super::AnalyticsQueryEngine {
         let sql = format!(
             "SELECT positions FROM events \
              WHERE timestamp_ms >= {} AND timestamp_ms <= {} \
-               AND event_type = 'click' AND positions IS NOT NULL",
+               AND event_type = 'click' AND query_id IS NOT NULL AND positions IS NOT NULL",
             start_ms, end_ms
         );
 
@@ -312,26 +207,25 @@ impl super::AnalyticsQueryEngine {
         let end_ms = date_to_end_ms(end_date)?;
 
         let sql = format!(
-            "SELECT object_ids as hit, COUNT(*) as count \
-             FROM events \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND event_type = 'click' \
-             GROUP BY object_ids \
-             ORDER BY count DESC \
-             LIMIT {}",
-            start_ms, end_ms, limit
+            "SELECT object_ids, COUNT(*) as count FROM events WHERE timestamp_ms >= {start_ms} AND timestamp_ms <= {end_ms} AND event_type = 'click' GROUP BY object_ids"
         );
-
-        match events_ctx.sql(&sql).await {
-            Ok(df) => {
-                let batches = df
-                    .collect()
-                    .await
-                    .map_err(|e| format!("Exec error: {}", e))?;
-                let rows = batches_to_json(&batches)?;
-                Ok(serde_json::json!({"hits": rows}))
+        let rows = self.query_rows_or_empty(&events_ctx, &sql).await?;
+        let mut counts = HashMap::<String, i64>::new();
+        for row in rows {
+            let ids: Vec<String> = serde_json::from_str(row["object_ids"].as_str().unwrap_or("[]"))
+                .map_err(|_| "invalid stored object IDs".to_string())?;
+            for id in ids {
+                *counts.entry(id).or_default() += row["count"].as_i64().unwrap_or(0);
             }
-            Err(_) => Ok(serde_json::json!({"hits": []})),
         }
+        let mut hits: Vec<_> = counts.into_iter().collect();
+        hits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let hits: Vec<_> = hits
+            .into_iter()
+            .take(limit)
+            .map(|(hit, count)| serde_json::json!({"hit":hit,"count":count}))
+            .collect();
+        Ok(serde_json::json!({"hits":hits}))
     }
 
     /// Return click counts for a set of object IDs on one index.
@@ -348,7 +242,10 @@ impl super::AnalyticsQueryEngine {
         }
 
         let target_ids: HashSet<&str> = object_ids.iter().map(|id| id.as_str()).collect();
-        let events_ctx = self.create_session_with_events(index_name).await?;
+        let snapshot = super::super::mutation::try_begin_index_read(&self.config, index_name)?;
+        let events_ctx = self
+            .events_session_with_snapshot(index_name, snapshot)
+            .await?;
         let sql = "SELECT object_ids, COUNT(*) as count \
                    FROM events \
                    WHERE event_type = 'click' \

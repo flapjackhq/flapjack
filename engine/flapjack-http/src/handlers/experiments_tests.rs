@@ -1660,6 +1660,7 @@ async fn deterministic_api_lifecycle_returns_known_experiment_results() {
 
         if arm == "variant" || arm_offset < 190 {
             click_events.push(InsightEvent {
+                received_at_ms: None,
                 event_type: "click".to_string(),
                 event_subtype: None,
                 event_name: "Click".to_string(),
@@ -1669,6 +1670,8 @@ async fn deterministic_api_lifecycle_returns_known_experiment_results() {
                 query_id: Some(qid),
                 object_ids: vec!["obj1".to_string()],
                 object_ids_alt: vec![],
+                filters: None,
+                object_data: None,
                 positions: Some(vec![1]),
                 timestamp: Some(chrono::Utc::now().timestamp_millis()),
                 value: None,
@@ -4819,4 +4822,80 @@ fn resolve_experiment_index_names_deduplicates_variant_index() {
 
     let index_names = resolve_experiment_index_names(&experiment);
     assert_eq!(index_names, vec!["products".to_string()]);
+}
+
+#[tokio::test]
+async fn mixed_currency_experiment_returns_a_reason_without_a_revenue_number() {
+    let tmp = TempDir::new().unwrap();
+    let config = flapjack::analytics::AnalyticsConfig {
+        enabled: true,
+        data_dir: tmp.path().join("analytics"),
+        flush_interval_secs: 60,
+        flush_size: 10_000,
+        retention_days: 90,
+    };
+    let state = make_experiments_state_with_analytics_engine(
+        &tmp,
+        Some(Arc::new(AnalyticsQueryEngine::new(config.clone()))),
+    );
+    let store = state.experiment_store.as_ref().unwrap().clone();
+    let app = app_router(state);
+    let id = create_experiment_and_get_id(&app).await;
+    let uuid = store.get_uuid_for_numeric(id).unwrap();
+    let qid = "0123456789abcdef0123456789abcdef";
+    let search = SearchEvent {
+        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        query: "commerce".into(),
+        query_id: Some(qid.into()),
+        index_name: "products".into(),
+        nb_hits: 1,
+        processing_time_ms: 1,
+        user_token: Some("customer-1".into()),
+        user_ip: None,
+        filters: None,
+        facets: None,
+        analytics_tags: None,
+        page: 0,
+        hits_per_page: 20,
+        has_results: true,
+        country: None,
+        region: None,
+        experiment_id: Some(uuid),
+        variant_id: Some("control".into()),
+        assignment_method: Some("user_token".into()),
+    };
+    flapjack::analytics::writer::flush_search_events(&[search], &config.searches_dir("products"))
+        .unwrap();
+    let events = ["USD", "EUR"].into_iter().map(|currency| serde_json::from_value(serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase", "eventName":"Purchase", "index":"products", "userToken":"customer-1", "queryID":qid, "objectIDs":["a"], "value":10, "currency":currency})).unwrap()).collect::<Vec<flapjack::analytics::schema::InsightEvent>>();
+    flapjack::analytics::writer::flush_insight_events(&events, &config.events_dir("products"))
+        .unwrap();
+    for path in [
+        format!("/2/abtests/{id}"),
+        format!("/2/abtests/{id}/results"),
+    ] {
+        let response = send_empty_request(&app, Method::GET, &path).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mixed USD 10 and EUR 10 must not return successful scalar revenue 20"
+        );
+        let body = body_json(response).await;
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("multiple currencies"));
+        assert!(
+            body.get("control").is_none(),
+            "mixed currencies must return no numeric revenue arm"
+        );
+    }
+    let rows = AnalyticsQueryEngine::new(config)
+        .query_events("products", "SELECT currency FROM events")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "refusing a scalar must preserve both purchases"
+    );
 }

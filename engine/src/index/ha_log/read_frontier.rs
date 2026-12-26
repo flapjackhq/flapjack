@@ -150,6 +150,11 @@ fn unavailable(tenant: &str) -> FlapjackError {
 }
 
 impl ReadFrontierProof {
+    #[cfg(test)]
+    pub(super) fn deadline_for_test(&self) -> Instant {
+        self.deadline
+    }
+
     pub fn check(&self, log: &HaLog) -> Result<()> {
         if Instant::now() >= self.deadline {
             return Err(unavailable(&self.tenant));

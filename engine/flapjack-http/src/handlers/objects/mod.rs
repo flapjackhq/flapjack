@@ -21,7 +21,6 @@ use crate::dto::{
     DeleteObjectResponse, GetObjectsRequest, GetObjectsResponse, PartialUpdateObjectResponse,
     PutObjectResponse, SaveObjectResponse,
 };
-use crate::filter_parser::parse_filter;
 use crate::pause_registry::check_not_paused;
 use flapjack::error::FlapjackError;
 use flapjack::types::{Document, FieldValue, TaskInfo};
@@ -830,7 +829,10 @@ pub async fn delete_object(
         .entry(index_name.clone())
         .or_insert_with(crate::usage_middleware::TenantUsageCounters::new)
         .documents_deleted_total
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(
+            crate::retry_adoption::usage_delta(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
     // The write's own id: it has a client task row, so it reads `published`
     // after a restart. A fresh no-op id would not.
@@ -942,7 +944,10 @@ pub async fn put_object(
         .entry(index_name.clone())
         .or_insert_with(crate::usage_middleware::TenantUsageCounters::new)
         .documents_indexed_total
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(
+            crate::retry_adoption::usage_delta(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
     Ok(Json(PutObjectResponse {
         task_id: task.numeric_id,
@@ -1099,18 +1104,36 @@ async fn delete_by_query_admission_checkpoint() -> Result<(), FlapjackError> {
 pub async fn delete_by_query(
     State(state): State<Arc<AppState>>,
     Path(index_name): Path<String>,
-    Json(req): Json<DeleteByQueryRequest>,
+    payload: Result<Json<DeleteByQueryRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::response::Response, FlapjackError> {
+    let Json(req) = payload.map_err(|e| FlapjackError::InvalidQuery(e.body_text()))?;
+    if let Some(name) = req.unsupported.keys().next() {
+        return Err(FlapjackError::InvalidQuery(format!(
+            "Unsupported deleteByQuery field {name}"
+        )));
+    }
     check_not_paused(&state.paused_indexes, &index_name)?;
     crate::ha_log::admit_document_index(&state.manager, &index_name)?;
     reject_writes_to_virtual_replica(&state, &index_name)?;
-    let Some(filter_str) = &req.filters else {
+    let exact = crate::dto::SearchRequest {
+        filters: req.filters,
+        facet_filters: req.facet_filters,
+        numeric_filters: req.numeric_filters,
+        tag_filters: req.tag_filters,
+        ..Default::default()
+    };
+    let Some((filter, filter_str)) = exact.build_exact_filter()? else {
         return Err(FlapjackError::InvalidQuery(
-            "filters parameter required".to_string(),
+            "A nonempty delete restriction is required".into(),
         ));
     };
-    let filter = parse_filter(filter_str)
-        .map_err(|e| FlapjackError::InvalidQuery(format!("Filter parse error: {}", e)))?;
+
+    // Validate against the current schema/settings before allocating any task.
+    // The ordered worker keeps its own compilation after preceding writes drain.
+    let index = state.manager.get_or_load(&index_name)?;
+    let settings = state.manager.try_get_settings(&index_name)?;
+    let _ = flapjack::query::FilterCompiler::new(index.inner().schema())
+        .compile_exact(&filter, settings.as_deref())?;
 
     let max_matches = state
         .manager
@@ -1131,7 +1154,7 @@ pub async fn delete_by_query(
             .admit_ha_document_actions(
                 &index_name,
                 vec![flapjack::index::write_queue::WriteAction::DeleteByQuery {
-                    filter: req.filters.clone().expect("validated above"),
+                    filter: filter_str,
                     max_matches: max_matches.expect("HA configured above"),
                 }],
             )
@@ -1161,7 +1184,7 @@ pub async fn delete_by_query(
             .or_default()
             .documents_deleted_total
             .fetch_add(
-                completed.received_documents as u64,
+                crate::retry_adoption::usage_delta(completed.received_documents as u64),
                 std::sync::atomic::Ordering::Relaxed,
             );
         return Ok(Json(serde_json::json!({"taskID": task.numeric_id,
@@ -1211,7 +1234,10 @@ pub async fn delete_by_query(
         .entry(index_name.clone())
         .or_insert_with(crate::usage_middleware::TenantUsageCounters::new)
         .documents_deleted_total
-        .fetch_add(deleted_count, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(
+            crate::retry_adoption::usage_delta(deleted_count),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
     let task = delete_task;
     Ok(Json(serde_json::json!({
@@ -1313,7 +1339,10 @@ pub async fn add_record_auto_id(
         .entry(index_name.clone())
         .or_insert_with(crate::usage_middleware::TenantUsageCounters::new)
         .documents_indexed_total
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(
+            crate::retry_adoption::usage_delta(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
     let payload = SaveObjectResponse {
         task_id: task.numeric_id,

@@ -56,10 +56,15 @@ pub(super) fn record_search_analytics_if_admitted(
     run_search_analytics_if_admitted(state, || collector.record_search(event))
 }
 
-fn build_response_params_string(req: &SearchRequest, hits_per_page: usize) -> String {
+fn build_response_params_string(
+    req: &SearchRequest,
+    hits_per_page: usize,
+    enable_synonyms: Option<bool>,
+) -> String {
     build_params_string(
         req,
         ParamsEchoOptions {
+            enable_synonyms,
             hits_per_page: Some(hits_per_page),
             include_sort: true,
             include_empty_facets: false,
@@ -77,14 +82,16 @@ fn expand_query_words_with_synonyms(
     state: &Arc<AppState>,
     effective_index: &str,
     original_query_words: &[String],
+    enable_synonyms: bool,
 ) -> (Vec<String>, HashMap<String, HashSet<String>>) {
     let mut query_words: Vec<String> = original_query_words.to_vec();
     let mut synonym_map: HashMap<String, HashSet<String>> = HashMap::new();
 
-    if !req.enable_synonyms.unwrap_or(true) {
+    if !enable_synonyms {
         return (query_words, synonym_map);
     }
-    let synonym_store = match state.manager.get_synonyms(effective_index) {
+    let target = crate::handlers::replicas::resolve_search_target(state, effective_index);
+    let synonym_store = match state.manager.get_synonyms(&target.data_index) {
         Some(s) => s,
         None => return (query_words, synonym_map),
     };
@@ -119,28 +126,23 @@ fn expand_query_words_with_synonyms(
 
 /// Constructs a `Highlighter` with custom pre/post tags and snippet ellipsis text
 /// from request params or index settings.
-fn build_highlighter(req: &SearchRequest, params: &PreparedSearchParams) -> Highlighter {
-    let saved_settings = params.loaded_settings.as_deref();
+pub(crate) fn build_highlighter(
+    req: &SearchRequest,
+    saved_settings: Option<&flapjack::index::settings::IndexSettings>,
+) -> Highlighter {
     let pre_tag = req
         .highlight_pre_tag
-        .as_ref()
-        .or_else(|| saved_settings.and_then(|settings| settings.highlight_pre_tag.as_ref()));
+        .as_deref()
+        .or_else(|| saved_settings.and_then(|settings| settings.highlight_pre_tag.as_deref()));
     let post_tag = req
         .highlight_post_tag
+        .as_deref()
+        .or_else(|| saved_settings.and_then(|settings| settings.highlight_post_tag.as_deref()));
+    let base = Highlighter::default().with_tags(pre_tag, post_tag);
+    let ellipsis = req
+        .snippet_ellipsis_text
         .as_ref()
-        .or_else(|| saved_settings.and_then(|settings| settings.highlight_post_tag.as_ref()));
-    let base = match (pre_tag, post_tag) {
-        (Some(pre), Some(post)) => Highlighter::new(pre.clone(), post.clone()),
-        _ => Highlighter::default(),
-    };
-
-    let ellipsis = req.snippet_ellipsis_text.as_ref().or_else(|| {
-        params
-            .loaded_settings
-            .as_ref()
-            .and_then(|s| s.snippet_ellipsis_text.as_ref())
-    });
-
+        .or_else(|| saved_settings.and_then(|settings| settings.snippet_ellipsis_text.as_ref()));
     match ellipsis {
         Some(e) => base.with_snippet_ellipsis(e.clone()),
         None => base,
@@ -384,22 +386,57 @@ pub(super) fn format_search_response(
     } = transform_outputs;
 
     let original_query_words = extract_query_words(&req.query);
-    let (query_words, synonym_map) =
-        expand_query_words_with_synonyms(req, state, effective_index, &original_query_words);
-    let highlighter = build_highlighter(req, params);
+    let control_words = expand_query_words_with_synonyms(
+        req,
+        state,
+        effective_index,
+        &original_query_words,
+        req.key_enable_synonyms
+            .or(result.effective_enable_synonyms)
+            .or(req.enable_synonyms)
+            .unwrap_or(true),
+    );
+    let variant_words = experiment_ctx.as_ref().and_then(|context| {
+        let index = context.interleaving_variant_index.as_deref()?;
+        let enabled = context.variant_synonyms.unwrap_or(true);
+        Some(expand_query_words_with_synonyms(
+            req,
+            state,
+            index,
+            &original_query_words,
+            enabled,
+        ))
+    });
+    let teams = experiment_ctx
+        .as_ref()
+        .and_then(|context| context.interleaved_teams.as_ref());
+    let highlighter = build_highlighter(req, params.loaded_settings.as_deref());
 
     let highlight_start = Instant::now();
     let hit_context = HitBuildContext {
         highlighter: &highlighter,
-        query_words: &query_words,
+        query_words: &control_words.0,
         original_query_words: &original_query_words,
-        synonym_map: &synonym_map,
+        synonym_map: &control_words.1,
         geo_distances: &geo_distances,
     };
     let hits: Vec<serde_json::Value> = result
         .documents
         .iter()
         .map(|doc| {
+            let (query_words, synonym_map) = variant_words
+                .as_ref()
+                .filter(|_| {
+                    teams
+                        .and_then(|teams| teams.get(&doc.document.id))
+                        .is_some_and(|team| team == "variant")
+                })
+                .unwrap_or(&control_words);
+            let hit_context = HitBuildContext {
+                query_words,
+                synonym_map,
+                ..hit_context
+            };
             build_hit_object(
                 doc,
                 req,
@@ -415,7 +452,11 @@ pub(super) fn format_search_response(
 
     let hits_per_page = req.effective_hits_per_page();
     let nb_pages = if result.total > 0 && hits_per_page > 0 {
-        result.total.div_ceil(hits_per_page)
+        let window = params.loaded_settings.as_ref().map_or(
+            flapjack::index::settings::DEFAULT_PAGINATION_LIMIT as usize,
+            |settings| settings.pagination_limited_to as usize,
+        );
+        result.total.min(window).div_ceil(hits_per_page)
     } else {
         0
     };
@@ -439,7 +480,7 @@ pub(super) fn format_search_response(
         "processingTimeMS": total_elapsed.as_millis() as u64,
         "serverTimeMS": total_elapsed.as_millis() as u64,
         "query": req.query,
-        "params": build_response_params_string(req, hits_per_page),
+        "params": build_response_params_string(req, hits_per_page, result.effective_enable_synonyms),
         "exhaustive": {
             "nbHits": result.exhaustive_nb_hits, "typo": true,
             "facetValues": if req.facets.is_some() { result.exhaustive_facet_values } else { true },
@@ -788,7 +829,7 @@ mod tests {
             ..Default::default()
         };
 
-        let params = build_response_params_string(&req, 20);
+        let params = build_response_params_string(&req, 20, None);
 
         assert!(params.contains("query=red%20shoes"));
         assert!(params.contains("hitsPerPage=20"));
@@ -807,7 +848,7 @@ mod tests {
             ..Default::default()
         };
 
-        let params = build_response_params_string(&req, 10);
+        let params = build_response_params_string(&req, 10, None);
 
         assert_eq!(params, "hitsPerPage=10");
     }

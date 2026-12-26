@@ -351,15 +351,18 @@ async fn read_frontier_empty_index_miss_storm_has_one_probe_in_flight() {
         "healthy cohorts must not be refused by a cooldown"
     );
     assert_eq!(
-        calls % 3,
+        calls % 2,
         0,
-        "every empty-prefix proof is one GET and two LISTs"
+        "every empty-prefix proof is two LISTs without a failed GET"
     );
     // Inspect actual wire ordering under eight competing clients. Independent
-    // probes must never interleave GETs or issue parallel listing cohorts.
-    for probe in requests.chunks_exact(3) {
-        assert!(probe[0].url.query().is_none());
-        assert_eq!(probe[0].method.as_str(), "GET");
+    // probes must never interleave or issue parallel listing cohorts.
+    for probe in requests.chunks_exact(2) {
+        assert!(probe.iter().all(|request| request.method.as_str() == "GET"
+            && request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "list-type" && value == "2")));
         let prefix = |n: usize| {
             probe[n]
                 .url
@@ -369,8 +372,8 @@ async fn read_frontier_empty_index_miss_storm_has_one_probe_in_flight() {
                 .1
                 .into_owned()
         };
+        assert_eq!(prefix(0), "log/frontier-docs/");
         assert_eq!(prefix(1), "snapshots/frontier-docs/");
-        assert_eq!(prefix(2), "log/frontier-docs/");
     }
     println!("READ_FRONTIER_STORM clients=8 requests={completed} calls={calls} elapsed_seconds={:.6} logical_calls_per_second={:.3}",elapsed.as_secs_f64(),calls as f64/elapsed.as_secs_f64());
 }
@@ -778,15 +781,20 @@ async fn read_frontier_plain_miss_remains_404_and_null_with_one_proof_each() {
         .body(Body::from(json!({"requests":[{"indexName":"docs","objectID":"a"},{"indexName":"docs","objectID":"b"}]}).to_string())).unwrap()).await.unwrap();
     let batch = response.status();
     let body = body_json(response).await;
-    let calls = server.received_requests().await.unwrap().len() - before;
+    let requests = server.received_requests().await.unwrap();
+    let calls = &requests[before..];
     state.manager.graceful_shutdown().await;
     assert_eq!(single, StatusCode::NOT_FOUND);
     assert_eq!(batch, StatusCode::OK);
     assert_eq!(body["results"], json!([null, null]));
-    assert_eq!(
-        calls, 6,
-        "each request needs one fresh GET/LIST/LIST proof, not retries or per-id work"
-    );
+    assert_eq!(calls.len(), 4, "two fresh log-LIST/snapshot-LIST proofs");
+    let order = ["log/frontier-docs/", "snapshots/frontier-docs/"];
+    for (request, prefix) in calls.iter().zip(order.into_iter().cycle()) {
+        let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
+        assert_eq!(request.method.as_str(), "GET");
+        assert_eq!(query.get("list-type").map(String::as_str), Some("2"));
+        assert_eq!(query.get("prefix").map(String::as_str), Some(prefix));
+    }
 }
 
 enum RuleHistoryCase {

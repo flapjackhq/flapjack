@@ -4,6 +4,8 @@ use crate::index::utils::is_temporary_entry;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use tantivy::Directory;
+#[path = "retry_retirement.rs"]
+mod retirement;
 
 /// Owned immutable input for compression. Callers must hold the HA snapshot
 /// boundary until staging returns, then release it before archiving this tree.
@@ -38,6 +40,131 @@ impl HaSnapshotStage {
             &super::ha_tasks::capture(source, contents)?,
             &mut self.stats,
         )
+    }
+
+    /// One gate for snapshot and trim: never initialize history while OFF.
+    pub(crate) fn retry_history(source: &Path) -> Result<bool> {
+        use crate::index::ha_log::task_numbers::retry_results;
+        if Self::retry_enabled() {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(source.join(retry_results::FILE)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                tracing::warn!(file = retry_results::FILE, %error, "retry history lookup ignored while protection is OFF");
+                Ok(false)
+            }
+            Ok(_) => Ok(true),
+        }
+    }
+
+    pub(crate) fn retry_result<T>(result: Result<T>, fallback: T) -> Result<T> {
+        retirement::best_effort(result, fallback)
+    }
+
+    pub(crate) fn retry_enabled() -> bool {
+        retirement::enabled()
+    }
+
+    pub(crate) fn prepare_retry_owner(
+        owner: crate::index::ha_log::task_numbers::retry_results::ProjectionOwner,
+        oplog: &crate::index::oplog::OpLog,
+        source: &Path,
+    ) -> Result<Option<crate::index::ha_log::task_numbers::retry_results::ProjectionOwner>> {
+        Ok(
+            retirement::best_effort(retirement::keep(&owner, oplog, source), false)?
+                .then_some(owner),
+        )
+    }
+
+    pub(crate) fn retry_owner_blocking(
+        oplog: &crate::index::oplog::OpLog,
+        source: &Path,
+    ) -> Result<Option<crate::index::ha_log::task_numbers::retry_results::ProjectionOwner>> {
+        if !Self::retry_history(source)? {
+            return Ok(None);
+        }
+        let owner =
+            crate::index::ha_log::task_numbers::retry_results::ProjectionOwner::acquire_blocking(
+                source,
+            );
+        match retirement::best_effort(owner.map(Some), None)? {
+            Some(owner) => Self::prepare_retry_owner(owner, oplog, source),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn retire_off_history(
+        oplog: &crate::index::oplog::OpLog,
+        source: &Path,
+    ) -> Result<()> {
+        if !Self::retry_enabled() {
+            drop(Self::retry_owner_blocking(oplog, source)?);
+        }
+        Ok(())
+    }
+
+    /// Shared maintenance owner; the raw projection also serves explicit recovery.
+    pub(crate) fn checkpoint_retry(
+        oplog: &crate::index::oplog::OpLog,
+        source: &Path,
+        staged: &Path,
+        through: u64,
+    ) -> Result<u64> {
+        use crate::index::ha_log::task_numbers::retry_results;
+        if !Self::retry_history(source)? {
+            return Ok(0);
+        }
+        if Self::retry_enabled() {
+            return retry_results::checkpoint(oplog, source, staged, through);
+        }
+        match Self::retry_owner_blocking(oplog, source)? {
+            Some(owner) => Self::checkpoint_retry_owned(&owner, oplog, staged, through),
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) fn capture_retry(
+        &mut self,
+        source: &Path,
+        oplog: &crate::index::oplog::OpLog,
+        through: u64,
+    ) -> Result<()> {
+        self.capture_retry_using(|staged| Self::checkpoint_retry(oplog, source, staged, through))
+    }
+
+    pub(crate) fn capture_retry_owned(
+        &mut self,
+        oplog: &crate::index::oplog::OpLog,
+        through: u64,
+        owner: &crate::index::ha_log::task_numbers::retry_results::ProjectionOwner,
+    ) -> Result<()> {
+        self.capture_retry_using(|staged| {
+            Self::checkpoint_retry_owned(owner, oplog, staged, through)
+        })
+    }
+
+    pub(crate) fn checkpoint_retry_owned(
+        owner: &crate::index::ha_log::task_numbers::retry_results::ProjectionOwner,
+        oplog: &crate::index::oplog::OpLog,
+        staged: &Path,
+        through: u64,
+    ) -> Result<u64> {
+        retirement::best_effort(owner.checkpoint(oplog, staged, through), 0)
+    }
+
+    fn capture_retry_using(&mut self, write: impl FnOnce(&Path) -> Result<u64>) -> Result<()> {
+        use crate::index::ha_log::task_numbers::retry_results;
+        let old = self
+            .tree
+            .path()
+            .join(retry_results::FILE)
+            .metadata()
+            .map_or(0, |m| m.len());
+        let bytes = write(self.tree.path())?;
+        self.stats.bytes_copied += bytes;
+        self.stats.apparent_bytes = self.stats.apparent_bytes - old + bytes;
+        Ok(())
     }
 
     pub fn archive(self) -> Result<tempfile::NamedTempFile> {
@@ -201,6 +328,7 @@ fn stage_commit_rest(
                     "meta.json"
                         | ".managed.json"
                         | "ha-snapshot.json"
+                        | "ha-retry-results.json"
                         | "write_backpressure_pause.json"
                 )
             )
@@ -411,6 +539,10 @@ fn stage_tree(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "retry_maintenance_boundary_tests.rs"]
+mod retry_maintenance_boundary_tests;
 
 #[cfg(test)]
 mod tests {

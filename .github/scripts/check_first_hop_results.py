@@ -1,11 +1,11 @@
-"""A zero harness exit is insufficient: both complete case receipts must pass."""
+"""A zero harness exit is insufficient: all complete case receipts must pass."""
 import json
 from pathlib import Path
 import sys
 
 
 def verify(directory):
-    for name in ('acknowledged-prefix', 'unconfirmed-suffix'):
+    for name in ('acknowledged-prefix', 'unconfirmed-suffix', 'new-follower-planned', 'new-follower-crash'):
         path = directory / (name + '.json')
         if path.is_symlink() or not path.is_file():
             raise ValueError('missing first-hop result: ' + name)
@@ -16,4 +16,4 @@ def verify(directory):
 
 if __name__ == '__main__':
     verify(Path(sys.argv[1]))
-    print('Both fenced first-hop cases completed and passed')
+    print('All fenced and new-follower first-hop cases completed and passed')

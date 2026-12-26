@@ -1,4 +1,41 @@
 use super::*;
+// Proven segments populate the existing bounded cache from fast values, never the store.
+enum PointSource {
+    Written(tantivy::columnar::Column<u64>),
+    Legacy(tantivy::store::StoreReader),
+}
+impl PointSource {
+    fn new(reader: &SegmentReader) -> Option<Self> {
+        Some(match crate::index::geo_coordinates::open(reader).ok()? {
+            Some(column) => Self::Written(column),
+            None => Self::Legacy(reader.get_store_reader_bounded(1, INDEX_BYTES).ok()?),
+        })
+    }
+    fn written(&self) -> bool {
+        matches!(self, Self::Written(_))
+    }
+    fn locations(&self, id: u32, converter: &DocumentConverter) -> Option<Vec<(f64, f64)>> {
+        match self {
+            Self::Written(column) => {
+                let rows = column.index.value_row_ids(id);
+                // Bound both the temporary bit key and decoded coordinate buffer.
+                if rows.end - rows.start > 3 * (DOCUMENT_BYTES / 32) as u32 {
+                    return None;
+                }
+                crate::index::geo_coordinates::Locations::read(column, id)
+                    .ok()?
+                    .points()
+                    .ok()
+            }
+            Self::Legacy(store) => {
+                let stored: TantivyDocument =
+                    store.get_bounded(id, BLOCK_BYTES, DOCUMENT_BYTES).ok()?;
+                converter.geolocs_from_tantivy(&stored).ok()
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Progress {
     pub coverage: Coverage,
@@ -68,15 +105,13 @@ impl Progress {
     ) -> Option<bool> {
         let field = reader.schema().get_field("_geo_cells").ok()?;
         let inverted = reader.inverted_index(field).ok()?;
-        let store = reader.get_store_reader_bounded(1, INDEX_BYTES).ok()?;
+        let source = PointSource::new(reader)?;
         let count = reader.max_doc() as usize;
         for id in self.coverage.docs.len() as u32..reader.max_doc() {
             if !available() {
                 return Some(false);
             }
-            let stored: TantivyDocument =
-                store.get_bounded(id, BLOCK_BYTES, DOCUMENT_BYTES).ok()?;
-            let points = converter.geolocs_from_tantivy(&stored).ok()?;
+            let points = source.locations(id, converter)?;
             let key: Vec<_> = points
                 .iter()
                 .map(|p| (p.0.to_bits(), p.1.to_bits()))
@@ -100,6 +135,16 @@ impl Progress {
                 }
             };
             self.coverage.docs.push(code);
+        }
+        if source.written() {
+            self.dictionary = HashMap::new();
+            if self.group != count {
+                self.coverage
+                    .offsets
+                    .push(self.coverage.points.len() as u32);
+                self.group = count;
+            }
+            return (self.coverage.bytes() <= SEGMENT_BYTES).then_some(true);
         }
         if self.members.is_empty() {
             self.dictionary = HashMap::new();
@@ -161,7 +206,7 @@ impl Progress {
     ) -> Option<bool> {
         let field = reader.schema().get_field("_geo_cells").ok()?;
         let inverted = reader.inverted_index(field).ok()?;
-        let store = reader.get_store_reader_bounded(1, INDEX_BYTES).ok()?;
+        let source = PointSource::new(reader)?;
         if self.coverage.offsets.len() > reader.max_doc() as usize {
             return Some(true);
         }
@@ -169,15 +214,13 @@ impl Progress {
             if !available() {
                 return Some(false);
             }
-            let stored: TantivyDocument =
-                store.get_bounded(id, BLOCK_BYTES, DOCUMENT_BYTES).ok()?;
-            let points = converter.geolocs_from_tantivy(&stored).ok()?;
+            let points = source.locations(id, converter)?;
             if self.coverage.points.len().checked_add(points.len())?
                 > self.coverage.points.capacity()
             {
                 return None;
             }
-            while self.flat_point < points.len() {
+            while !source.written() && self.flat_point < points.len() {
                 let (lat, lng) = points[self.flat_point];
                 while self.flat_level <= 16 {
                     if !available() {

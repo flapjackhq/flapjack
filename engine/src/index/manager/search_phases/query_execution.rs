@@ -34,6 +34,7 @@ pub(super) struct QueryRuleCount {
 
 /// Prepared filter/query state that feeds the main Tantivy execution phase.
 pub(in crate::index::manager) struct PreparedSearchFilters {
+    pub effective_enable_synonyms: Option<bool>,
     pub effective_params: EffectiveSearchParams,
     pub query_text_rewritten: String,
     pub parsed_query: String,

@@ -1,4 +1,5 @@
 //! Stub summary for filter.rs.
+use super::numeric_filter::{NumericPredicate, NumericQuery};
 use crate::error::Result;
 use crate::index::settings::IndexSettings;
 use crate::types::Filter;
@@ -6,6 +7,7 @@ use tantivy::query::{AllQuery, BooleanQuery, Occur, Query};
 use tantivy::schema::Schema;
 
 pub struct FilterCompiler {
+    json_filter_field: tantivy::schema::Field,
     query_parser: tantivy::query::QueryParser,
     /// Whether the schema has the `_facets` field that long string values are
     /// matched against by their cut facet value.
@@ -26,6 +28,7 @@ impl FilterCompiler {
         );
 
         FilterCompiler {
+            json_filter_field,
             query_parser,
             has_facets_field,
         }
@@ -76,6 +79,25 @@ impl FilterCompiler {
         filter: &Filter,
         settings: Option<&IndexSettings>,
     ) -> Result<Box<dyn Query>> {
+        self.compile_with_validation(filter, settings, false)
+    }
+
+    /// Compile every path and structural limit before facet availability can
+    /// return no matches. Exact operations use this before admitting a task.
+    pub fn compile_exact(
+        &self,
+        filter: &Filter,
+        settings: Option<&IndexSettings>,
+    ) -> Result<Box<dyn Query>> {
+        self.compile_with_validation(filter, settings, true)
+    }
+
+    fn compile_with_validation(
+        &self,
+        filter: &Filter,
+        settings: Option<&IndexSettings>,
+        validate_all: bool,
+    ) -> Result<Box<dyn Query>> {
         let clause_count = self.count_clauses(filter);
         if clause_count > Self::MAX_BOOLEAN_CLAUSES {
             return Err(crate::error::FlapjackError::InvalidQuery(format!(
@@ -94,18 +116,24 @@ impl FilterCompiler {
                 &no_settings
             }
         };
-        if !self.is_valid_for_facet_set(filter, settings) {
+        let available = self.is_valid_for_facet_set(filter, settings);
+        if !validate_all && !available {
             return Ok(Box::new(tantivy::query::EmptyQuery));
         }
-
-        if self.has_not(filter) {
-            self.compile_with_hybrid(filter, 0)
+        let query = if self.has_not(filter) {
+            self.compile_with_hybrid(filter, 0)?
+        } else if Self::has_numeric_predicate(filter) {
+            self.compile_tree(filter, 0, false)?
         } else {
             let query_string = self.to_query_string(filter)?;
             self.query_parser
                 .parse_query(&query_string)
-                .map_err(|e| crate::error::FlapjackError::InvalidQuery(e.to_string()))
+                .map_err(|e| crate::error::FlapjackError::InvalidQuery(e.to_string()))?
+        };
+        if !available {
+            return Ok(Box::new(tantivy::query::EmptyQuery));
         }
+        Ok(query)
     }
 
     /// Check that every text-equality field in the filter tree is covered by
@@ -130,8 +158,28 @@ impl FilterCompiler {
 
     fn has_not(&self, filter: &Filter) -> bool {
         match filter {
-            Filter::Not(_) | Filter::NotEquals { .. } => true,
+            Filter::Not(_)
+            | Filter::NotEquals { .. }
+            | Filter::DecimalComparison {
+                operator: crate::types::NumericOperator::NotEqual,
+                ..
+            }
+            | Filter::UnsignedComparison {
+                operator: crate::types::NumericOperator::NotEqual,
+                ..
+            } => true,
             Filter::And(filters) | Filter::Or(filters) => filters.iter().any(|f| self.has_not(f)),
+            _ => false,
+        }
+    }
+
+    fn has_numeric_predicate(filter: &Filter) -> bool {
+        match filter {
+            _ if NumericPredicate::from_filter(filter).is_some() => true,
+            Filter::And(values) | Filter::Or(values) => {
+                values.iter().any(Self::has_numeric_predicate)
+            }
+            Filter::Not(inner) => Self::has_numeric_predicate(inner),
             _ => false,
         }
     }
@@ -141,13 +189,18 @@ impl FilterCompiler {
     fn to_query_string(&self, filter: &Filter) -> Result<String> {
         match filter {
             Filter::Equals { field, value } => self.equals_query_string_for_value(field, value),
+            Filter::NumericInterval { .. }
+            | Filter::UnsignedComparison { .. }
+            | Filter::DecimalComparison { .. } => Err(crate::error::FlapjackError::InvalidQuery(
+                "Numeric intervals require typed compilation".into(),
+            )),
             Filter::Range { field, min, max } => Ok(format!(
                 "{}:[{} TO {}]",
                 self.json_filter_field_path(field)?,
                 min,
                 max
             )),
-            // Native exclusive bounds preserve decimals and avoid integer overflow.
+            // Retained for query-string formatting; numeric execution uses typed bounds.
             Filter::GreaterThan { field, value } => Ok(format!(
                 "{}:{{{} TO *]",
                 self.json_filter_field_path(field)?,
@@ -277,7 +330,10 @@ impl FilterCompiler {
                 | Filter::GreaterThanOrEqual { .. }
                 | Filter::LessThan { .. }
                 | Filter::LessThanOrEqual { .. }
-                | Filter::Range { .. } => 1,
+                | Filter::Range { .. }
+                | Filter::NumericInterval { .. }
+                | Filter::UnsignedComparison { .. }
+                | Filter::DecimalComparison { .. } => 1,
                 Filter::Not(inner) => count_recursive(inner),
                 Filter::And(filters) | Filter::Or(filters) => {
                     filters.iter().map(count_recursive).sum()
@@ -290,16 +346,43 @@ impl FilterCompiler {
     /// Recursively compile a filter tree into Tantivy boolean queries, enforcing
     /// `MAX_FILTER_DEPTH` and mapping each leaf/combinator to the appropriate query type.
     fn compile_with_hybrid(&self, filter: &Filter, depth: usize) -> Result<Box<dyn Query>> {
-        if depth > Self::MAX_FILTER_DEPTH {
+        self.compile_tree(filter, depth, true)
+    }
+
+    fn compile_tree(
+        &self,
+        filter: &Filter,
+        depth: usize,
+        enforce_depth: bool,
+    ) -> Result<Box<dyn Query>> {
+        if enforce_depth && depth > Self::MAX_FILTER_DEPTH {
             return Err(crate::error::FlapjackError::InvalidQuery(format!(
                 "Filter nesting exceeds {} levels",
                 Self::MAX_FILTER_DEPTH
             )));
         }
 
+        if let Some((field, predicate, negative)) = NumericPredicate::from_filter(filter) {
+            self.json_filter_field_path(field)?;
+            if !predicate.is_finite() {
+                return Err(crate::error::FlapjackError::InvalidQuery(
+                    "Numeric bounds must be finite".into(),
+                ));
+            }
+            let query = Box::new(NumericQuery::new(self.json_filter_field, field, predicate))
+                as Box<dyn Query>;
+            return Ok(if negative {
+                Box::new(BooleanQuery::new(vec![
+                    (Occur::Must, Box::new(AllQuery)),
+                    (Occur::MustNot, query),
+                ]))
+            } else {
+                query
+            });
+        }
         match filter {
             Filter::Not(inner) => {
-                let inner_query = self.compile_with_hybrid(inner, depth + 1)?;
+                let inner_query = self.compile_tree(inner, depth + 1, enforce_depth)?;
                 Ok(Box::new(BooleanQuery::new(vec![
                     (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
                     (Occur::MustNot, inner_query),
@@ -319,14 +402,17 @@ impl FilterCompiler {
             Filter::And(filters) => {
                 let mut subqueries = Vec::new();
                 for f in filters {
-                    subqueries.push((Occur::Must, self.compile_with_hybrid(f, depth + 1)?));
+                    subqueries.push((Occur::Must, self.compile_tree(f, depth + 1, enforce_depth)?));
                 }
                 Ok(Box::new(BooleanQuery::new(subqueries)))
             }
             Filter::Or(filters) => {
                 let mut subqueries = Vec::new();
                 for f in filters {
-                    subqueries.push((Occur::Should, self.compile_with_hybrid(f, depth + 1)?));
+                    subqueries.push((
+                        Occur::Should,
+                        self.compile_tree(f, depth + 1, enforce_depth)?,
+                    ));
                 }
                 Ok(Box::new(BooleanQuery::new(subqueries)))
             }
@@ -409,3 +495,11 @@ mod security_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "numeric_bounds_tests.rs"]
+mod numeric_bounds_tests;
+
+#[cfg(test)]
+#[path = "numeric_decimal_tests.rs"]
+mod numeric_decimal_tests;

@@ -157,6 +157,7 @@ impl QueryExecutor {
                     geo: None,
                     effective_around_lat_lng: None,
                     effective_around_radius: None,
+                    effective_enable_synonyms: None,
                     exhaustive_nb_hits: true,
                 });
             }
@@ -222,6 +223,7 @@ impl QueryExecutor {
                 geo: None,
                 effective_around_lat_lng: None,
                 effective_around_radius: None,
+                effective_enable_synonyms: None,
                 exhaustive_nb_hits: true,
             })
         })()?;
@@ -306,6 +308,7 @@ impl QueryExecutor {
                 geo: None,
                 effective_around_lat_lng: None,
                 effective_around_radius: None,
+                effective_enable_synonyms: None,
                 exhaustive_nb_hits: true,
             });
         }
@@ -417,6 +420,7 @@ impl QueryExecutor {
             geo: None,
             effective_around_lat_lng: None,
             effective_around_radius: None,
+            effective_enable_synonyms: None,
             exhaustive_nb_hits: true,
         })
     }

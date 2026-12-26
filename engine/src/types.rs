@@ -274,21 +274,170 @@ pub struct Query {
     pub text: String,
 }
 
+#[path = "numeric_decimal.rs"]
+mod numeric_decimal;
+pub use numeric_decimal::DecimalBound;
+
+/// A numeric bound retains its source type until a segment chooses its column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NumericValue {
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Decimal(DecimalBound),
+}
+
+impl std::str::FromStr for NumericValue {
+    type Err = &'static str;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.contains(['.', 'e', 'E']) {
+            return DecimalBound::parse(text).map(Self::Decimal);
+        }
+        text.parse::<i64>()
+            .map(Self::I64)
+            .or_else(|_| text.parse::<u64>().map(Self::U64))
+            .map_err(|_| "Integer bound is outside i64 and u64")
+    }
+}
+
+impl std::fmt::Display for NumericValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::I64(value) => write!(f, "{value}"),
+            Self::U64(value) => write!(f, "{value}"),
+            Self::F64(value) => write!(f, "{value:?}"),
+            Self::Decimal(value) => write!(f, "{value}"),
+        }
+    }
+}
+
+impl NumericValue {
+    pub fn is_finite(&self) -> bool {
+        !matches!(self, Self::F64(value) if !value.is_finite())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NumericOperator {
+    Equal,
+    NotEqual,
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+}
+
+impl NumericOperator {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "=" => Self::Equal,
+            "!=" => Self::NotEqual,
+            ">" => Self::Greater,
+            ">=" => Self::GreaterEqual,
+            "<" => Self::Less,
+            "<=" => Self::LessEqual,
+            _ => return None,
+        })
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "!=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+        }
+    }
+}
+
 /// A composable filter tree for narrowing search results.
 ///
 /// Filters can be combined with [`Filter::And`] and [`Filter::Or`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
-    Equals { field: String, value: FieldValue },
-    NotEquals { field: String, value: FieldValue },
-    GreaterThan { field: String, value: FieldValue },
-    GreaterThanOrEqual { field: String, value: FieldValue },
-    LessThan { field: String, value: FieldValue },
-    LessThanOrEqual { field: String, value: FieldValue },
-    Range { field: String, min: f64, max: f64 },
+    Equals {
+        field: String,
+        value: FieldValue,
+    },
+    NotEquals {
+        field: String,
+        value: FieldValue,
+    },
+    GreaterThan {
+        field: String,
+        value: FieldValue,
+    },
+    GreaterThanOrEqual {
+        field: String,
+        value: FieldValue,
+    },
+    LessThan {
+        field: String,
+        value: FieldValue,
+    },
+    LessThanOrEqual {
+        field: String,
+        value: FieldValue,
+    },
+    Range {
+        field: String,
+        min: f64,
+        max: f64,
+    },
+    NumericInterval {
+        field: String,
+        min: NumericValue,
+        max: NumericValue,
+    },
+    DecimalComparison {
+        field: String,
+        operator: NumericOperator,
+        value: DecimalBound,
+    },
+    UnsignedComparison {
+        field: String,
+        operator: NumericOperator,
+        value: u64,
+    },
     Not(Box<Filter>),
     And(Vec<Filter>),
     Or(Vec<Filter>),
+}
+
+impl Filter {
+    pub fn numeric_comparison(
+        field: String,
+        operator: NumericOperator,
+        value: NumericValue,
+    ) -> Self {
+        let value = match value {
+            NumericValue::I64(value) => FieldValue::Integer(value),
+            NumericValue::F64(value) => FieldValue::Float(value),
+            NumericValue::Decimal(value) => {
+                return Self::DecimalComparison {
+                    field,
+                    operator,
+                    value,
+                };
+            }
+            NumericValue::U64(value) => {
+                return Self::UnsignedComparison {
+                    field,
+                    operator,
+                    value,
+                }
+            }
+        };
+        match operator {
+            NumericOperator::Equal => Self::Equals { field, value },
+            NumericOperator::NotEqual => Self::NotEquals { field, value },
+            NumericOperator::Greater => Self::GreaterThan { field, value },
+            NumericOperator::GreaterEqual => Self::GreaterThanOrEqual { field, value },
+            NumericOperator::Less => Self::LessThan { field, value },
+            NumericOperator::LessEqual => Self::LessThanOrEqual { field, value },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +522,8 @@ impl TagExecution {
 /// Results returned by [`IndexManager::search`](crate::IndexManager::search).
 #[derive(Debug, Clone)]
 pub struct SearchResult {
+    /// Effective synonym setting after key, rule and request resolution.
+    pub effective_enable_synonyms: Option<bool>,
     /// Matching documents sorted by relevance (or custom sort).
     pub documents: Vec<ScoredDocument>,
     /// Total number of matching documents (before pagination).
@@ -466,6 +617,10 @@ pub struct TaskInfo {
     pub(crate) ha_noop_source_seq: Option<u64>,
     #[serde(skip)]
     pub(crate) write_timing: Option<std::sync::Arc<crate::index::write_queue::timing::TaskTiming>>,
+    #[cfg(feature = "s3-snapshots")]
+    #[serde(skip)]
+    pub(crate) ha_retry:
+        Option<std::sync::Arc<crate::index::ha_log::task_numbers::retry_results::Record>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -546,6 +701,8 @@ impl TaskInfo {
             ha_registration_generation: None,
             ha_noop_source_seq: None,
             write_timing: None,
+            #[cfg(feature = "s3-snapshots")]
+            ha_retry: None,
             operation_indexes: None,
         }
     }

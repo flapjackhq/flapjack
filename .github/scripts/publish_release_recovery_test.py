@@ -58,6 +58,116 @@ class ReleaseRecoveryTests(unittest.TestCase):
         p.cmd=command
         return p
 
+    def release_fixture(self, ancestry='ahead', main=MOVED):
+        p=self.dispatch_fixture(); p.run(); p.writes.clear(); p.a.phase='coordinator-release'; api,git=p.api,p.git
+        def request(path,pages=False,body=None):
+            self.assertIsNone(body,'terminal release attempted a remote write')
+            if path==f'repos/{owner.DEV}/git/ref/heads/main': return {'object':{'sha':main}}
+            if '/compare/' in path:
+                self.assertTrue(path.startswith(f'repos/{owner.DEV}/compare/'))
+                base,head=path.rsplit('/',1)[1].split('...')
+                reverse={'ahead':'behind','behind':'ahead','diverged':'diverged','identical':'identical'}[ancestry]
+                status={(SOURCE,MOVED):ancestry,(MOVED,SOURCE):reverse,(SOURCE,SOURCE):'identical'}[base,head]
+                return {'status':status}
+            if path==f'repos/{owner.DEV}/actions/runs/7':
+                return dict(id=7,head_sha=SOURCE,head_branch='main',event='push',workflow_id=1,run_attempt=2,status='completed',conclusion='success')
+            if '/actions/workflows/private-ci.yml/runs?' in path and main!=SOURCE:
+                return [{'workflow_runs':[dict(id=9,head_sha=SOURCE,head_branch='main',event='push',workflow_id=1,run_attempt=1,created_at='2026-12-17',status='completed',conclusion='failure')]}]
+            if '/actions/workflows/release.yml/runs?' in path:
+                return [{'workflow_runs':[dict(row,status='completed',conclusion='success') for row in json.loads((p.e/'fake-remote.json').read_text())]}]
+            if '/releases?' in path: return [[dict(id=314,tag_name='v1.0.39',draft=False,prerelease=False,published_at='2026-12-16T00:00:00Z')]]
+            return api(path,pages,body)
+        def command(*args,write=False):
+            self.assertFalse(write,'terminal release attempted a git write')
+            return PUBLIC+'\trefs/tags/v1.0.39' if args[:1]==('ls-remote',) else git(*args)
+        p.api=request; p.git=command; return p
+
+    def test_release_after_main_moves_uses_its_recorded_green_private_run(self):
+        p=self.release_fixture(); before=p.state.read_bytes(); calls=[]; api=p.api
+        def request(path,**kw): calls.append(path); return api(path,**kw)
+        p.api=request
+        try: report=p.run()
+        except ValueError as error:self.fail('finished release rejected after main advanced: '+str(error))
+        self.assertEqual(json.loads(p.coord.read_text())['phase'],'RELEASE_COMPLETE')
+        self.assertEqual(report['writes'],[str(p.coord)]);self.assertEqual(p.state.read_bytes(),before);self.assertEqual(p.writes,[])
+        self.assertIn(f'repos/{owner.DEV}/compare/{SOURCE}...{MOVED}',calls)
+        self.assertIn(f'repos/{owner.DEV}/actions/runs/7',calls)
+        receipt=json.loads(p.coord.read_text());self.assertEqual(receipt.get('release_run'),99);self.assertEqual(receipt.get('release_id'),314)
+        self.assertFalse(any('/actions/workflows/private-ci.yml/runs?' in path for path in calls),'selected latest private run instead of receipt')
+        self.assertNotIn(f'repos/{owner.PUB}/git/ref/heads/main',calls,'terminal receipt still freezes public main')
+
+    def test_terminal_requires_approved_dispatch_receipt_and_release_identity(self):
+        for fault in ('missing','run_id','bad_id','token','source','workflow','title','release_id'):
+            p=self.release_fixture(main=SOURCE);local=p.load(p.state);api=p.api;before=p.coord.read_bytes()
+            if fault=='missing':p.state.unlink()
+            else:
+                if fault in ('run_id','bad_id'):local['release_run']=100 if fault=='run_id' else True
+                if fault=='token':local['dispatch_token']='0'*32
+                if fault=='source':local['release_source']=MOVED
+                p.save(p.state,local)
+            def request(path,**kw):
+                result=api(path,**kw)
+                if fault in ('workflow','title') and '/actions/workflows/release.yml/runs?' in path:
+                    result[0]['workflow_runs'][0].update({'workflow_id':4} if fault=='workflow' else {'display_title':'unapproved dispatch'})
+                if fault=='release_id' and '/releases?' in path:result[0][0]['id']=None
+                return result
+            p.api=request
+            expected={'missing':'receipt missing or symlinked','run_id':'approved release dispatch differs',
+                'bad_id':'approved dispatch binding differs','source':'approved dispatch binding differs',
+                'release_id':'invalid release identity'}.get(fault,'dispatch not visible or ambiguous; intent retained; never redispatch')
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(ValueError,'^'+re.escape(expected)+'$'):p.run()
+                self.assertEqual(p.coord.read_bytes(),before);self.assertEqual(p.writes,[])
+
+    def test_terminal_source_must_still_be_in_main(self):
+        for ancestry in ('behind','diverged'):
+            p=self.release_fixture(ancestry); before=p.coord.read_bytes()
+            with self.subTest(ancestry=ancestry),self.assertRaisesRegex(ValueError,'ancestor'):p.run()
+            self.assertEqual(p.coord.read_bytes(),before);self.assertEqual(p.writes,[])
+        p=self.release_fixture('identical',main=SOURCE)
+        p.run();self.assertEqual(json.loads(p.coord.read_text())['phase'],'RELEASE_COMPLETE')
+
+    def test_terminal_recorded_private_run_must_be_bound_and_green(self):
+        for edit in (dict(conclusion='failure'),dict(status='in_progress'),dict(head_sha=MOVED),dict(head_branch='other'),dict(event='workflow_dispatch'),dict(workflow_id=999),dict(id=9),dict(run_attempt=3)):
+            p=self.release_fixture(main=SOURCE);api=p.api;before=p.coord.read_bytes()
+            def request(path,**kw):
+                result=api(path,**kw)
+                if path==f'repos/{owner.DEV}/actions/runs/7':result.update(edit)
+                return result
+            p.api=request
+            expected='recorded push run is not green' if any(k in edit for k in ('conclusion','status','workflow_id')) else 'recorded run binding differs'
+            with self.subTest(edit=edit):
+                with self.assertRaisesRegex(ValueError,'^'+re.escape(expected)+'$'):p.run()
+                self.assertEqual(p.coord.read_bytes(),before);self.assertEqual(p.writes,[])
+
+    def test_terminal_missing_malformed_receipt_or_red_required_job_refuses(self):
+        for recorded in (None,[],[7],[7,0],[True,2],[7,'2'],[7,2]):
+            p=self.release_fixture(main=SOURCE);receipt=p.load(p.coord);receipt['private_ci']=recorded;p.save(p.coord,receipt);before=p.coord.read_bytes();api=p.api;calls=[]
+            def request(path,**kw):
+                calls.append(path);result=api(path,**kw)
+                if recorded==[7,2] and '/actions/runs/7/attempts/2/jobs?' in path:result[0]['jobs'][0]['conclusion']='failure'
+                return result
+            p.api=request
+            expected='recorded private CI missing' if recorded is None else 'required gate is not green: '+owner.GATES[0] if recorded==[7,2] else 'invalid recorded run binding'
+            with self.subTest(recorded=recorded):
+                with self.assertRaisesRegex(ValueError,'^'+re.escape(expected)+'$'):p.run()
+                self.assertEqual(p.coord.read_bytes(),before);self.assertEqual(p.writes,[])
+                self.assertFalse(any('/actions/workflows/private-ci.yml/runs?' in path for path in calls))
+
+    def test_each_earlier_forward_phase_keeps_tip_and_latest_run_checks(self):
+        for phase in ('coordinator-source','seat-project','coordinator-candidate','coordinator-merge','coordinator-main','seat-dispatch'):
+            for fault in ('moved','newer-red'):
+                p=self.dispatch_fixture();p.a.phase=phase;api=p.api;before=p.coord.read_bytes()
+                def request(path,**kw):
+                    if fault=='moved' and path==f'repos/{owner.DEV}/git/ref/heads/main':return {'object':{'sha':MOVED}}
+                    result=api(path,**kw)
+                    if fault=='newer-red' and '/actions/workflows/private-ci.yml/runs?' in path:
+                        result[0]['workflow_runs'].append(dict(result[0]['workflow_runs'][0],id=9,created_at='2026-12-17',conclusion='failure'))
+                    return result
+                p.api=request
+                with self.subTest(phase=phase,fault=fault),self.assertRaisesRegex(ValueError,'engine main tip' if fault=='moved' else 'latest exact push run'):p.run()
+                self.assertEqual(p.coord.read_bytes(),before);self.assertEqual(p.writes,[])
+
     @patch.object(owner.shutil,'which',return_value='/fixture/tool')
     def test_mismatched_head_is_cancelled_and_refused_and_inverse_accepts_it(self,_tools):
         p=self.dispatch_fixture(); p.head=MOVED

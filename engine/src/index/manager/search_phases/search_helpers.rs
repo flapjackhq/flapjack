@@ -167,6 +167,7 @@ pub(super) fn execute_zero_limit_search(
     };
 
     Ok(SearchResult {
+        effective_enable_synonyms: prepared.effective_enable_synonyms,
         tag_report,
         documents: Vec::new(),
         total,
@@ -504,6 +505,7 @@ mod tests {
         let schema = schema_builder.build();
 
         PreparedSearchFilters {
+            effective_enable_synonyms: None,
             effective_params: EffectiveSearchParams {
                 filter: None,
                 limit,

@@ -1,5 +1,6 @@
 //! Stub summary for results.rs.
 use super::*;
+use axum::http::StatusCode;
 use flapjack::experiments::{metrics, stats};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -45,8 +46,16 @@ pub async fn get_experiment_results(
 
     let analytics_data_dir = resolve_analytics_data_dir(&state);
     let index_names = resolve_experiment_index_names(&experiment);
-    let experiment_metrics =
-        fetch_experiment_metrics(&experiment, analytics_data_dir.as_ref(), &index_names).await;
+    let experiment_metrics = match fetch_experiment_metrics(
+        &experiment,
+        analytics_data_dir.as_ref(),
+        &index_names,
+    )
+    .await
+    {
+        Ok(metrics) => metrics,
+        Err(response) => return response,
+    };
     let covariates = fetch_cuped_covariates(&experiment, analytics_data_dir.as_ref()).await;
     let interleaving_metrics =
         fetch_interleaving_metrics(&experiment, analytics_data_dir.as_ref(), &index_names).await;
@@ -87,8 +96,10 @@ async fn fetch_experiment_metrics(
     experiment: &Experiment,
     analytics_data_dir: Option<&PathBuf>,
     index_names: &[String],
-) -> Option<metrics::ExperimentMetrics> {
-    let data_dir = analytics_data_dir?;
+) -> Result<Option<metrics::ExperimentMetrics>, Response> {
+    let Some(data_dir) = analytics_data_dir else {
+        return Ok(None);
+    };
     let index_name_refs = index_name_refs(index_names);
 
     match metrics::get_experiment_metrics(
@@ -99,12 +110,25 @@ async fn fetch_experiment_metrics(
     )
     .await
     {
-        Ok(metrics) => Some(metrics),
+        Ok(metrics) => Ok(Some(metrics)),
         Err(error) => {
+            if let Some(response) = revenue_unavailable_response(&error) {
+                return Err(response);
+            }
             tracing::warn!("Failed to fetch experiment metrics: {}", error);
-            None
+            Ok(None)
         }
     }
+}
+
+pub(super) fn revenue_unavailable_response(error: &str) -> Option<Response> {
+    error.starts_with("Revenue unavailable:").then(|| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"status": 422, "message": error})),
+        )
+            .into_response()
+    })
 }
 
 /// Fetches pre-experiment baseline metrics used as CUPED covariates to reduce variance in A/B test statistical analysis.

@@ -18,13 +18,18 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+pub(crate) mod ack_timeout_facts;
 mod end_check;
 mod fencing;
 mod local_trim;
 pub mod metadata;
 mod multipart;
+#[cfg(test)]
+mod probe_store_barrier;
 mod promotion;
 mod read_frontier;
+#[cfg(test)]
+mod read_frontier_tail_tests;
 #[cfg(test)]
 mod read_frontier_tests;
 mod rebuild;
@@ -235,6 +240,8 @@ impl HaLogConfig {
                 reads.set(reads.get().saturating_add(1));
             });
             let response = request.response().await.map_err(AttemptError::Wire)?;
+            #[cfg(test)]
+            probe_store_barrier::hold(self, key).await;
             let status = response.status().as_u16();
             if !matches!(status, 200 | 404) {
                 let _ = self.measured_wire_body(response).await;
@@ -820,6 +827,8 @@ impl SnapshotNote {
 
 #[cfg(test)]
 type UploaderTestHook = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+type ProbeUseTestHook = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 struct IndexUpload {
     config: HaLogConfig,
@@ -839,6 +848,10 @@ struct IndexUpload {
     writable: std::sync::atomic::AtomicBool,
     apply_gate: Arc<Mutex<()>>,
     read_frontier: read_frontier::ReadFrontier,
+    probe_serial: Mutex<()>,
+    probe_request: tokio::sync::Notify,
+    probe_progress: tokio::sync::Notify,
+    probe_force: std::sync::atomic::AtomicBool,
     // Explicit promotion/retirement controls may interrupt a pending retry.
     wake: tokio::sync::Notify,
     // Committed work never shortens or postpones an existing retry deadline.
@@ -846,6 +859,8 @@ struct IndexUpload {
     stop_wake: tokio::sync::Notify,
     // Write through set_hold; otherwise idle stages can remain parked.
     held: std::sync::Mutex<Option<String>>,
+    // Only a checked takeover sets this; any different hold invalidates it.
+    superseded: std::sync::atomic::AtomicBool,
     held_wake: tokio::sync::Notify,
     #[cfg(test)]
     idle_stages: pipeline::IdleStages,
@@ -853,6 +868,10 @@ struct IndexUpload {
     before_upload_wait: std::sync::Mutex<Option<UploaderTestHook>>,
     #[cfg(test)]
     on_committed_notification: std::sync::Mutex<Option<UploaderTestHook>>,
+    #[cfg(test)]
+    before_probe_use: std::sync::Mutex<Option<ProbeUseTestHook>>,
+    #[cfg(test)]
+    before_probe_read: std::sync::Mutex<Option<ProbeUseTestHook>>,
     verified_snapshot: std::sync::Mutex<Option<(String, SnapshotNote)>>,
     snapshot_archive_size: std::sync::Mutex<Option<(String, u64)>>,
     task_progress: std::sync::Mutex<task_numbers::ReplayProgress>,
@@ -993,8 +1012,14 @@ impl HaLog {
                     // The probe starts only after every row this no-op could
                     // have observed is durable. A probe before this wait would
                     // allow an unconfirmed local delete to hide a remote match.
-                    fencing::observe_writer(manager, &upload.config, &tenant, &upload, true)
-                        .await?;
+                    fencing::observe_running_writer(
+                        manager,
+                        &upload.config,
+                        &tenant,
+                        &upload,
+                        true,
+                    )
+                    .await?;
                     self.validate_admission_generation(&tenant, upload.generation)?;
                 }
                 return Ok(());
@@ -1202,30 +1227,33 @@ async fn writer_tick(
     config: &HaLogConfig,
     tenant: &str,
     upload: &IndexUpload,
-) -> Result<WriterProgress> {
+) -> Result<(WriterProgress, bool)> {
     #[cfg(any(test, feature = "fault-injection"))]
     if std::env::var_os("FLAPJACK_HA_TEST_HOLD_UPLOADER_FILE")
         .is_some_and(|path| Path::new(&path).exists())
     {
-        return Ok(WriterProgress::Retry(Duration::from_millis(10)));
+        return Ok((WriterProgress::Retry(Duration::from_millis(10)), false));
     }
-    let pending = {
+    let outcome = {
         let _gate = upload.apply_gate.lock().await;
-        upload_once(manager, config, tenant, upload).await?
+        upload_once_outcome(manager, config, tenant, upload).await?
     };
-    if pending {
-        return Ok(WriterProgress::Retry(Duration::from_millis(100)));
+    if matches!(outcome, UploadOutcome::Pending) {
+        return Ok((WriterProgress::Retry(Duration::from_millis(100)), false));
     }
     // One notification can cover many objects, including rows committed while
     // an uncertain slot was waiting. Drain that durable frontier without
     // depending on another notification or a periodic upload tick.
     let source_seq = upload.journal.lock().await.cursor.source_seq;
     let more = committed_upload_source(manager, tenant, source_seq)?.is_some();
-    Ok(if more {
-        WriterProgress::Ready
-    } else {
-        WriterProgress::Idle
-    })
+    Ok((
+        if more {
+            WriterProgress::Ready
+        } else {
+            WriterProgress::Idle
+        },
+        matches!(outcome, UploadOutcome::Settled),
+    ))
 }
 
 async fn advance_index(
@@ -1288,20 +1316,16 @@ async fn advance_writer(
     let before = upload.confirmed.load(Ordering::Acquire);
     let result = writer_tick(manager, config, tenant, upload).await;
     match result {
-        Ok(progress) => {
+        Ok((progress, settled)) => {
             let now = tokio::time::Instant::now();
-            if upload.confirmed.load(Ordering::Acquire) != before {
-                // Every successful conditional upload already checked this
-                // writer's next slot. The timer fills only the idle gap.
+            if !settled && upload.confirmed.load(Ordering::Acquire) != before {
+                // Fresh conditional PUTs retain the normal idle-check schedule.
+                // A settlement GET must also inspect the slot behind its entry.
                 *poll_at = now + upload.poll_interval(config);
-            } else if now >= *poll_at {
+            } else if settled || now >= *poll_at {
                 *poll_at = now + upload.poll_interval(config);
-                if let Err(error) =
-                    fencing::observe_writer(manager, config, tenant, upload, false).await
-                {
-                    upload.invalidate_end();
-                    tracing::warn!(tenant,%error,"HA idle writer probe did not establish an outcome");
-                }
+                upload.probe_force.fetch_or(settled, Ordering::Release);
+                upload.probe_request.notify_one();
             }
             let schedule = match progress {
                 WriterProgress::Retry(delay) => UploadSchedule::RetryAfter(delay),
@@ -1314,7 +1338,9 @@ async fn advance_writer(
             upload.invalidate_end();
             upload.writable.store(false, Ordering::Release);
             tracing::error!(tenant,%error,"HA uploader held; no further writes can be acknowledged");
-            upload.set_hold(error.to_string());
+            if !matches!(error, FlapjackError::HaWriterSuperseded) {
+                upload.set_hold(error.to_string());
+            }
             None
         }
     }
@@ -1477,21 +1503,40 @@ fn committed_upload_source(
     }
 }
 
+#[derive(Clone, Copy)]
+enum UploadOutcome {
+    Pending,
+    Complete,
+    Settled,
+}
+
 async fn upload_once(
     manager: &IndexManager,
     config: &HaLogConfig,
     tenant: &str,
     upload: &IndexUpload,
 ) -> Result<bool> {
+    Ok(matches!(
+        upload_once_outcome(manager, config, tenant, upload).await?,
+        UploadOutcome::Pending
+    ))
+}
+
+async fn upload_once_outcome(
+    manager: &IndexManager,
+    config: &HaLogConfig,
+    tenant: &str,
+    upload: &IndexUpload,
+) -> Result<UploadOutcome> {
     let mut journal = upload.journal.lock().await;
     let state_path: PathBuf = manager.base_path.join(tenant).join(STATE_FILE);
     if journal.pending.is_none() {
         if journal.role != Role::Writer {
-            return Ok(false);
+            return Ok(UploadOutcome::Complete);
         }
         let Some(oplog) = committed_upload_source(manager, tenant, journal.cursor.source_seq)?
         else {
-            return Ok(false);
+            return Ok(UploadOutcome::Complete);
         };
         let entries = oplog.read_committed_bounded(journal.cursor.source_seq, MAX_ENTRIES_BYTES)?;
         if entries.is_empty() {
@@ -1524,7 +1569,7 @@ async fn upload_once(
             while !upload.stopped.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            return Ok(true);
+            return Ok(UploadOutcome::Pending);
         }
         let object = journal.pending.as_ref().unwrap();
         let bytes = journal.pending_wire.as_ref().unwrap().as_bytes();
@@ -1544,7 +1589,7 @@ async fn upload_once(
                     &journal.cursor,
                 )?;
                 confirm_journal(&mut journal, cursor, &state_path, upload)?;
-                return Ok(false);
+                return Ok(UploadOutcome::Complete);
             }
             Err(error) => {
                 tracing::warn!(tenant, %error, "HA upload uncertain; settling recorded slot")
@@ -1578,25 +1623,54 @@ async fn upload_once(
             // A success, 412 or uncertain reply all transfer back to GET.
             match config.get(&key).await {
                 Ok(Some(bytes)) => bytes,
-                Ok(None) | Err(_) => return Ok(true),
+                Ok(None) | Err(_) => return Ok(UploadOutcome::Pending),
             }
         }
         // Forbidden, timeout and transport errors do not establish absence.
-        Err(_) => return Ok(true),
+        Err(_) => return Ok(UploadOutcome::Pending),
     };
-    if bytes != identical_bytes {
-        fencing::fence_takeover(manager, tenant, upload, &journal, &bytes)?;
+    confirm_observed_pending(manager, tenant, upload, &mut journal, &bytes)?;
+    Ok(UploadOutcome::Settled)
+}
+
+fn checked_pending(journal: &Journal, tenant: &str, bytes: &[u8]) -> Result<Cursor> {
+    if journal.pending_wire.as_deref().map(str::as_bytes) != Some(bytes) {
         return Err(invalid(
             "slot occupied by takeover or different batch; stopping",
         ));
     }
     let (decoded, cursor) =
-        LogObject::decode_stored_after(&bytes, tenant, &journal.identity, &journal.cursor)?;
-    if !pending.same_batch_header(&decoded) {
+        LogObject::decode_stored_after(bytes, tenant, &journal.identity, &journal.cursor)?;
+    if !journal
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.same_batch_header(&decoded))
+    {
         return Err(invalid("confirmed batch header mismatch"));
     }
-    confirm_journal(&mut journal, cursor, &state_path, upload)?;
-    Ok(false)
+    journal.leadership.after(&decoded)?;
+    Ok(cursor)
+}
+
+fn confirm_observed_pending(
+    manager: &IndexManager,
+    tenant: &str,
+    upload: &IndexUpload,
+    journal: &mut Journal,
+    bytes: &[u8],
+) -> Result<()> {
+    if journal.pending_wire.as_deref().map(str::as_bytes) != Some(bytes)
+        && fencing::fence_takeover(manager, tenant, upload, journal, bytes)?
+    {
+        return Err(FlapjackError::HaWriterSuperseded);
+    }
+    let cursor = checked_pending(journal, tenant, bytes)?;
+    confirm_journal(
+        journal,
+        cursor,
+        &manager.base_path.join(tenant).join(STATE_FILE),
+        upload,
+    )
 }
 
 fn confirm_journal(
@@ -1669,6 +1743,10 @@ fn upload_chunks(bytes: Vec<u8>) -> impl futures::Stream<Item = std::io::Result<
 #[cfg(test)]
 #[path = "ha_log/restart_frame_tests.rs"]
 mod restart_frame_tests;
+
+#[cfg(test)]
+#[path = "ha_log/takeover_restart_tests.rs"]
+mod takeover_restart_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2953,10 +3031,15 @@ pub(crate) mod tests {
             writable: std::sync::atomic::AtomicBool::new(true),
             apply_gate: Arc::new(Mutex::new(())),
             read_frontier: Default::default(),
+            probe_serial: Mutex::new(()),
+            probe_request: tokio::sync::Notify::new(),
+            probe_progress: tokio::sync::Notify::new(),
+            probe_force: Default::default(),
             wake: tokio::sync::Notify::new(),
             committed_wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),
             held: std::sync::Mutex::new(None),
+            superseded: std::sync::atomic::AtomicBool::new(false),
             held_wake: tokio::sync::Notify::new(),
             #[cfg(test)]
             idle_stages: Default::default(),
@@ -2964,6 +3047,8 @@ pub(crate) mod tests {
             before_upload_wait: Default::default(),
             #[cfg(test)]
             on_committed_notification: Default::default(),
+            before_probe_use: Default::default(),
+            before_probe_read: Default::default(),
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             task_progress: std::sync::Mutex::new(task_numbers::ReplayProgress::default()),

@@ -1095,9 +1095,10 @@ async fn send_delete_by(state: &Arc<AppState>, filters: &str) -> axum::response:
     match delete_by_query(
         State(Arc::clone(state)),
         Path(DBQ_PRIMARY.to_string()),
-        Json(DeleteByQueryRequest {
+        Ok(Json(DeleteByQueryRequest {
             filters: Some(filters.to_string()),
-        }),
+            ..Default::default()
+        })),
     )
     .await
     {

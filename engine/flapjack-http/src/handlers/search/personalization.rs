@@ -175,24 +175,14 @@ async fn load_profile_from_engine_or_cache(
         .await
         {
             Ok(computed_profile) => return Some(computed_profile),
-            Err(err) => {
-                tracing::warn!(
-                    "failed to compute personalization profile for '{}': {}",
-                    user_token,
-                    err
-                );
-            }
+            Err(_) => tracing::warn!("failed to compute personalization profile"),
         }
     }
 
     match store.load_profile(user_token) {
         Ok(cached_profile) => cached_profile,
-        Err(err) => {
-            tracing::warn!(
-                "failed to load cached personalization profile for '{}': {}",
-                user_token,
-                err
-            );
+        Err(_) => {
+            tracing::warn!("failed to load cached personalization profile");
             None
         }
     }
@@ -240,4 +230,78 @@ pub(super) async fn resolve_personalization_context(
         affinity_scores,
         impact_multiplier,
     })
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_profile_cache_logs_contain_no_token_or_encoded_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("broken-analytics");
+        std::fs::write(&data_dir, "not a directory").unwrap();
+        let engine = Arc::new(flapjack::analytics::AnalyticsQueryEngine::new(
+            flapjack::analytics::AnalyticsConfig {
+                enabled: true,
+                data_dir,
+                flush_interval_secs: 60,
+                flush_size: 10_000,
+                retention_days: 90,
+            },
+        ));
+        let state = crate::test_helpers::TestStateBuilder::new(&tmp)
+            .with_analytics_engine(engine)
+            .build_shared();
+        let token = "PRIVATE/Identifier+=";
+        let store = PersonalizationProfileStore::new(tmp.path());
+        let path = store.profile_path(token).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not a profile").unwrap();
+        let logs = Logs(Arc::new(Mutex::new(Vec::new())));
+        let output = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || output.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let strategy = serde_json::from_value(
+            serde_json::json!({"eventsScoring":[], "facetsScoring":[], "personalizationImpact":0}),
+        )
+        .unwrap();
+        assert!(
+            load_profile_from_engine_or_cache(&state, &strategy, token, &store)
+                .await
+                .is_none()
+        );
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("failed to load cached personalization profile"),
+            "error path emitted no warning"
+        );
+        assert!(
+            text.contains("failed to compute personalization profile"),
+            "compute error emitted no warning"
+        );
+        assert!(!text.contains(token), "profile warning exposed raw token");
+        assert!(
+            !text.contains(path.file_name().unwrap().to_str().unwrap()),
+            "profile warning exposed encoded token"
+        );
+    }
 }

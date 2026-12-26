@@ -1,16 +1,15 @@
 //! Stub summary for engine/src/analytics/collector.rs.
-use dashmap::DashMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::Notify;
 
-use super::aggregation::QueryAggregator;
 use super::config::AnalyticsConfig;
 use super::mutation;
+use super::native_work::{run_native, AnalyticsWorkPermit, NativeWorkQueue};
 use super::schema::{
     is_recommendation_fallback_identity, InsightEvent, SearchEvent,
     RECOMMENDATION_FALLBACK_IDENTITY_MARKER, RECOMMENDATION_REQUEST_EVENT_TYPE,
@@ -23,16 +22,61 @@ const FLUSH_LATENCY_SAMPLE_CAP: usize = 2048;
 
 /// A debug entry recorded for every event received via POST /1/events,
 /// regardless of whether it passed validation. Used by the event debugger UI.
+const MAX_PENDING_EVENTS: usize = 20_000;
+const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+pub const PARKED_EVENTS_UNRESOLVED: &str =
+    "Parked event data is awaiting index deletion cleanup. Repeat the request.";
+
+#[cfg(test)]
+#[path = "parked_deletion_tests.rs"]
+mod parked_deletion;
+
+#[cfg(test)]
+#[path = "retry_deletion_tests.rs"]
+mod retry_deletion;
+
+#[cfg(any(test, feature = "test-support"))]
+type InsightWriteHook = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+// Count all retained fields without making a payload copy or writing a log.
+fn buffered_weight(event: &impl std::fmt::Debug) -> usize {
+    use std::fmt::Write;
+    struct Bytes(usize);
+    impl std::fmt::Write for Bytes {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(value.len());
+            Ok(())
+        }
+    }
+    let mut bytes = Bytes(std::mem::size_of_val(event));
+    let _ = write!(&mut bytes, "{event:?}");
+    bytes.0
+}
+
+struct InsightFlushBatch {
+    index: String,
+    events: Vec<InsightEvent>,
+    bytes: usize,
+    path: Option<std::path::PathBuf>,
+    epoch: mutation::EventEpoch,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugEvent {
+    #[serde(skip)]
+    pub received_at_ms: Option<i64>,
     pub timestamp_ms: i64,
     pub index: String,
     pub event_type: String,
     pub event_subtype: Option<String>,
     pub event_name: String,
     pub user_token: String,
+    #[serde(skip)]
+    pub authenticated_user_token: Option<String>,
     pub object_ids: Vec<String>,
+    pub filters: Option<Vec<String>>,
+    pub object_data: Option<Vec<super::schema::InsightEventObjectData>>,
     pub http_code: u16,
     pub validation_errors: Vec<String>,
 }
@@ -56,18 +100,18 @@ pub struct AnalyticsMetricsSnapshot {
 /// swap the buffer without holding the lock during I/O.
 pub struct AnalyticsCollector {
     config: AnalyticsConfig,
-    /// Exact indexes deleted by the lifecycle owner. This closes the narrow
-    /// gap where a request that searched before deletion records afterward.
-    deleted_indexes: DashMap<String, ()>,
     /// Canonical tenant root bound by IndexManager. Absence is the durable
-    /// admission fence across restart; `deleted_indexes` covers only in-flight
+    /// admission fence across restart; the memory fence covers in-flight
     /// deletion before the tenant directory is removed.
     index_data_dir: OnceLock<std::path::PathBuf>,
     #[cfg(test)]
     fail_next_quarantine_remove: AtomicBool,
     /// Linearizes search ingestion, flush publication, and exact-index deletion.
-    search_mutation: Mutex<()>,
-    search_buffer: Mutex<Vec<SearchEvent>>,
+    search_mutation: Mutex<SearchMemory>,
+    #[cfg(test)]
+    search_record_after_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    flush_requested: Notify,
+    native_work: Arc<NativeWorkQueue>,
     #[cfg(test)]
     search_flush_after_take_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Linearizes insight ingestion, batch take, and deletion admission.
@@ -78,16 +122,24 @@ pub struct AnalyticsCollector {
     /// Paths needing both locks acquire this before `insight_mutation`.
     insight_publication: Mutex<()>,
     insight_buffer: Mutex<Vec<InsightEvent>>,
+    insight_retries: Mutex<Vec<InsightFlushBatch>>,
+    insight_capacity: Mutex<()>,
+    insight_pending: AtomicUsize,
+    insight_bytes: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    insight_write_hook: Mutex<Option<InsightWriteHook>>,
     #[cfg(test)]
+    insight_retry_after_failure_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    insight_requests: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(any(test, feature = "test-support"))]
     insight_flush_after_take_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     insight_purge_before_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    insight_purge_locked_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     index_purge_before_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     debug_buffer: Mutex<VecDeque<DebugEvent>>,
-    aggregator: QueryAggregator,
-    /// queryID -> (query, index_name, timestamp_ms) for correlating clicks with searches
-    query_id_cache: DashMap<String, QueryIdEntry>,
     shutdown: Notify,
     #[cfg(any(test, feature = "test-support"))]
     periodic_flush_completion: tokio::sync::watch::Sender<u64>,
@@ -102,6 +154,39 @@ pub struct AnalyticsCollector {
     soak_marker_user_token: Option<String>,
     soak_marker_first_event_timestamp_ms: AtomicI64,
     rollup_latency_ms_samples: Mutex<VecDeque<f64>>,
+}
+
+#[derive(Default)]
+struct SearchMemory {
+    events: Vec<SearchEvent>,
+    bytes: usize,
+    epochs: HashMap<String, Result<mutation::EventEpoch, String>>,
+    query_ids: HashMap<String, QueryIdEntry>,
+    deleted: HashSet<String>,
+}
+
+/// Capacity follows a request until its events enter the retained buffer.
+pub struct InsightReservation {
+    collector: Arc<AnalyticsCollector>,
+    events: Vec<InsightEvent>,
+    bytes: usize,
+    count: usize,
+    charged: bool,
+}
+impl InsightReservation {
+    pub fn record(mut self) -> Result<Vec<InsightEvent>, crate::error::FlapjackError> {
+        self.collector
+            .record_insights(self.events.clone(), true, true)?;
+        self.charged = !self.collector.config.enabled || self.events.is_empty();
+        Ok(std::mem::take(&mut self.events))
+    }
+}
+impl Drop for InsightReservation {
+    fn drop(&mut self) {
+        if self.charged {
+            self.collector.release_insights(self.count, self.bytes);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -119,26 +204,37 @@ impl AnalyticsCollector {
             .filter(|value| !value.is_empty());
         Arc::new(Self {
             config,
-            deleted_indexes: DashMap::new(),
             index_data_dir: OnceLock::new(),
             #[cfg(test)]
             fail_next_quarantine_remove: AtomicBool::new(false),
-            search_mutation: Mutex::new(()),
-            search_buffer: Mutex::new(Vec::with_capacity(1024)),
+            search_mutation: Mutex::new(SearchMemory::default()),
+            #[cfg(test)]
+            search_record_after_lock_hook: Mutex::new(None),
+            flush_requested: Notify::new(),
+            native_work: NativeWorkQueue::new(),
             #[cfg(test)]
             search_flush_after_take_hook: Mutex::new(None),
             insight_mutation: Mutex::new(()),
             insight_publication: Mutex::new(()),
             insight_buffer: Mutex::new(Vec::with_capacity(256)),
+            insight_retries: Mutex::new(Vec::new()),
+            insight_capacity: Mutex::new(()),
+            insight_pending: AtomicUsize::new(0),
+            insight_bytes: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            insight_write_hook: Mutex::new(None),
             #[cfg(test)]
+            insight_retry_after_failure_hook: Mutex::new(None),
+            insight_requests: Arc::new(tokio::sync::RwLock::new(())),
+            #[cfg(any(test, feature = "test-support"))]
             insight_flush_after_take_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             insight_purge_before_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            insight_purge_locked_hook: Mutex::new(None),
             #[cfg(test)]
             index_purge_before_lock_hook: Mutex::new(None),
             debug_buffer: Mutex::new(VecDeque::with_capacity(DEBUG_BUFFER_CAP)),
-            aggregator: QueryAggregator::new(30),
-            query_id_cache: DashMap::new(),
             shutdown: Notify::new(),
             #[cfg(any(test, feature = "test-support"))]
             periodic_flush_completion: tokio::sync::watch::channel(0).0,
@@ -166,33 +262,62 @@ impl AnalyticsCollector {
         let _ = self.index_data_dir.set(data_dir);
     }
 
-    fn index_admission_closed(&self, index_name: &str) -> bool {
-        self.deleted_indexes.contains_key(index_name)
-            || self.index_data_dir.get().is_some_and(|data_dir| {
-                crate::index::manager::validate_index_name(index_name).is_err()
-                    || !data_dir.join(index_name).is_dir()
-            })
+    /// Never waits, so callers may hold `insight_mutation`. An index whose
+    /// folder is being replaced by renames right now is present.
+    fn index_is_absent(&self, index_name: &str) -> bool {
+        self.index_data_dir.get().is_some_and(|data_dir| {
+            crate::index::manager::validate_index_name(index_name).is_err()
+                || !crate::index::manager::publication::live_folder_or_renaming(
+                    &data_dir.join(index_name),
+                )
+        })
     }
 
-    /// Record a search event. Called from the search path after results are computed.
+    fn index_admission_closed(&self, index_name: &str) -> bool {
+        let deleted = self
+            .search_mutation
+            .lock()
+            .unwrap()
+            .deleted
+            .contains(index_name);
+        deleted || self.index_is_absent(index_name)
+    }
+
+    /// Record a search event. The admission owner protects memory only.
     pub fn record_search(&self, event: SearchEvent) {
-        if !self.config.enabled {
+        if !self.config.enabled
+            || self.native_work.is_closed()
+            || self.index_is_absent(&event.index_name)
+        {
             return;
         }
-
+        let epoch = mutation::event_epoch(&self.config, &event.index_name);
+        let weight = buffered_weight(&event);
+        #[cfg(test)]
+        let hook = self.search_record_after_lock_hook.lock().unwrap().clone();
         let should_flush = {
-            let _mutation = self.search_mutation.lock().unwrap();
-            // The search may have resolved immediately before deletion. Check
-            // durable tenant presence here so its late analytics cannot create
-            // queryID/buffer state after the physical generation is gone.
-            if self.index_admission_closed(&event.index_name) {
-                self.dropped_events_total.fetch_add(1, Ordering::Relaxed);
+            let mut memory = self.search_mutation.lock().unwrap();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
+            if memory.deleted.contains(&event.index_name)
+                || epoch.as_ref().is_ok_and(|epoch| !epoch.is_current())
+            {
                 return;
             }
-
-            // Store queryID mapping for click correlation
+            if memory.events.len() >= MAX_PENDING_EVENTS
+                || memory.bytes.saturating_add(weight) > MAX_PENDING_BYTES
+            {
+                self.dropped_events_total.fetch_add(1, Ordering::Relaxed);
+                drop(memory);
+                tracing::warn!("[analytics] Search buffer full; dropping event");
+                self.flush_requested.notify_one();
+                return;
+            }
+            memory.bytes += weight;
             if let Some(ref qid) = event.query_id {
-                self.query_id_cache.insert(
+                memory.query_ids.insert(
                     qid.clone(),
                     QueryIdEntry {
                         query: event.query.clone(),
@@ -201,52 +326,181 @@ impl AnalyticsCollector {
                     },
                 );
             }
-
-            // Check aggregation: should this count as a distinct search?
-            let user_id = event
-                .user_token
-                .as_deref()
-                .or(event.user_ip.as_deref())
-                .unwrap_or("anonymous");
-            let _is_new_search =
-                self.aggregator
-                    .should_count(user_id, &event.index_name, &event.query);
-            // We always store the raw event; aggregation is applied at query time.
-            // The aggregator is kept for future use (e.g. deduped search count queries).
+            memory
+                .epochs
+                .entry(event.index_name.clone())
+                .or_insert(epoch);
+            memory.events.push(event);
             self.accepted_events_total.fetch_add(1, Ordering::Relaxed);
-
-            let mut buf = self.search_buffer.lock().unwrap();
-            buf.push(event);
-            buf.len() >= self.config.flush_size
+            memory.events.len() >= self.config.flush_size
         };
-
         if should_flush {
-            self.flush_searches();
+            self.flush_requested.notify_one();
         }
     }
 
     /// Record an insight event (click, conversion, view).
     pub fn record_insight(&self, event: InsightEvent) {
-        if !self.config.enabled {
-            return;
+        if self.record_insights(vec![event], false, false).is_err() {
+            self.dropped_events_total.fetch_add(1, Ordering::Relaxed);
         }
-        self.record_soak_marker_event_if_match(&event.user_token);
-        self.accepted_events_total.fetch_add(1, Ordering::Relaxed);
+    }
 
+    pub fn try_record_insights(
+        &self,
+        events: Vec<InsightEvent>,
+    ) -> Result<(), crate::error::FlapjackError> {
+        self.record_insights(events, true, false)
+    }
+
+    fn record_insights(
+        &self,
+        mut events: Vec<InsightEvent>,
+        wait: bool,
+        reserved: bool,
+    ) -> Result<(), crate::error::FlapjackError> {
+        if !self.config.enabled || events.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        for event in &mut events {
+            event.timestamp.get_or_insert(now);
+            event.received_at_ms.get_or_insert(now);
+        }
         let should_flush = {
-            let _mutation = self.insight_mutation.lock().unwrap();
-            if self.index_admission_closed(&event.index) {
-                self.dropped_events_total.fetch_add(1, Ordering::Relaxed);
-                return;
+            let _mutation = if wait {
+                self.insight_mutation.lock().unwrap()
+            } else {
+                self.insight_mutation
+                    .try_lock()
+                    .map_err(|_| crate::error::FlapjackError::QueueFull)?
+            };
+            // The Insights API does not check that an index exists, so a closed or
+            // absent index is no reason to refuse the request. Its events are
+            // counted as dropped, never stored: they could bring back a deleted
+            // index's analytics or land in a later index of the same name.
+            let (dropped, events): (Vec<_>, Vec<_>) = events
+                .into_iter()
+                .partition(|event| self.index_admission_closed(&event.index));
+            let weight =
+                |events: &[InsightEvent]| events.iter().map(buffered_weight).sum::<usize>();
+            if reserved {
+                self.release_insights(dropped.len(), weight(&dropped));
+            } else {
+                self.reserve_insight_capacity(events.len(), weight(&events))?;
             }
-            let mut buf = self.insight_buffer.lock().unwrap();
-            buf.push(event);
-            buf.len() >= self.config.flush_size
+            for event in dropped.iter().chain(&events) {
+                self.record_soak_marker_event_if_match(&event.user_token);
+            }
+            self.accepted_events_total
+                .fetch_add((dropped.len() + events.len()) as u64, Ordering::Relaxed);
+            self.dropped_events_total
+                .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+            let mut buffer = self.insight_buffer.lock().unwrap();
+            buffer.extend(events);
+            buffer.len() >= self.config.flush_size
         };
-
         if should_flush {
-            self.flush_insights();
+            self.flush_requested.notify_one();
         }
+        Ok(())
+    }
+
+    fn reserve_insight_capacity(
+        &self,
+        count: usize,
+        bytes: usize,
+    ) -> Result<(), crate::error::FlapjackError> {
+        let _capacity = self.insight_capacity.lock().unwrap();
+        if self.native_work.is_closed()
+            || self
+                .insight_pending
+                .load(Ordering::Relaxed)
+                .saturating_add(count)
+                > MAX_PENDING_EVENTS
+            || self
+                .insight_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(bytes)
+                > MAX_PENDING_BYTES
+        {
+            return Err(crate::error::FlapjackError::QueueFull);
+        }
+        self.insight_pending.fetch_add(count, Ordering::Relaxed);
+        self.insight_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Charge queued requests, including stripe waiters, against the event budget.
+    pub fn reserve_insights(
+        self: &Arc<Self>,
+        mut events: Vec<InsightEvent>,
+    ) -> Result<InsightReservation, crate::error::FlapjackError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        for event in &mut events {
+            event.timestamp.get_or_insert(now);
+            event.received_at_ms.get_or_insert(now);
+        }
+        let bytes = events.iter().map(buffered_weight).sum();
+        // Even an empty request occupies one queue entry until it completes.
+        let count = events.len().max(1);
+        self.reserve_insight_capacity(count, bytes)?;
+        Ok(InsightReservation {
+            collector: Arc::clone(self),
+            events,
+            bytes,
+            count,
+            charged: true,
+        })
+    }
+
+    pub fn reserve_native_work(&self) -> Result<AnalyticsWorkPermit, crate::error::FlapjackError> {
+        self.native_work.reserve()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscribe_native_completion_for_test(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.native_work.subscribe()
+    }
+
+    pub async fn drain_native_work(&self) {
+        self.native_work.drain().await;
+    }
+
+    /// The stop owner awaits this native publication against its absolute deadline.
+    pub async fn flush_for_shutdown(self: Arc<Self>) -> Result<(), crate::error::FlapjackError> {
+        run_native(move || {
+            self.flush_all();
+            self.shutdown();
+        })
+        .await
+    }
+
+    pub async fn wait_for_flush_request(&self) {
+        self.flush_requested.notified().await;
+    }
+
+    pub fn pending_insight_events(&self) -> usize {
+        self.insight_pending.load(Ordering::Relaxed)
+    }
+
+    fn release_insights(&self, count: usize, bytes: usize) {
+        self.insight_pending.fetch_sub(count, Ordering::Relaxed);
+        self.insight_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_insight_write_hook_for_test(&self, hook: Option<InsightWriteHook>) {
+        *self.insight_write_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn insight_write_checkpoint(&self, after_publish: bool) -> Result<(), String> {
+        let hook = self.insight_write_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(after_publish)?;
+        }
+        Ok(())
     }
 
     /// Record one successfully admitted Recommend request in the existing
@@ -263,6 +517,7 @@ impl AnalyticsCollector {
     ) {
         let identity = writer::recommendation_user_identity(user_token, user_ip);
         self.record_insight(InsightEvent {
+            received_at_ms: None,
             event_type: RECOMMENDATION_REQUEST_EVENT_TYPE.to_string(),
             event_subtype: Some(model.to_string()),
             event_name: "Recommend request".to_string(),
@@ -274,6 +529,8 @@ impl AnalyticsCollector {
             query_id,
             object_ids: Vec::new(),
             object_ids_alt: Vec::new(),
+            filters: None,
+            object_data: None,
             positions: None,
             timestamp: Some(timestamp_ms),
             value: None,
@@ -283,8 +540,11 @@ impl AnalyticsCollector {
     }
 
     /// Record a debug event entry for the event debugger UI.
-    pub fn record_debug_event(&self, event: DebugEvent) {
-        let _mutation = self.search_mutation.lock().unwrap();
+    pub fn record_debug_event(&self, mut event: DebugEvent) {
+        event
+            .received_at_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+        let _mutation = self.insight_mutation.lock().unwrap();
         if self.index_admission_closed(&event.index) {
             return;
         }
@@ -350,16 +610,24 @@ impl AnalyticsCollector {
 
     /// Look up a queryID to correlate with the original search.
     pub fn lookup_query_id(&self, query_id: &str) -> Option<QueryIdEntry> {
-        self.query_id_cache.get(query_id).map(|e| e.clone())
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .query_ids
+            .get(query_id)
+            .cloned()
     }
 
     /// Flush search events to Parquet. Swaps buffer to avoid holding lock during I/O.
     pub fn flush_searches(&self) {
         let flush_started_at = Instant::now();
-        let events = {
-            let _mutation = self.search_mutation.lock().unwrap();
-            let mut buf = self.search_buffer.lock().unwrap();
-            std::mem::take(&mut *buf)
+        let (events, mut epochs) = {
+            let mut memory = self.search_mutation.lock().unwrap();
+            memory.bytes = 0;
+            (
+                std::mem::take(&mut memory.events),
+                std::mem::take(&mut memory.epochs),
+            )
         };
         if events.is_empty() {
             return;
@@ -382,13 +650,18 @@ impl AnalyticsCollector {
         let mut dropped_events = 0_u64;
         for (index_name, index_events) in by_index {
             let dir = self.config.searches_dir(&index_name);
-            match mutation::with_index_mutation(&self.config, &index_name, || {
-                if self.index_admission_closed(&index_name) {
-                    return Ok(false);
-                }
-                writer::flush_search_events(&index_events, &dir)?;
-                Ok(true)
-            }) {
+            match epochs
+                .remove(&index_name)
+                .expect("snapshot captured every index")
+                .and_then(|epoch| {
+                    mutation::with_index_mutation(&self.config, &index_name, || {
+                        if !epoch.is_current() || self.index_admission_closed(&index_name) {
+                            return Ok(false);
+                        }
+                        writer::flush_search_events(&index_events, &dir)?;
+                        Ok(true)
+                    })
+                }) {
                 Ok(true) => tracing::debug!(
                     "[analytics] Flushed {} search events for {}",
                     index_events.len(),
@@ -417,57 +690,148 @@ impl AnalyticsCollector {
     pub fn flush_insights(&self) {
         let flush_started_at = Instant::now();
         let _publication = self.insight_publication.lock().unwrap();
-        let events = {
+        let batches = {
             let _mutation = self.insight_mutation.lock().unwrap();
-            let mut buf = self.insight_buffer.lock().unwrap();
-            std::mem::take(&mut *buf)
+            let events = std::mem::take(&mut *self.insight_buffer.lock().unwrap());
+            let mut batches = std::mem::take(&mut *self.insight_retries.lock().unwrap());
+            let mut by_index: std::collections::HashMap<String, Vec<InsightEvent>> =
+                std::collections::HashMap::new();
+            for event in events {
+                by_index.entry(event.index.clone()).or_default().push(event);
+            }
+            for (index, events) in by_index {
+                match mutation::event_epoch(&self.config, &index) {
+                    Ok(epoch) => batches.push(InsightFlushBatch {
+                        bytes: events.iter().map(buffered_weight).sum(),
+                        index,
+                        events,
+                        path: None,
+                        epoch,
+                    }),
+                    Err(error) => {
+                        tracing::error!(
+                            error,
+                            "[analytics] Keeping events until their mutation owner recovers"
+                        );
+                        self.insight_buffer.lock().unwrap().extend(events);
+                    }
+                }
+            }
+            batches
         };
-        if events.is_empty() {
+        if batches.is_empty() {
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = self.insight_flush_after_take_hook.lock().unwrap().clone() {
             hook();
         }
-
-        let mut by_index: std::collections::HashMap<String, Vec<InsightEvent>> =
-            std::collections::HashMap::new();
-        for event in events {
-            by_index.entry(event.index.clone()).or_default().push(event);
-        }
-
-        let mut dropped_events = 0_u64;
-        for (index_name, index_events) in by_index {
-            let dir = self.config.events_dir(&index_name);
-            match mutation::with_index_mutation(&self.config, &index_name, || {
-                if self.index_admission_closed(&index_name) {
-                    return Ok(false);
+        for mut batch in batches {
+            let count = batch.events.len();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mutation::with_index_mutation(&self.config, &batch.index, || {
+                    if !batch.epoch.is_current() {
+                        return Ok(false);
+                    }
+                    // A deletion that closed the name purges its events or
+                    // reopens it. Nobody does that for a name that is gone
+                    // otherwise: a moved source, a removed HA replica.
+                    if self
+                        .search_mutation
+                        .lock()
+                        .unwrap()
+                        .deleted
+                        .contains(&batch.index)
+                    {
+                        return Err("analytics index admission is closed".to_owned());
+                    }
+                    if self.index_is_absent(&batch.index) {
+                        return Ok(false);
+                    }
+                    if batch.path.is_none() {
+                        batch.path = Some(writer::insight_batch_path(
+                            &self.config.events_dir(&batch.index),
+                        )?);
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.insight_write_checkpoint(false)?;
+                    writer::flush_insight_events_at_path(
+                        &batch.events,
+                        batch.path.as_ref().unwrap(),
+                    )?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.insight_write_checkpoint(true)?;
+                    Ok(true)
+                })
+            }))
+            .unwrap_or_else(|_| Err("analytics publication panicked".into()));
+            match result {
+                Ok(persisted) => {
+                    self.release_insights(count, batch.bytes);
+                    if !persisted {
+                        self.dropped_events_total
+                            .fetch_add(count as u64, Ordering::Relaxed);
+                    }
                 }
-                writer::flush_insight_events(&index_events, &dir)?;
-                Ok(true)
-            }) {
-                Ok(true) => tracing::debug!(
-                    "[analytics] Flushed {} insight events for {}",
-                    index_events.len(),
-                    index_name
-                ),
-                Ok(false) => dropped_events += index_events.len() as u64,
-                Err(e) => {
-                    dropped_events += index_events.len() as u64;
+                Err(error) => {
+                    #[cfg(test)]
+                    if let Some(hook) = self
+                        .insight_retry_after_failure_hook
+                        .lock()
+                        .unwrap()
+                        .clone()
+                    {
+                        hook();
+                    }
+                    let _mutation = self.insight_mutation.lock().unwrap();
+                    if batch.epoch.is_current() {
+                        self.insight_retries.lock().unwrap().push(batch);
+                    } else {
+                        self.release_insights(count, batch.bytes);
+                        self.dropped_events_total
+                            .fetch_add(count as u64, Ordering::Relaxed);
+                    }
                     tracing::error!(
-                        "[analytics] Failed to flush {} insight events for {}: {}",
-                        index_events.len(),
-                        index_name,
-                        e
+                        error,
+                        "[analytics] Insight flush failed; accepted events retained for retry"
                     );
                 }
             }
         }
-        if dropped_events > 0 {
-            self.dropped_events_total
-                .fetch_add(dropped_events, Ordering::Relaxed);
-        }
         self.record_flush_latency_sample(flush_started_at.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn retain_insights(&self, keep: impl Fn(&InsightEvent) -> bool) -> u64 {
+        let (mut removed, mut bytes) = (0, 0);
+        {
+            let mut filter = |event: &InsightEvent| {
+                if keep(event) {
+                    true
+                } else {
+                    removed += 1;
+                    bytes += buffered_weight(event);
+                    false
+                }
+            };
+            self.insight_buffer.lock().unwrap().retain(&mut filter);
+            let mut retries = self.insight_retries.lock().unwrap();
+            for batch in retries.iter_mut() {
+                batch.events.retain(&mut filter);
+                batch.bytes = batch.events.iter().map(buffered_weight).sum();
+            }
+            retries.retain(|batch| !batch.events.is_empty());
+        }
+        self.release_insights(removed, bytes);
+        removed as u64
+    }
+
+    /// Retire memory and taken generations before clearing disk, then reopen ingestion.
+    pub fn clear_index(&self, index: &str) -> Result<u64, String> {
+        let _publication = self.insight_publication.lock().unwrap();
+        self.retire_index_memory(index)?;
+        let result = mutation::clear_index(&self.config, index);
+        self.activate_index(index);
+        result
     }
 
     /// Flush all buffers (called at shutdown or periodically).
@@ -482,7 +846,6 @@ impl AnalyticsCollector {
     /// admitted effect.
     pub fn run_periodic_flush_pass(&self) {
         self.flush_all();
-        self.aggregator.evict_expired();
         self.evict_old_query_ids();
         #[cfg(any(test, feature = "test-support"))]
         self.periodic_flush_completion
@@ -537,13 +900,18 @@ impl AnalyticsCollector {
         if let Some(hook) = self.index_purge_before_lock_hook.lock().unwrap().clone() {
             hook();
         }
-        {
-            let _search_mutation = self.search_mutation.lock().unwrap();
-            let _insight_mutation = self.insight_mutation.lock().unwrap();
-            self.deleted_indexes.insert(index_name.to_string(), ());
-        }
+        let _insight_mutation = self.insight_mutation.lock().unwrap();
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .deleted
+            .insert(index_name.to_string());
         if let Err(error) = mutation::stage_index_root(&self.config, index_name, quarantine) {
-            self.deleted_indexes.remove(index_name);
+            self.search_mutation
+                .lock()
+                .unwrap()
+                .deleted
+                .remove(index_name);
             return Err(error);
         }
         Ok(())
@@ -555,12 +923,13 @@ impl AnalyticsCollector {
         index_name: &str,
         quarantine: &std::path::Path,
     ) -> Result<(), String> {
+        let _insight_mutation = self.insight_mutation.lock().unwrap();
         mutation::rollback_staged_index_root(&self.config, index_name, quarantine)?;
-        {
-            let _search_mutation = self.search_mutation.lock().unwrap();
-            let _insight_mutation = self.insight_mutation.lock().unwrap();
-            self.deleted_indexes.remove(index_name);
-        }
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .deleted
+            .remove(index_name);
         Ok(())
     }
 
@@ -576,7 +945,11 @@ impl AnalyticsCollector {
         mutation::with_index_mutation(&self.config, index_name, || {
             self.erase_retired_index_deletion(quarantine)
         })?;
-        self.deleted_indexes.remove(index_name);
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .deleted
+            .remove(index_name);
         Ok(())
     }
 
@@ -586,14 +959,19 @@ impl AnalyticsCollector {
         &self,
         index_name: &str,
     ) -> Result<Option<std::path::PathBuf>, String> {
+        let _insight_mutation = self.insight_mutation.lock().unwrap();
         mutation::retire_staged_index_root(&self.config, index_name)
     }
 
     /// Commit old buffered data before the lifecycle owner releases the name.
     pub(crate) fn retire_index_memory(&self, index_name: &str) -> Result<(), String> {
-        let _search_mutation = self.search_mutation.lock().unwrap();
         let _insight_mutation = self.insight_mutation.lock().unwrap();
-        self.deleted_indexes.insert(index_name.to_string(), ());
+        mutation::retire_event_epoch(&self.config, index_name)?;
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .deleted
+            .insert(index_name.to_string());
         self.purge_index_memory_locked(index_name)
     }
 
@@ -613,21 +991,23 @@ impl AnalyticsCollector {
     }
 
     fn purge_index_memory_locked(&self, index_name: &str) -> Result<(), String> {
-        self.search_buffer
-            .lock()
-            .map_err(|error| format!("analytics search buffer poisoned: {error}"))?
-            .retain(|event| event.index_name != index_name);
-        self.insight_buffer
-            .lock()
-            .map_err(|error| format!("analytics insight buffer poisoned: {error}"))?
-            .retain(|event| event.index != index_name);
-        self.debug_buffer
-            .lock()
-            .map_err(|error| format!("analytics debug buffer poisoned: {error}"))?
-            .retain(|event| event.index != index_name);
-        self.query_id_cache
-            .retain(|_, entry| entry.index_name != index_name);
-        self.aggregator.purge_index(index_name);
+        {
+            let mut memory = self.search_mutation.lock().unwrap();
+            memory.events.retain(|event| event.index_name != index_name);
+            memory.bytes = memory.events.iter().map(buffered_weight).sum();
+            memory.epochs.remove(index_name);
+            memory
+                .query_ids
+                .retain(|_, entry| entry.index_name != index_name);
+        }
+        self.retain_insights(|event| event.index != index_name);
+        {
+            let mut debug = self
+                .debug_buffer
+                .lock()
+                .map_err(|error| format!("analytics debug buffer poisoned: {error}"))?;
+            debug.retain(|event| event.index != index_name);
+        }
         Ok(())
     }
 
@@ -649,21 +1029,63 @@ impl AnalyticsCollector {
 
     #[cfg(test)]
     fn deleting_index_count(&self) -> usize {
-        self.deleted_indexes.len()
+        self.search_mutation.lock().unwrap().deleted.len()
     }
 
     /// Reactivate analytics admission only after the lifecycle owner has made
     /// the exact tenant visible again.
+    /// Every save calls this on a runtime worker, so it takes only the memory
+    /// lock. An erasure holds `insight_mutation` while it waits for a running
+    /// analytics query, and that query needs a worker to finish.
     pub fn activate_index(&self, index_name: &str) {
-        let _search_mutation = self.search_mutation.lock().unwrap();
-        let _insight_mutation = self.insight_mutation.lock().unwrap();
-        self.deleted_indexes.remove(index_name);
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .deleted
+            .remove(index_name);
+    }
+
+    /// Collect primary identities before erasure so their derived profiles can be ordered and cleared.
+    pub fn user_tokens_for_purge(
+        &self,
+        user_token: &str,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let _publication = self.insight_publication.lock().map_err(|e| e.to_string())?;
+        let _mutation = self.insight_mutation.lock().map_err(|e| e.to_string())?;
+        self.user_tokens_for_purge_locked(user_token, &self.events_dirs_for_user_token_purge(None)?)
+    }
+
+    fn user_tokens_for_purge_locked(
+        &self,
+        user_token: &str,
+        events_dirs: &[(std::path::PathBuf, std::path::PathBuf)],
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut tokens = std::collections::BTreeSet::from([user_token.to_owned()]);
+        {
+            let buffer = self.insight_buffer.lock().unwrap();
+            let retries = self.insight_retries.lock().unwrap();
+            for event in buffer
+                .iter()
+                .chain(retries.iter().flat_map(|batch| batch.events.iter()))
+            {
+                if (event.user_token == user_token
+                    || event.authenticated_user_token.as_deref() == Some(user_token))
+                    && !is_recommendation_fallback_identity(event)
+                {
+                    tokens.insert(event.user_token.clone());
+                }
+            }
+        }
+        for (_, events_dir) in events_dirs {
+            tokens.extend(writer::user_tokens_for_purge(events_dir, user_token)?);
+        }
+        Ok(tokens)
     }
 
     /// Purge all insight events for a user token from memory and on-disk analytics data.
     /// Returns number of removed events.
     pub fn purge_user_token(&self, user_token: &str) -> Result<u64, String> {
-        self.purge_user_token_matching_index(user_token, None)
+        self.purge_user_token_matching_index(user_token, None, None, None)
     }
 
     /// Purge insight events for a user token only where the event's index matches.
@@ -673,15 +1095,130 @@ impl AnalyticsCollector {
         user_token: &str,
         index_matches: &dyn Fn(&str) -> bool,
     ) -> Result<u64, String> {
-        self.purge_user_token_matching_index(user_token, Some(index_matches))
+        self.purge_user_token_matching_index(user_token, Some(index_matches), None, None)
+    }
+
+    /// Erase only when every affected profile owner is held by the caller.
+    pub fn purge_user_token_with_profile_tokens(
+        &self,
+        user_token: &str,
+        profile_tokens: &std::collections::BTreeSet<String>,
+    ) -> Result<u64, String> {
+        self.purge_user_token_matching_index(user_token, None, Some(profile_tokens), None)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_insight_hook_for_test(&self, before_purge: bool, hook: Arc<dyn Fn() + Send + Sync>) {
+        let target = if before_purge {
+            &self.insight_purge_before_lock_hook
+        } else {
+            &self.insight_flush_after_take_hook
+        };
+        *target.lock().unwrap() = Some(hook);
+    }
+
+    pub fn admission_root(&self) -> Option<&std::path::Path> {
+        self.index_data_dir.get().map(std::path::PathBuf::as_path)
+    }
+
+    pub fn insight_request_gate(&self) -> Arc<tokio::sync::RwLock<()>> {
+        Arc::clone(&self.insight_requests)
+    }
+
+    pub fn event_indexes_for_prefix(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let _publication = self
+            .insight_publication
+            .lock()
+            .map_err(|_| "Analytics publication lock unavailable")?;
+        let _mutation = self
+            .insight_mutation
+            .lock()
+            .map_err(|_| "Analytics mutation lock unavailable")?;
+        let mut indexes: BTreeSet<String> = self
+            .insight_buffer
+            .lock()
+            .map_err(|_| "Analytics buffer unavailable")?
+            .iter()
+            .filter(|event| event.index.starts_with(prefix))
+            .map(|event| event.index.clone())
+            .collect();
+        indexes.extend(
+            self.insight_retries
+                .lock()
+                .map_err(|_| "Analytics retry buffer unavailable")?
+                .iter()
+                .flat_map(|batch| &batch.events)
+                .filter(|event| event.index.starts_with(prefix))
+                .map(|event| event.index.clone()),
+        );
+        for (root, events) in
+            self.events_dirs_for_user_token_purge(Some(&|index| index.starts_with(prefix)))?
+        {
+            let present = mutation::with_index_root_mutation(root.clone(), || {
+                writer::collect_event_artifacts(&events).map(|files| !files.is_empty())
+            })?;
+            if present {
+                indexes.extend(
+                    root.file_name()
+                        .and_then(AnalyticsConfig::value_from_path_component),
+                );
+            }
+        }
+        indexes.extend(
+            self.parked_event_indexes()?
+                .into_iter()
+                .filter(|index| index.starts_with(prefix)),
+        );
+        Ok(indexes.into_iter().collect())
+    }
+
+    fn parked_event_indexes(&self) -> Result<Vec<String>, String> {
+        let root = self
+            .config
+            .retired_index_deletions_dir()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let unavailable = || PARKED_EVENTS_UNRESOLVED.to_owned();
+        if !writer::preflight_insight_events_purge(&root).map_err(|_| unavailable())? {
+            return Ok(Vec::new());
+        }
+        let mut indexes = Vec::new();
+        let root_depth = root.components().count();
+        for entry in std::fs::read_dir(&root).map_err(|_| unavailable())? {
+            let entry = entry.map_err(|_| unavailable())?;
+            let files =
+                writer::collect_event_artifacts(&entry.path()).map_err(|_| unavailable())?;
+            if files.iter().any(|path| {
+                path.components()
+                    .skip(root_depth)
+                    .any(|part| part.as_os_str() == "events")
+            }) {
+                let index = AnalyticsConfig::value_from_path_component(&entry.file_name())
+                    .ok_or_else(|| PARKED_EVENTS_UNRESOLVED.to_owned())?;
+                indexes.push(index);
+            }
+        }
+        Ok(indexes)
+    }
+
+    pub fn purge_user_token_before_where_index(
+        &self,
+        user_token: &str,
+        cutoff_ms: i64,
+        index_matches: &dyn Fn(&str) -> bool,
+    ) -> Result<u64, String> {
+        self.purge_user_token_matching_index(user_token, Some(index_matches), None, Some(cutoff_ms))
     }
 
     fn purge_user_token_matching_index(
         &self,
         user_token: &str,
         index_matches: Option<&dyn Fn(&str) -> bool>,
+        profile_tokens: Option<&std::collections::BTreeSet<String>>,
+        cutoff_ms: Option<i64>,
     ) -> Result<u64, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = self.insight_purge_before_lock_hook.lock().unwrap().clone() {
             hook();
         }
@@ -693,24 +1230,49 @@ impl AnalyticsCollector {
             .insight_mutation
             .lock()
             .map_err(|error| format!("analytics insight mutation lock poisoned: {error}"))?;
+        #[cfg(test)]
+        if let Some(hook) = self.insight_purge_locked_hook.lock().unwrap().take() {
+            hook();
+        }
+        if cutoff_ms.is_some()
+            && self
+                .parked_event_indexes()?
+                .iter()
+                .any(|index| index_matches.is_none_or(|matches| matches(index)))
+        {
+            return Err(PARKED_EVENTS_UNRESOLVED.to_owned());
+        }
         let events_dirs = self.events_dirs_for_user_token_purge(index_matches)?;
+        if let Some(tokens) = profile_tokens {
+            if !self
+                .user_tokens_for_purge_locked(user_token, &events_dirs)?
+                .is_subset(tokens)
+            {
+                return Err(
+                    "user profile identities changed before erasure; retry deletion".into(),
+                );
+            }
+        }
 
-        let removed_from_buffer = {
-            let mut buf = self.insight_buffer.lock().unwrap();
-            let before = buf.len();
-            buf.retain(|event| {
-                event.user_token != user_token
-                    || is_recommendation_fallback_identity(event)
-                    || !index_matches.is_none_or(|matches| matches(&event.index))
-            });
-            (before - buf.len()) as u64
-        };
+        let removed_from_buffer = self.retain_insights(|event| {
+            (event.user_token != user_token
+                && event.authenticated_user_token.as_deref() != Some(user_token))
+                || is_recommendation_fallback_identity(event)
+                || cutoff_ms.is_some_and(|cutoff| {
+                    event.received_at_ms.is_some_and(|receipt| receipt > cutoff)
+                })
+                || !index_matches.is_none_or(|matches| matches(&event.index))
+        });
 
         let removed_from_debug = {
             let mut buf = self.debug_buffer.lock().unwrap();
             let before = buf.len();
             buf.retain(|event| {
-                event.user_token != user_token
+                (event.user_token != user_token
+                    && event.authenticated_user_token.as_deref() != Some(user_token))
+                    || cutoff_ms.is_some_and(|cutoff| {
+                        event.received_at_ms.is_some_and(|receipt| receipt > cutoff)
+                    })
                     || !index_matches.is_none_or(|matches| matches(&event.index))
             });
             (before - buf.len()) as u64
@@ -719,7 +1281,7 @@ impl AnalyticsCollector {
         let mut removed_from_disk = 0_u64;
         for (index_root, events_dir) in events_dirs {
             removed_from_disk += mutation::with_index_root_mutation(index_root, || {
-                writer::purge_insight_events_for_user_token(&events_dir, user_token)
+                writer::purge_insight_events_before(&events_dir, user_token, cutoff_ms)
             })?;
         }
 
@@ -801,33 +1363,38 @@ impl AnalyticsCollector {
 
     /// Start the background flush loop. Should be spawned as a tokio task.
     pub async fn run_flush_loop(self: Arc<Self>) {
-        let interval = tokio::time::Duration::from_secs(self.config.flush_interval_secs);
-        let mut ticker = tokio::time::interval(interval);
+        let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(
+            self.config.flush_interval_secs,
+        ));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // skip the first immediate tick
+        ticker.tick().await;
         #[cfg(any(test, feature = "test-support"))]
         self.periodic_flush_loop_started.notify_one();
-
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    let collector = Arc::clone(&self);
-                    tokio::task::spawn_blocking(move || collector.run_periodic_flush_pass())
-                        .await.expect("analytics flush worker panicked");
-                }
+                _ = ticker.tick() => {},
+                _ = self.flush_requested.notified() => {},
                 _ = self.shutdown.notified() => {
+                    self.drain_native_work().await;
                     let collector = Arc::clone(&self);
-                    tokio::task::spawn_blocking(move || collector.flush_all())
-                        .await.expect("analytics shutdown flush worker panicked");
-                    tracing::info!("[analytics] Flush loop shutting down");
+                    // Admission is closed and drained; only the shutdown owner writes now.
+                    run_native(move || collector.flush_all()).await
+                        .expect("analytics shutdown flush worker failed");
                     break;
+                }
+            }
+            if let Ok(work) = self.reserve_native_work() {
+                let collector = Arc::clone(&self);
+                if let Err(error) = work.run(move || collector.run_periodic_flush_pass()).await {
+                    tracing::error!(%error, "analytics flush worker failed");
                 }
             }
         }
     }
 
-    /// Signal the flush loop to stop.
+    /// Close native admission; the shutdown owner drains workers before its final flush.
     pub fn shutdown(&self) {
+        self.native_work.close();
         self.shutdown.notify_one();
     }
 
@@ -886,7 +1453,11 @@ impl AnalyticsCollector {
     /// Evict queryID entries older than 1 hour.
     fn evict_old_query_ids(&self) {
         let cutoff = chrono::Utc::now().timestamp_millis() - 3_600_000;
-        self.query_id_cache.retain(|_, v| v.timestamp_ms > cutoff);
+        self.search_mutation
+            .lock()
+            .unwrap()
+            .query_ids
+            .retain(|_, v| v.timestamp_ms > cutoff);
     }
 
     fn record_flush_latency_sample(&self, sample_ms: f64) {
@@ -932,6 +1503,36 @@ mod tests {
     use crate::analytics::AnalyticsQueryEngine;
     use tempfile::TempDir;
 
+    #[test]
+    fn changed_profile_identities_leave_all_events_for_a_safe_retry() {
+        let tmp = TempDir::new().unwrap();
+        let collector = AnalyticsCollector::new(test_config(&tmp));
+        let event = |token: &str| {
+            serde_json::from_value::<InsightEvent>(serde_json::json!({"eventType":"view", "eventName":"Viewed", "index":"products", "userToken":token, "authenticatedUserToken":"A/B", "objectIDs":["a"]})).unwrap()
+        };
+        collector.record_insight(event("anon-first"));
+        collector.flush_all();
+        let tokens = collector.user_tokens_for_purge("A/B").unwrap();
+        collector.record_insight(event("anon-late"));
+        let result = collector.purge_user_token_with_profile_tokens("A/B", &tokens);
+        assert!(
+            result.is_err(),
+            "an unlocked anonymous profile must cause 0 erased events, not 2"
+        );
+        let tokens = collector.user_tokens_for_purge("A/B").unwrap();
+        assert!(
+            tokens.contains("anon-first") && tokens.contains("anon-late"),
+            "retry must still discover both identities, not 0"
+        );
+        assert_eq!(
+            collector
+                .purge_user_token_with_profile_tokens("A/B", &tokens)
+                .unwrap(),
+            2
+        );
+        assert_eq!(collector.purge_user_token("A/B").unwrap(), 0);
+    }
+
     fn test_config(temp_dir: &TempDir) -> AnalyticsConfig {
         AnalyticsConfig {
             enabled: true,
@@ -951,13 +1552,17 @@ mod tests {
         http_code: u16,
     ) -> DebugEvent {
         DebugEvent {
+            received_at_ms: None,
             timestamp_ms,
             index: index.to_string(),
             event_type: event_type.to_string(),
             event_subtype: None,
             event_name: event_name.to_string(),
             user_token: "user-1".to_string(),
+            authenticated_user_token: None,
             object_ids: vec!["obj-1".to_string()],
+            filters: None,
+            object_data: None,
             http_code,
             validation_errors: if http_code == 200 {
                 vec![]
@@ -969,6 +1574,7 @@ mod tests {
 
     fn insight_event(user_token: &str) -> InsightEvent {
         InsightEvent {
+            received_at_ms: None,
             event_type: "view".to_string(),
             event_subtype: None,
             event_name: "Viewed".to_string(),
@@ -978,6 +1584,8 @@ mod tests {
             query_id: None,
             object_ids: vec![format!("object-{user_token}")],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: None,
             timestamp: Some(chrono::Utc::now().timestamp_millis()),
             value: None,
@@ -1032,11 +1640,13 @@ mod tests {
 
         collector.record_search(search_event("delete-me", "delete-flushed"));
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             index: "delete-me".to_string(),
             ..insight_event("delete-user")
         });
         collector.record_search(search_event("keep-me", "keep-flushed"));
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             index: "keep-me".to_string(),
             ..insight_event("keep-user")
         });
@@ -1057,6 +1667,7 @@ mod tests {
 
         collector.record_search(search_event("delete-me", "delete-buffered"));
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             index: "delete-me".to_string(),
             ..insight_event("delete-buffered-user")
         });
@@ -1068,6 +1679,7 @@ mod tests {
             .expect("stage index deletion");
         collector.record_search(search_event("delete-me", "delete-late"));
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             index: "delete-me".to_string(),
             ..insight_event("delete-late-user")
         });
@@ -1143,6 +1755,7 @@ mod tests {
 
         collector.record_search(search_event("deleted", "late"));
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             index: "deleted".to_string(),
             ..insight_event("late")
         });
@@ -1225,6 +1838,7 @@ mod tests {
         std::fs::create_dir_all(index_data_dir.join("delete-me")).unwrap();
         collector.bind_index_data_dir(index_data_dir);
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             index: "delete-me".to_string(),
             ..insight_event("inflight")
         });
@@ -1520,6 +2134,7 @@ mod tests {
         }
         let collector = AnalyticsCollector::new(test_config(&temp_dir));
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             event_type: "click".to_string(),
             event_subtype: None,
             event_name: "control-event".to_string(),
@@ -1529,6 +2144,8 @@ mod tests {
             query_id: Some("0123456789abcdef0123456789abcdef".to_string()),
             object_ids: vec!["obj-1".to_string()],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: Some(vec![1]),
             timestamp: Some(chrono::Utc::now().timestamp_millis()),
             value: None,
@@ -1541,6 +2158,7 @@ mod tests {
         assert_eq!(before, 0);
 
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             event_type: "click".to_string(),
             event_subtype: None,
             event_name: "marker".to_string(),
@@ -1550,6 +2168,8 @@ mod tests {
             query_id: Some("fedcba9876543210fedcba9876543210".to_string()),
             object_ids: vec!["obj-1".to_string()],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: Some(vec![1]),
             timestamp: Some(chrono::Utc::now().timestamp_millis()),
             value: None,
@@ -1565,6 +2185,7 @@ mod tests {
         );
 
         collector.record_insight(InsightEvent {
+            received_at_ms: None,
             event_type: "click".to_string(),
             event_subtype: None,
             event_name: "marker-again".to_string(),
@@ -1574,6 +2195,8 @@ mod tests {
             query_id: Some("00112233445566778899aabbccddeeff".to_string()),
             object_ids: vec!["obj-2".to_string()],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: Some(vec![1]),
             timestamp: Some(chrono::Utc::now().timestamp_millis()),
             value: None,
@@ -1627,4 +2250,5 @@ mod tests {
             "completion must follow actual persisted data"
         );
     }
+    include!("collector_durability_tests.rs");
 }

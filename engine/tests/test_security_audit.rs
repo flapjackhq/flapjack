@@ -1558,17 +1558,43 @@ fn a06_engine_root() -> PathBuf {
 }
 
 fn a06_run_cargo_command(cwd: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("cargo")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "failed to run `cargo {}` from {}: {error}",
-                args.join(" "),
-                cwd.display()
-            )
-        })
+    // Concurrent audit tests must not share the advisory repository's lock.
+    // Keep normal fetches and the original policy; isolate only the DB path.
+    let private = TempDir::new().expect("private advisory database directory");
+    let db = private.path().join("advisory-db");
+    let mut command = Command::new("cargo");
+    command.args(args).current_dir(cwd);
+    match args.first().copied() {
+        Some("audit") => {
+            command.arg("--db").arg(&db);
+        }
+        Some("deny") => {
+            let policy = std::fs::read_to_string(cwd.join("deny.toml")).unwrap();
+            assert!(
+                policy.contains("[advisories]\n"),
+                "advisories policy missing"
+            );
+            let policy = policy.replacen(
+                "[advisories]\n",
+                &format!(
+                    "[advisories]\ndb-path = {}\n",
+                    serde_json::to_string(&db).unwrap()
+                ),
+                1,
+            );
+            let config = private.path().join("deny.toml");
+            std::fs::write(&config, policy).unwrap();
+            command.arg("--config").arg(config);
+        }
+        _ => panic!("unexpected audit command"),
+    }
+    command.output().unwrap_or_else(|error| {
+        panic!(
+            "failed to run `cargo {}` from {}: {error}",
+            args.join(" "),
+            cwd.display()
+        )
+    })
 }
 
 #[test]

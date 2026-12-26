@@ -7,9 +7,9 @@
 
 use axum::http::Method;
 
-pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 40;
+pub(crate) const MOUNTED_INTERNAL_ROUTE_COUNT: usize = 41;
 pub(crate) const PEER_ALLOWED_ROUTE_COUNT: usize = 8;
-pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 32;
+pub(crate) const ADMIN_ONLY_ROUTE_COUNT: usize = 33;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InternalRouteTier {
@@ -33,6 +33,14 @@ pub(crate) struct InternalRouteRow {
 }
 
 pub(crate) const INTERNAL_ROUTE_CONTRACT: &[InternalRouteRow] = &[
+    InternalRouteRow {
+        method: Method::POST,
+        mounted_pattern: "/internal/user-token-deletion",
+        specimen_path: "/internal/user-token-deletion",
+        tier: InternalRouteTier::AdminOnly,
+        high_risk_mutation: true,
+        rationale: "deletes local customer events only under node-admin authority",
+    },
     InternalRouteRow {
         method: Method::POST,
         mounted_pattern: "/internal/ha/settle/:index",

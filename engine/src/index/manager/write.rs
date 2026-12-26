@@ -625,6 +625,15 @@ impl super::IndexManager {
                 origin.ha_task =
                     crate::index::ha_log::task_numbers::TaskFrame::read(&entry.payload)?
                         .map(Box::new);
+                if crate::index::snapshot::HaSnapshotStage::retry_enabled() {
+                    origin.ha_retry_row =
+                        crate::index::ha_log::task_numbers::retry_results::RowMark::read(
+                            &entry.payload,
+                        )?;
+                    origin.ha_retry =
+                        crate::index::ha_log::task_numbers::retry_results::read(&entry.payload)?
+                            .map(Box::new);
+                }
                 let action = match entry.op_type.as_str() {
                     "task_complete" => WriteAction::HaMetadata(Box::new(
                         crate::index::ha_log::metadata::MetadataAction {
@@ -1355,6 +1364,16 @@ impl super::IndexManager {
             received_documents,
             actions,
         );
+        #[cfg(feature = "s3-snapshots")]
+        let mut record = record;
+        #[cfg(feature = "s3-snapshots")]
+        if ha_generation.is_some() && !internal {
+            record.ha_retry = crate::index::ha_log::task_numbers::retry_results::bind(
+                &record.task_info(),
+                ha_generation,
+                &record.actions,
+            )?;
+        }
         let record = match admission_mode {
             WriteAdmissionMode::Live => record,
             #[cfg(feature = "s3-snapshots")]
@@ -1713,7 +1732,7 @@ impl super::IndexManager {
                 log.confirm_client_task(self, task_id).await
             })
             .await
-            .map_err(|_| FlapjackError::WriteAckTimeout)?;
+            .map_err(|_| crate::index::ha_log::ack_timeout_facts::timeout_error!(log, &self.tasks, task_id, Self::tenant_id_from_task_key(task_id)))?;
         }
         self.await_task_terminal(task_id, Some(Self::durable_write_timeout()))
             .await

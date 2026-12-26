@@ -58,20 +58,26 @@ impl QueryExecutor {
             let coverage = cells
                 .as_ref()
                 .and_then(|_| crate::query::geo_acceleration::certificate(reader));
+            let exact = cells
+                .as_ref()
+                .filter(|_| coverage.is_none())
+                .map(|_| crate::index::geo_coordinates::open(reader))
+                .transpose()?
+                .flatten();
+            let certified = exact.is_some() || coverage.is_some();
             let mut choices = HashMap::new();
+            let mut exact_choices = crate::index::geo_coordinates::Memo::default();
             let select = |locations: &[(f64, f64)]| {
                 best_geoloc_for_filter(locations, &params).map(|point| SelectedGeo {
                     point,
                     distance: params.distance_from_center(point.0, point.1),
                 })
             };
-            let store = if coverage.is_none() {
-                Some(reader.get_store_reader(8)?)
-            } else {
-                None
-            };
+            let store = (!certified)
+                .then(|| reader.get_store_reader(8))
+                .transpose()?;
             let mut scorer = weight.scorer(reader, 1.0)?;
-            if let (Some(_), Some(cells)) = (&coverage, &cells) {
+            if let (true, Some(cells)) = (certified, &cells) {
                 scorer = tantivy::query::intersect_scorers(
                     vec![scorer, cells.scorer(reader, 1.0)?],
                     reader.max_doc(),
@@ -91,26 +97,31 @@ impl QueryExecutor {
                     {
                         examined += 1;
                     }
-                    let selected = match &coverage {
-                        Some(coverage) => match coverage.location_key(id) {
-                            Some(key) => *choices
-                                .entry(key)
-                                .or_insert_with(|| select(coverage.locations(id))),
-                            None => select(coverage.locations(id)),
-                        },
-                        _ => {
-                            #[cfg(test)]
-                            crate::query::geo_acceleration::note_query(0, 1, 0);
-                            let stored: TantivyDocument =
-                                store.as_ref().expect("fallback store").get(id)?;
-                            let locations = self.converter.geolocs_from_tantivy(&stored)?;
-                            select(&locations)
+                    let selected = if let Some(exact) = &exact {
+                        let key = crate::index::geo_coordinates::Locations::read(exact, id)?;
+                        exact_choices.select(key, select)?
+                    } else {
+                        match &coverage {
+                            Some(coverage) => match coverage.location_key(id) {
+                                Some(key) => *choices
+                                    .entry(key)
+                                    .or_insert_with(|| select(coverage.locations(id))),
+                                None => select(coverage.locations(id)),
+                            },
+                            _ => {
+                                #[cfg(test)]
+                                crate::query::geo_acceleration::note_query(0, 1, 0);
+                                let stored: TantivyDocument =
+                                    store.as_ref().expect("fallback store").get(id)?;
+                                let locations = self.converter.geolocs_from_tantivy(&stored)?;
+                                select(&locations)
+                            }
                         }
                     };
                     if let Some(selected) = selected {
                         let distance = selected.distance;
                         #[cfg(test)]
-                        if coverage.is_some() && self.geo_skip_candidate && !skipped {
+                        if certified && self.geo_skip_candidate && !skipped {
                             skipped = true;
                             scorer.advance();
                             continue;
@@ -132,7 +143,7 @@ impl QueryExecutor {
                 scorer.advance();
             }
             #[cfg(test)]
-            if coverage.is_some() {
+            if certified {
                 crate::query::geo_acceleration::note_query(
                     1,
                     0,

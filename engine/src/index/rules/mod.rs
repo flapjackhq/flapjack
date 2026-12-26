@@ -187,6 +187,12 @@ impl<'de> Deserialize<'de> for AutomaticFacetFilter {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsequenceParams {
+    #[serde(
+        rename = "synonyms",
+        alias = "enableSynonyms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_synonyms: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<ConsequenceQuery>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +256,7 @@ pub struct GeneratedFacetFilter {
 /// Contains pins, hides, filters, query rewrites, facet captures, rendering content, and other search parameter overrides collected during rule evaluation.
 #[derive(Debug, Default, Clone)]
 pub struct RuleEffects {
+    pub enable_synonyms: Option<bool>,
     pub pins: Vec<(String, usize)>,
     pub hidden: Vec<String>,
     pub filter_promotes: Option<bool>,

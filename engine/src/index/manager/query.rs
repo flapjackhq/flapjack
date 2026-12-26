@@ -48,13 +48,14 @@ fn merge_filter(current: &mut Option<Filter>, next: Filter) {
 fn merge_parsed_filters<T>(
     current: &mut Option<Filter>,
     values: &[T],
-    parse: impl Fn(&T) -> Option<Filter>,
-) {
+    parse: impl Fn(&T) -> Result<Option<Filter>>,
+) -> Result<()> {
     for value in values {
-        if let Some(parsed) = parse(value) {
+        if let Some(parsed) = parse(value)? {
             merge_filter(current, parsed);
         }
     }
+    Ok(())
 }
 
 /// Groups input parameters for `build_effective_search_params`.
@@ -120,13 +121,13 @@ pub(super) fn build_effective_search_params(
             merge_filter(&mut filter, parsed_rule_filter);
         }
 
-        merge_parsed_filters(&mut filter, &effects.facet_filters, facet_filters_to_ast);
+        merge_parsed_filters(&mut filter, &effects.facet_filters, facet_filters_to_ast)?;
         merge_parsed_filters(
             &mut filter,
             &effects.numeric_filters,
             numeric_filters_to_ast,
-        );
-        merge_parsed_filters(&mut filter, &effects.tag_filters, tag_filters_to_ast);
+        )?;
+        merge_parsed_filters(&mut filter, &effects.tag_filters, tag_filters_to_ast)?;
 
         // Wire generated mandatory facet filters from automaticFacetFilters.
         // Disjunctive filters for the same facet attribute are grouped into OR clauses;
@@ -171,7 +172,7 @@ pub(super) fn build_effective_search_params(
         }
 
         for optional_filters in &effects.optional_filters {
-            optional_filter_specs.extend(parse_optional_filters_grouped(optional_filters));
+            optional_filter_specs.extend(parse_optional_filters_grouped(optional_filters)?);
         }
 
         // Wire generated optional facet filters from automaticOptionalFacetFilters

@@ -589,7 +589,7 @@ fn prepare(
     let framed = ctx
         .tasks
         .get(&op.task_id)
-        .is_some_and(|task| task.ha_registration_generation.is_some());
+        .is_some_and(|task| task.ha_registration_generation.is_some() || task.ha_retry.is_some());
     let mut rows = Vec::with_capacity(op.actions.len());
     for action in &op.actions {
         let (kind, body, origin) = match action {
@@ -639,6 +639,12 @@ fn prepare(
         if let Some(frame) = origin.as_ref().and_then(|origin| origin.ha_task.as_ref()) {
             frame.insert(&mut payload)?;
         }
+        if let Some(mark) = origin.as_ref().and_then(|o| o.ha_retry_row.as_ref()) {
+            mark.insert(&mut payload)?;
+        }
+        if let Some(record) = origin.as_ref().and_then(|o| o.ha_retry.as_ref()) {
+            record.insert(&mut payload)?;
+        }
         rows.push(match origin {
             Some(origin) => OpLogOperation::replicated(kind, payload, origin.into_oplog_origin()),
             None => OpLogOperation::local(kind, payload),
@@ -649,6 +655,9 @@ fn prepare(
             .parse()
             .map_err(|_| FlapjackError::WriteAckTimeout)?;
         frame_client_operations(&mut rows, number, true)?;
+        if let Some(record) = ctx.tasks.get(&op.task_id).and_then(|t| t.ha_retry.clone()) {
+            crate::index::ha_log::task_numbers::retry_results::attach(&mut rows, &record)?;
+        }
     }
     Ok(rows)
 }
@@ -931,6 +940,7 @@ async fn apply_group_inner(
                     timing = current;
                 }
                 info.status = TaskStatus::Succeeded;
+                info.ha_retry = None;
                 info.indexed_documents = task.count;
                 if task.count == 0 {
                     info.ha_noop_source_seq =

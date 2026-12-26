@@ -275,8 +275,15 @@ impl RuleStore {
     /// Apply first-match-wins scalar parameters from a rule's `params` to `RuleEffects`.
     /// Skips parameters that have already been set by a higher-priority rule.
     fn apply_rule_scalar_params(&self, params: &ConsequenceParams, effects: &mut RuleEffects) {
+        if effects.enable_synonyms.is_none() {
+            effects.enable_synonyms = params.enable_synonyms;
+        }
         if effects.filters.is_none() {
-            if let Some(rule_filters) = &params.filters {
+            if let Some(rule_filters) = params
+                .filters
+                .as_ref()
+                .filter(|text| !text.trim().is_empty())
+            {
                 effects.filters = Some(rule_filters.clone());
             }
         }

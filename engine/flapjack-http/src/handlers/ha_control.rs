@@ -55,7 +55,10 @@ pub async fn promote(
         })?;
     // Entry and Drop also invalidate scopes admitted while promotion was waiting
     // for the uploader. No HTTP retry reference crosses a takeover or cancellation.
-    let _retry_epoch = state.idempotency_cache.retry_adoption.promotion();
+    let _retry_epoch = state
+        .idempotency_cache
+        .retry_adoption
+        .promotion(&request.tenant_id);
     match log
         .promote_with_permit(
             &state.manager,
@@ -267,7 +270,7 @@ pub async fn remove_index(
             Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 if request.retire {
-                    "Retirement is held; an earlier remote upload cannot be proven finished"
+                    "Retirement is held; local cleanup or remote upload settlement is incomplete"
                         .to_owned()
                 } else {
                     "Local removal is not settled; repeat the same request".to_owned()

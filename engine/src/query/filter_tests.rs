@@ -314,3 +314,61 @@ fn compile_too_many_clauses_errors() {
     let f = Filter::And(clauses);
     assert!(c.compile(&f, None).is_err());
 }
+
+#[test]
+fn unconfigured_facet_does_not_skip_field_paths_or_limits() {
+    let compiler = make_compiler();
+    let facet = Filter::Equals {
+        field: "brand".into(),
+        value: FieldValue::Text("Adidas".into()),
+    };
+    let numeric = Filter::GreaterThanOrEqual {
+        field: "price".into(),
+        value: FieldValue::Integer(0),
+    };
+    let bad = Filter::GreaterThanOrEqual {
+        field: "price..amount".into(),
+        value: FieldValue::Integer(0),
+    };
+    let mut deep = numeric.clone();
+    for _ in 0..11 {
+        deep = Filter::Not(Box::new(deep));
+    }
+    for (filter, message) in [
+        (
+            Filter::And(vec![facet.clone(), bad]),
+            "Invalid filter field",
+        ),
+        (Filter::And(vec![facet.clone(), deep]), "nesting"),
+        (
+            Filter::And(
+                std::iter::once(facet.clone())
+                    .chain(std::iter::repeat_n(numeric.clone(), 1000))
+                    .collect(),
+            ),
+            "maximum",
+        ),
+    ] {
+        match compiler.compile_exact(&filter, None) {
+            Err(crate::error::FlapjackError::InvalidQuery(error)) => {
+                assert!(error.contains(message), "{error}")
+            }
+            other => panic!(
+                "unconfigured facet skipped compiler validation: expected {message}, got {other:?}"
+            ),
+        }
+    }
+    for filter in [
+        Filter::And(vec![facet.clone(), numeric.clone()]),
+        Filter::And(
+            std::iter::once(facet)
+                .chain(std::iter::repeat_n(numeric, 999))
+                .collect(),
+        ),
+    ] {
+        assert!(
+            compiler.compile_exact(&filter, None).is_ok(),
+            "valid unconfigured facet and clause boundary must remain accepted"
+        );
+    }
+}

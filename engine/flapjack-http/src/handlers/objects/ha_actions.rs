@@ -1,7 +1,7 @@
 //! Preserve non-partial batch actions until the ordered HA worker numbers them.
 use super::*;
 use crate::dto::BatchOperation;
-use flapjack::index::write_queue::WriteAction;
+use flapjack::index::{ha_log::task_numbers::retry_results::Capture, write_queue::WriteAction};
 use std::collections::HashMap;
 
 pub(super) async fn batch(
@@ -33,6 +33,7 @@ pub(super) async fn batch(
     }
     // All preflight completes before a task can be admitted.
     crate::latency_middleware::write_validation_finished();
+    Capture::ordered_operations();
     let task = state
         .manager
         .admit_ha_document_actions(index, actions)
@@ -47,12 +48,13 @@ pub(super) async fn batch(
     }
     let counters = state.usage_counters.entry(index.to_owned()).or_default();
     counters.documents_indexed_total.fetch_add(
-        (ids.len() - deleted) as u64,
+        crate::retry_adoption::usage_delta((ids.len() - deleted) as u64),
         std::sync::atomic::Ordering::Relaxed,
     );
-    counters
-        .documents_deleted_total
-        .fetch_add(deleted as u64, std::sync::atomic::Ordering::Relaxed);
+    counters.documents_deleted_total.fetch_add(
+        crate::retry_adoption::usage_delta(deleted as u64),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(Json(AddDocumentsResponse::Algolia {
         task_id: task.numeric_id,
         object_ids: ids,

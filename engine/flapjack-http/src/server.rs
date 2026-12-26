@@ -104,9 +104,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Pre-serve barrier: repair node-local publication state, then catch up
     // from peers before accepting traffic.
-    run_pre_serve_barrier(&state)
-        .await
-        .map_err(std::io::Error::other)?;
+    run_pre_serve_barrier(&state).await?;
 
     let app = build_router(
         Arc::clone(&state),
@@ -140,44 +138,40 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let _stop_on_exit = StopWarmup(Arc::clone(&stop_warmup));
     let warming = warm_indexes(Arc::clone(&state), Arc::clone(&stop_warmup));
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-    let shutdown = shutdown_warmup(stop_warmup, shutdown_signal());
-    match loaded_tls {
-        Some(loaded_tls) => {
-            serve_during_warmup(
+    let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        shutdown_warmup(stop_warmup, shutdown_signal()).await;
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(shutdown_timeout_secs);
+        let _ = shutdown_started_tx.send(deadline);
+    };
+    let serving = async move {
+        match loaded_tls {
+            Some(loaded_tls) => serve_during_warmup(
                 warming,
                 tls_serve::serve_tls(listener, make_service, loaded_tls.config, shutdown),
             )
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(std::io::Error::other),
+            None => {
+                let serve = axum::serve(listener, make_service).with_graceful_shutdown(shutdown);
+                serve_during_warmup(warming, async move { serve.await }).await
+            }
         }
-        None => {
-            let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel();
-            let shutdown = async move {
-                shutdown.await;
-                let _ = shutdown_started_tx.send(());
-            };
-            let serve = axum::serve(listener, make_service).with_graceful_shutdown(shutdown);
-            await_plaintext_connection_drain(
-                serve_during_warmup(warming, async move { serve.await }),
-                async move {
-                    let _ = shutdown_started_rx.await;
-                },
-                tokio::time::Duration::from_secs(shutdown_timeout_secs),
-            )
-            .await?;
-        }
-    }
-
-    let receipt_path = shutdown_inventory_receipt_path(&state.manager.base_path)?;
-    if receipt_path.exists() {
-        std::fs::remove_file(&receipt_path)?;
-    }
-    let shutdown_outcome =
-        run_graceful_shutdown(&mut infrastructure, &state, shutdown_timeout_secs).await;
-    require_drained_shutdown(shutdown_outcome)?;
-    if let Some(fence) = state.global_mutation_fence.status().await {
-        persist_shutdown_inventory_receipt(&state.manager, &receipt_path, &fence.transaction_id)?;
-    }
+    };
+    let telemetry = shutdown_otel_provider(&mut infrastructure);
+    run_server_stop(
+        serving,
+        async move {
+            shutdown_started_rx
+                .await
+                .unwrap_or_else(|_| tokio::time::Instant::now())
+        },
+        &mut infrastructure,
+        &state,
+        telemetry,
+    )
+    .await?;
     Ok(())
 }
 async fn serve_during_warmup<T>(
@@ -271,30 +265,105 @@ fn enforce_startup_auth_policy(
     }
 }
 
-async fn await_plaintext_connection_drain<Serve, ShutdownStarted>(
-    serve: Serve,
+async fn run_server_stop<Serve, ShutdownStarted, Telemetry>(
+    serving: Serve,
     shutdown_started: ShutdownStarted,
-    timeout: tokio::time::Duration,
+    infrastructure: &mut crate::server_init::InfrastructureState,
+    state: &Arc<crate::handlers::AppState>,
+    telemetry: Telemetry,
 ) -> std::io::Result<()>
 where
     Serve: std::future::Future<Output = std::io::Result<()>>,
-    ShutdownStarted: std::future::Future<Output = ()>,
+    ShutdownStarted: std::future::Future<Output = tokio::time::Instant>,
+    Telemetry: std::future::Future<Output = std::io::Result<()>>,
 {
-    tokio::pin!(serve);
-    tokio::select! {
-        result = &mut serve => return result,
-        () = shutdown_started => {}
+    tokio::pin!(serving, shutdown_started);
+    let (deadline, completed) = tokio::select! {
+        deadline = &mut shutdown_started => (deadline, None),
+        result = &mut serving => {
+            let deadline = if result.is_ok() { shutdown_started.await } else { tokio::time::Instant::now() };
+            (deadline, Some(result))
+        }
+    };
+    let enabled = infrastructure.analytics_config.enabled;
+    let collector = Arc::clone(&infrastructure.analytics_collector);
+    let result = await_server_stop(
+        async {
+            // Leave ingestion open for draining requests; final cleanup closes and drains it.
+            tokio::try_join!(
+                async {
+                    if enabled {
+                        shutdown_disk_work(move || collector.flush_all()).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                },
+                async {
+                    match completed {
+                        Some(result) => result,
+                        None => serving.await,
+                    }
+                }
+            )?;
+            let receipt_path = shutdown_inventory_receipt_path(&state.manager.base_path)?;
+            let old_receipt = receipt_path.clone();
+            shutdown_disk_work(move || {
+                if old_receipt.exists() {
+                    std::fs::remove_file(old_receipt)?;
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await??;
+            require_drained_shutdown(run_graceful_shutdown(infrastructure, state, deadline).await)?;
+            if let Some(fence) = state.global_mutation_fence.status().await {
+                let manager = Arc::clone(&state.manager);
+                shutdown_disk_work(move || {
+                    persist_shutdown_inventory_receipt(
+                        &manager,
+                        &receipt_path,
+                        &fence.transaction_id,
+                    )
+                })
+                .await??;
+            }
+            Ok(())
+        },
+        std::future::ready(deadline),
+    )
+    .await;
+    let telemetry = tokio::time::timeout_at(deadline, telemetry).await;
+    if let Ok(Err(error)) = &telemetry {
+        tracing::warn!(%error, "[shutdown] OTEL trace provider shutdown error");
     }
-
-    tokio::time::timeout(timeout, serve).await.map_err(|_| {
+    result?;
+    telemetry.map(|_| ()).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!(
-                "plaintext graceful connection drain timed out after {}ms",
-                timeout.as_millis()
-            ),
+            "telemetry stop exceeded the shutdown deadline",
         )
-    })?
+    })
+}
+
+async fn await_server_stop<Serve, ShutdownStarted>(
+    serve: Serve,
+    shutdown_started: ShutdownStarted,
+) -> std::io::Result<()>
+where
+    Serve: std::future::Future<Output = std::io::Result<()>>,
+    ShutdownStarted: std::future::Future<Output = tokio::time::Instant>,
+{
+    tokio::pin!(serve);
+    let deadline = tokio::select! {
+        result = &mut serve => return result,
+        deadline = shutdown_started => deadline,
+    };
+    tokio::time::timeout_at(deadline, serve)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "graceful server stop timed out",
+            )
+        })?
 }
 
 #[cfg(test)]
@@ -546,6 +615,7 @@ where
 }
 
 /// TODO: Document flush_then_wait_for_migration_and_manager_shutdown.
+#[cfg(test)]
 async fn flush_then_wait_for_migration_and_manager_shutdown<
     FlushFn,
     MigrationFuture,
@@ -604,33 +674,7 @@ where
     outcome
 }
 
-/// TODO: Document full_graceful_shutdown_with_migrations.
-async fn full_graceful_shutdown_with_migrations<FlushFn, MigrationFuture, ShutdownFuture, OtelFn>(
-    shutdown_timeout_secs: u64,
-    flush_analytics: FlushFn,
-    migration_shutdown: MigrationFuture,
-    manager_shutdown: ShutdownFuture,
-    otel_shutdown: OtelFn,
-) -> ShutdownWaitOutcome
-where
-    FlushFn: FnOnce(),
-    MigrationFuture: std::future::Future<Output = ()>,
-    ShutdownFuture: std::future::Future<Output = Result<(), String>>,
-    OtelFn: FnOnce(),
-{
-    let outcome = flush_then_wait_for_migration_and_manager_shutdown(
-        shutdown_timeout_secs,
-        flush_analytics,
-        migration_shutdown,
-        manager_shutdown,
-    )
-    .await;
-
-    otel_shutdown();
-
-    outcome
-}
-
+#[cfg(test)]
 fn flush_analytics_before_shutdown(
     analytics_enabled: bool,
     collector: &flapjack::analytics::AnalyticsCollector,
@@ -638,16 +682,6 @@ fn flush_analytics_before_shutdown(
     if analytics_enabled {
         collector.flush_all();
         collector.shutdown();
-    }
-}
-
-fn flush_and_log_analytics_before_shutdown(
-    analytics_enabled: bool,
-    collector: &flapjack::analytics::AnalyticsCollector,
-) {
-    flush_analytics_before_shutdown(analytics_enabled, collector);
-    if analytics_enabled {
-        tracing::info!("[shutdown] Analytics buffers flushed");
     }
 }
 
@@ -677,61 +711,97 @@ fn log_shutdown_outcome(outcome: &ShutdownWaitOutcome, shutdown_timeout_secs: u6
 }
 
 /// Orchestrates graceful shutdown by flushing analytics, waiting for
-/// index manager shutdown, and then shutting down OTEL tracing. Logs
-/// whether draining completed in time.
+/// index manager shutdown against the signal deadline. Logs whether draining completed in time.
 async fn run_graceful_shutdown(
     infrastructure: &mut crate::server_init::InfrastructureState,
     state: &Arc<crate::handlers::AppState>,
-    shutdown_timeout_secs: u64,
+    deadline: tokio::time::Instant,
 ) -> ShutdownWaitOutcome {
+    let shutdown_timeout_secs = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_secs();
     tracing::info!(
         timeout_env_var = "FLAPJACK_SHUTDOWN_TIMEOUT_SECS",
         timeout_secs = shutdown_timeout_secs,
         "[shutdown] Server stopped accepting connections, cleaning up..."
     );
 
-    // Clone analytics refs upfront so the flush closure doesn't borrow
-    // infrastructure, leaving it free for the mutable OTEL shutdown closure.
     let analytics_enabled = infrastructure.analytics_config.enabled;
-    let analytics_collector = Arc::clone(&infrastructure.analytics_collector);
-
-    let outcome = full_graceful_shutdown_with_migrations(
-        shutdown_timeout_secs,
-        move || {
-            flush_and_log_analytics_before_shutdown(analytics_enabled, &analytics_collector);
-        },
-        state.migration_runner.drain_active_imports(),
-        async {
-            crate::handlers::internal::prepare_release_inventory(&state.manager)?;
-            state
-                .manager
-                .drain_all_write_queues()
+    let collector = Arc::clone(&infrastructure.analytics_collector);
+    let outcome = tokio::time::timeout_at(deadline, async {
+        if analytics_enabled {
+            collector.drain_native_work().await;
+            if let Err(error) = Arc::clone(&collector).flush_for_shutdown().await {
+                return ShutdownWaitOutcome::Failed(error.to_string());
+            }
+            if collector.pending_insight_events() > 0 {
+                return ShutdownWaitOutcome::Failed(
+                    "Accepted analytics events remain after the final flush".into(),
+                );
+            }
+            tracing::info!("[shutdown] Analytics buffers flushed");
+        }
+        let ((), manager_result) =
+            tokio::join!(state.migration_runner.drain_active_imports(), async {
+                let manager = Arc::clone(&state.manager);
+                shutdown_disk_work(move || {
+                    crate::handlers::internal::prepare_release_inventory(&manager)
+                })
                 .await
-                .map_err(|error| error.to_string())
-        },
-        || shutdown_otel_provider(infrastructure),
-    )
-    .await;
-
+                .map_err(|error| error.to_string())??;
+                state
+                    .manager
+                    .drain_all_write_queues()
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        match manager_result {
+            Ok(()) => ShutdownWaitOutcome::Drained,
+            Err(error) => ShutdownWaitOutcome::Failed(error),
+        }
+    })
+    .await
+    .unwrap_or(ShutdownWaitOutcome::TimedOut);
     log_shutdown_outcome(&outcome, shutdown_timeout_secs);
 
     outcome
 }
 
+// Native shutdown work may outlive its waiter; runtime destruction must not join a stalled disk thread.
+async fn shutdown_disk_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    let _worker = std::thread::Builder::new()
+        .name("shutdown-disk".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            let _ = send.send(work());
+        })?;
+    receive
+        .await
+        .map_err(|_| std::io::Error::other("shutdown disk worker stopped before completion"))
+}
+
 /// Shut down the OTEL trace provider if one was initialized, flushing
 /// any pending spans. No-op when the `otel` feature is disabled or when
 /// no endpoint was configured at startup.
-fn shutdown_otel_provider(infrastructure: &mut crate::server_init::InfrastructureState) {
+fn shutdown_otel_provider(
+    infrastructure: &mut crate::server_init::InfrastructureState,
+) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
     #[cfg(feature = "otel")]
-    if let Some(guard) = infrastructure.otel_guard.take() {
-        match guard.shutdown() {
-            Ok(()) => tracing::info!("[shutdown] OTEL trace provider shut down"),
-            Err(e) => tracing::warn!("[shutdown] OTEL trace provider shutdown error: {e}"),
-        }
-    }
-
+    let guard = infrastructure.otel_guard.take();
     #[cfg(not(feature = "otel"))]
     let _ = infrastructure;
+    async move {
+        #[cfg(feature = "otel")]
+        if let Some(guard) = guard {
+            return shutdown_disk_work(move || guard.shutdown().map_err(std::io::Error::other))
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

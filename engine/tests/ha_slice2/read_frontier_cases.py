@@ -167,7 +167,7 @@ class ReadFrontierCases:
         self.assertEqual(answer['results'], [None] * 100)
         after = self.status(follower)['s3']
         batch_calls = {name: after[name] - before[name] for name in ['get_requests', 'list_requests']}
-        self.assertEqual(batch_calls, {'get_requests': 1, 'list_requests': 2})
+        self.assertEqual(batch_calls, {'get_requests': 0, 'list_requests': 2})
         # Reopen this same synthetic native index with HA disabled: the
         # ordinary lookup is the unchanged absence path, on identical bytes.
         follower.close()

@@ -7,10 +7,11 @@ impl super::AnalyticsQueryEngine {
         start_date: &str,
         end_date: &str,
     ) -> Result<serde_json::Value, String> {
-        self.conversion_rate_with_optional_subtype(
+        self.search_event_rate(
             index_name,
             start_date,
             end_date,
+            "conversion",
             None,
             "conversionCount",
         )
@@ -32,142 +33,115 @@ impl super::AnalyticsQueryEngine {
             "purchase" => "purchaseCount",
             _ => return Err("eventSubtype must be addToCart or purchase".to_string()),
         };
-        self.conversion_rate_with_optional_subtype(
+        self.search_event_rate(
             index_name,
             start_date,
             end_date,
+            "conversion",
             Some(event_subtype),
             count_field_name,
         )
         .await
     }
 
-    /// Compute conversion rate with daily breakdown, optionally filtered by event subtype (e.g. `addToCart`, `purchase`). Cross-references tracked searches against conversion events and labels the count field with the caller-supplied `count_field_name`.
-    async fn conversion_rate_with_optional_subtype(
+    /// Count attributed events separately from tracked searches with at least one event.
+    pub(super) async fn search_event_rate(
         &self,
         index_name: &str,
         start_date: &str,
         end_date: &str,
+        event_type: &str,
         event_subtype: Option<&str>,
         count_field_name: &str,
     ) -> Result<serde_json::Value, String> {
         let start_ms = date_to_start_ms(start_date)?;
         let end_ms = date_to_end_ms(end_date)?;
 
-        // Get tracked search count + daily
         let ctx = self
             .create_session_with_searches_and_events(index_name)
             .await?;
-        let search_sql = format!(
-            "SELECT COUNT(*) as count FROM searches \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND query_id IS NOT NULL",
-            start_ms, end_ms
-        );
-        let df = ctx
-            .sql(&search_sql)
-            .await
-            .map_err(|e| format!("SQL error: {}", e))?;
-        let batches = df
-            .collect()
-            .await
-            .map_err(|e| format!("Exec error: {}", e))?;
-        let tracked_searches = batches_to_json(&batches)?
-            .first()
-            .and_then(|r| r.get("count"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        let daily_search_sql = format!(
-            "SELECT CAST(timestamp_ms / 86400000 * 86400000 AS BIGINT) as day_ms, \
-             COUNT(*) as count \
-             FROM searches \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND query_id IS NOT NULL \
-             GROUP BY day_ms ORDER BY day_ms",
-            start_ms, end_ms
-        );
-        let df = ctx
-            .sql(&daily_search_sql)
-            .await
-            .map_err(|e| format!("SQL error: {}", e))?;
-        let batches = df
-            .collect()
-            .await
-            .map_err(|e| format!("Exec error: {}", e))?;
-        let daily_searches = batches_to_json(&batches)?;
-
+        let searches = self.query_rows_or_empty(&ctx, &format!(
+            "SELECT query_id, timestamp_ms FROM searches WHERE timestamp_ms >= {start_ms} AND timestamp_ms <= {end_ms} AND query_id IS NOT NULL"
+        )).await?;
+        let tracked: HashMap<_, _> = searches
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["query_id"].as_str()?.to_owned(),
+                    row["timestamp_ms"].as_i64()? / 86_400_000 * 86_400_000,
+                ))
+            })
+            .collect();
+        let tracked_searches = tracked.len() as i64;
         let subtype_filter = event_subtype
             .map(|s| format!(" AND event_subtype = '{}'", sanitize_sql_eq(s)))
             .unwrap_or_default();
-
-        // Get conversion count + daily
-        let conv_sql = format!(
-            "SELECT COUNT(*) as count FROM events \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND event_type = 'conversion'{}",
-            start_ms, end_ms, subtype_filter
-        );
-        let conversion_count = match ctx.sql(&conv_sql).await {
-            Ok(df) => {
-                let batches = df
-                    .collect()
-                    .await
-                    .map_err(|e| format!("Exec error: {}", e))?;
-                batches_to_json(&batches)?
-                    .first()
-                    .and_then(|r| r.get("count"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
+        let events = self.query_rows_or_empty(&ctx, &format!(
+            "SELECT query_id, object_data, value, timestamp_ms FROM events WHERE timestamp_ms >= {start_ms} AND timestamp_ms <= {end_ms} AND event_type = '{event_type}'{subtype_filter}"
+        )).await?;
+        let converted: HashSet<_> = events
+            .iter()
+            .flat_map(row_query_ids)
+            .filter(|qid| tracked.contains_key(qid))
+            .collect();
+        let mut conversion_count = 0_i64;
+        let mut daily_events = HashMap::<i64, i64>::new();
+        for event in &events {
+            let query_ids = row_query_ids(event);
+            let count_event = if event_type == "click" {
+                !query_ids.is_empty()
+            } else {
+                query_ids.iter().any(|qid| tracked.contains_key(qid))
+            };
+            if count_event {
+                conversion_count += 1;
+                let day = event["timestamp_ms"].as_i64().unwrap_or(0) / 86_400_000 * 86_400_000;
+                *daily_events.entry(day).or_default() += 1;
             }
-            Err(_) => 0,
-        };
-
-        let daily_conv_sql = format!(
-            "SELECT CAST(timestamp_ms / 86400000 * 86400000 AS BIGINT) as day_ms, \
-             COUNT(*) as count \
-             FROM events \
-             WHERE timestamp_ms >= {} AND timestamp_ms <= {} AND event_type = 'conversion'{} \
-             GROUP BY day_ms ORDER BY day_ms",
-            start_ms, end_ms, subtype_filter
-        );
-        let daily_convs: std::collections::HashMap<i64, i64> = match ctx.sql(&daily_conv_sql).await
-        {
-            Ok(df) => {
-                let batches = df
-                    .collect()
-                    .await
-                    .map_err(|e| format!("Exec error: {}", e))?;
-                batches_to_json(&batches)?
-                    .iter()
-                    .filter_map(|r| {
-                        let ms = r.get("day_ms")?.as_i64()?;
-                        let c = r.get("count")?.as_i64()?;
-                        Some((ms, c))
-                    })
-                    .collect()
+        }
+        let mut daily_searches = std::collections::BTreeMap::<i64, i64>::new();
+        let mut daily_convs = HashMap::<i64, i64>::new();
+        for (qid, day) in &tracked {
+            *daily_searches.entry(*day).or_default() += 1;
+            if converted.contains(qid) {
+                *daily_convs.entry(*day).or_default() += 1;
             }
-            Err(_) => std::collections::HashMap::new(),
-        };
+        }
+
+        for day in daily_events.keys() {
+            daily_searches.entry(*day).or_default();
+        }
 
         let dates: Vec<serde_json::Value> = daily_searches
             .iter()
-            .filter_map(|row| {
-                let ms = row.get("day_ms")?.as_i64()?;
-                let tracked = row.get("count")?.as_i64()?;
+            .map(|(&ms, &tracked)| {
                 let convs = daily_convs.get(&ms).copied().unwrap_or(0);
 
                 let mut day_entry = serde_json::Map::new();
                 day_entry.insert("date".to_string(), serde_json::json!(ms_to_date_string(ms)));
                 day_entry.insert("rate".to_string(), rounded_rate_or_null(convs, tracked));
-                day_entry.insert(count_field_name.to_string(), serde_json::json!(convs));
+                day_entry.insert(
+                    super::super::merge::RATE_SEARCH_COUNT.to_owned(),
+                    serde_json::json!(convs),
+                );
+                day_entry.insert(
+                    count_field_name.to_string(),
+                    serde_json::json!(daily_events.get(&ms).copied().unwrap_or(0)),
+                );
                 day_entry.insert("trackedSearchCount".to_string(), serde_json::json!(tracked));
 
-                Some(serde_json::Value::Object(day_entry))
+                serde_json::Value::Object(day_entry)
             })
             .collect();
 
         let mut result = serde_json::Map::new();
         result.insert(
+            super::super::merge::RATE_SEARCH_COUNT.to_owned(),
+            serde_json::json!(converted.len()),
+        );
+        result.insert(
             "rate".to_string(),
-            rounded_rate_or_null(conversion_count, tracked_searches),
+            rounded_rate_or_null(converted.len() as i64, tracked_searches),
         );
         result.insert(
             count_field_name.to_string(),
@@ -199,11 +173,11 @@ impl super::AnalyticsQueryEngine {
 
         // Aggregate totals by currency
         let agg_sql = format!(
-            "SELECT currency, SUM(value) as revenue \
+            "SELECT currency, SUM(COALESCE(attributed_value, CASE WHEN query_id IS NOT NULL THEN value END)) as revenue \
              FROM events \
              WHERE timestamp_ms >= {} AND timestamp_ms <= {} \
                AND event_type = 'conversion' AND event_subtype = 'purchase' \
-               AND value IS NOT NULL AND currency IS NOT NULL \
+               AND (value IS NOT NULL OR attributed_value IS NOT NULL) AND currency IS NOT NULL \
              GROUP BY currency",
             start_ms, end_ms
         );
@@ -234,11 +208,11 @@ impl super::AnalyticsQueryEngine {
         // Daily breakdown by (day, currency)
         let daily_sql = format!(
             "SELECT CAST(timestamp_ms / 86400000 * 86400000 AS BIGINT) as day_ms, \
-             currency, SUM(value) as revenue \
+             currency, SUM(COALESCE(attributed_value, CASE WHEN query_id IS NOT NULL THEN value END)) as revenue \
              FROM events \
              WHERE timestamp_ms >= {} AND timestamp_ms <= {} \
                AND event_type = 'conversion' AND event_subtype = 'purchase' \
-               AND value IS NOT NULL AND currency IS NOT NULL \
+               AND (value IS NOT NULL OR attributed_value IS NOT NULL) AND currency IS NOT NULL \
              GROUP BY day_ms, currency \
              ORDER BY day_ms",
             start_ms, end_ms

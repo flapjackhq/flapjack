@@ -309,7 +309,10 @@ pub async fn compute_profile_from_storage(
             escaped_user_token, cutoff_ms
         );
 
-        let rows = analytics_engine.query_events(&index_name, &sql).await?;
+        let rows = analytics_engine
+            .query_events(&index_name, &sql)
+            .await
+            .map_err(|_| "failed to query personalization events".to_string())?;
         let insight_rows = parse_insight_rows(rows);
 
         for row in insight_rows {
@@ -660,11 +663,30 @@ impl PersonalizationProfileStore {
     pub fn profile_path(&self, user_token: &str) -> Result<PathBuf, String> {
         Self::validate_data_layout(&self.base_path)?;
         validate_user_token_component(user_token)?;
+        let component = if user_token.bytes().any(|b| b"/+=".contains(&b)) {
+            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+            let (mut word, mut bits) = (0_u16, 0_u8);
+            let mut name = String::from("%");
+            for byte in user_token.bytes() {
+                word = (word << 8) | u16::from(byte);
+                bits += 8;
+                while bits >= 5 {
+                    bits -= 5;
+                    name.push(char::from(ALPHABET[usize::from((word >> bits) & 31)]));
+                }
+            }
+            if bits > 0 {
+                name.push(char::from(ALPHABET[usize::from((word << (5 - bits)) & 31)]));
+            }
+            name
+        } else {
+            user_token.to_owned()
+        };
         Ok(self
             .base_path
             .join(PERSONALIZATION_DIR)
             .join("profiles")
-            .join(format!("{}.json", user_token)))
+            .join(format!("{component}.json")))
     }
 
     pub fn load_profile(&self, user_token: &str) -> Result<Option<PersonalizationProfile>, String> {
@@ -674,9 +696,9 @@ impl PersonalizationProfileStore {
         }
 
         let data = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read profile '{}': {}", path.display(), e))?;
-        let profile = serde_json::from_str(&data)
-            .map_err(|e| format!("failed to parse profile '{}': {}", path.display(), e))?;
+            .map_err(|e| format!("failed to read profile: {}", e.kind()))?;
+        let profile =
+            serde_json::from_str(&data).map_err(|_| "failed to parse profile".to_string())?;
         Ok(Some(profile))
     }
 
@@ -703,7 +725,7 @@ impl PersonalizationProfileStore {
         let json = serde_json::to_string_pretty(profile)
             .map_err(|e| format!("failed to serialize profile: {}", e))?;
         crate::index::atomic_write_file(&path, json.as_bytes())
-            .map_err(|e| format!("failed to write profile '{}': {}", path.display(), e))?;
+            .map_err(|e| format!("failed to write profile: {}", e.kind()))?;
         Ok(())
     }
 
@@ -714,19 +736,15 @@ impl PersonalizationProfileStore {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => {
-                return Err(format!(
-                    "failed to stat profile '{}': {}",
-                    path.display(),
-                    error
-                ));
+                return Err(format!("failed to stat profile: {}", error.kind()));
             }
         };
         if !metadata.is_file() {
-            return Err(format!("profile path is not a file: '{}'", path.display()));
+            return Err("profile path is not a file".to_string());
         }
 
         std::fs::remove_file(&path)
-            .map_err(|e| format!("failed to delete profile '{}': {}", path.display(), e))?;
+            .map_err(|e| format!("failed to delete profile: {}", e.kind()))?;
         Ok(true)
     }
 
@@ -760,34 +778,26 @@ impl PersonalizationProfileStore {
         }
 
         match std::fs::symlink_metadata(&profile_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-                "refusing symlinked profile path '{}'",
-                profile_path.display()
-            )),
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err("refusing symlinked profile path".into())
+            }
             Ok(metadata) if metadata.is_file() => Ok(()),
-            Ok(_) => Err(format!(
-                "profile path is not a file: '{}'",
-                profile_path.display()
-            )),
+            Ok(_) => Err("profile path is not a file".into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!(
-                "failed to stat profile '{}': {}",
-                profile_path.display(),
-                error
-            )),
+            Err(error) => Err(format!("failed to stat profile: {}", error.kind())),
         }
     }
 }
 
-fn validate_user_token_component(user_token: &str) -> Result<(), String> {
+pub(crate) fn validate_user_token_component(user_token: &str) -> Result<(), String> {
     if user_token.is_empty() || user_token.len() > 129 {
         return Err("userToken must be 1-129 characters".to_string());
     }
     if !user_token
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '/' | '+'))
     {
-        return Err("userToken must contain only [a-zA-Z0-9\\-_]".to_string());
+        return Err("userToken must contain only [a-zA-Z0-9_=/+-]".to_string());
     }
     Ok(())
 }
@@ -947,6 +957,97 @@ mod tests {
             extract_facet_values(&doc, "categories.lvl1"),
             vec!["Shoes > Running".to_string()]
         );
+    }
+
+    #[test]
+    fn main_uppercase_profile_is_read_and_deleted_at_its_original_path() {
+        let tmp = TempDir::new().unwrap();
+        let store = PersonalizationProfileStore::new(tmp.path());
+        let path = tmp.path().join(".personalization/profiles/CustomerA.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let profile = PersonalizationProfile {
+            user_token: "CustomerA".into(),
+            last_event_at: None,
+            scores: BTreeMap::from([("brand".into(), BTreeMap::from([("apple".into(), 20)]))]),
+        };
+        std::fs::write(&path, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
+        assert_eq!(
+            store.load_profile("CustomerA").unwrap(),
+            Some(profile),
+            "main's 1 uppercase profile must remain readable, not disappear"
+        );
+        assert!(
+            store.delete_profile("CustomerA").unwrap(),
+            "deletion must remove 1 original uppercase profile, not 0"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn encoded_profile_names_are_unique_without_case_and_errors_hide_identifiers() {
+        let tmp = TempDir::new().unwrap();
+        let store = PersonalizationProfileStore::new(tmp.path());
+        let tokens = [
+            "A/I".to_owned(),
+            "A/c".to_owned(),
+            "A+B".to_owned(),
+            "A=B".to_owned(),
+            "/".repeat(129),
+        ];
+        let mut names = HashSet::new();
+        let mut profiles = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            let path = store.profile_path(token).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() <= 255);
+            assert!(
+                names.insert(name.to_ascii_lowercase()),
+                "encoded names collide without case"
+            );
+            let profile = PersonalizationProfile {
+                user_token: token.clone(),
+                last_event_at: None,
+                scores: BTreeMap::from([(
+                    "brand".into(),
+                    BTreeMap::from([("apple".into(), i as u32 + 1)]),
+                )]),
+            };
+            store.save_profile(&profile).unwrap();
+            profiles.push(profile);
+        }
+        for profile in profiles {
+            assert_eq!(
+                store.load_profile(&profile.user_token).unwrap(),
+                Some(profile)
+            );
+        }
+        assert_eq!(
+            store
+                .profile_path("plain-USER_1")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "plain-USER_1.json"
+        );
+        let token = "PRIVATE/Identifier+=";
+        let path = store.profile_path(token).unwrap();
+        std::fs::write(&path, format!("{{\"scores\":\"{token}\"}}")).unwrap();
+        let parse = store.load_profile(token).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let errors = [
+            parse,
+            store.load_profile(token).unwrap_err(),
+            store.delete_profile(token).unwrap_err(),
+            store.preflight_delete_profile(token).unwrap_err(),
+        ];
+        for error in errors {
+            assert!(!error.contains(token), "profile error leaked raw token");
+            assert!(
+                !error.contains(path.file_name().unwrap().to_str().unwrap()),
+                "profile error leaked encoded token"
+            );
+        }
     }
 
     /// Verify that profiles persist to disk correctly and can be loaded, updated, and deleted.

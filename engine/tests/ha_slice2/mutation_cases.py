@@ -1,11 +1,36 @@
 """HA document mutation atomicity and in-place clear proofs."""
-import concurrent.futures,json,shutil,time
+import concurrent.futures,hashlib,json,shutil,time
 from pathlib import Path
+from unittest.mock import patch
 from route_inventory import router_inventory,batch_action_inventory
 ENGINE=Path(__file__).resolve().parents[2]
 from step1_probe import api,request
 
 class MutationCases:
+    def token_deletion_event_counts(self, node, index):
+        hits=api(node.base,'/2/hits?index='+index)['hits']
+        return {row['hit']:row['count'] for row in hits}
+
+    def token_deletion_event_files(self, event_root):
+        self.assertTrue(event_root.name=='events' and event_root.is_dir(),
+                        f'event snapshot root is missing or wrong: {event_root}')
+        files={str(path.relative_to(event_root)):path.read_bytes()
+               for path in sorted(event_root.rglob('*')) if path.is_file()}
+        self.assertTrue(any(name.endswith('.parquet') and content for name,content in files.items()),
+                        f'event snapshot has no nonempty Parquet file: {event_root}')
+        return files
+
+    def assert_token_deletion_isolation(self, before, after, foreign_index, changed_folder=None):
+        operation='Apply' if changed_folder else 'Check'
+        for folder,indexes in before.items():
+            for index,observed in indexes.items():
+                if index!=foreign_index and folder==changed_folder:
+                    continue
+                role='other-customer' if index==foreign_index else ('untouched-node' if changed_folder else 'pair')
+                for field,label in [('events','events'),('files','event files')]:
+                    self.assertEqual(after[folder][index][field],observed[field],
+                                     f'valid {operation} changed {role} {label} on {folder}')
+
     def test_ha_partial_update_log_boundary_never_loses_previous_value(self):
         proxy=self.proxy()
         engine=self.engine(proxy=proxy,extra_env={'FLAPJACK_HA_ACK_TIMEOUT_MS':'1500'})
@@ -175,18 +200,41 @@ class MutationCases:
     def test_ha_router_generated_mutation_closed_list(self):
      # Privileged migration has a deliberately separate ACL absent from ordinary
      # admin credentials. Seed that permission only in this disposable test store.
-     bootstrap=self.engine(enabled=False)
+     analytics_env={'FLAPJACK_ANALYTICS_ENABLED':'1','FLAPJACK_ANALYTICS_FLUSH_INTERVAL':'3600'}
+     customer_prefix='0123456789abcdef0123456789abcdef_'
+     event_index=customer_prefix+'closed-list'
+     foreign_index='f'*32+'_closed-list'
+     event_indexes=[event_index,foreign_index]
+     def seed_events_and_session(node):
+      for index in event_indexes:
+       self.assertEqual(api(node.base,'/1/indexes','POST',{'uid':index})['uid'],index)
+       events=[{'eventType':'click','eventName':name,'index':index,
+                'userToken':token,'objectIDs':[name],'positions':[1]} for name,token in
+               [('target-event','delete-me'),('second-target-event','delete-other'),('neighbor-event','keep-me')]]
+       code,raw,_=request(node.base+'/1/events','POST',{'events':events})
+       self.assertEqual(code,200,raw)
+      self.assertEqual(api(node.base,'/2/analytics/flush','POST',{})['status'],'ok')
+      code,raw,headers=request(node.base+'/1/dashboard/session','POST',{'apiKey':node._auth_headers['X-Algolia-API-Key']})
+      self.assertEqual(code,200,raw)
+      return {name.lower():value for name,value in headers.items()}['set-cookie'].split(';',1)[0]
+     bootstrap=self.engine(enabled=False,extra_env=analytics_env)
      code,raw,_=request(bootstrap.base+'/1/keys','POST',{'acl':['search']})
      self.assertEqual(code,200)
      parent_key=json.loads(raw)['key']
+     cookies={'data':seed_events_and_session(bootstrap)}
      bootstrap.close()
+     other_bootstrap=self.engine('follower',enabled=False,extra_env=analytics_env)
+     cookies['follower']=seed_events_and_session(other_bootstrap)
+     other_bootstrap.close()
      keys_path=self.root/'data/keys.json';keys=json.loads(keys_path.read_text())
      admin=next(key for key in keys['keys'] if key['description']=='Admin API Key')
      admin['acl'].append('privateMigration');keys_path.write_text(json.dumps(keys))
-     engine=self.engine();rows=router_inventory(ENGINE);statuses={};engine_controls={}
+     engine=self.engine(extra_env=analytics_env);follower=self.engine('follower',promote=False,extra_env=analytics_env)
+     rows=router_inventory(ENGINE);statuses={};engine_controls={}
      code,raw,_=self.batch(engine,[{'objectID':'key-read-proof','marker':'present'}])
      self.assertEqual(code,200,raw)
      self.wait_settings_published(engine,json.loads(raw)['taskID'])
+     self.wait_metadata_matches(follower,self.metadata_view(engine))
      before=self.logs(include_takeovers=True)
      # Derivation is a read: it returns a usable restricted key without adding
      # a stored key or an HA index row. Exercise it instead of only skipping it.
@@ -200,7 +248,99 @@ class MutationCases:
      self.assertEqual(json.loads(raw)['hits'][0]['objectID'],'key-read-proof')
      self.assertTrue(keys_path.read_bytes()==stored_keys,'derivation must not change stored keys')
      self.assertEqual((READS|CONTROL|LOGGED)-set(rows),set(), 'declared closed-list routes must remain mounted')
+     def event_counts(node,index=event_index):
+      return self.token_deletion_event_counts(node,index)
+     def pair_logs():
+      return {'remote':{tenant:self.logs(tenant,include_takeovers=True) for tenant in self.identities},
+              'local':{folder:{str(path.relative_to(self.root/folder)):path.read_bytes()
+                       for tenant in [*self.identities,*event_indexes]
+                       for path in sorted((self.root/folder/tenant/'oplog').glob('segment_*.jsonl'))}
+                       for folder in ['data','follower']}}
+     def event_files(parked_scope=None):
+      return {folder:{index:self.token_deletion_event_files(
+                            (self.root/folder/'analytics'/'_fj_index_deletion_quarantine'/index/'events')
+                            if (folder,index)==parked_scope else self.root/folder/'analytics'/index/'events')
+                      for index in event_indexes}
+              for folder in ['data','follower']}
+     def event_snapshot(parked_scope=None):
+      files=event_files(parked_scope)
+      return {folder:{index:{'events':event_counts(node,index),'files':files[folder][index]} for index in event_indexes}
+              for folder,node in [('data',engine),('follower',follower)]}
+     for node in [engine,follower]:
+      for index in event_indexes:
+       self.assertEqual(event_counts(node,index),{'target-event':1,'second-target-event':1,'neighbor-event':1})
      for method,path in rows:
+      if (method,path)==('POST','/internal/user-token-deletion'):
+       log_before=pair_logs()
+       for node,token,deleted_event in [(engine,'delete-me','target-event'),(follower,'delete-other','second-target-event')]:
+        with self.subTest(method=method,path=path,node=node.base):
+         counts_before=[event_counts(copy) for copy in [engine,follower]]
+         files_before=event_files()
+         folder='data' if node is engine else 'follower'
+         session_headers={name:value for name,value in node._auth_headers.items() if name.lower()!='x-algolia-api-key'}
+         session_headers['Cookie']=cookies[folder]
+         with patch.dict(node._auth_headers,session_headers,clear=True):
+          self.assertEqual(api(node.base,'/1/indexes/docs/key-read-proof')['objectID'],'key-read-proof')
+          for body in [{'operation':'check','customerPrefix':customer_prefix},
+                       {'operation':'apply','customerPrefix':customer_prefix,'deletion':{'userToken':'delete-me','indexes':[event_index],'cutoffMs':int(time.time()*1000)}}]:
+           code,raw,_=request(node.base+path,method,body)
+           self.assertEqual(code,403,raw)
+           self.assertEqual(json.loads(raw),{'message':'Invalid Application-ID or API key','status':403})
+         self.assertEqual([event_counts(copy) for copy in [engine,follower]],counts_before,'dashboard refusal changed events')
+         self.assertEqual(event_files(),files_before,'dashboard refusal changed event files')
+         wrong={'operation':'apply','customerPrefix':'f'*32+'_',
+                'deletion':{'userToken':'delete-me','indexes':[event_index],'cutoffMs':int(time.time()*1000)}}
+         code,raw,_=request(node.base+path,method,wrong)
+         self.assertEqual(code,400,raw)
+         self.assertEqual(json.loads(raw),{'message':'Every index must start with customerPrefix','status':400})
+         self.assertEqual([event_counts(copy) for copy in [engine,follower]],counts_before,'wrong prefix changed events')
+         self.assertEqual(event_files(),files_before,'wrong prefix changed event files')
+         # Model a named lifecycle quarantine and restore it even after an assertion failure.
+         live=self.root/folder/'analytics'/event_index
+         parked=live.parent/'_fj_index_deletion_quarantine'/event_index
+         parked.parent.mkdir(parents=True,exist_ok=True)
+         live.rename(parked)
+         def parked_files():
+          return {str(p.relative_to(parked)):hashlib.sha256(p.read_bytes()).hexdigest() for p in parked.rglob('*') if p.is_file()}
+         try:
+          parked_before=parked_files()
+          self.assertTrue(parked_before,'parked refusal needs real event files')
+          before_discovery=event_snapshot((folder,event_index))
+          discovery=api(node.base,path,method,{'operation':'check','customerPrefix':customer_prefix})
+          self.assert_token_deletion_isolation(before_discovery,event_snapshot((folder,event_index)),foreign_index)
+          self.assertEqual(discovery['indexes'],[event_index])
+          code,raw,_=request(node.base+path,method,{'operation':'apply','customerPrefix':customer_prefix,
+                       'deletion':{'userToken':'delete-me','indexes':[event_index],'cutoffMs':discovery['serverTimeMs']}})
+          self.assertEqual(code,503,raw)
+          self.assertEqual(json.loads(raw),{'message':'Parked event data is awaiting index deletion cleanup. Repeat the request.','status':503})
+          self.assertEqual(parked_files(),parked_before,'parked refusal changed lifecycle-owned files')
+          self.assertEqual(pair_logs(),log_before,'parked refusal appended an HA row')
+         finally:
+          parked.rename(live)
+         self.assertEqual([event_counts(copy) for copy in [engine,follower]],counts_before,'parked refusal erased events')
+         self.assertEqual(event_files(),files_before,'parked refusal changed restored event files')
+         before_check=event_snapshot()
+         checked=api(node.base,path,method,{'operation':'check','customerPrefix':customer_prefix})
+         self.assert_token_deletion_isolation(before_check,event_snapshot(),foreign_index)
+         self.assertEqual(checked['protocol'],1)
+         self.assertEqual(checked['indexes'],[event_index])
+         self.assertEqual(checked['scope'],'indexes')
+         self.assertEqual(checked['receiptTimeField'],'received_at_ms')
+         self.assertEqual(checked['missingReceipt'],'delete')
+         self.assertEqual(checked['profileDeletion'],'unsupportedSharedProfile')
+         self.assertGreater(checked['serverTimeMs'],0)
+         before_apply=event_snapshot()
+         applied=api(node.base,path,method,{'operation':'apply','customerPrefix':customer_prefix,
+                   'deletion':{'userToken':token,'indexes':checked['indexes'],'cutoffMs':checked['serverTimeMs']}})
+         self.assertEqual(applied,{'protocol':1,'applied':True,'cutoffMs':checked['serverTimeMs']})
+         after_apply=event_snapshot()
+         self.assert_token_deletion_isolation(before_apply,after_apply,foreign_index,folder)
+         expected_counts=dict(before_apply[folder][event_index]['events'])
+         del expected_counts[deleted_event]
+         self.assertEqual(after_apply[folder][event_index]['events'],expected_counts,'valid Apply did not delete only the selected token')
+         self.assertEqual(pair_logs(),log_before,'internal Check/Apply or wrong prefix appended an HA row on the pair')
+       engine_controls[method+' '+path]=200
+       continue
       if (method,path) in SETTLE_CONTROLS:
        with self.subTest(method=method,path=path):
         code,raw,_=request(engine.base+concrete(path),method,{})
@@ -229,7 +369,7 @@ class MutationCases:
        statuses[method+' '+path]=code
        self.assertEqual(code,409,raw)
        self.assertEqual(json.loads(raw)['message'],'This operation is not available on a high-availability index')
-     self.assertEqual(set(engine_controls),{method+' '+path for method,path in FENCE_CONTROLS|SETTLE_CONTROLS})
+     self.assertEqual(set(engine_controls),{method+' '+path for method,path in FENCE_CONTROLS|SETTLE_CONTROLS}|{'POST /internal/user-token-deletion'})
      self.assertEqual(self.logs(include_takeovers=True),before,'engine controls and refused routes must not append index rows')
      self.assertEqual(self.batch(engine,[{'objectID':'after-engine-controls','marker':'writable'}])[0],200)
      self.measurements['router_closed_list']={'route_method_pairs':len(rows),'refusals_checked':len(statuses),'statuses':statuses,'engine_controls':engine_controls,'batch_actions':batch_action_inventory(ENGINE)}

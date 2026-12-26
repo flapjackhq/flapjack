@@ -10,6 +10,7 @@ pub(crate) mod geo_acceleration;
 pub mod highlighter;
 #[cfg(test)]
 pub mod numeric_cursor;
+pub(crate) mod numeric_filter;
 pub mod parser;
 pub mod plurals;
 pub mod splitting;

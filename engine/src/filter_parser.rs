@@ -1,6 +1,6 @@
 //! Nom-based parser for boolean filter expressions (comparisons, AND/OR/NOT, grouping) and a `filter_implies` check that determines whether search filters satisfy a rule condition's facet requirements using attribute-scoped exact-match semantics.
 
-use crate::types::{FieldValue, Filter};
+use crate::types::{FieldValue, Filter, NumericOperator, NumericValue};
 use nom::{
     branch::alt,
     bytes::complete::{tag, tag_no_case, take_while, take_while1},
@@ -99,6 +99,8 @@ fn atom_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
             char(')'),
         ),
         |input| not_filter(input, depth),
+        numeric_interval,
+        persisted_numeric_comparison,
         numeric_comparison,
         comparison,
     ))(input)
@@ -132,10 +134,30 @@ fn not_filter(input: &str, depth: usize) -> IResult<&str, Filter> {
     Ok((input, Filter::Not(Box::new(inner))))
 }
 
+// This internal form is deliberately outside the older comparison grammar:
+// an older reader refuses the whole expression rather than treating it as text.
+fn numeric_interval(input: &str) -> IResult<&str, Filter> {
+    let (input, _) = tag_no_case("NUMERIC_INTERVAL(")(input)?;
+    let (input, field) = delimited(multispace0, attribute, multispace0)(input)?;
+    let (input, _) = char(',')(input)?;
+    let (input, min) = delimited(multispace0, number_bound, multispace0)(input)?;
+    let (input, _) = char(',')(input)?;
+    let (input, max) = delimited(multispace0, number_bound, multispace0)(input)?;
+    let (input, _) = char(')')(input)?;
+    Ok((
+        input,
+        Filter::NumericInterval {
+            field: field.to_string(),
+            min,
+            max,
+        },
+    ))
+}
+
 /// Parse a colon-separated facet expression into a `Filter` node.
 ///
 /// Handles two forms:
-/// - Range: `field:min TO max` → `Filter::Range`
+/// - Range: `field:min TO max` → `Filter::NumericInterval`
 /// - Equality: `field:value` or `field:"quoted value"` → `Filter::Equals`
 ///
 /// `field` is an `attribute`; an unquoted value follows `unquoted_value`.
@@ -150,14 +172,14 @@ fn comparison(input: &str) -> IResult<&str, Filter> {
 
     // Try range first (lookahead for TO)
     if let Ok((remaining, (min, _, max))) = tuple((
-        number_literal,
+        number_bound,
         delimited(multispace1, tag_no_case("TO"), multispace1),
-        number_literal,
+        number_bound,
     ))(input)
     {
         return Ok((
             remaining,
-            Filter::Range {
+            Filter::NumericInterval {
                 field: field.to_string(),
                 min,
                 max,
@@ -185,7 +207,7 @@ fn comparison(input: &str) -> IResult<&str, Filter> {
 /// Parse a numeric comparison expression (`field op number`) into a `Filter` node.
 ///
 /// Supports `=`, `!=`, `>`, `>=`, `<`, and `<=` operators. The value is parsed as
-/// `FieldValue::Integer` when it has no decimal point or exponent, otherwise `FieldValue::Float`.
+/// Whole tokens retain their integer type; decimals retain their text and directed integer bounds.
 fn numeric_comparison(input: &str) -> IResult<&str, Filter> {
     let (input, field) =
         context("field name", delimited(multispace0, attribute, multispace0))(input)?;
@@ -195,21 +217,17 @@ fn numeric_comparison(input: &str) -> IResult<&str, Filter> {
     )(input)?;
     let (input, value) = context(
         "numeric value",
-        delimited(multispace0, number_value, multispace0),
+        delimited(multispace0, number_bound, multispace0),
     )(input)?;
 
-    let field = field.to_string();
-    let filter = match op {
-        "=" => Filter::Equals { field, value },
-        "!=" => Filter::NotEquals { field, value },
-        ">" => Filter::GreaterThan { field, value },
-        ">=" => Filter::GreaterThanOrEqual { field, value },
-        "<" => Filter::LessThan { field, value },
-        "<=" => Filter::LessThanOrEqual { field, value },
-        _ => unreachable!("operator parser only returns valid operators"),
-    };
-
-    Ok((input, filter))
+    Ok((
+        input,
+        Filter::numeric_comparison(
+            field.to_string(),
+            NumericOperator::parse(op).unwrap(),
+            value,
+        ),
+    ))
 }
 
 fn operator(input: &str) -> IResult<&str, &str> {
@@ -263,27 +281,30 @@ fn facet_value(input: &str) -> IResult<&str, &str> {
     alt((quoted_string, unquoted_value))(input)
 }
 
-fn number_literal(input: &str) -> IResult<&str, f64> {
-    let (input, num_str) = nom::number::complete::recognize_float(input)?;
-    let val = num_str.parse::<f64>().map_err(|_| {
+fn number_bound(input: &str) -> IResult<&str, NumericValue> {
+    let (remaining, text) = nom::number::complete::recognize_float(input)?;
+    let value = text.parse().map_err(|_| {
         nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Float))
     })?;
-    Ok((input, val))
+    Ok((remaining, value))
 }
 
-fn number_value(input: &str) -> IResult<&str, FieldValue> {
-    let (input, num_str) = nom::number::complete::recognize_float(input)?;
-    if num_str.contains('.') || num_str.contains('e') || num_str.contains('E') {
-        let val = num_str.parse::<f64>().map_err(|_| {
-            nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Float))
-        })?;
-        Ok((input, FieldValue::Float(val)))
-    } else {
-        let val = num_str.parse::<i64>().map_err(|_| {
-            nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
-        })?;
-        Ok((input, FieldValue::Integer(val)))
-    }
+fn persisted_numeric_comparison(input: &str) -> IResult<&str, Filter> {
+    let (input, _) = tag_no_case("NUMERIC_COMPARE(")(input)?;
+    let (input, field) = delimited(multispace0, attribute, multispace0)(input)?;
+    let (input, _) = char(',')(input)?;
+    let (input, op) = delimited(multispace0, operator, multispace0)(input)?;
+    let (input, _) = char(',')(input)?;
+    let (input, value) = delimited(multispace0, number_bound, multispace0)(input)?;
+    let (input, _) = char(')')(input)?;
+    Ok((
+        input,
+        Filter::numeric_comparison(
+            field.to_string(),
+            NumericOperator::parse(op).unwrap(),
+            value,
+        ),
+    ))
 }
 
 fn quoted_string(input: &str) -> IResult<&str, &str> {
@@ -347,6 +368,17 @@ fn collect_condition_equals(
     attrs: &mut std::collections::HashMap<String, Vec<FieldValue>>,
 ) -> bool {
     match filter {
+        Filter::DecimalComparison {
+            field,
+            operator: NumericOperator::Equal,
+            value,
+        } => {
+            push_unique(
+                attrs.entry(field.clone()).or_default(),
+                FieldValue::Float(value.approximate),
+            );
+            true
+        }
         Filter::Equals { field, value } => {
             push_unique(attrs.entry(field.clone()).or_default(), value.clone());
             true
@@ -382,6 +414,16 @@ fn collect_search_equals(
     unsupported_attrs: &mut std::collections::HashSet<String>,
 ) {
     match filter {
+        Filter::DecimalComparison {
+            field,
+            operator: NumericOperator::Equal,
+            value,
+        } => {
+            push_unique(
+                attrs.entry(field.clone()).or_default(),
+                FieldValue::Float(value.approximate),
+            );
+        }
         Filter::Equals { field, value } => {
             push_unique(attrs.entry(field.clone()).or_default(), value.clone());
         }
@@ -396,7 +438,10 @@ fn collect_search_equals(
         | Filter::GreaterThanOrEqual { field, .. }
         | Filter::LessThan { field, .. }
         | Filter::LessThanOrEqual { field, .. }
-        | Filter::Range { field, .. } => {
+        | Filter::Range { field, .. }
+        | Filter::NumericInterval { field, .. }
+        | Filter::UnsignedComparison { field, .. }
+        | Filter::DecimalComparison { field, .. } => {
             unsupported_attrs.insert(field.clone());
         }
     }
@@ -417,7 +462,10 @@ fn mark_unsupported_fields(
         | Filter::GreaterThanOrEqual { field, .. }
         | Filter::LessThan { field, .. }
         | Filter::LessThanOrEqual { field, .. }
-        | Filter::Range { field, .. } => {
+        | Filter::Range { field, .. }
+        | Filter::NumericInterval { field, .. }
+        | Filter::UnsignedComparison { field, .. }
+        | Filter::DecimalComparison { field, .. } => {
             unsupported_attrs.insert(field.clone());
         }
         Filter::Not(inner) => mark_unsupported_fields(inner, unsupported_attrs),

@@ -55,6 +55,7 @@ fn make_product_doc(id: &str, brand: &str) -> Document {
 /// Build an `InsightEvent` of type "view" for the given user, object, and timestamp.
 fn make_view_event(user_token: &str, object_id: &str, timestamp_ms: i64) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "view".to_string(),
         event_subtype: None,
         event_name: "Product viewed".to_string(),
@@ -64,6 +65,8 @@ fn make_view_event(user_token: &str, object_id: &str, timestamp_ms: i64) -> Insi
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: None,
         timestamp: Some(timestamp_ms),
         value: None,
@@ -639,4 +642,8 @@ async fn test_get_profile_404_for_nonexistent_user() {
 
     let (status, body) = send_get(&app, "/1/profiles/personalization/no_such_user").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "expected 404: {body}");
+    assert!(
+        !body.to_string().contains("no_such_user"),
+        "profile error exposed the selected token"
+    );
 }

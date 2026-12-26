@@ -455,7 +455,8 @@ async fn non_admin_credentials_are_refused_on_every_admin_only_internal_route() 
         // ordinary key ACL checks (and before dashboard-session fallback).
         let search_key_error = match path {
             "/internal/application-configuration"
-            | "/internal/application-configuration/prepare" => INVALID_CREDENTIALS_MESSAGE,
+            | "/internal/application-configuration/prepare"
+            | "/internal/user-token-deletion" => INVALID_CREDENTIALS_MESSAGE,
             _ => ACL_MISMATCH_MESSAGE,
         };
         for (app_id, credential, expected_message, label) in [

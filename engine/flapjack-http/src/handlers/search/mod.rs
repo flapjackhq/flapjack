@@ -19,6 +19,7 @@ mod transforms;
 pub use batch::batch_search;
 pub(crate) use request::build_params_echo;
 pub use request::resolve_search_mode;
+pub(super) use response::build_highlighter;
 pub use single::{search, search_get, search_single};
 pub(super) use single_interleaving::execute_facet_search;
 

@@ -78,6 +78,20 @@ async fn geo_admission_legacy_admitted_log_replays_and_remains_readable() {
     manager.graceful_shutdown().await;
 }
 
+fn assert_old_snapshot_projection(index: &Index) {
+    let searcher = index.reader().searcher();
+    assert_eq!(searcher.num_docs(), 1);
+    for segment in searcher.segment_readers() {
+        let exact = crate::index::geo_coordinates::open(segment).unwrap();
+        assert!(exact.is_none());
+        let points = segment.fast_fields().u64("_geo_points").unwrap();
+        for id in segment.doc_ids_alive() {
+            assert_eq!(points.values_for_doc(id).collect::<Vec<_>>(), vec![NE]);
+        }
+    }
+    assert_cells(index, "legacy", &NE_CELLS.into_iter().collect());
+}
+
 #[tokio::test]
 async fn geo_admission_legacy_snapshot_load_remains_readable() {
     let source = tempfile::tempdir().unwrap();
@@ -107,7 +121,7 @@ async fn geo_admission_legacy_snapshot_load_remains_readable() {
         writer.commit().unwrap();
         drop(writer);
         index.reload().unwrap().build();
-        assert_points(&index, "legacy", &[NE]);
+        assert_old_snapshot_projection(&index);
     }
     manager.graceful_shutdown().await;
     drop(manager);
@@ -120,11 +134,7 @@ async fn geo_admission_legacy_snapshot_load_remains_readable() {
     crate::index::snapshot::import_from_bytes_with_key(&bytes, &target, None).unwrap();
     let restored = IndexManager::new(destination.path());
     assert_legacy(&restored);
-    assert_points(
-        &restored.get_or_load("legacy_index").unwrap(),
-        "legacy",
-        &[NE],
-    );
+    assert_old_snapshot_projection(&restored.get_or_load("legacy_index").unwrap());
     restored.graceful_shutdown().await;
 }
 

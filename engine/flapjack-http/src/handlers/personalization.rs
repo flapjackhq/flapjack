@@ -166,10 +166,9 @@ pub async fn get_user_profile(
         .map_err(FlapjackError::InvalidQuery)?;
 
         if profile.scores.is_empty() {
-            return Err(FlapjackError::TenantNotFound(format!(
-                "No profile found for user '{}'",
-                user_token
-            )));
+            return Err(FlapjackError::TenantNotFound(
+                "No profile found".to_string(),
+            ));
         }
 
         return Ok(Json(serde_json::to_value(&profile).map_err(|e| {
@@ -184,10 +183,9 @@ pub async fn get_user_profile(
                 FlapjackError::Io(format!("failed to serialize profile: {}", e))
             })?))
         }
-        _ => Err(FlapjackError::TenantNotFound(format!(
-            "No profile found for user '{}'",
-            user_token
-        ))),
+        _ => Err(FlapjackError::TenantNotFound(
+            "No profile found".to_string(),
+        )),
     }
 }
 

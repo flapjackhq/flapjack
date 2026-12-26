@@ -22,6 +22,7 @@ fn test_analytics_config(temp_dir: &TempDir) -> AnalyticsConfig {
 /// Construct a click `InsightEvent` test fixture for the given index and object ID, with no query ID, a default user token, and position of 1.
 fn click_event(index: &str, object_id: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Product Clicked".to_string(),
@@ -31,6 +32,8 @@ fn click_event(index: &str, object_id: &str) -> InsightEvent {
         query_id: None,
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -42,6 +45,7 @@ fn click_event(index: &str, object_id: &str) -> InsightEvent {
 /// Construct a click `InsightEvent` test fixture for the given index, object ID, and query ID, with a default user token and position of 1.
 fn click_event_with_query_id(index: &str, object_id: &str, query_id: &str) -> InsightEvent {
     InsightEvent {
+        received_at_ms: None,
         event_type: "click".to_string(),
         event_subtype: None,
         event_name: "Product Clicked".to_string(),
@@ -51,6 +55,8 @@ fn click_event_with_query_id(index: &str, object_id: &str, query_id: &str) -> In
         query_id: Some(query_id.to_string()),
         object_ids: vec![object_id.to_string()],
         object_ids_alt: vec![],
+        filters: None,
+        object_data: None,
         positions: Some(vec![1]),
         timestamp: Some(chrono::Utc::now().timestamp_millis()),
         value: None,
@@ -178,6 +184,7 @@ async fn utc_day_includes_last_millisecond_and_excludes_adjacent_days() {
         event.timestamp = Some(timestamp);
         event.event_type = "conversion".into();
         event.event_subtype = Some("purchase".into());
+        event.query_id = Some(format!("query-{i}"));
         event.value = Some(value);
         event.currency = Some("USD".into());
         events.push(event);
@@ -520,6 +527,7 @@ fn enrich_rows_with_click_metrics_adds_expected_fields() {
         &tracked,
         &clicks,
         &conversions,
+        (&clicks, &conversions),
         &position_sums,
         &position_counts,
     );
@@ -1069,4 +1077,659 @@ async fn raw_fallback_uncertified_range_serves_raw() {
         serde_json::json!([{ "date": "2025-06-15", "count": 7 }]),
         "uncertified range must keep known-answer daily breakdown from raw path"
     );
+}
+
+#[tokio::test]
+async fn optional_event_columns_read_old_new_and_mixed_files() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let old_event = click_event("compat", "old");
+    let old_batch = insight_events_to_batch(
+        &[old_event],
+        &crate::analytics::schema::insight_event_schema(),
+    )
+    .unwrap();
+    let old_projection: Vec<_> = (0..13).collect();
+    let partition = config
+        .events_dir("compat")
+        .join(format!("date={}", chrono::Utc::now().format("%Y-%m-%d")));
+    std::fs::create_dir_all(&partition).unwrap();
+    write_parquet_file(
+        &partition.join("old.parquet"),
+        old_batch.project(&old_projection).unwrap(),
+    )
+    .unwrap();
+    let engine = AnalyticsQueryEngine::new(config.clone());
+    let rows = engine
+        .query_events(
+            "compat",
+            "SELECT filters, object_data, query_ids, attributed_value FROM events",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(serde_json::Value::is_null));
+    let events: Vec<InsightEvent> = [
+        serde_json::json!({"eventType": "view", "eventName": "Filter", "index": "compat", "userToken": "customer-1", "filters": ["brand:apple"]}),
+        serde_json::json!({"eventType": "conversion", "eventSubtype": "purchase", "eventName": "Purchase", "index": "compat", "userToken": "customer-1", "objectIDs": ["new"], "objectData": [{"queryID": "0123456789abcdef0123456789abcdef", "price": "3.5", "quantity": 2}], "currency": "USD"}),
+        serde_json::json!({"eventType": "conversion", "eventSubtype": "purchase", "eventName": "Other", "index": "compat", "userToken": "other", "objectIDs": ["other"], "objectData": [{"queryID": "abcdef0123456789abcdef0123456789", "price": 2}], "currency": "EUR"}),
+    ].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+    for event in &events {
+        event.validate().unwrap();
+    }
+    crate::analytics::writer::flush_insight_events(&events, &config.events_dir("compat")).unwrap();
+    let rows = engine
+        .query_events("compat", "SELECT * FROM events")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().any(|r| r["filters"] == "[\"brand:apple\"]"));
+    assert!(rows.iter().any(|r| r["attributed_value"] == 7.0));
+    let legacy = engine.query_events("compat", "SELECT currency, SUM(value) AS revenue FROM events WHERE event_type = 'conversion' AND event_subtype = 'purchase' AND query_id IS NOT NULL AND value IS NOT NULL AND currency IS NOT NULL GROUP BY currency").await.unwrap();
+    assert!(
+        legacy
+            .iter()
+            .any(|row| row["currency"] == "USD" && row["revenue"] == 7.0),
+        "previous reader's value-only revenue SQL lost the derived purchase total"
+    );
+    assert!(rows.iter().any(|row| row["value"] == 7.0));
+    // The preserved executable links the parent revision's reader, not this crate.
+    if let Some(reader) = std::env::var_os("INSIGHTS_OLD_READER") {
+        let result = std::process::Command::new(reader)
+            .arg(&config.data_dir)
+            .arg("4")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("reader ccb2e5eb1: 4 rows"));
+        println!("{}", String::from_utf8_lossy(&result.stdout));
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        engine.revenue("compat", &today, &today).await.unwrap()["currencies"]["USD"]["revenue"],
+        7.0
+    );
+    assert_eq!(
+        crate::analytics::writer::purge_insight_events_for_user_token(
+            &config.events_dir("compat"),
+            "customer-1"
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .query_events("compat", "SELECT * FROM events")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let retained = engine
+        .query_events(
+            "compat",
+            "SELECT object_data, attributed_value FROM events WHERE user_token = 'other'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0]["attributed_value"], 2.0);
+    let data: serde_json::Value =
+        serde_json::from_str(retained[0]["object_data"].as_str().unwrap()).unwrap();
+    assert_eq!(data[0]["price"], 2.0);
+}
+
+#[tokio::test]
+async fn per_object_recommend_attribution_keeps_identity_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let user = "00000000-0000-4000-8000-000000000001";
+    let foreign = "00000000-0000-4000-8000-000000000002";
+    let qids = [
+        "0123456789abcdef0123456789abcdef",
+        "abcdef0123456789abcdef0123456789",
+        "11111111111111111111111111111111",
+    ];
+    let at = chrono::Utc::now().timestamp_millis();
+    for qid in qids {
+        collector.record_recommendation_request(
+            "products",
+            "trending-items",
+            Some(user),
+            None,
+            Some(qid.into()),
+            at,
+        );
+    }
+    for (token, ids) in [(user, vec![qids[0], qids[1]]), (foreign, vec![qids[2]])] {
+        let event: InsightEvent = serde_json::from_value(serde_json::json!({
+            "eventType": "conversion", "eventSubtype": "purchase", "eventName": "Basket",
+            "index": "products", "userToken": token,
+            "objectIDs": ids.iter().enumerate().map(|(i,_)| format!("sku-{i}")).collect::<Vec<_>>(),
+            "objectData": ids.iter().map(|qid| serde_json::json!({"queryID": qid})).collect::<Vec<_>>()
+        })).unwrap();
+        event.validate().unwrap();
+        collector.record_insight(event);
+    }
+    collector.flush_all();
+    let result = AnalyticsQueryEngine::new(config)
+        .recommendation_analytics("products", "trending-items", 0, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(result.tracked_recommendations, 3);
+    assert_eq!(result.converted_recommendations, 2);
+    assert_eq!(result.clicked_recommendations, 0);
+    assert_eq!(result.average_click_position, None);
+}
+
+#[tokio::test]
+async fn basket_rates_count_distinct_converted_tracked_searches() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let q1 = "0123456789abcdef0123456789abcdef";
+    let q2 = "abcdef0123456789abcdef0123456789";
+    for qid in [q1, q2] {
+        collector.record_search(search_event("products", "basket", Some(qid)));
+    }
+    let basket = serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase",
+        "eventName":"Basket", "index":"products", "userToken":"user-1",
+        "objectIDs":["a","b"], "objectData":[{"queryID":q1,"price":10},
+        {"queryID":q2,"price":20}], "currency":"USD"});
+    for _ in 0..2 {
+        collector.record_insight(serde_json::from_value(basket.clone()).unwrap());
+    }
+    let mut unknown = basket;
+    unknown["objectData"][0]["queryID"] = serde_json::json!("ffffffffffffffffffffffffffffffff");
+    unknown["objectData"][1]["queryID"] = serde_json::json!("ffffffffffffffffffffffffffffffff");
+    collector.record_insight(serde_json::from_value(unknown).unwrap());
+    collector.flush_all();
+    let engine = AnalyticsQueryEngine::new(config);
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for (subtype, field, expected) in [
+        (None, "conversionCount", 2),
+        (Some("purchase"), "purchaseCount", 2),
+        (Some("addToCart"), "addToCartCount", 0),
+    ] {
+        let rate = match subtype {
+            Some(subtype) => {
+                engine
+                    .conversion_rate_for_subtype("products", &today, &today, subtype)
+                    .await
+            }
+            None => engine.conversion_rate("products", &today, &today).await,
+        }
+        .unwrap();
+        assert_eq!(
+            rate[field], expected,
+            "count linked events once, including multi-query baskets"
+        );
+        assert_eq!(rate["trackedSearchCount"], 2);
+        assert_eq!(rate["rate"], expected as f64 / 2.0);
+        assert_eq!(rate["dates"][0][field], expected);
+        assert_eq!(rate["dates"][0]["rate"], expected as f64 / 2.0);
+    }
+    let params = AnalyticsQueryParams {
+        index_name: "products",
+        start_date: &today,
+        end_date: &today,
+        limit: 10,
+        tags: None,
+    };
+    let top = engine.top_searches(&params, true, None).await.unwrap();
+    assert_eq!(
+        top["searches"][0]["conversionCount"], 2,
+        "per-query conversion count must count both basket events once"
+    );
+    assert_eq!(top["searches"][0]["conversionRate"], 1.0);
+}
+
+#[tokio::test]
+async fn experiments_and_covariates_share_basket_attribution_and_revenue() {
+    use crate::experiments::{config::PrimaryMetric, metrics};
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let q1 = "0123456789abcdef0123456789abcdef";
+    let q2 = "abcdef0123456789abcdef0123456789";
+    for qid in [q1, q2] {
+        let mut search = search_event("products", "basket", Some(qid));
+        search.experiment_id = Some("basket-test".into());
+        search.variant_id = Some("control".into());
+        search.assignment_method = Some("user_token".into());
+        collector.record_search(search);
+    }
+    for event in [
+        serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase",
+            "eventName":"Basket", "index":"products", "userToken":"user-1",
+            "objectIDs":["a","b"], "objectData":[{"queryID":q1,"price":10,"quantity":2},
+            {"queryID":q2,"price":20,"quantity":3}], "currency":"USD"}),
+        serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase",
+            "eventName":"Explicit", "index":"products", "userToken":"user-1",
+            "queryID":q1, "objectIDs":["a"], "value":5, "currency":"USD"}),
+        serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase",
+            "eventName":"Unlinked", "index":"products", "userToken":"user-1",
+            "objectIDs":["a"], "objectData":[{"price":100}], "currency":"USD"}),
+    ] {
+        collector.record_insight(serde_json::from_value(event).unwrap());
+    }
+    collector.flush_all();
+    let result =
+        metrics::get_experiment_metrics("basket-test", &["products"], &config.data_dir, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        result.control.conversions, 2,
+        "one basket and one explicit purchase must count two events"
+    );
+    assert_eq!(
+        result.control.revenue, 85.0,
+        "derive and allocate item revenue once"
+    );
+    assert_eq!(result.control.conversion_rate, 1.0);
+    let started = chrono::Utc::now().timestamp_millis() + 1000;
+    for (metric, expected) in [
+        (PrimaryMetric::ConversionRate, 1.0),
+        (PrimaryMetric::RevenuePerSearch, 42.5),
+    ] {
+        let covariates = metrics::get_pre_experiment_covariates(
+            "products",
+            &config.data_dir,
+            &metric,
+            started,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            covariates["user-1"], expected,
+            "covariate attribution differs from live metrics"
+        );
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        AnalyticsQueryEngine::new(config)
+            .revenue("products", &today, &today)
+            .await
+            .unwrap()["currencies"]["USD"]["revenue"],
+        85.0
+    );
+}
+
+#[tokio::test]
+async fn top_hits_count_each_object_before_applying_the_limit() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    for ids in [vec!["a", "b"], vec!["a"]] {
+        let mut event =
+            click_event_with_query_id("products", "a", "0123456789abcdef0123456789abcdef");
+        event.positions = Some((1..=ids.len() as u32).collect());
+        event.object_ids = ids.into_iter().map(str::to_owned).collect();
+        collector.record_insight(event);
+    }
+    collector.flush_all();
+    let engine = AnalyticsQueryEngine::new(config);
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        engine
+            .top_hits("products", &today, &today, 10)
+            .await
+            .unwrap()["hits"],
+        serde_json::json!([{"hit":"a","count":2},{"hit":"b","count":1}]),
+        "count objects, not serialized baskets"
+    );
+    assert_eq!(
+        engine
+            .top_hits("products", &today, &today, 1)
+            .await
+            .unwrap()["hits"],
+        serde_json::json!([{"hit":"a","count":2}])
+    );
+}
+
+fn repeated_events_fixture() -> (TempDir, AnalyticsQueryEngine, String) {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    for qid in [
+        "0123456789abcdef0123456789abcdef",
+        "abcdef0123456789abcdef0123456789",
+    ] {
+        collector.record_search(search_event("products", "repeat", Some(qid)));
+    }
+    for subtype in [None, Some("purchase"), Some("addToCart")] {
+        for _ in 0..2 {
+            let mut event =
+                click_event_with_query_id("products", "a", "0123456789abcdef0123456789abcdef");
+            if let Some(subtype) = subtype {
+                event.event_type = "conversion".into();
+                event.event_subtype = Some(subtype.into());
+                event.positions = None;
+            }
+            collector.record_insight(event);
+        }
+    }
+    collector.flush_all();
+    let engine = AnalyticsQueryEngine::new(config);
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    (tmp, engine, today)
+}
+
+#[tokio::test]
+async fn repeated_conversions_keep_event_counts_and_search_rates() {
+    let (_tmp, engine, today) = repeated_events_fixture();
+    for (subtype, field, count) in [
+        (None, "conversionCount", 4),
+        (Some("purchase"), "purchaseCount", 2),
+        (Some("addToCart"), "addToCartCount", 2),
+    ] {
+        let result = match subtype {
+            None => engine.conversion_rate("products", &today, &today).await,
+            Some(subtype) => {
+                engine
+                    .conversion_rate_for_subtype("products", &today, &today, subtype)
+                    .await
+            }
+        }
+        .unwrap();
+        assert_eq!(
+            result[field], count,
+            "{field} counts events: expected {count}, not 1 converted search"
+        );
+        assert_eq!(
+            result["rate"], 0.5,
+            "conversion rate must be 1/2, not event count/2"
+        );
+        assert_eq!(
+            result["dates"][0][field], count,
+            "daily {field} must count {count} events"
+        );
+        assert_eq!(result["dates"][0]["rate"], 0.5);
+    }
+    let top = engine
+        .top_searches(
+            &AnalyticsQueryParams {
+                index_name: "products",
+                start_date: &today,
+                end_date: &today,
+                limit: 10,
+                tags: None,
+            },
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    let row = &top["searches"][0];
+    assert_eq!(
+        row["conversionCount"], 4,
+        "per-query conversionCount must be 4 events, not 1 search"
+    );
+    assert_eq!(row["conversionRate"], 0.5);
+}
+
+#[tokio::test]
+async fn repeated_clicks_keep_event_counts_and_search_rates() {
+    let (_tmp, engine, today) = repeated_events_fixture();
+    let clicks = engine
+        .click_through_rate("products", &today, &today)
+        .await
+        .unwrap();
+    assert_eq!(clicks["clickCount"], 2, "two click events must stay two");
+    assert_eq!(
+        clicks["rate"], 0.5,
+        "CTR must be 1/2 clicked searches, not 2/2 click events"
+    );
+    assert_eq!(clicks["dates"][0]["clickCount"], 2);
+    assert_eq!(
+        clicks["dates"][0]["rate"], 0.5,
+        "daily CTR must be 1/2, not 1"
+    );
+    let overview = engine
+        .overview_for_index("products", &today, &today)
+        .await
+        .unwrap();
+    assert_eq!(
+        overview["clickThroughRate"], 0.5,
+        "overview CTR must be 1/2, not 1"
+    );
+    let top = engine
+        .top_searches(
+            &AnalyticsQueryParams {
+                index_name: "products",
+                start_date: &today,
+                end_date: &today,
+                limit: 10,
+                tags: None,
+            },
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    let row = &top["searches"][0];
+    assert_eq!(row["clickCount"], 2);
+    assert_eq!(
+        row["clickThroughRate"], 0.5,
+        "per-query CTR must be 1/2, not 1"
+    );
+    let orphan =
+        click_event_with_query_id("products", "orphan", "ffffffffffffffffffffffffffffffff");
+    crate::analytics::writer::flush_insight_events(
+        &[orphan],
+        &engine.config.events_dir("products"),
+    )
+    .unwrap();
+    let result = engine
+        .click_through_rate("products", &today, &today)
+        .await
+        .unwrap();
+    assert_eq!(
+        result["clickCount"], 3,
+        "three linked click events must stay three even with an unknown search"
+    );
+    assert_eq!(
+        result["rate"], 0.5,
+        "orphan clicks must not turn 1/2 into 3/2"
+    );
+}
+
+#[tokio::test]
+async fn experiment_revenue_and_covariates_exclude_carts() {
+    use crate::experiments::{config::PrimaryMetric, metrics};
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let qid = "0123456789abcdef0123456789abcdef";
+    let mut search = search_event("products", "commerce", Some(qid));
+    search.experiment_id = Some("commerce".into());
+    search.variant_id = Some("control".into());
+    search.assignment_method = Some("user_token".into());
+    collector.record_search(search);
+    for subtype in ["addToCart", "purchase"] {
+        let event = serde_json::json!({"eventType":"conversion", "eventSubtype":subtype, "eventName":"Commerce", "index":"products", "userToken":"user-1", "queryID":qid, "objectIDs":["a"], "objectData":[{"price":10,"quantity":2}], "currency":"USD"});
+        collector.record_insight(serde_json::from_value(event).unwrap());
+    }
+    collector.flush_all();
+    let m = metrics::get_experiment_metrics("commerce", &["products"], &config.data_dir, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        m.control.revenue, 20.0,
+        "purchase revenue must be 20, not cart plus purchase 40"
+    );
+    let started = chrono::Utc::now().timestamp_millis() + 1000;
+    let cov = metrics::get_pre_experiment_covariates(
+        "products",
+        &config.data_dir,
+        &PrimaryMetric::RevenuePerSearch,
+        started,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cov["user-1"], 20.0, "revenue covariate must be 20, not 40");
+}
+
+#[tokio::test]
+async fn experiment_revenue_and_covariates_refuse_mixed_currency_sums() {
+    use crate::experiments::{config::PrimaryMetric, metrics};
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let qid = "0123456789abcdef0123456789abcdef";
+    let mut search = search_event("products", "commerce", Some(qid));
+    search.experiment_id = Some("commerce".into());
+    search.variant_id = Some("control".into());
+    search.assignment_method = Some("user_token".into());
+    collector.record_search(search);
+    for currency in ["USD", "EUR"] {
+        let event = serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase", "eventName":"Commerce", "index":"products", "userToken":"user-1", "queryID":qid, "objectIDs":["a"], "value":10, "currency":currency});
+        collector.record_insight(serde_json::from_value(event).unwrap());
+    }
+    collector.flush_all();
+    let started = chrono::Utc::now().timestamp_millis() + 1000;
+    let result =
+        metrics::get_experiment_metrics("commerce", &["products"], &config.data_dir, None).await;
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("multiple currencies")),
+        "USD 10 and EUR 10 must have no scalar revenue, not 20: {result:?}"
+    );
+    let cov = metrics::get_pre_experiment_covariates(
+        "products",
+        &config.data_dir,
+        &PrimaryMetric::RevenuePerSearch,
+        started + 1000,
+        1,
+    )
+    .await;
+    assert!(
+        cov.as_ref()
+            .err()
+            .is_some_and(|e| e.contains("multiple currencies")),
+        "mixed revenue covariate must have no scalar, not 20: {cov:?}"
+    );
+    let rows = AnalyticsQueryEngine::new(config)
+        .query_events(
+            "products",
+            "SELECT currency FROM events WHERE event_subtype = 'purchase'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "both currency purchases must remain stored");
+}
+
+#[tokio::test]
+async fn daily_basket_counts_one_event_even_when_searches_span_two_days() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let q1 = "0123456789abcdef0123456789abcdef";
+    let q2 = "abcdef0123456789abcdef0123456789";
+    for (qid, day) in [(q1, &yesterday), (q2, &today)] {
+        let mut search = search_event("products", "basket", Some(qid));
+        search.timestamp_ms = date_to_start_ms(day).unwrap() + 1000;
+        collector.record_search(search);
+    }
+    let basket = serde_json::json!({"eventType":"conversion", "eventSubtype":"purchase", "eventName":"Basket", "index":"products", "userToken":"user-1", "objectIDs":["a","b"], "objectData":[{"queryID":q1},{"queryID":q2}], "timestamp":date_to_start_ms(&today).unwrap() + 2000});
+    collector.record_insight(serde_json::from_value(basket).unwrap());
+    collector.flush_all();
+    let result = AnalyticsQueryEngine::new(config)
+        .conversion_rate_for_subtype("products", &yesterday, &today, "purchase")
+        .await
+        .unwrap();
+    let total: i64 = result["dates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["purchaseCount"].as_i64().unwrap())
+        .sum();
+    assert_eq!(
+        total, 1,
+        "daily purchase counts must sum to 1 basket event, not 2 search days"
+    );
+    assert_eq!(result["purchaseCount"], 1);
+    assert_eq!(result["dates"][0]["purchaseCount"], 0);
+    assert_eq!(result["dates"][1]["purchaseCount"], 1);
+    assert_eq!(result["rate"], 1.0);
+}
+
+#[tokio::test]
+async fn peer_merges_use_search_numerators_and_preserve_repeated_event_counts() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_analytics_config(&tmp);
+    let collector = AnalyticsCollector::new(config.clone());
+    let qid = "0123456789abcdef0123456789abcdef";
+    collector.record_search(search_event("products", "repeat", Some(qid)));
+    for subtype in [None, Some("purchase"), Some("addToCart"), Some("generic")] {
+        for _ in 0..2 {
+            let mut event = click_event_with_query_id("products", "a", qid);
+            if let Some(subtype) = subtype {
+                event.event_type = "conversion".into();
+                event.event_subtype = (subtype != "generic").then(|| subtype.into());
+                event.positions = None;
+            }
+            collector.record_insight(event);
+        }
+    }
+    collector.flush_all();
+    let engine = AnalyticsQueryEngine::new(config);
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for (endpoint, subtype, field, count) in [
+        ("clicks/clickThroughRate", None, "clickCount", 2),
+        ("conversions/conversionRate", None, "conversionCount", 6),
+        (
+            "conversions/purchaseRate",
+            Some("purchase"),
+            "purchaseCount",
+            2,
+        ),
+        (
+            "conversions/addToCartRate",
+            Some("addToCart"),
+            "addToCartCount",
+            2,
+        ),
+    ] {
+        let local = if field == "clickCount" {
+            engine.click_through_rate("products", &today, &today).await
+        } else if let Some(subtype) = subtype {
+            engine
+                .conversion_rate_for_subtype("products", &today, &today, subtype)
+                .await
+        } else {
+            engine.conversion_rate("products", &today, &today).await
+        }
+        .unwrap();
+        assert_eq!(local["rate"], 1.0);
+        let empty = serde_json::json!({"rate":null, "trackedSearchCount":0, field:0, "dates":[]});
+        let merged = crate::analytics::merge::merge_results(endpoint, &[local, empty], 10);
+        assert_eq!(
+            merged["rate"], 1.0,
+            "{endpoint} must merge 1 search numerator, not {count} events"
+        );
+        assert_eq!(merged[field], count);
+        assert_eq!(
+            merged["dates"][0]["rate"], 1.0,
+            "daily rate must be 1, not {count}"
+        );
+        assert_eq!(merged["dates"][0][field], count);
+    }
 }

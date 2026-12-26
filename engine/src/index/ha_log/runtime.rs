@@ -1,7 +1,8 @@
 //! One generation owns each local index and its background work.
 use super::*;
 use crate::index::manager::publication;
-use futures::{StreamExt, TryStreamExt};
+use futures::{future::RemoteHandle, stream::FuturesUnordered, FutureExt, StreamExt};
+use tracing::{instrument::WithSubscriber, Instrument};
 
 // Four overlaps index I/O while bounding the number of native startup appliers.
 const STARTUP_REPLAY_CONCURRENCY: usize = 4;
@@ -17,6 +18,40 @@ pub enum RemovalOutcome {
     Writer,
     Unknown,
     IdentityMismatch,
+}
+
+fn startup_settings_failure(path: &Path) -> Option<FlapjackError> {
+    match pipeline::has_provider_settings(path) {
+        Ok(false) => None,
+        Ok(true) => Some(invalid("HA indexes require userProvided embedders")),
+        Err(error) => Some(invalid(format!(
+            "HA index settings cannot be loaded: {error}"
+        ))),
+    }
+}
+
+async fn retire_off_retry_history(
+    manager: &Arc<IndexManager>,
+    log: &HaLog,
+    context: &HaIndexContext,
+) -> Result<()> {
+    use crate::index::snapshot::HaSnapshotStage;
+    if HaSnapshotStage::retry_enabled() {
+        return Ok(());
+    }
+    let tenant = context.registration().tenant_id;
+    let source = manager.base_path.join(&tenant);
+    if !HaSnapshotStage::retry_history(&source)? {
+        return Ok(());
+    }
+    let pin = context.pin(manager, log)?;
+    let oplog = manager.get_or_create_oplog_result(&tenant)?;
+    tokio::task::spawn_blocking(move || {
+        let _pin = pin;
+        HaSnapshotStage::retire_off_history(&oplog, &source)
+    })
+    .await
+    .map_err(|error| invalid(error.to_string()))?
 }
 
 impl IndexUpload {
@@ -44,6 +79,7 @@ impl IndexUpload {
             confirmed: AtomicU64::new(0),
             writable: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::Mutex::new(None),
+            superseded: std::sync::atomic::AtomicBool::new(false),
             held_wake: tokio::sync::Notify::new(),
             #[cfg(test)]
             idle_stages: Default::default(),
@@ -51,10 +87,18 @@ impl IndexUpload {
             before_upload_wait: Default::default(),
             #[cfg(test)]
             on_committed_notification: Default::default(),
+            #[cfg(test)]
+            before_probe_use: Default::default(),
+            #[cfg(test)]
+            before_probe_read: Default::default(),
             verified_snapshot: std::sync::Mutex::new(None),
             snapshot_archive_size: Default::default(),
             apply_gate: Arc::new(Mutex::new(())),
             read_frontier: Default::default(),
+            probe_serial: Mutex::new(()),
+            probe_request: tokio::sync::Notify::new(),
+            probe_progress: tokio::sync::Notify::new(),
+            probe_force: Default::default(),
             wake: tokio::sync::Notify::new(),
             committed_wake: tokio::sync::Notify::new(),
             stop_wake: tokio::sync::Notify::new(),
@@ -97,7 +141,7 @@ impl Journal {
 impl HaIndexContext {
     pub fn check_current(&self, log: &HaLog) -> Result<()> {
         if self.stopped() || !log.owns_context(self) {
-            return Err(invalid("local registration generation is no longer active"));
+            return Err(self.inactive_error("local registration generation is no longer active"));
         }
         Ok(())
     }
@@ -161,14 +205,7 @@ impl HaLog {
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
         if !already_held {
-            let settings_failure =
-                match pipeline::has_provider_settings(&manager.base_path.join(tenant)) {
-                    Ok(false) => None,
-                    Ok(true) => Some(invalid("HA indexes require userProvided embedders")),
-                    Err(error) => Some(invalid(format!(
-                        "HA index settings cannot be loaded: {error}"
-                    ))),
-                };
+            let settings_failure = startup_settings_failure(&manager.base_path.join(tenant));
             if let Some(error) = settings_failure {
                 context.fail(error);
             }
@@ -285,10 +322,19 @@ impl HaLog {
             .flatten()
             .unwrap_or(0);
         context.publish_applied(committed);
+        retire_off_retry_history(manager, self, context).await?;
         upload.ready.store(true, Ordering::Release);
         self.track_index_worker(
             context,
             tokio::spawn(local_trim::observe(
+                Arc::downgrade(manager),
+                Arc::downgrade(self),
+                context.clone(),
+            )),
+        );
+        self.track_index_worker(
+            context,
+            tokio::spawn(fencing::run_observer(
                 Arc::downgrade(manager),
                 Arc::downgrade(self),
                 context.clone(),
@@ -466,8 +512,9 @@ pub(super) async fn start(
         retirements: std::sync::Mutex::new(BTreeMap::new()),
         remote_put_tracking_complete: registry.remote_put_tracking_complete,
     });
-    let activations = futures::stream::iter(log.contexts()).map(|(tenant, upload)| {
-        let log = &log;
+    let mut activations = log.contexts().into_iter().map(|(tenant, upload)| {
+        let log = Arc::clone(&log);
+        let manager = Arc::clone(manager);
         let startup_hold = startup_holds.remove(&tenant);
         async move {
             let context = HaIndexContext { upload };
@@ -502,22 +549,49 @@ pub(super) async fn start(
                     return Ok(()); // An uninstalled restore must not create an empty copy.
                 }
             }
-            match log.activate_index(manager, &context).await {
+            match log.activate_index(&manager, &context).await {
                 Err(error) if error.is_ha_storage_unavailable() => return Err(error),
                 Err(error) => context.fail(format!("activate {tenant}: {error}")),
                 Ok(()) => (),
             }
             Ok(())
         }
+        .in_current_span()
+        .with_current_subscriber()
     });
-    // A fatal storage error ends startup, so no listener is opened. Sibling
-    // activations may be dropped during fetch or apply; manager-owned replay
-    // tasks and durable cursors retain the existing restart recovery path.
-    activations
-        .buffer_unordered(STARTUP_REPLAY_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
+    // Native work must not block the coordinator or Tokio's I/O workers, even
+    // on a one-worker runtime. Dropping remote handles cancels started drivers;
+    // the set also aborts queued drivers on fatal error or caller cancellation.
+    // Manager-owned replay and durable cursors retain restart recovery.
+    let mut startup = FuturesUnordered::new();
+    let mut drivers = tokio::task::JoinSet::new();
+    for activation in activations.by_ref().take(STARTUP_REPLAY_CONCURRENCY) {
+        spawn_startup_activation(&startup, &mut drivers, activation);
+    }
+    while let Some(result) = startup.next().await {
+        result?;
+        // Join one driver before refilling, retaining the four-driver bound.
+        drivers
+            .join_next()
+            .await
+            .ok_or_else(|| storage_error("startup activation driver missing"))?
+            .map_err(|_| storage_error("startup activation driver failed"))?;
+        if let Some(activation) = activations.next() {
+            spawn_startup_activation(&startup, &mut drivers, activation);
+        }
+    }
     Ok(log)
+}
+
+fn spawn_startup_activation(
+    startup: &FuturesUnordered<RemoteHandle<Result<()>>>,
+    drivers: &mut tokio::task::JoinSet<()>,
+    activation: impl std::future::Future<Output = Result<()>> + Send + 'static,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    let (driver, completion) = activation.remote_handle();
+    drivers.spawn_blocking(move || runtime.block_on(driver));
+    startup.push(completion);
 }
 
 fn journal_task_floor(journal: &Journal) -> Result<i64> {
@@ -670,3 +744,7 @@ async fn delete_local_copy(manager: &Arc<IndexManager>, tenant: &str) -> Result<
         .await
         .map_err(|error| invalid(error.to_string()))?
 }
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

@@ -498,11 +498,17 @@ fn parse_numeric_lt() {
 fn parse_numeric_float() {
     let f = parse_numeric_filter_string("rating>=4.5").unwrap();
     match f {
-        flapjack::types::Filter::GreaterThanOrEqual { field, value } => {
+        flapjack::types::Filter::DecimalComparison {
+            field,
+            operator,
+            value,
+        } => {
             assert_eq!(field, "rating");
-            assert_eq!(value, flapjack::types::FieldValue::Float(4.5));
+            assert_eq!(operator, flapjack::types::NumericOperator::GreaterEqual);
+            assert_eq!(value.as_f64(), 4.5);
+            assert_eq!(value.to_string(), "4.5");
         }
-        _ => panic!("expected GreaterThanOrEqual"),
+        other => panic!("expected decimal GreaterThanOrEqual, got {other:?}"),
     }
 }
 
@@ -528,7 +534,7 @@ fn parse_numeric_invalid_value() {
 #[test]
 fn facet_filters_single_string() {
     let v = serde_json::json!("brand:Nike");
-    let f = facet_filters_to_ast(&v).unwrap();
+    let f = facet_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::Equals { field, value } => {
             assert_eq!(field, "brand");
@@ -542,7 +548,7 @@ fn facet_filters_single_string() {
 #[test]
 fn facet_filters_array_and() {
     let v = serde_json::json!(["brand:Nike", "color:Red"]);
-    let f = facet_filters_to_ast(&v).unwrap();
+    let f = facet_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::And(parts) => {
             assert_eq!(parts.len(), 2);
@@ -567,7 +573,7 @@ fn facet_filters_array_and() {
 fn facet_filters_nested_or() {
     use flapjack::types::{FieldValue, Filter};
     let v = serde_json::json!([["brand:Nike", "brand:Adidas"], "color:Red"]);
-    let f = facet_filters_to_ast(&v).unwrap();
+    let f = facet_filters_to_ast(&v).unwrap().unwrap();
     match f {
         Filter::And(parts) => {
             assert_eq!(parts.len(), 2);
@@ -606,7 +612,7 @@ fn facet_filters_nested_or() {
 #[test]
 fn facet_filters_empty_array() {
     let v = serde_json::json!([]);
-    assert!(facet_filters_to_ast(&v).is_none());
+    assert!(facet_filters_to_ast(&v).unwrap().is_none());
 }
 
 // ── numeric_filters_to_ast ──
@@ -614,7 +620,7 @@ fn facet_filters_empty_array() {
 #[test]
 fn numeric_filters_single_string() {
     let v = serde_json::json!("price>=10");
-    let f = numeric_filters_to_ast(&v).unwrap();
+    let f = numeric_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::GreaterThanOrEqual { field, value } => {
             assert_eq!(field, "price");
@@ -628,7 +634,7 @@ fn numeric_filters_single_string() {
 #[test]
 fn numeric_filters_array_and() {
     let v = serde_json::json!(["price>=10", "price<=100"]);
-    let f = numeric_filters_to_ast(&v).unwrap();
+    let f = numeric_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::And(parts) => {
             assert_eq!(parts.len(), 2);
@@ -656,7 +662,7 @@ fn numeric_filters_array_and() {
 #[test]
 fn tag_filters_single_string() {
     let v = serde_json::json!("electronics");
-    let f = tag_filters_to_ast(&v).unwrap();
+    let f = tag_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::Equals { field, value } => {
             assert_eq!(field, "_tags");
@@ -672,7 +678,7 @@ fn tag_filters_single_string() {
 #[test]
 fn tag_filters_array_and() {
     let v = serde_json::json!(["electronics", "sale"]);
-    let f = tag_filters_to_ast(&v).unwrap();
+    let f = tag_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::And(parts) => assert_eq!(parts.len(), 2),
         _ => panic!("expected And"),
@@ -682,7 +688,7 @@ fn tag_filters_array_and() {
 #[test]
 fn tag_filters_nested_or() {
     let v = serde_json::json!([["electronics", "books"], "sale"]);
-    let f = tag_filters_to_ast(&v).unwrap();
+    let f = tag_filters_to_ast(&v).unwrap().unwrap();
     match f {
         flapjack::types::Filter::And(parts) => {
             assert_eq!(parts.len(), 2);
@@ -700,7 +706,7 @@ fn tag_filters_nested_or() {
 #[test]
 fn optional_filters_single_string() {
     let v = serde_json::json!("category:Book");
-    let specs = parse_optional_filters(&v);
+    let specs = parse_optional_filters(&v).unwrap();
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].0, "category");
     assert_eq!(specs[0].1, "Book");
@@ -710,7 +716,7 @@ fn optional_filters_single_string() {
 #[test]
 fn optional_filters_flat_array() {
     let v = serde_json::json!(["category:Book", "author:John"]);
-    let specs = parse_optional_filters(&v);
+    let specs = parse_optional_filters(&v).unwrap();
     assert_eq!(
         specs,
         vec![
@@ -723,7 +729,7 @@ fn optional_filters_flat_array() {
 #[test]
 fn optional_filters_nested_or() {
     let v = serde_json::json!([["category:Book", "category:Movie"], "author:John"]);
-    let specs = parse_optional_filters(&v);
+    let specs = parse_optional_filters(&v).unwrap();
     assert_eq!(
         specs,
         vec![
@@ -737,7 +743,7 @@ fn optional_filters_nested_or() {
 #[test]
 fn optional_filters_empty_value() {
     let v = serde_json::json!(null);
-    let specs = parse_optional_filters(&v);
+    let specs = parse_optional_filters(&v).unwrap();
     assert!(specs.is_empty());
 }
 
@@ -753,8 +759,9 @@ fn http_filter_helpers_match_the_core_owner_for_every_algolia_input_form() {
     ];
     for input in facet_cases {
         assert_eq!(
-            facet_filters_to_ast(&input),
-            flapjack::query::algolia_filters::facet_filters_to_ast(&input),
+            facet_filters_to_ast(&input).map_err(|error| error.to_string()),
+            flapjack::query::algolia_filters::facet_filters_to_ast(&input)
+                .map_err(|error| error.to_string()),
             "facet filter drift for {input}"
         );
     }
@@ -769,8 +776,9 @@ fn http_filter_helpers_match_the_core_owner_for_every_algolia_input_form() {
     ];
     for input in numeric_cases {
         assert_eq!(
-            numeric_filters_to_ast(&input),
-            flapjack::query::algolia_filters::numeric_filters_to_ast(&input),
+            numeric_filters_to_ast(&input).map_err(|error| error.to_string()),
+            flapjack::query::algolia_filters::numeric_filters_to_ast(&input)
+                .map_err(|error| error.to_string()),
             "numeric filter drift for {input}"
         );
     }
@@ -784,8 +792,9 @@ fn http_filter_helpers_match_the_core_owner_for_every_algolia_input_form() {
     ];
     for input in tag_cases {
         assert_eq!(
-            tag_filters_to_ast(&input),
-            flapjack::query::algolia_filters::tag_filters_to_ast(&input),
+            tag_filters_to_ast(&input).map_err(|error| error.to_string()),
+            flapjack::query::algolia_filters::tag_filters_to_ast(&input)
+                .map_err(|error| error.to_string()),
             "tag filter drift for {input}"
         );
     }
@@ -932,11 +941,17 @@ fn parse_numeric_negative_value() {
 fn parse_numeric_negative_float() {
     let f = parse_numeric_filter_string("rating>=-1.5").unwrap();
     match f {
-        flapjack::types::Filter::GreaterThanOrEqual { field, value } => {
+        flapjack::types::Filter::DecimalComparison {
+            field,
+            operator,
+            value,
+        } => {
             assert_eq!(field, "rating");
-            assert_eq!(value, flapjack::types::FieldValue::Float(-1.5));
+            assert_eq!(operator, flapjack::types::NumericOperator::GreaterEqual);
+            assert_eq!(value.as_f64(), -1.5);
+            assert_eq!(value.to_string(), "-1.5");
         }
-        _ => panic!("expected GreaterThanOrEqual"),
+        other => panic!("expected decimal GreaterThanOrEqual, got {other:?}"),
     }
 }
 
@@ -990,24 +1005,21 @@ fn parse_facet_filter_multiple_colons() {
 }
 
 #[test]
-fn facet_filters_non_string_in_array_skipped() {
-    // Arrays with non-string values should be silently skipped
+fn facet_filters_non_string_in_array_rejected() {
     let v = serde_json::json!([123, "brand:Nike"]);
-    let f = facet_filters_to_ast(&v);
-    // Should still produce a result (the valid string filter)
-    assert!(f.is_some());
+    assert!(facet_filters_to_ast(&v).is_err());
 }
 
 #[test]
 fn numeric_filters_empty_array() {
     let v = serde_json::json!([]);
-    assert!(numeric_filters_to_ast(&v).is_none());
+    assert!(numeric_filters_to_ast(&v).unwrap().is_none());
 }
 
 #[test]
 fn tag_filters_empty_array() {
     let v = serde_json::json!([]);
-    assert!(tag_filters_to_ast(&v).is_none());
+    assert!(tag_filters_to_ast(&v).unwrap().is_none());
 }
 
 #[test]

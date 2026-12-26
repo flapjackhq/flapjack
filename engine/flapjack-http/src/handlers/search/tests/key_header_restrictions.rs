@@ -946,3 +946,130 @@ async fn key_header_genuine_settings_absence_is_not_a_load_failure() {
 
 #[path = "key_replica_restrictions.rs"]
 mod replica_policy_tests;
+
+fn searchable_restriction_wire(request: &Value, mode: &str) -> (&'static str, Value) {
+    let params = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(request.as_object().unwrap().iter().map(|(name, value)| {
+            (
+                name,
+                if name == "restrictSearchableAttributes" && mode.starts_with("csv") {
+                    value
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|value| value.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string())
+                },
+            )
+        }))
+        .finish();
+    match mode {
+        "encoded" | "csv" => ("/1/indexes/restrict/query", json!({"params":params})),
+        "multi" | "csv_multi" => (
+            "/1/indexes/restrict/queries",
+            json!({"requests":[{"indexName":"restrict","params":params}]}),
+        ),
+        _ => ("/1/indexes/restrict/query", request.clone()),
+    }
+}
+
+#[tokio::test]
+async fn unavailable_searchable_restrictions_never_widen_text_matches() {
+    for configured in [None, Some(vec!["title".to_string()])] {
+        let tmp = TempDir::new().unwrap();
+        let state = make_basic_search_state(&tmp);
+        state.manager.create_tenant("restrict").unwrap();
+        save_index_settings(
+            &state,
+            "restrict",
+            &flapjack::index::settings::IndexSettings {
+                searchable_attributes: configured.clone(),
+                custom_ranking: Some(vec!["asc(order)".into()]),
+                ..Default::default()
+            },
+        );
+        let rows = [
+            json!({"objectID":"a","order":1,"title":"needle","description":"other","brand":{"name":"Acme"}}),
+            json!({"objectID":"b","order":2,"title":"other","description":"needle","brand":{"name":"Other"}}),
+            json!({"objectID":"c","order":3,"title":"quiet","description":"still","brand":{"name":"Acme"}}),
+        ];
+        state
+            .manager
+            .add_documents_sync(
+                "restrict",
+                rows.iter()
+                    .map(|row| Document::from_json(row).unwrap())
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let app = router(state);
+        for (query, restriction, expected) in [
+            ("needle", json!(["missing"]), vec![]),
+            ("needle", json!(["title "]), vec![]),
+            ("needle", json!(["unordered(title)"]), vec![]),
+            ("needle", json!(["", ""]), vec![]),
+            ("needle", json!(["title"]), vec!["a"]),
+            ("needle", json!(["missing", "title"]), vec!["a"]),
+            (
+                "needle",
+                json!([]),
+                if configured.is_some() {
+                    vec!["a"]
+                } else {
+                    vec!["a", "b"]
+                },
+            ),
+            ("", json!(["missing"]), vec!["a", "b", "c"]),
+            (
+                "needle",
+                json!(["description"]),
+                if configured.is_some() {
+                    vec![]
+                } else {
+                    vec!["b"]
+                },
+            ),
+            (
+                "Acme",
+                json!(["brand.name"]),
+                if configured.is_some() {
+                    vec![]
+                } else {
+                    vec!["a", "c"]
+                },
+            ),
+        ] {
+            for mode in ["json", "encoded", "multi", "csv", "csv_multi"] {
+                let request = json!({"query":query,"restrictSearchableAttributes":restriction,"attributesToHighlight":[]});
+                let (path, body) = searchable_restriction_wire(&request, mode);
+                let response = call(&app, path, Some(body), &[]).await;
+                let status = response.status();
+                let response = body_json(response).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "configured={configured:?}, mode={mode}, request={request}: {response}"
+                );
+                let result = if mode == "multi" || mode == "csv_multi" {
+                    &response["results"][0]
+                } else {
+                    &response
+                };
+                let ids: Vec<_> = result["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| h["objectID"].as_str().unwrap())
+                    .collect();
+                assert_eq!(ids,expected,"searchable restriction widened: configured={configured:?}, mode={mode}, request={request}");
+            }
+        }
+    }
+}

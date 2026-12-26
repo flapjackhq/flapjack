@@ -4,10 +4,11 @@
 //! key's embedded parameters) are parsed on their own and ANDed with the
 //! request's filters as a tree, never joined as text, so no request text can
 //! change them. A restriction must never widen: any part that does not parse
-//! refuses the key instead of being dropped, unlike the lenient request-side
-//! converters.
+//! refuses the key instead of being dropped.
 use flapjack::error::FlapjackError;
-use flapjack::query::algolia_filters::{parse_facet_filter_string, parse_numeric_filter_string};
+use flapjack::query::algolia_filters::{
+    facet_filters_to_ast, parse_facet_filter_string, parse_numeric_filter_string,
+};
 use flapjack::types::{FieldValue, Filter};
 
 use super::{ApiKey, SecuredKeyRestrictions};
@@ -21,8 +22,12 @@ pub(crate) fn is_filter_param(name: &str) -> bool {
 /// Parses one filter-type key parameter. An empty value restricts nothing.
 pub(crate) fn parse_filter_param(name: &str, value: &str) -> Result<Option<Filter>, String> {
     let refused = || format!("{name} cannot be enforced");
-    let value = value.trim();
-    if value.is_empty() {
+    let single_literal = matches!(name, "facetFilters" | "tagFilters")
+        && !value.trim_start().starts_with('[')
+        && !value.trim_start().starts_with('(')
+        && !value.contains(',');
+    let value = if single_literal { value } else { value.trim() };
+    if value.trim().is_empty() {
         return Ok(None);
     }
     let leaf: fn(&str) -> Option<Filter> = match name {
@@ -31,7 +36,7 @@ pub(crate) fn parse_filter_param(name: &str, value: &str) -> Result<Option<Filte
                 .map(Some)
                 .map_err(|_| refused())
         }
-        "facetFilters" => parse_facet_filter_string,
+        "facetFilters" => key_facet_filter,
         "numericFilters" => parse_numeric_filter_string,
         "tagFilters" => tag_filter,
         _ => return Err(refused()),
@@ -60,7 +65,7 @@ pub(crate) fn parse_filter_param(name: &str, value: &str) -> Result<Option<Filte
         .map(|alternatives| {
             let or = alternatives
                 .iter()
-                .map(|text| leaf(text.trim()).filter(|_| !text.trim().is_empty()))
+                .map(|text| leaf(text).filter(|_| !text.trim().is_empty()))
                 .collect::<Option<Vec<_>>>()?;
             (!or.is_empty()).then(|| one_or(or, Filter::Or))
         })
@@ -97,7 +102,17 @@ fn legacy_groups(value: &str) -> Option<Vec<Vec<String>>> {
     Some(groups)
 }
 
+// A literal interpretation must not admit records the existing key denied.
+// Ambiguous persisted atoms are refused rather than silently changing policy.
+fn key_facet_filter(text: &str) -> Option<Filter> {
+    let literal = facet_filters_to_ast(&serde_json::json!([text])).ok()??;
+    (literal == parse_facet_filter_string(text.trim())?).then_some(literal)
+}
+
 fn tag_filter(tag: &str) -> Option<Filter> {
+    if tag != tag.trim() {
+        return None;
+    }
     Some(Filter::Equals {
         field: "_tags".to_string(),
         value: FieldValue::Text(tag.to_string()),
@@ -231,6 +246,7 @@ const RECORD_READ_FORCED_PARAMS: &[&str] = &[
     "queryType",
     "advancedSyntax",
     "enableSynonyms",
+    "synonyms",
     "exactOnSingleWordQuery",
     "alternativesAsExact",
     "minProximity",

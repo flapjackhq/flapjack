@@ -346,6 +346,9 @@ pub async fn get_experiment(
                 {
                     Ok(aggregates) => apply_metrics_to_algolia_response(&mut payload, &aggregates),
                     Err(err) => {
+                        if let Some(response) = results::revenue_unavailable_response(&err) {
+                            return response;
+                        }
                         tracing::warn!(
                             "failed to hydrate abtest metrics for {}: {}",
                             experiment.id,

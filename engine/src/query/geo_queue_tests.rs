@@ -1,4 +1,5 @@
 use super::slice_tests::{bytes, fixture, BEFORE_QUEUE};
+use super::tests::{legacy_documents, legacy_index};
 use super::*;
 use crate::index::Index;
 use serde_json::json;
@@ -13,12 +14,12 @@ fn queued_slices(mode: &str) {
     let fixtures: Vec<_> = (0..12)
         .map(|_| {
             let root = tempfile::tempdir().unwrap();
-            let index = Index::create_in_dir(root.path()).unwrap();
-            index
-                .add_documents_simple(&[
-                    json!({"objectID":"multi","_geoloc":[{"lat":1,"lng":2},{"lat":3,"lng":4}]}),
-                ])
-                .unwrap();
+            let index = legacy_index(root.path());
+            // These clock slices exercise the stored-record audit, not proven columns.
+            legacy_documents(
+                &index,
+                &[json!({"objectID":"multi","_geoloc":[{"lat":1,"lng":2},{"lat":3,"lng":4}]})],
+            );
             drop(index);
             let index = Index::open(root.path()).unwrap();
             index
@@ -221,12 +222,11 @@ fn geo_review_concurrent_reload_keeps_the_latest_reader() {
 #[serial_test::serial(geo_acceleration_setting)]
 fn geo_flat_completed_proof_is_idempotent() {
     let root = tempfile::tempdir().unwrap();
-    let index = Index::create_in_dir(root.path()).unwrap();
-    index
-        .add_documents_simple(&[
-            json!({"objectID":"multi","_geoloc":[{"lat":1,"lng":2},{"lat":3,"lng":4}]}),
-        ])
-        .unwrap();
+    let index = legacy_index(root.path());
+    legacy_documents(
+        &index,
+        &[json!({"objectID":"multi","_geoloc":[{"lat":1,"lng":2},{"lat":3,"lng":4}]})],
+    );
     for reader in index.reader().searcher().segment_readers() {
         let exact = audit_flat(reader, &index.converter(), Deadline(None)).unwrap();
         let mut p = progress::Progress::flat(reader).unwrap();
@@ -399,6 +399,9 @@ fn assert_global_certificate(index: &Index) {
 #[test]
 #[serial_test::serial(geo_acceleration_setting)]
 fn geo_open_alone_reaches_the_global_worker() {
+    if !super::tests::own_audit_worker(module_path!(), "geo_open_alone_reaches_the_global_worker") {
+        return;
+    }
     let (root, index) = uncertified_fixture();
     drop(index);
     let _on = super::tests::SettingGuard::set(Some("1"));
@@ -408,6 +411,10 @@ fn geo_open_alone_reaches_the_global_worker() {
 #[test]
 #[serial_test::serial(geo_acceleration_setting)]
 fn geo_reload_alone_reaches_the_global_worker() {
+    if !super::tests::own_audit_worker(module_path!(), "geo_reload_alone_reaches_the_global_worker")
+    {
+        return;
+    }
     let (_root, index) = uncertified_fixture();
     let _on = super::tests::SettingGuard::set(Some("1"));
     index.reload().unwrap().build();
@@ -417,6 +424,12 @@ fn geo_reload_alone_reaches_the_global_worker() {
 #[test]
 #[serial_test::serial(geo_acceleration_setting)]
 fn geo_tenant_load_alone_reaches_the_global_worker() {
+    if !super::tests::own_audit_worker(
+        module_path!(),
+        "geo_tenant_load_alone_reaches_the_global_worker",
+    ) {
+        return;
+    }
     let (root, index) = uncertified_fixture();
     drop(index);
     let _on = super::tests::SettingGuard::set(Some("1"));
@@ -443,7 +456,7 @@ fn paused_segments(
     SegmentReader,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let index = Index::create_in_dir(root.path()).unwrap();
+    let index = legacy_index(root.path());
     index
         .writer()
         .unwrap()
@@ -457,17 +470,18 @@ fn paused_segments(
             doc
         })
         .collect::<Vec<_>>();
-    index.add_documents_simple(&docs).unwrap();
+    legacy_documents(&index, &docs);
     let ids = index.inner().searchable_segment_ids().unwrap();
     index.writer().unwrap().merge(&ids).wait().unwrap();
     index.reload().unwrap().build();
     let a = index.reader().searcher().segment_readers()[0].clone();
-    index
-        .add_documents_simple(&[
+    legacy_documents(
+        &index,
+        &[
             json!({"objectID":"b-0","_geoloc":{"lat":11,"lng":12}}),
             json!({"objectID":"b-1","_geoloc":{"lat":21,"lng":22}}),
-        ])
-        .unwrap();
+        ],
+    );
     let searcher = index.reader().searcher();
     assert_eq!(searcher.segment_readers().len(), 2);
     let b = searcher
@@ -636,6 +650,13 @@ fn geo_selected_reader_discards_another_segments_partial() {
 #[test]
 #[serial_test::serial(geo_acceleration_setting)]
 fn geo_vanished_segment_releases_its_partial_before_any_next_reader() {
+    // Own the process so another test's fork cannot retain a fixture writer's flock.
+    if !super::tests::own_audit_worker(
+        module_path!(),
+        "geo_vanished_segment_releases_its_partial_before_any_next_reader",
+    ) {
+        return;
+    }
     let _off = super::tests::SettingGuard::set(Some("0"));
     let (_root, index, state, mut request, a, _b) = paused_segments(false, false);
     request.readers = vec![key(&a)]; // A request captured before B was published.

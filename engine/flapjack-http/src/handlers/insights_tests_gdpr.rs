@@ -29,6 +29,7 @@ async fn ingest_view_events(app: &Router, user_tokens: &[&str]) {
 fn seed_outside_analytics(config: &AnalyticsConfig) {
     let events =
         ["delete-me", "safe-user"].map(|user_token| flapjack::analytics::schema::InsightEvent {
+            received_at_ms: None,
             event_type: "view".to_string(),
             event_subtype: None,
             event_name: "Viewed".to_string(),
@@ -38,6 +39,8 @@ fn seed_outside_analytics(config: &AnalyticsConfig) {
             query_id: None,
             object_ids: vec![format!("object-{user_token}")],
             object_ids_alt: vec![],
+            filters: None,
+            object_data: None,
             positions: None,
             timestamp: Some(chrono::Utc::now().timestamp_millis()),
             value: None,
